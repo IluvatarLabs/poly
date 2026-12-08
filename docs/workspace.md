@@ -1,0 +1,70 @@
+# Workspace & IDE
+
+Poly is built as an IDE where chat is one kind of tab. Arrange chats, terminals, files, Git diffs, PR checks, and in-app browser tabs in split panes across local folders, Git worktrees, and SSH remote machines.
+
+## Panes, tabs, and layouts
+
+Every chat keeps its own pane layout, restored automatically when you switch back:
+
+- **Split panes:** press `⌘\` to **Split Right** or `⌥⌘\` to **Split Down**. Drag tabs between panes, or use `⌃⌘←` / `⌃⌘→` to move a tab to the previous or next pane and `⌃⇧⌘←` / `⌃⇧⌘→` to reorder tabs within a pane.
+- **Navigate tabs & views:** step through tabs with `⇧⌘[` / `⇧⌘]` (`⌃⇧Tab` / `⌃Tab`), open a new tab with `⌘T` (or a pane's `+` button), reopen a closed tab with `⇧⌘T`, close the active tab with `⌘W`, and close other tabs with `⌥⌘W`.
+- **Layout modes:** toggle the sidebar (`⌘B`), cycle workspace layouts (`⇧⌘B`), toggle Full View / maximize the active pane (`⇧⌘F`), or switch focus between the main chat and open tabs (`⌥⌘B`).
+- **Tab options:** right-click any tab to **Split right**, **Split down**, **Keep open**, **Rename tab**, **Pin tab**, **Pin to sidebar**, or close other/right/all tabs.
+- **Chat width & jump rail:** choose **Standard**, **Wide**, or **Full** chat width globally in **Settings › Appearance & Keys › Chat content width** (or override per chat from the chat tab menu). A message jump rail along the left edge of long chats can be toggled in **Settings › Appearance & Keys › Show message jump rail**.
+- **Status bar:** toggle visibility via **View › Toggle Status Bar**, or switch between **Full**, **Minimal**, and individual items (*Machine*, *Git branch & changes*, *Activity*, *Ports*, *Terminals*, *Sub-agents*, *Model & permissions*, *Context*, *Usage*) in **Settings › Appearance & Keys › Status bar**.
+
+## Integrated terminals
+
+- **Open and split:** press `` ⌃` `` (**View › Terminal**) or `⌘J` (**View › Toggle Terminals**) to toggle terminals, `` ⌃⇧` `` (**File › New Terminal**) for a new shell, or **File › Split Terminal** to split side by side.
+- **Find & send to chat:** press `⌘F` inside a terminal to search output, and press `⇧⌘L` (**Add to Message**) to drop selected terminal output into the chat composer.
+- **Open CLI directly:** run `Open CLI in Terminal` from `⌘K` to launch the active chat's CLI session in a terminal.
+- **Terminal settings:** configure **Integrated terminal shell** (*Login shell* or a specific shell binary), **Where terminals open** (*Last placement*, *Bottom*, *Right*), font family and size, line height, cursor style and blinking, scrollback buffer (`1,000`–`100,000` lines), **Option as Meta**, **Copy on select**, and **Allow TUI clipboard writes (OSC 52)** under **Settings › Terminal**.
+
+## Files, editor, and browser tabs
+
+### Files and built-in editor
+
+- Open the **Files** tree with `⇧⌘E`, jump to any file with `⌘P` (**Search Files**), search across files via `⌘K` → `Find in Files`, create an untitled file with `⌥⌘N`, or jump to a line with `⌘L`.
+- The built-in editor highlights code, renders Markdown preview (including diagrams), and displays images and PDFs. Select lines and run **Add Selection to Message** to send code context straight to your composer.
+- **Saving behavior:** **Auto save** is off by default (toggle in **Settings › General › Auto save**). Save with `⌘S` and **Save As…** with `⇧⌘S`. Closing a tab or quitting Poly with unsaved edits asks **Save**, **Cancel**, or **Don't Save** (`⌘D`).
+- **External editors & per-type viewers:** set a default external editor in **Settings › General › Open files in**, or add per-extension overrides (such as opening `.md` in **Preview** or **Source**, or opening a type in an external app) under **Settings › General › File viewers by type**.
+
+### In-app browser tabs (Mac app only)
+
+Press `⌘T` (or click a pane's `+` button → **New browser tab**), or right-click a link or HTML file to open it in a browser tab. Each browser tab runs in its own isolated `WKWebView` with no access to Poly's bridge or engine, and supports `⌘L` (address bar), `⌘R` (reload), `⌘[` / `⌘]` (back/forward), and `⌘F` (find in page).
+
+## Git diffs, pull requests, and CI checks
+
+- **Changes (`⌃⇧G`):** inspect staged and unstaged diffs (switch between **Color** and **+/−** diff markers in **Settings › Appearance & Keys › Diff markers**), stage/unstage, commit, create branches, and push. Configure **Branch prefix**, **Always force push** (`--force-with-lease`), or **Turn off Git diffs** in **Settings › Git & Worktrees**.
+- **Checks (`View › Checks`):** integrates with your installed `gh` (GitHub) or `glab` (GitLab) CLI to inspect the active branch's pull or merge request, follow CI check runs, read comments, create pull requests (draft by default — configure **Create draft pull requests** in **Settings › Git & Worktrees**), and merge (**Merge**, **Squash**, or **Rebase** via **Pull request merge method**).
+- **Review & repair in chat:** from **Checks**, click **Review in chat** or **Repair** to draft the PR context and failing check logs into your composer using your customizable prompt templates (edit review guidance in **Settings › Git & Worktrees › Review instructions**). Mention issues or PRs/MRs directly in chat (`#123`, `!123`).
+- **Codex `/review`:** choose whether `/review` runs in the current chat (**Inline**) or in its own thread (**Detached**) in **Settings › Git & Worktrees › Review delivery**.
+
+## Git worktrees and project environments
+
+Run multiple chats on the same repository without branch conflicts by starting a chat in its own detached **Git worktree**:
+
+- Choose the starting branch (or carry uncommitted local changes from your current checkout), or hand a chat back and forth between the local checkout and its worktree.
+- Ignored files matched by `.worktreeinclude` (such as local `.env` files) are copied into new worktrees automatically.
+- **Project environments:** configure a **Setup script**, **Cleanup script**, and quick **Actions** per project (saved in `.codex/poly-environment.json` in the repository). If a setup script fails, Poly lets you open a chat to diagnose and fix it.
+- **Worktree lifecycle & safety:** under **Settings › Git & Worktrees**, set **Worktree root** (defaults to `~/.poly/worktrees`), toggle **Always fetch upstream before creating worktrees**, **Ask before deleting worktrees**, **Automatically delete old worktrees**, and **Worktrees to keep**, or manage existing checkouts under **Managed worktrees**. Before removing any worktree, Poly saves a Git recovery snapshot (`refs/poly/snapshots/<chat id>`) so you can restore its commits and uncommitted changes, and moves the folder to the Trash.
+
+## Ports, Activity, Scheduled tasks, and Dictation
+
+- **Ports (`⇧⌘I`):** inspect listening local ports associated with your open projects.
+- **Activity (`⌥⌘U`):** filter the sidebar to chats that are running, unread, or waiting on an approval or question. Press `⌥⌘A` to jump directly to the next chat needing attention, `⇧⌘U` to toggle unread, or `⇧Esc` to clear all unreads.
+- **Scheduled tasks:** manage recurring or one-shot prompts under **Settings › General › Scheduled tasks** (or `⌘K` → `Schedule work in this chat`). Opt in to **Scheduled task updates** under **Settings › Extensions › Prompts** so scheduled runs only notify you when meaningful changes or failures happen.
+- **Dictation:** when on-device dictation is available, configure your **Microphone** and choose between press-to-toggle or **Hold the shortcut to dictate** in **Settings › General › Dictation**.
+
+## Remote machines over SSH
+
+Work on repositories hosted on Linux (`x64`/`arm64`) or macOS (`x64`/`arm64`) machines directly from your Mac window:
+
+1. Open **Settings › SSH hosts** and click **Add host** (or open `⋯` → **Add from SSH configuration…** to pick an existing host alias).
+2. Poly connects using your system `ssh` and `scp` with your own SSH configuration and a private OpenSSH control socket under `/tmp/poly-ssh-<uid>/`, always passing `-o ClearAllForwardings=yes` so **zero ports are forwarded**.
+3. On first connection, Poly downloads a SHA-256-verified Node.js 26.7 runtime into `~/.poly/node/` and installs the matching engine into `~/.poly/engine/` on the remote host without modifying the host's system Node.js.
+4. Once connected, add remote folders as projects, open remote terminals, review remote diffs, drag files onto remote chats (transferred via `scp`), and filter **Settings** by host using the host filter button beside the Settings search bar.
+
+---
+
+See also: [Switching agents & handoff briefs](switching-agents.md) · [Settings, providers & extensions](settings-and-providers.md) · [Shortcuts & troubleshooting](shortcuts-and-troubleshooting.md)

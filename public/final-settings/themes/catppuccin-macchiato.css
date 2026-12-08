@@ -1,0 +1,55 @@
+/* Catppuccin Macchiato — palette adapted from catppuccin/vscode (MIT); see THIRD_PARTY_NOTICES.md */
+/* Fetched by theme.js when this palette is in force; `:root:root` so that it wins over styles.css wherever it is linked. */
+:root:root[data-palette="catppuccin-macchiato"] {
+  --bg: var(--catalog-bg); --sidebar: var(--catalog-sidebar); --panel-bg: var(--catalog-sidebar);
+  --text: var(--catalog-fg); --text-strong: var(--catalog-fg); --syntax-text: var(--catalog-fg);
+  --overlay-bg: color-mix(in srgb, var(--bg), var(--text) 5%); --surface-raised: var(--overlay-bg);
+  --surface-input: var(--overlay-bg); --surface-strong: color-mix(in srgb, var(--bg), var(--text) 16%);
+  --bubble-bg: var(--surface-strong); --code-bg: var(--bg); --code-inline-bg: color-mix(in srgb, var(--text) 8%, transparent);
+  --hover: color-mix(in srgb, var(--text) 7%, transparent); --list-active: var(--surface-strong); --chip-bg: var(--hover);
+  --border: color-mix(in srgb, var(--bg), var(--text) 10.9%); --border-strong: color-mix(in srgb, var(--bg), var(--text) 18.6%); --input-border: var(--border-strong);
+  --muted: #b5bede; --faint: var(--muted);
+  --accent: var(--catalog-accent); --accent-strong: var(--accent); --on-accent: var(--catalog-on);
+  --focus: var(--catalog-fg); --link: var(--catalog-fg); --selection: var(--surface-strong);
+  --term-black: #000000;
+  --term-red: #cd3131;
+  --term-green: #0dbc79;
+  --term-yellow: #e5e510;
+  --term-blue: #2472c8;
+  --term-magenta: #bc3fbc;
+  --term-cyan: #11a8cd;
+  --term-white: #e5e5e5;
+  --term-bright-black: #666666;
+  --term-bright-red: #f14c4c;
+  --term-bright-green: #23d18b;
+  --term-bright-yellow: #f5f543;
+  --term-bright-blue: #3b8eea;
+  --term-bright-magenta: #d670d6;
+  --term-bright-cyan: #29b8db;
+  --term-bright-white: #e5e5e5;
+  --catalog-bg: #24273a; --catalog-fg: #cad3f5; --catalog-sidebar: #1e2030; --catalog-accent: #c6a0f6; --catalog-on: #000000;
+  --term-black: #494d64;
+  --term-red: #ed8796;
+  --term-green: #a6da95;
+  --term-yellow: #eed49f;
+  --term-blue: #8aadf4;
+  --term-magenta: #f5bde6;
+  --term-cyan: #8bd5ca;
+  --term-white: #a5adcb;
+  --term-bright-black: #5b6078;
+  --term-bright-red: #ec7486;
+  --term-bright-green: #8ccf7f;
+  --term-bright-yellow: #e1c682;
+  --term-bright-blue: #78a1f6;
+  --term-bright-magenta: #f2a9dd;
+  --term-bright-cyan: #63cbc0;
+  --term-bright-white: #b8c0e0;
+  /* r1#21: the state colours drawn as text, at 4.5:1 on this palette's surfaces. */
+  --danger: #ff92a3;
+}
+/* Increase contrast (Settings › Appearance, or the system's; `theme.js` sets `data-contrast`): the lines at 1.5:1 and 2:1. */
+:root:root[data-palette="catppuccin-macchiato"][data-contrast="more"] {
+  --border: #4a4e62;
+  --border-strong: #5b6076;
+  --input-border: var(--border-strong);
+}

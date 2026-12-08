@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>LSUIElement</key><true/>
+	<key>NSAccessibilityUsageDescription</key><string>Poly's agents use this to work in the apps you ask them to.</string>
+	<key>NSScreenCaptureUsageDescription</key><string>Poly's agents use this to see the windows you ask them to work in.</string>
+</dict>
+</plist>

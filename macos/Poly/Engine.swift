@@ -1,0 +1,443 @@
+// The engine, as this app's child process: `node server/stdio.ts` of a snapshot of the checkout taken at launch
+// (`EngineSnapshot`), the same engine that `npm start` runs behind its HTTP server. Here it is reached over its
+// standard input and output, one JSON object per line (`server/stdio.ts`), so no port is open. The app starts it with
+// the login shell's environment (`Launch.swift`); the page in the window reaches it through `Bridge.swift`. It ends
+// when the app goes, however the app goes: this process holds its stdin, and the engine ends when that closes. Its
+// stderr, its log, is also written to `~/Library/Logs/Poly/engine.log`, which Help › Show Logs reveals.
+import Foundation
+import Observation
+
+@MainActor @Observable
+final class Engine {
+    enum State: Equatable {
+        case starting
+        case ready
+        case failed(EngineFailure)
+    }
+
+    /// The engine's answer to one request: what `server/main.ts` would send over HTTP. Its body is text, or bytes (an
+    /// image, a file's raw bytes), which the engine sends in base64 as `body64` (`server/stdio.ts`).
+    struct Reply {
+        var status: Int
+        var headers: [String: String]
+        var body: Data
+    }
+
+    /// One part of an answer as it comes (`stream`): its head, its body in one piece or many (a large body comes in
+    /// pieces, `server/stdio.ts`, so no side ever holds it as one string), then its end: whole (`nil`), or broken off,
+    /// with why.
+    enum Part {
+        case head(status: Int, headers: [String: String])
+        case piece(Data)
+        case end(failure: String?)
+    }
+
+    /// Where the engine's log is kept, under `~/Library/Logs`.
+    static let logFile = URL.libraryDirectory.appending(path: "Logs/Poly/engine.log")
+
+    private(set) var state: State = .starting
+    /// Told each of the engine's events, by name with its JSON text, and `nil` once when the engine has gone.
+    @ObservationIgnored private var followers: [UUID: ((name: String, data: String)?) -> Void] = [:]
+
+    func follow(_ id: UUID, _ receive: @escaping ((name: String, data: String)?) -> Void) { followers[id] = receive }
+
+    private func publish(_ event: (name: String, data: String)?) {
+        for receive in followers.values { receive(event) }
+    }
+
+    /// One line from the engine: an answer, which has an `id`, or an event. An answer is one line (`status` with `body`
+    /// or `body64`), or a head (`status` with `more`), then `piece64` lines, then `end`, with `error` where it broke off.
+    private struct Line: Decodable {
+        var id: Int?
+        var status: Int?
+        var headers: [String: String]?
+        var body: String?
+        var body64: String?
+        var more: Bool?
+        var piece64: String?
+        var end: Bool?
+        var error: String?
+        var event: String?
+        var data: String?
+    }
+    /// One request; `range` the page's `Range` header where it sent one (a movie's player asks a part at a time).
+    private struct Request: Encodable {
+        var id: Int
+        var method: String
+        var path: String
+        var body: String?
+        var range: String?
+    }
+    /// What the engine's pipes and its end deliver, each pipe in its own order. Empty data is a pipe's end.
+    private enum Input: Sendable {
+        case output(Data)
+        case errors(Data)
+        case exited(String)
+    }
+
+    @ObservationIgnored private var process: Process?
+    /// The engine's stdin.
+    @ObservationIgnored private var input: FileHandle?
+    /// Writes go out in order and off the main thread: a pipe that is full waits for the engine to read.
+    @ObservationIgnored private let writer = DispatchQueue(label: "dev.poly.engine.stdin")
+    @ObservationIgnored private var feed: AsyncStream<Input>.Continuation?
+    /// `start()` is under way, so a second call does nothing.
+    @ObservationIgnored private var starting = false
+    /// The app asked it to stop: its end is then not a failure.
+    @ObservationIgnored private var stopping = false
+    @ObservationIgnored private var lastId = 0
+    /// Who takes each answer's parts as they come, by the request's id; gone once its end has come or it was cancelled.
+    @ObservationIgnored private var streams: [Int: (Part) -> Void] = [:]
+    /// What stdout has sent since its last newline.
+    @ObservationIgnored private var partial = Data()
+    /// The last 16 KB of stderr, the engine's log: its own last words, should it stop.
+    @ObservationIgnored private var lastWords = Data()
+    /// `logFile`, open to append, while an engine runs.
+    @ObservationIgnored private var log: FileHandle?
+    @ObservationIgnored private var openPipes = 0
+    @ObservationIgnored private var exit: String?
+    /// The data folder the engine is started on, as `server/stdio.ts` reads it (`POLY_DATA`, else `~/.poly` in the
+    /// engine's own `HOME`), made absolute from the engine's working folder, as `path.resolve` makes it. Set before the
+    /// engine starts, so it is there once the engine is ready.
+    @ObservationIgnored private(set) var dataFolder: URL?
+    /// The snapshot the engine runs from, held while it does (`EngineSnapshot.Hold`).
+    @ObservationIgnored private var snapshotHold: EngineSnapshot.Hold?
+    /// Why the engine runs from its checkout, not a snapshot, for the window to say once; nil once said.
+    var notice: String?
+    private static let fallbackKey = "engineSnapshotFallback"
+
+    /// A snapshot failure's words with the names `EngineSnapshot` gives each attempt (`.staging-`, `.current-`,
+    /// `.removing-`, each with a new UUID) made one, and every 12-hex name too: a snapshot's, the hash of what it holds,
+    /// which each change of the files makes anew (the folder a hold locks in, the link's target), and the checkout's
+    /// folder above them, which stays; so the same cause reads the same at every launch.
+    static func cause(of words: String) -> String {
+        let made = #"\.(staging|current|removing)-[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}"#
+        let named = #"\b[0-9a-f]{12}\b"#
+        return words.replacingOccurrences(of: made, with: ".$1", options: .regularExpression)
+            .replacingOccurrences(of: named, with: "<snapshot>", options: .regularExpression)
+    }
+
+    /// Reads the login shell's environment, finds Node and starts the engine. Called at launch, and by Try Again and
+    /// Restart.
+    func start() async {
+        guard !starting, process == nil else { return }
+        starting = true
+        defer { starting = false }
+        if state != .starting { state = .starting }
+        // Opened first, so that Show Logs finds the file whatever happens next.
+        log = Self.openLog()
+        let launch: (node: String, environment: [String: String])
+        do throws(EngineFailure) {
+            launch = try await EngineLaunch.prepare()
+        } catch {
+            state = .failed(error)
+            return
+        }
+        // Its files as they are now, which no later change of the checkout reaches (`EngineSnapshot`). The engine that
+        // ran before has ended (`process` is nil), so its snapshot is let go first. Where none can be made (a checkout on
+        // another volume, or on one that is not APFS), it runs from the checkout, as before snapshots, and says why. A
+        // release build's own engine needs none: its bundle never changes while it runs (an update replaces it only
+        // after Quit).
+        snapshotHold = nil
+        let root = EngineSnapshot.root(for: EngineLaunch.folder)
+        var engineFolder = EngineLaunch.folder
+        if EngineLaunch.bundled == nil {
+            do {
+                let taken = try await Task.detached { try EngineSnapshot.take(of: EngineLaunch.folder, in: root) }.value
+                snapshotHold = taken.hold
+                engineFolder = taken.snapshot
+            } catch {
+                let checkout = EngineLaunch.folder.path(percentEncoded: false)
+                let why =
+                    "Poly could not make a snapshot of its engine (\(error.localizedDescription)), so it runs from "
+                    + "\(checkout) itself. A change to those files while Poly runs reaches what the engine starts next; "
+                    + "restart Poly after one."
+                try? log?.write(contentsOf: Data("\(why)\n".utf8))
+                // Once for each reason, not at every start: the reason without the names a launch makes anew (a staging
+                // folder's, a link's), which the words of the failure carry and which differ each time.
+                let cause = Self.cause(of: why)
+                if UserDefaults.standard.string(forKey: Self.fallbackKey) != cause {
+                    UserDefaults.standard.set(cause, forKey: Self.fallbackKey)
+                    notice = why
+                }
+            }
+        }
+        // An empty value is none, as `||` reads it there.
+        let given = { (name: String) in launch.environment[name].flatMap { $0.isEmpty ? nil : $0 } }
+        let data = given("POLY_DATA") ?? "\(given("HOME") ?? NSHomeDirectory())/.poly"
+        dataFolder = URL(filePath: data, relativeTo: EngineLaunch.folder).standardizedFileURL
+        let process = Process()
+        let input = Pipe()
+        let output = Pipe()
+        let errors = Pipe()
+        process.executableURL = URL(filePath: launch.node)
+        process.arguments = [engineFolder.appending(path: "server/stdio.ts").path(percentEncoded: false)]
+        // The checkout stays its working folder, from which a relative `POLY_DATA` is read, as before.
+        process.currentDirectoryURL = EngineLaunch.folder
+        // Where computer use's helper app is, for the engine to have macOS start it while computer use is on
+        // (`src/services/cua-stream.ts`); the engine keeps it from its own children.
+        var environment = launch.environment
+        let helper = Bundle.main.bundleURL.appending(path: "Contents/Helpers/PolyCUA.app")
+        if FileManager.default.fileExists(atPath: helper.path(percentEncoded: false)) {
+            environment["POLY_CUA_APP"] = helper.path(percentEncoded: false)
+        }
+        process.environment = environment
+        process.standardInput = input
+        process.standardOutput = output
+        process.standardError = errors
+        let (inputs, feed) = AsyncStream.makeStream(of: Input.self)
+        process.terminationHandler = { ended in
+            feed.yield(
+                .exited(
+                    ended.terminationReason == .uncaughtSignal
+                        ? "It was ended by signal \(ended.terminationStatus)."
+                        : "It exited with status \(ended.terminationStatus)."))
+        }
+        do {
+            try process.run()
+        } catch {
+            state = .failed(
+                EngineFailure(kind: .notStarted, summary: "Poly did not start.", detail: error.localizedDescription))
+            return
+        }
+        // A write to an engine that has gone is then an error, never a signal that would end the app.
+        _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+        // Read as bytes and never as lines: Foundation's line readers also cut at U+2028 and U+2029, which JSON
+        // carries raw. No other process holds these pipes (`server/stdio.ts`), so both end when the engine does.
+        output.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil }
+            feed.yield(.output(data))
+        }
+        errors.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil }
+            feed.yield(.errors(data))
+        }
+        self.process = process
+        self.input = input.fileHandleForWriting
+        self.feed = feed
+        stopping = false
+        partial = Data()
+        lastWords = Data()
+        openPipes = 2
+        exit = nil
+        Task { for await item in inputs { receive(item) } }
+        // Started: the checkout's snapshots that no app holds go, and the disk they pin with them.
+        if engineFolder != EngineLaunch.folder {
+            let kept = engineFolder.lastPathComponent
+            Task.detached { EngineSnapshot.prune(root, keeping: kept) }
+        }
+    }
+
+    /// Asks the engine as the page does over HTTP (a method, a path with its query, a POST's JSON text, the page's
+    /// `Range`) and hands each part of the answer to `receive` as it comes, on the main actor. The request's id, for
+    /// `cancel`; `nil` when the engine is not running, and `receive` is then never called.
+    func stream(
+        method: String, path: String, body: String? = nil, range: String? = nil,
+        _ receive: @escaping (Part) -> Void
+    ) -> Int? {
+        guard state == .ready, let input else { return nil }
+        lastId += 1
+        let id = lastId
+        let request = Request(id: id, method: method, path: path, body: body, range: range)
+        guard let encoded = try? JSONEncoder().encode(request) else { return nil }
+        streams[id] = receive
+        let line = encoded + Data([0x0A])
+        // A write fails only when the engine's stdin has closed: it is going, and its end ends this answer.
+        writer.async { try? input.write(contentsOf: line) }
+        return id
+    }
+
+    /// The asker no longer waits: the rest of that answer is dropped as it comes, and the engine is told, so that it
+    /// stops reading what no one will take (`{"cancel": <id>}`, `server/stdio.ts`).
+    func cancel(_ id: Int) {
+        guard streams.removeValue(forKey: id) != nil, let input else { return }
+        let line = Data("{\"cancel\":\(id)}\n".utf8)
+        writer.async { try? input.write(contentsOf: line) }
+    }
+
+    /// Asks the engine and gathers the whole answer: for a small one (`running`). `nil` when the engine is not running,
+    /// goes before it answers, breaks the answer off, or, with `limit`, has not answered by then.
+    func request(method: String, path: String, body: String? = nil, within limit: Duration? = nil) async -> Reply? {
+        let gathering = Gathering()
+        return await withCheckedContinuation { call in
+            gathering.call = call
+            guard
+                let id = stream(method: method, path: path, body: body, { part in gathering.take(part) })
+            else {
+                gathering.finish(nil)
+                return
+            }
+            if let limit {
+                Task {
+                    try? await Task.sleep(for: limit)
+                    self.cancel(id)
+                    gathering.finish(nil)
+                }
+            }
+        }
+    }
+
+    /// One answer's parts gathered whole, for `request`.
+    @MainActor private final class Gathering {
+        var call: CheckedContinuation<Reply?, Never>?
+        private var head: (status: Int, headers: [String: String])?
+        private var body = Data()
+
+        func take(_ part: Part) {
+            switch part {
+            case .head(let status, let headers): head = (status, headers)
+            case .piece(let piece): body.append(piece)
+            case .end(let failure):
+                finish(failure == nil ? head.map { Reply(status: $0.status, headers: $0.headers, body: body) } : nil)
+            }
+        }
+
+        func finish(_ reply: Reply?) {
+            call?.resume(returning: reply)
+            call = nil
+        }
+    }
+
+    /// What Quit asks about (`GET /api/running`): the chats that run a turn together with those whose agent left work
+    /// running after its turn, since Quit ends both, and the terminals that run a command. None with no engine: nothing
+    /// runs then. `nil` when a running engine has not said within two seconds.
+    func running() async -> (chats: Int, terminals: Int)? {
+        struct Running: Decodable {
+            var chats: Int
+            var background: Int
+            var terminals: Int
+        }
+        guard state == .ready else { return (0, 0) }
+        guard let reply = await request(method: "GET", path: "/api/running", within: .seconds(2)),
+            let running = try? JSONDecoder().decode(Running.self, from: reply.body)
+        else { return process == nil ? (0, 0) : nil }
+        return (running.chats + running.background, running.terminals)
+    }
+
+    /// Ends the engine and returns when it has gone. Closing its stdin makes it stop its running turns and exit
+    /// (`server/stdio.ts`, `shutdown`), which takes about 11 s at worst (`src/engine.ts:30-34`); past 15 s it is
+    /// killed, and its workers then end their own process groups (`src/provider-worker.ts:64-70`). Called when the app
+    /// quits.
+    func stop() async {
+        guard let process else { return }
+        stopping = true
+        try? input?.close()
+        let limit = ContinuousClock.now + .seconds(15)
+        while process.isRunning {
+            if ContinuousClock.now > limit {
+                kill(process.processIdentifier, SIGKILL)
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+    }
+
+    private func receive(_ item: Input) {
+        switch item {
+        case .output(let data):
+            if data.isEmpty { openPipes -= 1 } else { cut(data) }
+        case .errors(let data):
+            if data.isEmpty {
+                openPipes -= 1
+            } else {
+                lastWords = (lastWords + data).suffix(16_384)
+                // A write that fails costs the file a line; the window still shows the last words.
+                try? log?.write(contentsOf: data)
+            }
+        case .exited(let how):
+            exit = how
+        }
+        // Over only when both pipes have been read to their ends, so that every line and the last words are in.
+        if openPipes == 0, let exit { finish(exit) }
+    }
+
+    /// Cuts stdout at byte 0x0A and nowhere else (`server/stdio.ts`).
+    private func cut(_ data: Data) {
+        var rest = data[...]
+        while let newline = rest.firstIndex(of: 0x0A) {
+            partial.append(rest[..<newline])
+            line(partial)
+            partial = Data()
+            rest = rest[rest.index(after: newline)...]
+        }
+        partial.append(rest)
+    }
+
+    /// One line of stdout: the answer to a waiting request, or an event.
+    private func line(_ text: Data) {
+        guard let line = try? JSONDecoder().decode(Line.self, from: text) else {
+            // Not a line of the protocol, so nothing after it can be trusted: the engine is ended, and the window
+            // shows the line.
+            lastWords.append(Data("\nThe engine wrote a line the app cannot read: ".utf8) + text.prefix(2048))
+            process?.terminate()
+            return
+        }
+        if let id = line.id {
+            // No one takes an answer that came after its limit or its asker went; a part that is not base64 breaks the
+            // answer off, as when the engine goes.
+            guard let receive = streams[id] else { return }
+            if let status = line.status {
+                receive(.head(status: status, headers: line.headers ?? [:]))
+                if line.more == true { return }
+                let body: Data? =
+                    if let body64 = line.body64 { Data(base64Encoded: body64) } else { Data((line.body ?? "").utf8) }
+                streams[id] = nil
+                if let body {
+                    if !body.isEmpty { receive(.piece(body)) }
+                    receive(.end(failure: nil))
+                } else {
+                    receive(.end(failure: "The engine sent an answer the app cannot read."))
+                }
+            } else if let piece64 = line.piece64 {
+                if let piece = Data(base64Encoded: piece64) {
+                    receive(.piece(piece))
+                } else {
+                    streams[id] = nil
+                    receive(.end(failure: "The engine sent a part the app cannot read."))
+                }
+            } else if line.end == true {
+                streams[id] = nil
+                receive(.end(failure: line.error))
+            }
+        } else if line.event == "ready" {
+            // The engine holds its lock and is open (`server/stdio.ts`): the window shows the page from here on.
+            if state == .starting { state = .ready }
+            publish(("ready", "{}"))
+        } else if let event = line.event {
+            publish((event, line.data ?? "{}"))
+        }
+    }
+
+    /// The process and both its pipes have ended: every waiting request is answered with `nil`, the page's open
+    /// requests end, and, unless the app asked for it, the window says why.
+    private func finish(_ how: String) {
+        let started = state == .ready
+        process = nil
+        input = nil
+        log = nil
+        feed?.finish()
+        feed = nil
+        let broken = streams
+        streams = [:]
+        for receive in broken.values { receive(.end(failure: "Poly stopped before it answered.")) }
+        publish(nil)
+        guard !stopping else { return }
+        let words = String(decoding: lastWords, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        state = .failed(
+            EngineFailure(
+                kind: started ? .stopped : .notStarted, summary: started ? "Poly stopped." : "Poly did not start.",
+                detail: words.isEmpty ? how : "\(words)\n\(how)"))
+    }
+
+    /// `logFile`, opened to append: what an earlier run wrote stays, for a run that ended badly, and a second copy of the
+    /// app, refused by the engine's lock, adds its refusal whole. The engine's child processes do not inherit it. `nil`
+    /// when it cannot be opened: the engine runs without the file.
+    private static func openLog() -> FileHandle? {
+        try? FileManager.default.createDirectory(
+            at: logFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let descriptor = open(logFile.path(percentEncoded: false), O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0o644)
+        return descriptor < 0 ? nil : FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+    }
+}

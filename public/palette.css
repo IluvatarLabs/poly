@@ -1,0 +1,65 @@
+/*
+ * The search window's look: its size and place, its sections and their "{n} more", the project chips of Tab, and the
+ * row of keys at its foot. Loaded after `styles.css`; every rule is scoped to `.palette`.
+ */
+
+/* Place and size: 900 px wide (capped at 96vw), list up to min(600px, 100vh - 224px). Written in px for our 14 px root. */
+.palette { width: 900px; max-width: 96vw; max-height: min(90vh, calc(100vh - 24px)); margin: min(10vh, 64px) auto auto; }
+.palette .palette-list { flex: 1 1 auto; max-height: min(600px, calc(100vh - 224px)); padding: var(--space-1) 10px 10px; }
+.palette .palette-list:empty { display: none; }
+
+/* The field in its own rounded box, its mark first and the chips at its left. */
+.palette .palette-search {
+  display: flex; align-items: center; gap: var(--space-2); flex: none; margin: var(--space-3) var(--space-3) 0; padding: 0 14px;
+  border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--input-bg);
+}
+.palette .palette-search > .icon { flex: none; width: 16px; height: 16px; color: var(--fg-muted); }
+.palette .palette-field { flex: 1; min-width: 120px; width: auto; height: 48px; padding: 0; border: 0; }
+.palette .palette-chips { display: flex; align-items: center; gap: var(--space-1); flex: 0 1 auto; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.palette .palette-chips:empty { display: none; }
+.palette .palette-chip {
+  display: inline-flex; align-items: center; gap: var(--space-1); flex: none; max-width: 140px; height: 24px; padding: 0 6px;
+  border: 0; border-radius: var(--radius-md); background: var(--chip-bg); color: var(--fg); font-size: var(--text-sm);
+}
+.palette .palette-chip-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.palette .palette-chip .icon { flex: none; width: 12px; height: 12px; color: var(--fg-muted); }
+.palette .palette-chip:hover .icon { color: var(--fg); }
+.palette .palette-menu { max-height: 280px; overflow-y: auto; }
+
+/* A row: its mark (for a chat, agent, or tab kind), its name, its detail, and at its right its state, its age, its key
+   or its place in Settings. */
+.palette .palette-mark { display: grid; place-items: center; flex: none; width: 16px; height: 16px; color: var(--fg-muted); }
+.palette .palette-mark .icon { width: 16px; height: 16px; }
+.palette .palette-mark .icon-failed { color: var(--danger); }
+.palette .palette-end { display: flex; align-items: center; gap: var(--space-2); flex: none; margin-left: auto; }
+/* A row's age at the caption size; its place (a project, a machine, a folder) at the secondary size. */
+.palette .palette-age { color: var(--fg-muted); font-size: var(--text-xs); line-height: 16px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.palette .palette-place { color: var(--fg-muted); font-size: var(--text-sm); line-height: 18px; white-space: nowrap; }
+/* A message's line takes the room and its chat's title keeps up to two fifths of it, so that both show. */
+.palette .palette-hit .side-label { flex: 1 1 0; }
+.palette .palette-hit .palette-detail { flex: 0 1 auto; max-width: 40%; }
+.palette .palette-more { color: var(--fg-muted); }
+.palette .palette-note { margin: 0; padding: var(--space-2) var(--space-3); color: var(--fg-muted); font-size: var(--text-sm); line-height: 18px; }
+
+/* Key hints at the foot, each in a key cap, aligned right, in the page's type sizes. */
+.palette .palette-foot {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-1) var(--space-2); flex: none;
+  padding: 10px 14px; border-top: 1px solid var(--border); color: var(--fg-muted); font-size: var(--text-sm); line-height: 18px;
+}
+.palette .palette-foot kbd {
+  padding: 2px var(--space-2); border: 1px solid var(--border); border-radius: 9999px; background: var(--chip-bg); color: var(--fg);
+  font: inherit; font-weight: var(--weight-medium);
+}
+/* Scope tabs and project filter row aligned directly below the command palette search input. */
+.palette .palette-scopes { display: flex; align-items: center; gap: var(--space-1); padding: var(--space-2) var(--space-3); }
+.palette .palette-scopes[hidden] { display: none; }
+.palette .palette-tabs { display: flex; align-items: center; gap: var(--space-1); }
+.palette .palette-tab {
+  display: inline-flex; align-items: center; gap: var(--space-1); height: 28px; padding: 0 var(--space-2); border: 0;
+  border-radius: var(--radius-md); background: transparent; color: var(--fg-muted); font-size: var(--text-sm); white-space: nowrap;
+}
+.palette .palette-tab:hover { background: var(--hover); color: var(--fg); }
+.palette .palette-tab[aria-selected="true"] { background: var(--active); color: var(--fg-strong); font-weight: var(--weight-medium); }
+.palette .palette-tab .icon { width: 14px; height: 14px; }
+.palette .palette-projects { margin-left: auto; }
+.palette .palette-note .spinner { width: 10px; height: 10px; }

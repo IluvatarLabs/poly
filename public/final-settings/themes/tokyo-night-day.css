@@ -1,0 +1,87 @@
+/* Tokyo Night Day: Herdr state.rs:267; terminal: by role (ours). */
+/* Fetched by theme.js when this palette is in force; `:root:root` so that it wins over styles.css wherever it is linked. */
+:root:root[data-palette="tokyo-night-day"] {
+  color-scheme: light;
+  --bg: #e1e2e7;
+  --sidebar: #dadde5;
+  --panel-bg: #dadde5;
+  --overlay-bg: #f6f6f8;
+  --surface-raised: #dcdee6;
+  --surface-input: #f6f6f8;
+  --surface-strong: #f6f6f8;
+  --bubble-bg: #d7dae5;
+  --code-bg: #dadde5;
+  --code-inline-bg: #3760bf0d;
+  --hover: #3760bf0a;
+  --list-active: #d3d8e4;
+  --chip-bg: #3760bf0d;
+  --border: #cacedb;
+  --border-strong: #b5bbcf;
+  --input-border: #b3bbd1;
+  --text: #264182;
+  --text-strong: #213a73;
+  --muted: #264182;
+  --faint: #264182;
+  --accent: #2e7de9;
+  --accent-strong: #286ecd;
+  --on-accent: #ffffff;
+  --focus: #2e7de9;
+  --link: #2962ba;
+  --selection: #b6cae7;
+  --search-match: #8c6c3e40;
+  --search-match-current: #8c6c3e;
+  --search-match-current-text: #ffffff;
+  --codex: #118c74;
+  --codex-bg: #118c7414;
+  --claude: #b15c00;
+  --claude-bg: #b15c0014;
+  --gemini: #2e7de9;
+  --gemini-bg: #2e7de914;
+  --success: #496529;
+  --success-bg: #58753914;
+  --warning: #765729;
+  --warning-bg: #8c6c3e14;
+  --warning-border: #8c6c3e59;
+  --danger: #ba0046;
+  --danger-bg: #f52a650f;
+  --danger-border: #f52a6540;
+  --syntax-text: #3760bf;
+  --syntax-keyword: #7847bd;
+  --syntax-string: #587539;
+  --syntax-comment: #6172b0;
+  --syntax-number: #b15c00;
+  --syntax-function: #2e7de9;
+  --syntax-property: #118c74;
+  --backdrop: #3760bf4c;
+  --shadow-sm: 0 1px 2px #3760bf14;
+  --shadow-lg: 0 16px 48px #3760bf30, 0 0 0 1px #3760bf0f;
+  --step-read: #2e7de9;
+  --step-run: #7847bd;
+  --step-edit: #8c6c3e;
+  --step-add: #587539;
+  --step-delete: #f52a65;
+  --step-web: #118c74;
+  --step-agent: #b15c00;
+  --term-black: #3760bf;
+  --term-red: #f52a65;
+  --term-green: #587539;
+  --term-yellow: #8c6c3e;
+  --term-blue: #2e7de9;
+  --term-magenta: #7847bd;
+  --term-cyan: #118c74;
+  --term-white: #b6c2dd;
+  --term-bright-black: #6172b0;
+  --term-bright-red: #f52a65;
+  --term-bright-green: #587539;
+  --term-bright-yellow: #8c6c3e;
+  --term-bright-blue: #2e7de9;
+  --term-bright-magenta: #7847bd;
+  --term-bright-cyan: #118c74;
+  --term-bright-white: #cdd2e2;
+}
+/* Increase contrast (Settings › Appearance, or the system's; `theme.js` sets `data-contrast`): the lines at 1.5:1 and 2:1. */
+:root:root[data-palette="tokyo-night-day"][data-contrast="more"] {
+  --border: #aeb2bc;
+  --border-strong: #959aa9;
+  --input-border: #9399a9;
+}

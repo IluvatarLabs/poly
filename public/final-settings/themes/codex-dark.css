@@ -1,0 +1,91 @@
+/* Codex Dark: neutral dark surfaces (#181818 page, #141414 sidebar, #232323 panel, #282828/#363636 elevated, #2d2d2d
+   controls), #dfdfdf text, #339cff blue accent with #83c3ff links/focus, #0f2e4a selection tint, diff green #40c977
+   and red #fa423e. Selected rows use a hairline border ring (`--row-selected-ring`); agent, warning, step-verb, syntax
+   and terminal tokens inherit Poly Dark's contrast-verified palette (`styles.css`, `themes.css`).
+   Fetched by `theme.js` when this palette is active; `:root:root` wins over `styles.css` regardless of load order. */
+:root:root[data-palette="codex-dark"] {
+  color-scheme: dark;
+  --bg: #181818;
+  --sidebar: #141414;
+  --panel-bg: #232323;
+  --overlay-bg: #282828;
+  --surface-raised: #282828;
+  --surface-input: #2d2d2d;
+  --surface-strong: #363636;
+  --bubble-bg: #2d2d2d;
+  --code-bg: #141414;
+  --code-inline-bg: #ffffff14;
+  --hover: #ffffff11;
+  --list-active: #282828;
+  --row-selected-ring: var(--border);
+  --chip-bg: #ffffff0d;
+  --border: #ffffff15;
+  --border-strong: #ffffff28;
+  --input-border: #ffffff28;
+  --text: #dfdfdf;
+  --text-strong: #ffffff;
+  --muted: #bcbcbc;
+  --faint: #bcbcbc;
+  --accent: #339cff;
+  --accent-strong: #2d89e0;
+  --on-accent: #0d0d0d;
+  --focus: #83c3ffc2;
+  --link: #83c3ff;
+  --selection: #0f2e4a;
+  --search-match: #e2c08d4d;
+  --search-match-current: #e2c08d;
+  --search-match-current-text: #1f1f1f;
+  --codex: #4ec9b0;
+  --codex-bg: #4ec9b01f;
+  --claude: #e3a47a;
+  --claude-bg: #e3a47a1f;
+  --gemini: #8ab4f8;
+  --gemini-bg: #8ab4f81f;
+  --success: #40c977;
+  --success-bg: #40c9771a;
+  --warning: #e2c08d;
+  --warning-bg: #e2c08d14;
+  --warning-border: #e2c08d4d;
+  --danger: #ff6057;
+  --danger-bg: #fa423e1a;
+  --danger-border: #fa423e59;
+  --syntax-text: #d4d4d4;
+  --syntax-keyword: #569cd6;
+  --syntax-string: #ce9178;
+  --syntax-comment: #6a9955;
+  --syntax-number: #b5cea8;
+  --syntax-function: #dcdcaa;
+  --syntax-property: #9cdcfe;
+  --step-read: #6cb6ff;
+  --step-run: #c792ea;
+  --step-edit: #e5c07b;
+  --step-add: #89d185;
+  --step-delete: #f28b82;
+  --step-web: #4ec9b0;
+  --step-agent: #f0a35e;
+  --backdrop: #00000080;
+  --shadow-sm: 0 1px 2px -1px #00000052;
+  --shadow-lg: 0 0 0 .5px #ffffff15, 0 8px 16px -4px #0000007a;
+  --term-black: #000000;
+  --term-red: #cd3131;
+  --term-green: #0dbc79;
+  --term-yellow: #e5e510;
+  --term-blue: #2472c8;
+  --term-magenta: #bc3fbc;
+  --term-cyan: #11a8cd;
+  --term-white: #e5e5e5;
+  --term-bright-black: #666666;
+  --term-bright-red: #f14c4c;
+  --term-bright-green: #23d18b;
+  --term-bright-yellow: #f5f543;
+  --term-bright-blue: #3b8eea;
+  --term-bright-magenta: #d670d6;
+  --term-bright-cyan: #29b8db;
+  --term-bright-white: #e5e5e5;
+}
+/* Increase contrast (Settings › Appearance, or the system's; `theme.js` sets `data-contrast`): the lines at 1.5:1 and 2:1. */
+:root:root[data-palette="codex-dark"][data-contrast="more"] {
+  --border: #454545;
+  --border-strong: #575757;
+  --input-border: #575757;
+}

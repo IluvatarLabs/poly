@@ -1,0 +1,55 @@
+/* Night Owl — palette adapted from sdras/night-owl-vscode-theme (MIT); see THIRD_PARTY_NOTICES.md */
+/* Fetched by theme.js when this palette is in force; `:root:root` so that it wins over styles.css wherever it is linked. */
+:root:root[data-palette="night-owl"] {
+  --bg: var(--catalog-bg); --sidebar: var(--catalog-sidebar); --panel-bg: var(--catalog-sidebar);
+  --text: var(--catalog-fg); --text-strong: var(--catalog-fg); --syntax-text: var(--catalog-fg);
+  --overlay-bg: color-mix(in srgb, var(--bg), var(--text) 5%); --surface-raised: var(--overlay-bg);
+  --surface-input: var(--overlay-bg); --surface-strong: color-mix(in srgb, var(--bg), var(--text) 16%);
+  --bubble-bg: var(--surface-strong); --code-bg: var(--bg); --code-inline-bg: color-mix(in srgb, var(--text) 8%, transparent);
+  --hover: color-mix(in srgb, var(--text) 7%, transparent); --list-active: var(--surface-strong); --chip-bg: var(--hover);
+  --border: color-mix(in srgb, var(--bg), var(--text) 10.9%); --border-strong: color-mix(in srgb, var(--bg), var(--text) 18.1%); --input-border: var(--border-strong);
+  --muted: color-mix(in srgb, var(--bg), var(--text) 75%); --faint: var(--muted);
+  --accent: var(--catalog-accent); --accent-strong: var(--accent); --on-accent: var(--catalog-on);
+  --focus: var(--catalog-fg); --link: var(--catalog-fg); --selection: var(--surface-strong);
+  --term-black: #000000;
+  --term-red: #cd3131;
+  --term-green: #0dbc79;
+  --term-yellow: #e5e510;
+  --term-blue: #2472c8;
+  --term-magenta: #bc3fbc;
+  --term-cyan: #11a8cd;
+  --term-white: #e5e5e5;
+  --term-bright-black: #666666;
+  --term-bright-red: #f14c4c;
+  --term-bright-green: #23d18b;
+  --term-bright-yellow: #f5f543;
+  --term-bright-blue: #3b8eea;
+  --term-bright-magenta: #d670d6;
+  --term-bright-cyan: #29b8db;
+  --term-bright-white: #e5e5e5;
+  --catalog-bg: #011627; --catalog-fg: #d6deeb; --catalog-sidebar: #011627; --catalog-accent: #906eca; --catalog-on: #111111;
+  --term-black: #011627;
+  --term-red: #EF5350;
+  --term-green: #22da6e;
+  --term-yellow: #c5e478;
+  --term-blue: #82AAFF;
+  --term-magenta: #C792EA;
+  --term-cyan: #21c7a8;
+  --term-white: #ffffff;
+  --term-bright-black: #575656;
+  --term-bright-red: #EF5350;
+  --term-bright-green: #22da6e;
+  --term-bright-yellow: #ffeb95;
+  --term-bright-blue: #82AAFF;
+  --term-bright-magenta: #C792EA;
+  --term-bright-cyan: #7fdbca;
+  --term-bright-white: #ffffff;
+  /* r1#21: the state colours drawn as text, at 4.5:1 on this palette's surfaces. */
+  --danger: #fa728c;
+}
+/* Increase contrast (Settings › Appearance, or the system's; `theme.js` sets `data-contrast`): the lines at 1.5:1 and 2:1. */
+:root:root[data-palette="night-owl"][data-contrast="more"] {
+  --border: #2e4050;
+  --border-strong: color-mix(in srgb, var(--bg), var(--text) 30%);
+  --input-border: var(--border-strong);
+}

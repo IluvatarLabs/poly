@@ -1,0 +1,1251 @@
+// Claude through one Agent SDK `query()` per process, which resumes the saved session or starts one. Input is
+// streamed and stays open between turns, as a CLI session's does: each turn's prompt is a user message on it, and a
+// note the user adds joins the running turn at its next step. Stop is the SDK's own interrupt, what Esc does, with
+// what is queued cancelled. Work the CLI starts by itself while no turn runs is a turn of its own. Input closes, and
+// the CLI exits by itself, only when the process is to end. Claude always starts as its CLI would in that folder.
+import { randomUUID, type UUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import type {
+  CanUseTool, EffortLevel, Options, PermissionMode, PermissionResult, PermissionUpdate, Query, SDKUserMessage, SessionMessage, SlashCommand,
+} from '@anthropic-ai/claude-agent-sdk';
+import type { ApprovalChoice, PlanUsage, SubagentRecord } from './contract.ts';
+import { claudeRequestContext } from './context-state.ts';
+import { claudeWindow, offered } from './providers.ts';
+import { claudeAnswers, claudeQuestions } from './questions.ts';
+import { claudeKind, cutOutput, resultText, toolInput } from './turn.ts';
+import { POLY_VERSION } from './version.ts';
+import type { AgentCommand, ClaudeBlock, ClaudeMessage, ProviderEvent, RemoteState, TaskInfo, TurnInput, WorkerCallbacks, WorkerConfig } from './worker-types.ts';
+
+/** How long a turn waits once Claude is idle for a note it has not taken. */
+export const claudeWaits = { settleMs: 5000 };
+
+// The tools that change what Claude has scheduled.
+const SCHEDULING = ['CronCreate', 'CronDelete', 'ScheduleWakeup'];
+
+/** Poly as the Agent SDK's host app, `<name>/<version>` as the SDK asks: the name and version it gives Codex (`src/codex.ts`, `CLIENT_INFO`). */
+const CLIENT_APP = `poly/${POLY_VERSION}`;
+
+/**
+ * A turn's access and approval as one of Claude's own permission modes: Read only is plan mode and nothing more,
+ * whatever the approval, and so is plan mode chosen (`Selection.plan`: Claude Code's own `PermissionMode` `plan`);
+ * with CLI settings there is none, so the CLI runs in its own. Full access is Claude Code's own `bypassPermissions`
+ * (`sdk.d.ts`, `Options.permissionMode`), which Read only and plan mode win over.
+ */
+const permissionMode = (turn: Pick<TurnInput, 'mode' | 'approvalPolicy' | 'plan'>): PermissionMode | null => (turn.mode === 'read' || turn.plan ? 'plan'
+  : turn.approvalPolicy === 'cli' ? null : turn.approvalPolicy === 'auto' ? 'auto' : turn.approvalPolicy === 'full' ? 'bypassPermissions' : 'default');
+
+/** A speed as Claude Code's `fastMode` (`sdk.d.ts`, `Settings.fastMode`): `fast` on, any other off, none uses the user's own setting. */
+const fastMode = (speed: string | null | undefined): boolean | null => (speed ? speed === 'fast' : null);
+
+/**
+ * Claude as its CLI starts in that folder: the user's settings, CLAUDE.md files, hooks, plugins and MCP servers, and
+ * Claude Code's system prompt (omitted, the SDK sends an empty one), in the permission mode of `permissionMode`. Read only
+ * gives no list of tools, so Claude has what its CLI's plan mode has: its shell for exploring, its MCP tools, its skills
+ * and its sub-agents, under the CLI's own rules. The chat's log, and a side chat's parent's, may be read without asking,
+ * by an explicit `Read(/...)` allow rule. A process whose chat has Full access is started with
+ * `allowDangerouslySkipPermissions`, which `bypassPermissions` requires (`sdk.d.ts`, `Options.allowDangerouslySkipPermissions`),
+ * also under Read only or plan mode, so that leaving them for Full access (a plan approved) is taken in place; no other is.
+ */
+export function launchOptions(config: Pick<WorkerConfig, 'mode' | 'approvalPolicy' | 'logPath' | 'parentLog' | 'plan'>): Partial<Options> {
+  const mode = permissionMode(config);
+  return {
+    settingSources: ['user', 'project', 'local'],
+    systemPrompt: { type: 'preset', preset: 'claude_code' },
+    ...(mode ? { permissionMode: mode } : {}),
+    ...(config.approvalPolicy === 'full' ? { allowDangerouslySkipPermissions: true } : {}),
+    allowedTools: [`Read(/${config.logPath})`, ...(config.parentLog ? [`Read(/${config.parentLog})`] : [])],
+  };
+}
+
+import { conversationHook } from './final-conversation/hooks.ts';
+// Claude Code's own words when the user refuses a tool use: two sentences, then a third, or with what the user typed
+// the line that leads into it. A skipped question is refused the same way.
+const REFUSED = "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file).";
+const refusal = (note?: string) => (note?.trim()
+  ? `${REFUSED} To tell you how to proceed, the user said:\n${note}`
+  : `${REFUSED} STOP what you are doing and wait for the user to tell you how to proceed.`);
+
+// The settings files a lasting rule can name, by the short names Claude Code's program gives them.
+const SETTINGS: Partial<Record<string, string>> = { userSettings: 'user', projectSettings: 'project', localSettings: 'local' };
+// Claude's permission modes by the names the Claude app gives them.
+const MODES: Partial<Record<string, string>> = { default: 'Manual', acceptEdits: 'Accept edits', plan: 'Plan', auto: 'Auto', bypassPermissions: 'Bypass permissions' };
+const BEHAVIOURS = { allow: 'Allow', deny: 'Deny', ask: 'Ask before' } as const;
+
+/** What a suggestion Claude Code sent with a request grants, in its terms: a rule as its settings write one, `Tool(content)`. */
+function grants(update: PermissionUpdate): string {
+  const rules = (list: { toolName: string; ruleContent?: string }[]) => list.map(rule => (rule.ruleContent ? `${rule.toolName}(${rule.ruleContent})` : rule.toolName)).join(', ');
+  switch (update.type) {
+    case 'addRules':
+    case 'replaceRules': return `${BEHAVIOURS[update.behavior]} ${rules(update.rules)}`;
+    case 'removeRules': return `Remove the rule ${rules(update.rules)}`;
+    case 'setMode': return MODES[update.mode] ?? update.mode;
+    case 'addDirectories': return `Allow access to ${update.directories.join(', ')}`;
+    case 'removeDirectories': return `Remove access to ${update.directories.join(', ')}`;
+  }
+}
+
+// The image types the Messages API takes (`Base64ImageSource.media_type`), told by their first bytes.
+function imageType(data: Buffer): 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp' | null {
+  const mime = imageSignature(data)?.mime;
+  return mime === 'image/png' || mime === 'image/jpeg' || mime === 'image/gif' || mime === 'image/webp' ? mime : null;
+}
+
+/** A turn's user message: its images as image blocks, as the SDK takes them (`sdk.d.ts:6655-6660`), then its text. */
+async function userContent(prompt: string, images: string[]): Promise<SDKUserMessage['message']['content']> {
+  if (!images.length) return prompt;
+  const blocks = await Promise.all(images.map(async path => {
+    const data = await readFile(path);
+    const type = imageType(data);
+    if (!type) throw new Error(`${path} is not a PNG, JPEG, GIF or WebP image.`);
+    return { type: 'image' as const, source: { type: 'base64' as const, media_type: type, data: data.toString('base64') } };
+  }));
+  return [...blocks, ...(prompt ? [{ type: 'text' as const, text: prompt }] : [])];
+}
+
+/**
+ * Claude Code's commands as the `/` menu offers them. One row for each name, the one `/name` runs where rows share it:
+ * Claude Code's own (`builtin`) before a user's, project's, plugin's or MCP server's (`sdk.d.ts:9893-9896`). Without the
+ * names it marks as bound to its own terminal (`terminal_slash_commands`: "Phone/remote UIs should hide these from command
+ * menus", `:6337-6339`), since Poly drives no CLI's screen, and without what `/model`, `/config` and `/autocompact`
+ * reach (`offered`).
+ */
+export function claudeCommands(list: SlashCommand[], terminal: string[]): AgentCommand[] {
+  const byName = new Map<string, SlashCommand>();
+  for (const command of list) {
+    if (typeof command?.name !== 'string' || !command.name || terminal.includes(command.name)) continue;
+    const known = byName.get(command.name);
+    if (!known || (command.builtin === true && known.builtin !== true)) byName.set(command.name, command);
+  }
+  return offered([...byName.values()].map(command => ({
+    name: command.name, description: typeof command.description === 'string' ? command.description : '',
+    hint: typeof command.argumentHint === 'string' ? command.argumentHint : '', aliases: Array.isArray(command.aliases) ? command.aliases.filter(alias => typeof alias === 'string') : [],
+  })));
+}
+
+// The text Claude Code adds to a user message for the model alone.
+const REMINDER = /<system-reminder>[\s\S]*?<\/system-reminder>/g;
+
+/** A `<task-notification>` text as its summary and status; null for any other text. */
+function taskNotice(text: string): { text: string; status: string | null } | null {
+  const whole = /^\s*<task-notification>([\s\S]*?)<\/task-notification>\s*$/.exec(text);
+  if (!whole) return null;
+  const tag = (name: string) => new RegExp(`<${name}>([\\s\\S]*?)</${name}>`).exec(whole[1])?.[1].trim() || null;
+  const status = tag('status');
+  return { text: tag('summary') ?? `Background task ${status ?? 'ended'}`, status };
+}
+/** `SDKMessageOrigin` (`sdk.d.ts`): "A host wrapping keyboard input must stamp {kind:'human'} explicitly". */
+const HUMAN = { kind: 'human' } as const;
+/**
+ * A message another Poly chat sent (`WorkerConfig.peer`), stamped as Claude Code's own kind for a message from another
+ * session (`sdk.d.ts`, `SDKMessageOrigin` `peer`), never as the user's typing. Claude Code accepts it from a third-party
+ * host as a message with no origin (`turnOrigin: 'sdk'`), keeping its words verbatim.
+ */
+const originOf = (peer: WorkerConfig['peer']) => (peer
+  ? { kind: 'peer' as const, from: peer.from, name: peer.name, ...(peer.fromMode ? { fromMode: peer.fromMode } : {}) }
+  : HUMAN);
+/** A user message the CLI wrote back, with where it came from as it marks it. */
+interface Replayed {
+  origin?: { kind?: string; name?: unknown; from?: unknown; server?: unknown; body?: unknown };
+  /** A plugin's message, its own words: undeclared in `sdk.d.ts`, read in the frame itself. */
+  plugin_prompt?: { name?: unknown; text?: unknown };
+  message?: { content?: unknown };
+}
+/**
+ * Who sent a replayed user message, as Claude Code marks it (`sdk.d.ts`, `SDKMessageOrigin`): null, the user, on another
+ * device; a plugin (`{ kind: 'plugin', name }`, which `sdk.d.ts` does not declare), under its name as Claude Code's own
+ * screen shows it; another session, a channel's server, a coordinating session, or a sender it could not name.
+ * Undefined means no external sender: a task's note, a follow-up of the CLI's own, an observer's, or none (Poly's own).
+ */
+function sentBy(frame: Replayed): { name: string; text: string } | null | undefined {
+  const text = (value: unknown) => (typeof value === 'string' && value.trim() ? value.trim() : null);
+  const origin = frame.origin;
+  const from = (name: string | null, words: string | null = null) => (name ? { name, text: words ?? replayWords(frame.message?.content) ?? '' } : undefined);
+  switch (origin?.kind) {
+    case 'human': return null;
+    case 'plugin': return from(text(origin.name) ?? text(frame.plugin_prompt?.name) ?? 'A plugin', text(frame.plugin_prompt?.text));
+    case 'peer': return from(text(origin.name) ?? text(origin.from) ?? 'Another session', text(origin.body));
+    case 'channel': return from(text(origin.server) ?? 'A channel');
+    case 'coordinator': return from('Coordinator');
+    case 'unclassified': return from('Unknown sender');
+    default: return undefined;
+  }
+}
+/** A replayed user message's words: its text, and its images named; null where it carries neither. */
+function replayWords(content: unknown): string | null {
+  if (typeof content === 'string') return content.trim() ? content : null;
+  if (!Array.isArray(content)) return null;
+  const blocks = content as { type?: string; text?: string }[];
+  const text = blocks.filter(block => block.type === 'text' && typeof block.text === 'string').map(block => block.text).join('\n');
+  const images = blocks.filter(block => block.type === 'image').length;
+  const words = [text, images ? `[${images} image${images === 1 ? '' : 's'}]` : ''].filter(Boolean).join('\n');
+  return words.trim() ? words : null;
+}
+/**
+ * A sub-agent's conversation as Claude Code keeps it, read with the SDK's own `getSubagentMessages` (`sdk.d.ts:973`),
+ * which needs no process (the live process's `subagent` reads this way, and the engine where the chat has none), and
+ * turned into records as History reads a session (`src/session-records.ts`, `claudeRecords`), each step with its call's
+ * id and each message with its time, for a tab that draws it as the chat is drawn. Left out, as Claude Code keeps them
+ * from the reader: messages the SDK marks `is_meta` (Claude Code's `isMeta`, `isCompactSummary` or
+ * `isVisibleInTranscriptOnly`, by `getSubagentMessages`' own mapping in `sdk.mjs`, though `sdk.d.ts` does not declare
+ * it), and `<system-reminder>` blocks in a user message's text, whose other text stays. Claude Code's note that a
+ * background task ended, which its terminal shows as its summary line ("Background command "…" completed (exit code 0)"),
+ * is a `notice`, not words of the user's.
+ */
+export async function readClaudeSubagent(session: string, id: string, cwd: string): Promise<SubagentRecord[]> {
+  const [{ getSubagentMessages }, { claudeRecords }] = await Promise.all([import('@anthropic-ai/claude-agent-sdk'), import('./session-records.ts')]);
+  // Each message of a sub-agent's own transcript names the tool call that started it (`parent_tool_use_id`), which in a
+  // session's transcript marks a sub-agent's message as not the session's (`claudeRecords`): here they are its own.
+  const messages = (await getSubagentMessages(session, id, { dir: cwd }))
+    .filter(entry => (entry as { is_meta?: unknown }).is_meta !== true).map(entry => ({ ...entry, parent_tool_use_id: null }));
+  const records: SubagentRecord[] = [];
+  for (const record of await claudeRecords(messages, cwd, { own: true })) {
+    if (record.type !== 'message' || record.role !== 'user') { records.push(record); continue; }
+    const text = record.text.replace(REMINDER, '').trim();
+    const notice = taskNotice(text);
+    if (notice) records.push({ type: 'message', role: 'notice', text: notice.text, status: notice.status, at: record.at });
+    else if (text) records.push({ ...record, text });
+  }
+  return records;
+}
+
+type RateWindow = { status?: string; resetsAt?: number; utilization?: number };
+type RateInfo = RateWindow & { rateLimitType?: string; unifiedWindows?: Record<string, RateWindow> };
+/**
+ * A `rate_limit_event` as a plan-usage reading. Claude Code sends one with a process's first turn and again
+ * when the reading changes (`sdk.d.ts:5957`). It names each window in `unifiedWindows` (undeclared in `sdk.d.ts`);
+ * without them, it falls back to the single window it names. Utilization is a 0–1 fraction, converted to the percentage
+ * `PlanUsage.used` expects. Each window takes its name and scope from `claudeWindow` (`src/providers.ts`), matching
+ * manual Refresh.
+ */
+function planUsage(info: RateInfo): PlanUsage {
+  const named: [string, RateWindow][] = info.unifiedWindows && Object.keys(info.unifiedWindows).length ? Object.entries(info.unifiedWindows)
+    : info.rateLimitType ? [[info.rateLimitType, info]] : [];
+  return {
+    at: new Date().toISOString(),
+    windows: named.map(([key, window]) => {
+      const { name, scope } = claudeWindow(key);
+      return {
+        name,
+        used: typeof window.utilization === 'number' ? window.utilization * 100 : null,
+        resetsAt: typeof window.resetsAt === 'number' ? new Date(window.resetsAt * 1000).toISOString() : null,
+        status: window.status ?? null,
+        scope: scope ?? null,
+      };
+    }),
+  };
+}
+
+import { imageSignature } from './final-files/images.ts';
+// One task as Claude Code reports it (`background_tasks_changed` and the task messages, `sdk.d.ts:3840-3870`, `:6401-6532`).
+interface SdkTask { task_id: string; task_type?: string; subagent_type?: string; description?: string; parent_task_id?: string; ambient?: boolean; prompt?: string }
+/**
+ * A task as Claude Code's own panel under the prompt shows it: when it started, its prompt, and from its
+ * `task_progress` (`sdk.d.ts`, `SDKTaskProgressMessage`) its tool uses, tokens and latest tool, as the CLI reports them.
+ */
+interface LiveTask {
+  id: string; type: string | null; agentType: string | null; description: string; parent: string | null; state: TaskInfo['state'];
+  startedAt: string; prompt: string | null; tools: number | null; tokens: number | null; latest: string | null;
+}
+// The tasks whose latest output `getTaskOutput` reads: shells and monitors (`sdk.d.ts:4393`), by Claude Code's own names.
+const WITH_OUTPUT = ['local_bash', 'monitor_mcp', 'monitor_ws'];
+// A sub-agent is named by its type and its task; any other task by its description.
+const taskName = (task: LiveTask) => (task.agentType ? `${task.agentType}: ${task.description}` : task.description);
+const taskInfo = (task: LiveTask): TaskInfo => ({
+  id: task.id, kind: task.type === 'local_agent' ? 'agent' : task.type === 'local_bash' ? 'command' : 'task', title: taskName(task),
+  cwd: null, sub: task.parent, state: task.state, stoppable: true, output: WITH_OUTPUT.includes(task.type ?? ''),
+  // Claude Code accepts `send_task_message` only from its own desktop entrypoint (`claude-desktop` / `claude-desktop-3p`)
+  // and rejects it from external hosts. Messages typed for a running sub-agent wait in Poly and are delivered once it
+  // finishes, continuing it as its own session (`src/engine.ts`, `subagentSession`).
+  startedAt: task.startedAt, endedAt: null, type: task.agentType, task: task.prompt ?? (task.description || null),
+  tools: task.tools, tokens: task.tokens, latest: task.latest, canMessage: false,
+});
+
+// The SDK messages this adapter reads, loosely: the broker gets each one unchanged.
+interface SdkMessage extends Partial<Omit<SdkTask, 'task_id'>> {
+  type: string;
+  subtype?: string;
+  session_id?: string;
+  message?: ClaudeMessage;
+  parent_tool_use_id?: string | null;
+  agent_id?: string;
+  /** Set here: the sub-agent the message belongs to (`ProviderEvent.sub`). */
+  sub?: string;
+  event?: { content_block?: { type?: string }; delta?: { type?: string } };
+  status?: string;
+  state?: string;
+  permissionMode?: PermissionMode;
+  tasks?: SdkTask[];
+  task_id?: string;
+  patch?: { status?: string; description?: string };
+  /** The progress message's latest tool. */
+  last_tool_name?: string;
+  rate_limit_info?: RateInfo;
+  model?: string;
+  effort?: string | null;
+  context_usage?: { total_tokens?: number; raw_max_tokens?: number; percentage?: number; model?: string };
+  mcp_servers?: { name: string; status?: string }[];
+  capabilities?: string[];
+  /** `commands_changed`'s whole list (`sdk.d.ts:3877-3881`); `init`'s names bound to the terminal (`:6337-6339`). */
+  commands?: SlashCommand[];
+  terminal_slash_commands?: string[];
+  /** The sends a main-thread reply or a result answers (`sdk.d.ts:3751-3755`, `:5824`, `:6038`). */
+  user_message_uuid?: string;
+  user_message_uuids?: string[];
+  modelUsage?: Record<string, unknown>;
+  usage?: Record<string, unknown>;
+  total_cost_usd?: number;
+  permission_denials?: { tool_use_id?: string }[];
+  /** `init`: the folder the session works in, each turn (`sdk.d.ts`, `SDKSystemMessage.cwd`). */
+  cwd?: string;
+  /** A tool's result as Claude Code gives it whole beside its text: EnterWorktree's and ExitWorktree's among them (`sdk-tools.d.ts`). */
+  tool_use_result?: unknown;
+}
+
+/**
+ * The folder Claude Code's own session moved to, from what Claude Code reports: EnterWorktree's `worktreePath`
+ * ("The session is now working in the worktree"), ExitWorktree's `restoredCwd`, else its `originalCwd`. Applies to the
+ * main thread alone: a sub-agent's tools move no session.
+ */
+const WORKTREE_TOOLS = new Set(['EnterWorktree', 'ExitWorktree']);
+function movedTo(message: SdkMessage, calls: Map<string, string>): string | null {
+  if (message.type !== 'user' || message.parent_tool_use_id || message.agent_id || !Array.isArray(message.message?.content)) return null;
+  const block = message.message.content.find(item => item.type === 'tool_result' && calls.has(item.tool_use_id || ''));
+  if (!block) return null;
+  const name = calls.get(block.tool_use_id || '');
+  calls.delete(block.tool_use_id || '');
+  const result = message.tool_use_result && typeof message.tool_use_result === 'object' ? message.tool_use_result as Record<string, unknown> : null;
+  if (block.is_error || !result) return null;
+  const folder = name === 'EnterWorktree' ? result.worktreePath : result.restoredCwd ?? result.originalCwd;
+  return typeof folder === 'string' && folder ? folder : null;
+}
+
+type UsageCounts = Record<string, unknown>;
+const USAGE_KEYS = [
+  ['input_tokens', 'inputTokens'],
+  ['output_tokens', 'outputTokens'],
+  ['cache_read_input_tokens', 'cacheReadInputTokens'],
+  ['cache_creation_input_tokens', 'cacheCreationInputTokens'],
+] as const;
+
+/**
+ * One Claude process: its first turn, then each further turn the worker gives it or the CLI starts by itself, in the
+ * same session. Resolves when the stream ends; throws on a provider error.
+ */
+export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks, { queryImpl, waits = claudeWaits }: { queryImpl?: typeof import('@anthropic-ai/claude-agent-sdk').query; waits?: typeof claudeWaits } = {}): Promise<void> {
+  const { event, approval, question, metadata, cancelled, stopped, steerable, turnEnded, turnStarted, scheduled, tasks, controls, mode, usage, title } = callbacks;
+  const sdk = await import('@anthropic-ai/claude-agent-sdk');
+  const query = queryImpl || sdk.query;
+  let stream: Query | undefined;
+  // The session this process resumes. After the user edited the last message, it is the session as it stood before the
+  // withdrawn turn (`rewind.keep`, below), or a new session where no turn of it is kept.
+  const resumed = config.rewind ? (config.rewind.keep ? config.sessionId : null) : config.sessionId;
+  // The session as Claude reports it at each start of a turn: a sub-agent's messages and the title are read under it.
+  let session = resumed;
+  // The session's EnterWorktree and ExitWorktree calls awaiting their results (`movedTo`).
+  const worktreeCalls = new Map<string, string>();
+  // The CLI's own interrupt, which also cancels every queued note (each carries its uuid): `cancel_queued`, the option
+  // for a Stop button (`sdk.d.ts:4876-4878`). This CLI advertises it (`interrupt_cancel_queued_v1`) and honours it, where
+  // a plain interrupt would let a queued note run after the stop. The declared `Query.interrupt()` takes no argument;
+  // the SDK's bundle sends `cancel_queued` for `{ cancelQueued: true }`. An interrupt that is not honoured leaves the
+  // turn running, and the engine ends the process group 3 s after Stop.
+  const interrupt = () => {
+    (stream as unknown as { interrupt(options: { cancelQueued: boolean }): Promise<unknown> } | undefined)?.interrupt({ cancelQueued: true }).catch(() => {});
+  };
+  // A turn runs from its prompt, or from the CLI's own start, until Claude says it is over (`review`). Stop interrupts it
+  // the moment it arrives, and again each time the CLI starts another request before the turn is over (the message
+  // loop); the process stays alive. A Stop that comes while the first turn's change is still being taken (`go`) is
+  // acted on at that turn's first request. Nothing wakes on a timer, so an idle process stays asleep.
+  let inTurn = false;
+  stopped(() => { if (inTurn) interrupt(); });
+  const inbox: (SDKUserMessage | null)[] = [];
+  let wake: ((value: SDKUserMessage | null) => void) | null = null;
+  let open = true;
+  const deliver = (value: SDKUserMessage | null) => {
+    const waiting = wake;
+    if (waiting) {
+      wake = null;
+      waiting(value);
+    } else {
+      inbox.push(value);
+    }
+  };
+  // Ends the input: the CLI finishes and exits by itself. Only when the process is to end. The SDK closes the CLI's input
+  // only once its run has ended, so a turn still running then (one the CLI started as the process was being ended) is
+  // interrupted first rather than left to run.
+  const close = () => {
+    if (!open) return;
+    open = false;
+    steerable(null);
+    if (inTurn) interrupt();
+    deliver(null);
+  };
+  // A Claude that reports its session state says when it is idle, whether or not a background command still runs: the
+  // command's end starts a turn of the CLI's own. Otherwise turn results decide. Whether it reports state belongs to
+  // the process; the rest to each turn.
+  let reportsState = false;
+  let turnOver = false;
+  let settling: NodeJS.Timeout | undefined;
+  // Notes given to the running turn and not yet taken, by the uuid each was given, in the order given, each with
+  // whether the engine gave it as a waiting message (`steer`): only such a one is ever withdrawn. A prompt the worker joined
+  // to a turn Claude Code started by itself (`joined`) is the turn's, its record written already: it is waited for as a
+  // note is, and never withdrawn.
+  const queued = new Map<string, boolean>();
+  // The uuid of every user message Poly gives the CLI, so that its replay (`--replay-user-messages`) is told apart
+  // from a message the CLI took from another device by Remote Control.
+  const own = new Set<string>();
+  // Send now: the waiting messages Claude Code was asked to send at once (`sendNow`), until each is taken or the turn ends.
+  // Meanwhile the CLI's result for the cut it makes for them (`aborted_*`) is not treated as a stop from another device.
+  const sending = new Map<string, 'asked' | 'stopped' | 'delivering'>();
+  // Notes Claude took: reported once each (`WorkerCallbacks.taken`), in the order given.
+  const took = (ids: Iterable<string>) => {
+    const now = [...ids].filter(id => queued.delete(id));
+    for (const id of now) sending.delete(id);
+    if (now.length) callbacks.taken(now);
+  };
+  const steer = async (text: string, id: string, joined = false, images: string[] = []) => {
+    if (!open || !inTurn || cancelled()) throw new Error('This turn has finished.');
+    // Images go as image blocks beside text, as Claude Code queues a message with a pasted image while it works.
+    const content = await userContent(text, images);
+    if (!open || !inTurn || cancelled()) throw new Error('This turn has finished.');
+    queued.set(id, !joined);
+    own.add(id);
+    // Its uuid is the engine's id for it: Claude Code names it so in the replies that take it (`user_message_uuids`),
+    // drops it by it (`cancel_async_message`), and Stop cancels it by it while it is still queued (`interrupt`).
+    // The user's typed words are stamped as a host wrapping keyboard input must stamp them (`sdk.d.ts`, `SDKMessageOrigin`).
+    deliver({ type: 'user', uuid: id as UUID, parent_tool_use_id: null, priority: 'next', message: { role: 'user', content }, origin: HUMAN });
+  };
+  // Asks Claude Code to drop a note from its queue by its uuid; resolves with whether it did. A note it no longer
+  // holds (passed to Claude, or folded into a request) is not dropped (`sdk.d.ts:4022-4028`). The bundle's
+  // `cancelAsyncMessage`, a method of the query object that `sdk.d.ts` does not declare, called as `interrupt` is.
+  const cancelQueued = async (id: string): Promise<boolean> =>
+    Boolean(await (stream as unknown as { cancelAsyncMessage(uuid: string): Promise<boolean> }).cancelAsyncMessage(id));
+  // Whether the Stop hook ran in the running turn after the last thing in it that could have changed what is scheduled
+  // (a scheduling tool called after it clears it), and whether that turn could have changed it: it called a scheduling
+  // tool, or the CLI started it by itself, as a task that comes due does.
+  let hookRan = false;
+  let touched = false;
+  // The models that wrote the running turn's own replies, each once, in the order they first answered: its heading.
+  const models: string[] = [];
+  // A turn begins: with the worker's message, or with none when the CLI started it by itself.
+  const begin = (content?: SDKUserMessage['message']['content'], peer?: WorkerConfig['peer']) => {
+    inTurn = true;
+    turnOver = false;
+    if (content === undefined) touched = true;
+    steerable(steer);
+    if (content === undefined) return;
+    const uuid = randomUUID();
+    own.add(uuid);
+    deliver({ type: 'user', uuid: uuid as UUID, parent_tool_use_id: null, message: { role: 'user', content }, origin: originOf(peer) });
+  };
+  // What the CLI runs with: what it was started with, and for the model, where the start named none, what a resumed
+  // session held (`held`: a session keeps its model and nothing else); then each change it took (`take`). Its speed is
+  // its own at a start, the flag layer's being a process's alone, so the first turn's is given as a change.
+  let current: TurnInput = { ...config, model: config.model ?? (resumed ? config.held?.model : null) ?? null, speed: null };
+  // A change the CLI refused, or an image that could not be read: the process ends, and the turn fails with the words of
+  // the refusal.
+  let refused: Error | null = null;
+  // A change since the last turn (for the first, since what the start and `held` give), given to the CLI before the
+  // turn's prompt: the model and the effort in the session's flag layer, which writes no settings file
+  // (`sdk.d.ts:3071-3072`), a model set back to none as `null`, which gives Claude Code's default; the approval, and a
+  // change to or from Read only, as the session's permission mode, which a live process takes both into plan mode and out
+  // of it. An effort is given only by name: `null` gives the model's default, not the user's, so an effort set back to
+  // none is a new process (`inPlace`), as is a change to or from CLI settings: the CLI's own mode cannot be given back to
+  // a live process, so one asked for here is refused rather than left unsent. Only what changed is sent; the engine gives
+  // a process only a change its CLI takes in place.
+  const take = async (turn: TurnInput) => {
+    // A live process takes no other folder (its live request takes only one inside a folder it has, `sdk.d.ts:5180`),
+    // so a change of the project's folders is a new process, which the engine starts; one given here is refused.
+    if (JSON.stringify(turn.folders ?? []) !== JSON.stringify(current.folders ?? [])) throw new Error('A running Claude process cannot be given other folders.');
+    const flags = {
+      ...(turn.model !== current.model ? { model: turn.model } : {}),
+      ...(turn.effort && turn.effort !== current.effort ? { effortLevel: turn.effort as EffortLevel } : {}),
+      // Claude Code's own fast mode, in the same flag layer (`sdk.d.ts`, `applyFlagSettings`); `null` clears it, so
+      // that the user's own settings decide again.
+      ...(fastMode(turn.speed) !== fastMode(current.speed) ? { fastMode: fastMode(turn.speed) } : {}),
+    };
+    if (Object.keys(flags).length) await stream!.applyFlagSettings(flags);
+    const next = permissionMode(turn);
+    if (next !== permissionMode(current)) {
+      if (!next) throw new Error('A running Claude process cannot be given back the permission mode of its own settings.');
+      await stream!.setPermissionMode(next);
+    }
+    current = turn;
+  };
+  // A turn of Poly's, the first included: its images read, its change given, then its message.
+  const go = async (turn: TurnInput) => {
+    let content: SDKUserMessage['message']['content'];
+    try {
+      content = await userContent(turn.prompt, turn.images);
+      await take(turn);
+    } catch (error) {
+      refused = error as Error;
+      return close();
+    }
+    // The switch's note, apart from a message that opens with a command, as Claude Code's own user message that is kept
+    // in the transcript and starts no request (`sdk.d.ts`, `SDKUserMessage.shouldQuery`), so that the command is read as one.
+    if (turn.note) {
+      const uuid = randomUUID();
+      own.add(uuid);
+      deliver({ type: 'user', uuid: uuid as UUID, parent_tool_use_id: null, shouldQuery: false, message: { role: 'user', content: turn.note } });
+    }
+    begin(content, turn.peer);
+  };
+  // The title Claude Code writes for a session it starts is available once that session's first turn is over (as
+  // `customTitle`), and is read then, once; a resumed session has had its own. Until it comes, or where it cannot be
+  // read, the chat keeps the start of its first message.
+  let titled = Boolean(resumed);
+  const readTitle = () => {
+    if (titled || !session) return;
+    titled = true;
+    sdk.getSessionInfo(session, { dir: config.workspace }).then(info => { if (info?.customTitle) title(info.customTitle); }, () => {});
+  };
+  // The turn is over with nothing left that could start another: the worker records its end, then gives the next
+  // turn or ends the process. A turn that could have changed what is scheduled and ended without Claude's own stop
+  // leaves the count in doubt.
+  let withdrawing = false;
+  const endTurn = async () => {
+    if (!inTurn || withdrawing) return;
+    clearTimeout(settling);
+    // From here the turn takes no note, as at any turn's end: one sent now is refused, so that none is given to Claude Code
+    // and then forgotten. Should Claude start work during the withdraw below, the turn goes on, and takes notes again.
+    steerable(null);
+    // Any waiting message Claude Code has not been seen to take is withdrawn from its queue by its uuid
+    // (`cancel_async_message`, `sdk.d.ts:4022-4028`), so that it reaches no agent, and goes back to the user. Taken is what
+    // a turn's own list of the messages it consumed names (`user_message_uuids`, read as each reply and result comes,
+    // `:3757`, `:6040`, `:6109`), or Claude Code's next request after it (`follow`); never the withdraw's answer, whose
+    // `false` also stands for a message held back and marked to be dropped (`:4890`). One it dropped leaves `queued` as its
+    // answer comes, so that no later request takes it. A prompt the worker joined is never withdrawn (`queued`). After Stop
+    // the interrupt cancelled every queued note already (`interrupt`).
+    const left = [...queued].filter(([, waiting]) => waiting).map(([id]) => id);
+    if (left.length && !cancelled()) {
+      withdrawing = true;
+      await Promise.all(left.map(id => cancelQueued(id).then(dropped => { if (dropped) queued.delete(id); }, () => {})));
+      withdrawing = false;
+      if (!inTurn || !turnOver) {
+        if (open && inTurn) steerable(steer);
+        return;
+      }
+    }
+    queued.clear();
+    sending.clear();
+    inTurn = false;
+    clearTimeout(settling);
+    if (touched && !hookRan) scheduled(null);
+    touched = false;
+    hookRan = false;
+    models.length = 0;
+    readTitle();
+    void turnEnded(null).then(turn => (turn === null ? close() : go(turn)));
+  };
+  const review = () => {
+    clearTimeout(settling);
+    if (!open || !inTurn || !turnOver) return;
+    // A note may still start a request. After Stop nothing can: the interrupt cancelled what was queued (`interrupt`).
+    if (queued.size && !cancelled()) settling = setTimeout(endTurn, waits.settleMs);
+    else void endTurn();
+  };
+  const follow = (message: SdkMessage) => {
+    if (message.type === 'result' && !reportsState) { turnOver = true; review(); }
+    if (message.type === 'assistant' && !reportsState) { turnOver = false; review(); }
+    if (message.type !== 'system') return;
+    if (message.subtype === 'session_state_changed') {
+      reportsState = true;
+      turnOver = message.state === 'idle';
+      review();
+    }
+    // A model request has taken the pending note and is working, even before its first message: a slow request can
+    // still ask for permission, so the turn does not end at the idle state that came before it. Queued notes are
+    // considered taken here, since Claude Code folds them into the next request once running tool calls finish within
+    // the same turn (or as the next request at idle).
+    if (message.subtype === 'status' && message.status === 'requesting') {
+      took(queued.keys());
+      turnOver = false;
+      review();
+    }
+  };
+
+  // What Claude Code has told of its tasks (shells, sub-agents, monitors, workflows), each still live, by its id. The
+  // whole list goes to the engine at each change, between turns too, and the engine keeps a process that holds one.
+  // `background_tasks_changed` is what runs in the background, to be taken whole (`sdk.d.ts:3837-3838`); the task
+  // messages also name work a turn waits for, such as a sub-agent, which can be stopped too. A task that is not
+  // activity (`ambient`) is left out, as the SDK says a host should (`:3863`). A task's end has one writer, Claude
+  // Code's `task_notification`, which is passed on before the list that no longer holds the task (`tasks`,
+  // `src/worker-types.ts`): `track` only says whether the list changed, and the message loop sends it after the
+  // message. A final `task_updated` comes just before its notification, so the task stays listed until then (`ending`),
+  // whatever the background set says meanwhile; only Claude's idle state, where Claude Code reported no end, takes it
+  // out without one.
+  const running = new Map<string, LiveTask>();
+  let background = new Set<string>();
+  const ending = new Set<string>();
+  // Each sub-agent's name, for as long as the process lives: the request of one that asks carries it.
+  const subagents = new Map<string, string>();
+  const keep = (task: SdkTask) => {
+    const known = running.get(task.task_id);
+    const live: LiveTask = {
+      id: task.task_id, type: task.task_type ?? known?.type ?? null, agentType: task.subagent_type ?? known?.agentType ?? null,
+      description: task.description ?? known?.description ?? '', parent: task.parent_task_id ?? known?.parent ?? null, state: known?.state ?? 'running',
+      startedAt: known?.startedAt ?? new Date().toISOString(), prompt: (typeof task.prompt === 'string' && task.prompt.trim() ? task.prompt : null) ?? known?.prompt ?? null,
+      tools: known?.tools ?? null, tokens: known?.tokens ?? null, latest: known?.latest ?? null,
+    };
+    running.set(live.id, live);
+    if (live.type === 'local_agent') subagents.set(live.id, taskName(live));
+  };
+  // Takes a message into the list; true where the list changed and is to be sent.
+  const track = (message: SdkMessage): boolean => {
+    if (message.type !== 'system') return false;
+    const id = message.task_id;
+    if (message.subtype === 'background_tasks_changed' && Array.isArray(message.tasks)) {
+      const now = new Set<string>();
+      for (const task of message.tasks) {
+        if (task.ambient) running.delete(task.task_id);
+        else { now.add(task.task_id); keep(task); }
+      }
+      for (const gone of background) if (!now.has(gone) && !ending.has(gone)) running.delete(gone);
+      background = now;
+      return true;
+    }
+    if (message.subtype === 'task_started' && id) {
+      if (message.ambient) return false;
+      keep({ ...message, task_id: id });
+      return true;
+    }
+    if (message.subtype === 'task_updated' && id && running.has(id)) {
+      const task = running.get(id)!;
+      const status = message.patch?.status;
+      if (status === 'completed' || status === 'failed' || status === 'killed') {
+        ending.add(id);
+        return false;
+      }
+      if (status) task.state = status === 'running' ? 'running' : 'waiting';
+      if (message.patch?.description) task.description = message.patch.description;
+      return true;
+    }
+    // Claude Code's own count of a task's tool uses, tokens and latest tool, as its panel under the prompt shows them.
+    if (message.subtype === 'task_progress' && id && running.has(id)) {
+      const task = running.get(id)!;
+      const counts = message.usage as { total_tokens?: unknown; tool_uses?: unknown } | undefined;
+      if (typeof counts?.total_tokens === 'number') task.tokens = counts.total_tokens;
+      if (typeof counts?.tool_uses === 'number') task.tools = counts.tool_uses;
+      if (typeof message.last_tool_name === 'string' && message.last_tool_name) task.latest = message.last_tool_name;
+      // A sub-agent's progress names what it does now ("Running the tests"), which is its latest activity, not its name:
+      // its name is its type and its task (`taskName`), kept consistent from start to end.
+      if (typeof message.description === 'string' && message.description) {
+        if (task.type === 'local_agent') task.latest = message.description;
+        else task.description = message.description;
+      }
+      return true;
+    }
+    if (message.subtype === 'task_notification' && id) {
+      ending.delete(id);
+      return running.delete(id);
+    }
+    if (message.subtype === 'session_state_changed' && message.state === 'idle') {
+      // Work a turn waits for cannot outlive the turn, so once Claude is idle what still runs is in the background set,
+      // and an end Claude Code did not report leaves no task behind (`sdk.d.ts:3838`).
+      const ended = [...running.keys()].filter(key => !background.has(key));
+      for (const key of ended) { running.delete(key); ending.delete(key); }
+      return ended.length > 0;
+    }
+    return false;
+  };
+  // Tools answered here. Declining one is an answer Claude carries on from, unlike a request that never got through.
+  const declined = new Set<string>();
+  const todos = claudeTodos();
+  // What the running CLI says it supports, from each turn's `init` (`sdk.d.ts`, `SDKSystemMessage.capabilities`).
+  let capabilities: string[] = [];
+
+  const decide = async (toolName: string, input: Record<string, unknown>, request: Parameters<CanUseTool>[2], id: string): Promise<PermissionResult> => {
+    // The sub-agent that asks, where one does, by the name Claude Code gave it (`sdk.d.ts:296-297`).
+    const sub = request.agentID ? { id: request.agentID, name: subagents.get(request.agentID) ?? request.agentID } : null;
+    if (toolName === 'AskUserQuestion') {
+      // The questions wait like an approval; skipped, they are refused in Claude Code's own words.
+      const questions = claudeQuestions(input);
+      const answers = questions.length ? await question({ id, questions, sub }) : null;
+      return answers
+        ? { behavior: 'allow', updatedInput: { ...input, ...claudeAnswers(input, answers, capabilities.includes('ask_user_question_unanswered_v1')) } }
+        : { behavior: 'deny', message: refusal() };
+    }
+    // The request as Claude Code puts it: its own words where it gives them, and whether it opens on its decline
+    // (`sdk.d.ts:262-290`). Every refusal takes the user's note, as the CLI's own "No, and tell Claude what to do
+    // differently" does.
+    const desc = request.description?.trim() || '';
+    const reason = request.decisionReason?.trim() || '';
+    const description = desc && reason && !desc.includes(reason) ? `${desc} (${reason})` : (desc || reason || null);
+    const ask = {
+      id, kind: toolName, input, sub,
+      title: request.title ?? null, description, displayName: request.displayName ?? null,
+      defaultDeny: request.defaultToNo === true, note: true,
+    };
+    if (toolName === 'ExitPlanMode') {
+      // Claude asks to leave plan mode with its plan and sends no choices with it. Approved, the input goes back
+      // unchanged and the session takes the mode the chat's permissions control shows, the one Poly gives at a start;
+      // under CLI settings none is forced unless resolved below. The session has then left plan mode.
+      const answer = await approval({
+        ...ask, plan: typeof input.plan === 'string' ? input.plan : '',
+        choices: [{ id: 'once', kind: 'once', label: 'Approve' }, { id: 'deny', kind: 'deny', label: 'Keep planning' }],
+      });
+      if (!answer.allow) return { behavior: 'deny', message: refusal(answer.note) };
+      // Under CLI settings the session goes back to its own mode (the one it ran in before plan mode, else the one its
+      // settings start it in, via `resolveSettings` / `filterEscalatingDefaultMode`), avoiding falling back to `default`.
+      const next = permissionMode({ mode: 'edit', approvalPolicy: current.approvalPolicy }) ?? await ownMode();
+      current = { ...current, mode: 'edit', plan: false };
+      return { behavior: 'allow', updatedInput: input, ...(next ? { updatedPermissions: [{ type: 'setMode', mode: next, destination: 'session' }] } : {}) };
+    }
+    // Each suggestion Claude Code sent with the request is one choice, named by what it grants and returned unchanged
+    // when taken: for the session, or a lasting rule in whichever settings file it names, which Claude Code writes
+    // (`sdk.d.ts:232-239`). A request marked `suppressAlwaysAllowRule` offers no lasting one (`:286-290`).
+    const offered = new Map<string, PermissionUpdate>();
+    const session: ApprovalChoice[] = [];
+    const always: ApprovalChoice[] = [];
+    for (const [index, update] of (request.suggestions ?? []).entries()) {
+      const grant = grants(update);
+      const where = SETTINGS[update.destination];
+      const choice: ApprovalChoice | null = update.destination === 'session' ? { id: `session-${index}`, kind: 'session', label: `${grant} for this chat` }
+        : where && !request.suppressAlwaysAllowRule ? { id: `always-${index}`, kind: 'always', label: `Always ${grant.charAt(0).toLowerCase()}${grant.slice(1)} in ${where} settings` }
+        : null;
+      if (!choice) continue;
+      offered.set(choice.id, update);
+      (choice.kind === 'session' ? session : always).push(choice);
+    }
+    const answer = await approval({
+      ...ask, choices: [{ id: 'once', kind: 'once', label: 'Approve' }, ...session, ...always, { id: 'deny', kind: 'deny', label: 'Deny' }],
+    });
+    if (!answer.allow) return { behavior: 'deny', message: refusal(answer.note) };
+    const update = answer.choice ? offered.get(answer.choice) : undefined;
+    return { behavior: 'allow', updatedInput: input, ...(update ? { updatedPermissions: [update] } : {}) };
+  };
+  // The session's own permission mode, as it last reported one outside plan mode (`reported`), else as its settings give it.
+  let reported: PermissionMode | null = null;
+  const ownMode = async (): Promise<PermissionMode | null> => {
+    if (reported) return reported;
+    try {
+      const resolved = await sdk.resolveSettings({ cwd: config.workspace });
+      const mode = sdk.filterEscalatingDefaultMode(resolved)?.permissions?.defaultMode;
+      return mode && mode !== 'plan' ? mode as PermissionMode : null;
+    } catch {
+      return null;
+    }
+  };
+  const canUseTool: CanUseTool = async (toolName, input, request) => {
+    const id = request.toolUseID || `${Date.now()}-${Math.random()}`;
+    // A request answered on another device (Remote Control) is cancelled by the CLI, which aborts this `signal`
+    // (`sdk.mjs`, `handleControlCancelRequest`): Poly's card closes, as answered elsewhere.
+    const signal = (request as { signal?: AbortSignal }).signal;
+    const elsewhere = new Promise<PermissionResult>(resolve => {
+      if (!signal) return;
+      const closed = () => {
+        event({ type: 'relay.request-closed', id });
+        resolve({ behavior: 'deny', message: 'Answered on another device.' });
+      };
+      if (signal.aborted) closed();
+      else signal.addEventListener('abort', closed, { once: true });
+    });
+    const result = await Promise.race([decide(toolName, input, request, id), elsewhere]);
+    if (result.behavior === 'deny' && request.toolUseID) declined.add(request.toolUseID);
+    return result;
+  };
+
+  // Claude sums a turn up only in its result, and a turn whose process ends before it gets none, so per-message usage is
+  // added up meanwhile and marked partial. A result's `modelUsage` is the session's running total: across the process's
+  // turns, and in a resumed session carried on from the totals its transcript saved (the SDK's
+  // `SDKResultMessage.modelUsage`, `sdk.d.ts:6158`), which `src/usage.ts` differences against the previous turn's.
+  const seenUsage = new Map<string, UsageCounts>();
+  let lastModelUsage: Record<string, unknown> | null = null;
+  const countMessage = ({ id, usage }: ClaudeMessage) => {
+    if (!id || !usage) return;
+    seenUsage.set(id, usage);
+    const sum = (key: string) => {
+      const values = [...seenUsage.values()].map(item => item[key]).filter((value): value is number => typeof value === 'number' && Number.isFinite(value));
+      return values.length ? values.reduce((total, value) => total + value, 0) : undefined;
+    };
+    const totals = Object.fromEntries(USAGE_KEYS.map(([key]) => [key, sum(key)]));
+    const pending = Object.fromEntries(USAGE_KEYS.map(([key, name]) => [name, sum(key)]));
+    metadata({ usage: { ...totals, partial: true, ...(lastModelUsage ? { modelUsage: lastModelUsage, pendingUsage: pending } : {}) } });
+  };
+
+  // After each turn, ask this process for context usage with `detail: 'summary'`, which "answers from the last
+  // response's usage and local estimates without the per-category token-count calls" (`sdk.d.ts:3141-3152`), so no
+  // network request is made; never `'full'`, which calls the token-count API. Its `percentage` is the share used
+  // (`:4117`), passed straight through as the CLI's own figure without extra arithmetic. A process that does not answer
+  // within 5 s leaves the turn's reading as it was, and the turn goes on to its end.
+  const contextLeft = async (stream: Query): Promise<void> => {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const reading = await Promise.race([
+        stream.getContextUsage({ detail: 'summary' }),
+        new Promise<null>(resolve => { timer = setTimeout(resolve, 5000, null); }),
+      ]);
+      if (!reading || typeof reading.percentage !== 'number' || !Number.isFinite(reading.percentage)) return;
+      metadata({
+        contextUsage: {
+          used: reading.totalTokens ?? null, capacity: reading.rawMaxTokens ?? null, percent: reading.percentage, sense: 'used', model: reading.model || null,
+          source: 'claude-context-summary', estimated: true, windowKind: 'compaction-policy-or-model',
+        },
+      });
+    } catch {
+      // No reading: the turn keeps what it had.
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  try {
+    const input = async function* (): AsyncGenerator<SDKUserMessage> {
+      for (;;) {
+        const next = inbox.length ? inbox.shift() ?? null : await new Promise<SDKUserMessage | null>(resolve => { wake = resolve; });
+        if (!next) return;
+        yield next;
+      }
+    };
+    const options: Options = {
+      includeHookEvents: true,
+      cwd: config.workspace,
+      // The project's additional folders that exist, passed via Claude Code's `--add-dir` option (`sdk.d.ts:1603-1607`).
+      ...(config.folders?.length ? { additionalDirectories: [...config.folders] } : {}),
+      pathToClaudeCodeExecutable: config.bin,
+      // Poly names itself as the SDK's host app by the SDK's own variable (`sdk.d.ts`, `Options.env`,
+      // `CLAUDE_AGENT_SDK_CLIENT_APP`), as it names itself to Codex (`src/codex.ts`, `CLIENT_INFO`), so a hook or mod can
+      // tell an interactive chat from a script's run. Claude Code sends it only in its `x-client-app` request header and
+      // User-Agent; it reaches no model.
+      env: { ...process.env, CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1', CLAUDE_AGENT_SDK_CLIENT_APP: CLIENT_APP },
+      ...launchOptions(config),
+      // Claude names the tasks it has scheduled (wake-ups, loops, crons) to a host each time it stops by itself (`sdk.d.ts:10119-10121`),
+      // and the engine keeps a process that holds one. A session hook, beside the user's own; it changes nothing.
+      hooks: {
+        Stop: [{
+          hooks: [async input => {
+            if (input.hook_event_name !== 'Stop') return {};
+            hookRan = true;
+            if (input.session_crons) scheduled(input.session_crons.length);
+            return {};
+          }],
+        }],
+      },
+      includePartialMessages: true,
+      // `replay-user-messages` re-emits each user message a turn takes (`claude --help`), so messages sent from another
+      // device via Remote Control reach the chat; it reaches no model.
+      // `chrome` enables Claude in Chrome when the user's `claudeInChromeDefaultEnabled` setting is on: non-interactive
+      // Agent SDK sessions skip the setting unless `--chrome` (or `CLAUDE_CODE_ENABLE_CFC=1`) is passed explicitly.
+      extraArgs: {
+        'replay-user-messages': null,
+        ...((config as { claudeChrome?: boolean }).claudeChrome === true ? { chrome: null } : {}),
+      },
+      ...(config.effort ? { effort: config.effort as EffortLevel } : {}),
+      ...(resumed ? { resume: resumed } : {}),
+      // After the user edited the last message, resume only up to the last kept turn's last message via Claude Code's
+      // `resumeSessionAt` (`sdk.d.ts`, "only resume messages up to and including the message with this UUID"), as T3 Code
+      // rolls back sessions (`ClaudeAdapterV2.ts`, `resolveClaudeRollbackResumeSessionAt`). Claude Code writes what
+      // follows after that message in its own transcript; Poly rewrites no session file.
+      ...(resumed && config.rewind?.keep ? { resumeSessionAt: config.rewind.keep } : {}),
+      // With a withdrawal the main chat's next turn would resume past (`rewind`), the fork starts at the same message
+      // (`resumeSessionAt`, above), so the side chat's session holds nothing the main chat withdrew.
+      // A side chat's first turn forks the main chat's session via Claude Code's own `forkSession` (`sdk.d.ts`), with
+      // nothing added to Claude Code's prompt, persisted as a normal session; where it forks none, a new session starts
+      // (`src/engine.ts`, `sideAnew`). A bare Remote Control process given a switch note forks the same way with the
+      // engine's fork id (`WorkerConfig.fork`; SDK `sessionId`) so the chat's log names the fork from its start.
+      ...((config.side || config.fork) && resumed ? { forkSession: true, ...(config.fork ? { sessionId: config.fork } : {}) } : {}),
+      // A sub-agent continued as a session of its own runs as its own agent type (`WorkerConfig.agentType`).
+      ...(config.agentType ? { agent: config.agentType } : {}),
+      // A model or effort that was not chosen is not given at the start, so Claude Code's own setting applies. Where a
+      // resumed session held a model, `go` then gives `null` for it before the first message (`take`), which gives Claude
+      // Code's default (not always the model the user's settings name).
+      ...(config.model ? { model: config.model } : {}),
+      // `agentProgressSummaries` stays off: it forks a sub-agent's conversation about every 30 s, making extra model
+      // requests that a terminal session would not make (`sdk.d.ts:2150-2165`).
+      canUseTool,
+    };
+    const cliStartedAt = new Date().toISOString();
+    const claude = query({ prompt: input(), options });
+    stream = claude;
+    metadata({ cliStartedAt });
+    // Whether the user wants Remote Control on: a process started for it does, until turned off (`controls`), so a
+    // deferred turn-on waiting for the switch note to finish does not re-enable it.
+    let wanted = config.bare === 'remote-control';
+    // Controls the engine can invoke on this process, between turns too: stopping a task (`stopTask`, `sdk.d.ts:3341-3344`);
+    // reading a shell's or monitor's latest output (`getTaskOutput`, declared in request types at `sdk.d.ts:4392-4420`);
+    // and reading a sub-agent's messages (`getSubagentMessages`, `sdk.d.ts:973`). Claude Code stops each task individually
+    // (no Stop all) and has no ACP selectors.
+    controls({
+      stopTask: id => claude.stopTask(id),
+      stopAll: async () => { throw new Error('Claude Code has no Stop all: each of its tasks has its own Stop.'); },
+      taskOutput: async id => (await (claude as unknown as { getTaskOutput(taskId: string): Promise<{ output: string }> }).getTaskOutput(id)).output,
+      subagent: async id => {
+        if (!session) throw new Error('Claude has not reported its session yet.');
+        return readClaudeSubagent(session, id, config.workspace);
+      },
+      setOption: async () => { throw new Error('Claude has no selectors of an ACP agent.'); },
+      // A permission choice made while a turn runs, given to the live query at once by the Agent SDK's own
+      // `setPermissionMode` (`sdk.d.ts`, `Query.setPermissionMode`), as Claude Code's ⇧Tab changes its mode at any time;
+      // the engine sends only changes this process takes in place (`inPlace`). The mode in force is reported as the
+      // session's own report of it would be (`mode`).
+      setMode: async part => {
+        const turn = { mode: part.mode, approvalPolicy: part.approvalPolicy, plan: part.plan === true };
+        const next = permissionMode(turn);
+        if (!next) throw new Error('A running Claude process cannot be given back the permission mode of its own settings.');
+        // The process runs with the choice from the moment it is asked, so that a mode its session reports meanwhile is
+        // not taken for the CLI's own (`reported`); the SDK's refusal, in its words, puts back what it ran with.
+        const before = current;
+        current = { ...current, ...turn };
+        try { await claude.setPermissionMode(next); } catch (error) { current = before; throw error; }
+        mode(next);
+      },
+      // The session's MCP servers now, and reconnecting one, by Claude Code's own calls (`sdk.d.ts:3139`, `:3278`), as
+      // `/mcp` shows and reconnects them; a reconnect that fails throws Claude Code's own words.
+      mcpStatus: async () => (await claude.mcpServerStatus()).map(server => ({ name: server.name, status: server.status })),
+      reconnectMcp: name => claude.reconnectMcpServer(name),
+      // Honors what the user last asked for (`wanted`), including if they turned it off while a switch note was still
+      // being delivered: nothing has been asked of the CLI yet, so off takes effect at once.
+      remoteControl: on => {
+        wanted = on;
+        if (noting === null) return remoteControl(on);
+        const state: RemoteState = { on: false, url: null, state: on ? 'connecting' : null };
+        callbacks.remote(state);
+        return Promise.resolve(state);
+      },
+      // Drops waiting notes from Claude Code's queue by uuid; any note already passed to Claude stays, and a refusal
+      // throws Claude Code's own words.
+      takeBack: async ids => {
+        const asked = ids.filter(id => queued.get(id));
+        const dropped = await Promise.all(asked.map(cancelQueued));
+        const gone = asked.filter((_, index) => dropped[index]);
+        // One sent now and taken back is no longer being sent; but where Claude Code cut the turn for it, or may have, its
+        // result for the cut is still the cut's, not a stop from another device (the engine stops the turn).
+        for (const id of gone) {
+          queued.delete(id);
+          if (sending.get(id) === 'delivering') sending.delete(id);
+        }
+        return gone;
+      },
+      // Send now: Claude Code's interrupt with `send_now` and the waiting message's uuid, which cuts the running tool or
+      // request and runs that message next in the same session, answering `stopped`, `delivering`, or `nothing_waiting`.
+      // Sent through Query's `request` method (undeclared in `sdk.d.ts`, like `cancelAsyncMessage`). Only sent when the
+      // CLI advertises `interrupt_send_now_v1` in `init` capabilities (otherwise it would be read as a plain Stop), and
+      // only for a message the engine gave as waiting (`queued`).
+      sendNow: async id => {
+        if (!inTurn || cancelled() || !queued.get(id)) return 'nothing_waiting';
+        if (!capabilities.includes('interrupt_send_now_v1')) throw new Error('This Claude Code has no Send now: update Claude Code, or Stop the turn.');
+        sending.set(id, 'asked');
+        try {
+          const answer = await (claude as unknown as { request(body: Record<string, unknown>): Promise<{ response?: { send_now?: unknown } } | undefined> })
+            .request({ subtype: 'interrupt', send_now: true, message_uuid: id });
+          const said = answer?.response?.send_now;
+          const outcome = said === 'delivering' || said === 'nothing_waiting' ? said : 'stopped';
+          if (outcome === 'nothing_waiting') sending.delete(id);
+          else if (sending.has(id)) sending.set(id, outcome);
+          return outcome;
+        } catch (error) {
+          sending.delete(id);
+          throw error;
+        }
+      },
+    });
+    if (config.folders?.length) callbacks.folders(true);
+    // Claude Code's Remote Control via the CLI's own `enableRemoteControl` request (undeclared in `sdk.d.ts`, called as
+    // `cancelAsyncMessage` is; following Zed's `remote-control.ts`), scoped to this process alone: it ends with the
+    // process. Nothing reaches the model. A failure is reported once in the CLI's words as a chat notice.
+    const remoteControl = async (on: boolean): Promise<RemoteState> => {
+      const text = (value: unknown) => (typeof value === 'string' && value ? value : null);
+      try {
+        const answer = await (claude as unknown as { enableRemoteControl(enabled: boolean, name?: string): Promise<Record<string, unknown> | undefined> }).enableRemoteControl(on);
+        const state: RemoteState = { on, url: on ? text(answer?.session_url) ?? text(answer?.connect_url) : null, state: on ? 'connected' : null };
+        callbacks.remote(state);
+        return state;
+      } catch (error) {
+        const state: RemoteState = { on: false, url: null, state: null, error: `Could not ${on ? 'start' : 'stop'} Remote Control: ${(error as Error).message}` };
+        callbacks.remote(state);
+        return state;
+      }
+    };
+    // The switch's note given to a process started for Remote Control on a session that lacks it (`config.note`, the
+    // engine's `startBare`), as a `shouldQuery: false` user message (as `go` gives one), before Remote Control turns on
+    // and before any turn, so the first message from another device or from Poly reaches a session that has it. Claude
+    // Code writes it in the session and answers with init, replay, an empty result, and idle; that answer belongs to
+    // the note, not a turn (`noting`). On error, Remote Control does not start and the process exits with the CLI's words.
+    let noting: ((failure: string | null) => void) | null = null;
+    const noted = config.bare && config.note ? new Promise<string | null>(done => { noting = done; }) : Promise.resolve(null);
+    if (config.bare && config.note) {
+      const uuid = randomUUID();
+      own.add(uuid);
+      deliver({ type: 'user', uuid: uuid as UUID, parent_tool_use_id: null, shouldQuery: false, message: { role: 'user', content: config.note } });
+    }
+    void noted.then(failure => {
+      if (failure !== null) {
+        refused = new Error(failure);
+        callbacks.remote({ on: false, state: null, error: `Remote Control did not start: ${failure}` });
+        close();
+        return;
+      }
+      // A process started for Remote Control alone turns it on at once, as the CLI's `/rc` does, unless the user turned
+      // it off while the note was being taken (Disconnect, `wanted`).
+      if (config.bare === 'remote-control' && wanted) void remoteControl(true);
+    });
+    // The commands this process lists, read once it has started (`supportedCommands()`, `sdk.d.ts:3121`), then replaced
+    // by each `commands_changed` (`:3875-3881`), minus the names `init` marks as bound to the terminal. A push that came
+    // before the first answer is the newer list.
+    let commands: SlashCommand[] | null = null;
+    let terminal: string[] = [];
+    const listCommands = () => { if (commands) callbacks.commands(claudeCommands(commands, terminal)); };
+    claude.supportedCommands().then(list => {
+      if (commands) return;
+      commands = list;
+      listCommands();
+    }, () => {});
+    // Before its message, so that a model a resumed session held and the turn does not name is cleared. A `bare`
+    // process takes no prompt now (it reaches no model) and waits for the chat's next turn.
+    if (config.bare) {
+      const waited = callbacks.waitTurn();
+      void noted.then(failure => waited.then(turn => (turn === null || failure !== null ? close() : go(turn))));
+    } else void go(config);
+    let ready = false;
+    for await (const received of claude) {
+      const raw = received as unknown as SdkMessage;
+      // A message the CLI took and wrote back (`--replay-user-messages`, `isReplay`) came from elsewhere when it has a
+      // sender (`sentBy`: its `origin`, no parent tool, not synthetic) and is not one of Poly's own uuids (removed on
+      // echo; following Zed's `isRemoteHumanMessage`). The CLI's own user-role messages (like `<local-command-stdout>`)
+      // carry no origin.
+      const frame = raw as unknown as Replayed & { type: string; subtype?: string; isReplay?: boolean; isSynthetic?: boolean; uuid?: string; parent_tool_use_id?: string | null; state?: unknown; detail?: unknown };
+      if (frame.type === 'user' && frame.isReplay) {
+        const sentByPoly = own.delete(String(frame.uuid ?? ''));
+        const words = !sentByPoly && frame.parent_tool_use_id === null && !frame.isSynthetic && sentBy(frame) !== undefined ? replayWords(frame.message?.content) : null;
+        if (words !== null) {
+          if (!inTurn && open) {
+            turnStarted();
+            begin();
+          }
+          const from = sentBy(frame);
+          event({ type: 'relay.remote-message', id: String(frame.uuid || randomUUID()), text: words, ...(from ? { from } : {}) });
+        }
+        continue;
+      }
+      // Claude Code's answer to the note given at the start (`config.note`), up to its result: belongs to the note, which
+      // starts no turn (nothing else can come before it: no turn is given and Remote Control is off until it is in).
+      if (noting) {
+        if (raw.type === 'result') {
+          const settle: (failure: string | null) => void = noting;
+          noting = null;
+          const answer = raw as SdkMessage & { is_error?: boolean; result?: unknown; errors?: unknown };
+          const words = typeof answer.result === 'string' && answer.result ? answer.result : Array.isArray(answer.errors) ? answer.errors.join('; ') : answer.subtype ?? 'no reason given';
+          settle(answer.is_error === true || answer.subtype !== 'success' ? `Claude Code did not take the chat's note (${words}).` : null);
+        }
+        continue;
+      }
+      // Another device's `/clear` (`SDKConversationResetMessage`), surfaced between turns too.
+      if (frame.type === 'conversation_reset') {
+        callbacks.remote({ notice: 'The conversation was cleared from another device; Claude Code goes on in a new conversation.' });
+        continue;
+      }
+      // Remote Control's connection state (`{ state, detail, failure_kind, … }`): updates state only, with `failed` and
+      // `policy_disabled` turning it off and surfacing `detail`.
+      if (frame.type === 'system' && frame.subtype === 'bridge_state') {
+        const state = typeof frame.state === 'string' ? frame.state : null;
+        const off = state === 'failed' || state === 'policy_disabled';
+        callbacks.remote({ state, ...(off ? { on: false, error: `Remote Control ${state === 'failed' ? 'failed' : 'is turned off by policy'}${typeof frame.detail === 'string' && frame.detail ? `: ${frame.detail}` : '.'}` } : {}) });
+        continue;
+      }
+      // A turn stopped from another device ends `aborted_*` with no Stop from Poly: treat as stopped, not failed.
+      // Exclude cuts Claude Code makes for a Send now message (`sending`), since the turn continues into it.
+      if (raw.type === 'result' && /^aborted_/.test(String((raw as { terminal_reason?: unknown }).terminal_reason ?? '')) && !cancelled() && !sending.size) {
+        event({ type: 'relay.stopped-elsewhere' });
+      }
+      const message: SdkMessage = raw.type === 'result' && raw.permission_denials?.length
+        ? { ...raw, permission_denials: raw.permission_denials.filter(denial => !declined.has(denial.tool_use_id || '')) }
+        : raw;
+      // A request begins: each CLI turn opens with `init`, and each model request reports `requesting`.
+      const requesting = message.type === 'system' && (message.subtype === 'init' || (message.subtype === 'status' && message.status === 'requesting'));
+      if (inTurn) {
+        // After Stop, a request the interrupt did not cancel is interrupted too, as is the first request of a turn whose
+        // Stop came before it began.
+        if (requesting && cancelled()) interrupt();
+      } else if (open && (requesting || message.type === 'assistant' || message.type === 'result'
+        || (message.type === 'system' && message.subtype === 'session_state_changed' && message.state !== 'idle'))) {
+        // The CLI is working with no turn of Poly's: a background command it started has ended, a wake-up or loop came
+        // due, or a hook woke it. In its own terminal that work runs, so it is a turn from its first message on
+        // (`running`, before its `init`). The background notices just before it come while the CLI is idle: not work.
+        turnStarted();
+        begin();
+      }
+      if (message.type === 'system' && message.subtype === 'init' && message.session_id) session = message.session_id;
+      // The folder the session works in, as Claude Code names it at each turn's start, and at once when the session's own
+      // EnterWorktree or ExitWorktree moves it: the chat follows the session there (`engine.ts` `follow`).
+      if (message.type === 'system' && message.subtype === 'init' && typeof message.cwd === 'string' && message.cwd) callbacks.folder?.(message.cwd);
+      if (message.type === 'assistant' && !message.parent_tool_use_id && !message.agent_id) {
+        for (const block of message.message?.content ?? []) if (block.type === 'tool_use' && block.id && WORKTREE_TOOLS.has(String(block.name))) worktreeCalls.set(block.id, String(block.name));
+      }
+      const moved = worktreeCalls.size ? movedTo(message, worktreeCalls) : null;
+      if (moved) callbacks.folder?.(moved);
+      if (message.type === 'system' && message.subtype === 'init') capabilities = Array.isArray(message.capabilities) ? message.capabilities : [];
+      // A command list replaced whole, or the terminal-bound names as each turn's `init` gives them.
+      if (message.type === 'system' && message.subtype === 'commands_changed' && Array.isArray(message.commands)) {
+        commands = message.commands;
+        listCommands();
+      }
+      if (message.type === 'system' && message.subtype === 'init') {
+        const bound = Array.isArray(message.terminal_slash_commands) ? message.terminal_slash_commands : [];
+        if (JSON.stringify(bound) !== JSON.stringify(terminal)) {
+          terminal = bound;
+          listCommands();
+        }
+      }
+      // A main-thread reply, or the result, names each send it answers by its uuid, "so a consumer that sent any of them
+      // can bind this reply to its own send by finding its uuid anywhere in the list" (`sdk.d.ts:3755`, `:5824`, `:6038`).
+      if (queued.size && (message.type === 'result' || ((message.type === 'assistant' || message.type === 'stream_event') && !message.parent_tool_use_id && !message.agent_id))) {
+        took(message.user_message_uuids ?? (message.user_message_uuid ? [message.user_message_uuid] : []));
+      }
+      const listed = track(message);
+      if (message.type === 'assistant' && message.message) {
+        if (message.message.content?.some(block => block.type === 'tool_use' && SCHEDULING.includes(String(block.name)))) {
+          touched = true;
+          hookRan = false;
+        }
+        // Not a subagent's, and not a message Claude Code writes itself (an API error, say), which it names `<synthetic>`.
+        const by = message.message.model;
+        if (!message.parent_tool_use_id && !message.agent_id && by && by !== '<synthetic>' && !models.includes(by)) models.push(by);
+        countMessage(message.message);
+        const reading = !message.parent_tool_use_id && !message.agent_id ? claudeRequestContext(message.message.usage) : null;
+        if (reading) metadata({ contextUsage: { ...reading, model: message.message.model || null } });
+      }
+      if (message.type === 'stream_event' && (message.event?.content_block?.type === 'thinking' || message.event?.delta?.type === 'thinking_delta')) {
+        event({ type: 'relay.progress', phase: 'reasoning' });
+      }
+      if (message.type === 'system' && message.subtype === 'status' && message.status === 'compacting') event({ type: 'relay.progress', phase: 'compacting' });
+      // The session's permission mode, each time Claude Code names it (`init` at each turn's start, or `status` on any
+      // change: Accept edits after a choice for the session that sets it, or the mode a plan's approval set).
+      if (message.type === 'system' && (message.subtype === 'status' || message.subtype === 'init') && message.permissionMode) {
+        // If the session left plan mode externally (e.g., approved in SITREP or over Remote Control), follow it here as
+        // we do for local approvals (`canUseTool`) so the next turn does not re-enter plan mode (`take`).
+        if (message.permissionMode !== 'plan' && permissionMode(current) === 'plan') current = { ...current, mode: 'edit', plan: false };
+        mode(message.permissionMode);
+        if (message.permissionMode !== 'plan' && !permissionMode(current)) reported = message.permissionMode;
+      }
+      if (message.type === 'rate_limit_event' && message.rate_limit_info) {
+        const reading = planUsage(message.rate_limit_info);
+        if (reading.windows.length) usage(reading);
+      }
+      if (message.type === 'system' && message.subtype === 'init') {
+        metadata({
+          effectiveModel: message.model || 'unknown', transport: 'sdk',
+          effectiveEffort: message.effort ?? current.effort ?? null, ...(!ready ? { sessionReadyAt: new Date().toISOString() } : {}),
+        });
+        ready = true;
+        // The session's MCP servers and their states, whole, as each turn's `init` names them (`sdk.d.ts:6322-6330`).
+        if (Array.isArray(message.mcp_servers)) {
+          callbacks.mcp(message.mcp_servers.filter(server => typeof server?.name === 'string').map(server => ({ name: server.name, status: String(server.status ?? '') })));
+        }
+      }
+      // The context reading as Claude Code sends it (unsolicited): tokens in use, window, and percentage used, passed
+      // through verbatim as reported (`SDKContextUsage`, `sdk.d.ts:3921-3941`). Attached to `/context` results only (`:3795-3798`).
+      if (message.context_usage && !message.parent_tool_use_id) {
+        const { total_tokens: used, raw_max_tokens: capacity, percentage: percent } = message.context_usage;
+        const shown = typeof percent === 'number' && Number.isFinite(percent) ? percent : null;
+        metadata({
+          contextUsage: {
+            used: used ?? null, capacity: capacity ?? null, model: message.context_usage.model, percent: shown, ...(shown !== null ? { sense: 'used' as const } : {}),
+            source: 'claude-context-report', estimated: true, windowKind: 'compaction-policy-or-model',
+          },
+        });
+      }
+      if (message.type === 'result') {
+        // Headed by the models that wrote the turn's replies; with none, what `init` reported stands. The usage counters
+        // also count Claude Code's own requests and what a resumed session used before, so they name no heading.
+        metadata({
+          ...(models.length ? { effectiveModel: models.join(', ') } : {}),
+          ...(message.usage || message.modelUsage ? { usage: { ...message.usage, ...(message.modelUsage ? { modelUsage: message.modelUsage } : {}) } } : {}),
+          costUSD: message.total_cost_usd,
+        });
+        lastModelUsage = message.modelUsage || null;
+        seenUsage.clear();
+        // Read context summary before the turn ends so it attaches to this turn.
+        await contextLeft(claude);
+      }
+      // The sub-agent a message belongs to, where Claude Code names it: its own messages carry `agent_id`, and a task
+      // message names a sub-agent by its task id, which is its agent id. With it the worker passes the message on
+      // between turns too (`ChildMessage`, `src/worker-types.ts`).
+      const sub = message.agent_id ?? (message.task_id && subagents.has(message.task_id) ? message.task_id : undefined);
+      const hook = !sub ? conversationHook(message, 'claude') : null;
+      if (hook) event({ type: 'conversation.hook', hook });
+      // Passed on before the list it changed (a task's end before the list without it) and before `follow`, which can end
+      // the turn on this message (a result, or the idle state).
+      event(withoutTodos(sub ? { ...message, sub } : message, todos, event) as unknown as ProviderEvent);
+      if (listed) tasks([...running.values()].map(taskInfo));
+      follow(message);
+    }
+    if (refused) throw refused;
+  } finally {
+    clearTimeout(settling);
+    close();
+    stopped(null);
+    controls(null);
+  }
+}
+
+// Claude's task list feeds the turn's plan rather than appearing as tool steps, so it is shown once: TodoWrite, which
+// gives the whole list each time and which older Claude Code still sends, and the task tools Claude Code gives on Opus
+// 4.7, Sonnet 4.6, Haiku 4.5 and earlier models, and on others with `CLAUDE_CODE_ENABLE_TODO_TOOLS` (its documentation,
+// "Task list"; seen on 2.1.337: TaskCreate `{ subject, description, activeForm? }` answered "Task #1 created
+// successfully: …", also when the call named it by `title`; TaskUpdate `{ taskId, status }` answered "Updated task #1
+// status"). Those change one task each, so the session's list is kept here as Claude Code keeps it, each task by the id
+// and words its TaskCreate's result names, else by the order the tasks were made, and given whole after each change, as
+// TodoWrite gives it. A change is taken from its result: a TaskCreate's id is known only there, and a call Claude Code
+// refused changed nothing.
+const TASK_TOOLS = new Set(['TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet']);
+interface ClaudeTodos { ids: Set<string>; calls: Map<string, { name: string; input: Record<string, unknown> }>; tasks: { id: string; subject: string; activeForm: string; status: string }[]; made: number }
+const claudeTodos = (): ClaudeTodos => ({ ids: new Set(), calls: new Map(), tasks: [], made: 0 });
+const words = (value: unknown): string => (typeof value === 'string' ? value.trim() : '');
+function withoutTodos(message: SdkMessage, todos: ClaudeTodos, event: (value: ProviderEvent) => void): SdkMessage {
+  const content = message.message?.content;
+  if (!Array.isArray(content)) return message;
+  if (message.type === 'assistant') {
+    for (const block of content) {
+      if (block.type !== 'tool_use') continue;
+      if (block.name === 'TodoWrite') {
+        if (block.id) todos.ids.add(block.id);
+        const list = (block.input as { todos?: { status?: string; activeForm?: string; content?: string }[] } | undefined)?.todos;
+        const steps = (Array.isArray(list) ? list : []).map(todo => ({
+          text: todo.status === 'in_progress' && todo.activeForm ? todo.activeForm : todo.content,
+          status: todo.status === 'completed' ? 'done' : todo.status === 'in_progress' ? 'active' : 'pending',
+        }));
+        event({ type: 'relay.plan', steps });
+      } else if (block.name && TASK_TOOLS.has(block.name) && block.id) {
+        todos.ids.add(block.id);
+        todos.calls.set(block.id, { name: block.name, input: block.input && typeof block.input === 'object' ? block.input as Record<string, unknown> : {} });
+      }
+    }
+  }
+  let changed = false;
+  for (const block of content) {
+    const call = block.type === 'tool_result' ? todos.calls.get(block.tool_use_id || '') : undefined;
+    if (!call) continue;
+    todos.calls.delete(block.tool_use_id || '');
+    if (block.is_error) continue;
+    if (call.name === 'TaskCreate') {
+      // Its result names the task it made, which is what Claude Code keeps whatever the call named it by (a `title` in
+      // place of `subject` is taken too: seen from Haiku 4.5 on 2.1.337).
+      const made = /Task #([^\s:]+) created[^:\n]*(?::\s*([^\n]+))?/.exec(resultText(block.content));
+      const subject = words(made?.[2]) || words(call.input.subject) || words(call.input.title);
+      if (!subject) continue;
+      todos.made += 1;
+      todos.tasks.push({ id: made?.[1] ?? String(todos.made), subject, activeForm: words(call.input.activeForm), status: 'pending' });
+      changed = true;
+    } else if (call.name === 'TaskUpdate') {
+      const at = todos.tasks.findIndex(task => task.id === String(call.input.taskId ?? ''));
+      if (at < 0) continue;
+      const task = todos.tasks[at];
+      if (call.input.status === 'deleted') todos.tasks.splice(at, 1);
+      else todos.tasks[at] = { ...task, ...(words(call.input.status) ? { status: words(call.input.status) } : {}), ...(words(call.input.subject) ? { subject: words(call.input.subject) } : {}), ...(words(call.input.activeForm) ? { activeForm: words(call.input.activeForm) } : {}) };
+      changed = true;
+    }
+  }
+  if (changed) {
+    event({
+      type: 'relay.plan',
+      steps: todos.tasks.map(task => ({
+        text: task.status === 'in_progress' && task.activeForm ? task.activeForm : task.subject,
+        status: task.status === 'completed' ? 'done' : task.status === 'in_progress' ? 'active' : 'pending',
+      })),
+    });
+  }
+  const hidden = (block: ClaudeBlock) => (block.type === 'tool_use' && (block.name === 'TodoWrite' || (Boolean(block.name) && TASK_TOOLS.has(block.name || ''))))
+    || (block.type === 'tool_result' && todos.ids.has(block.tool_use_id || ''));
+  const kept = content.filter(block => !hidden(block));
+  return kept.length === content.length ? message : { ...message, message: { ...message.message, content: kept } };
+}

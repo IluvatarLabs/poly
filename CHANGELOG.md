@@ -1,0 +1,209 @@
+# Changelog
+
+All notable changes to Poly are documented in this file.
+Poly follows [Semantic Versioning](https://semver.org/).
+
+## [0.3.0] - 2026-12-07
+
+### Added
+- **Self-contained, signed, notarized Mac app with in-app automatic updates.** Poly now carries its own Node.js and engine inside `Poly.app` (no separate Node install or source checkout needed) and updates itself with Sparkle 2: **Poly › Check for Updates…**, background checks with install on Quit, and **Update automatically** in Settings › General.
+- **Several keys for one provider.** A provider's dialog (Settings › Agents) takes more than one key: "Add key", a name for each, drag or Move up and down for their order, and "Use now". A key you type is the one in use; the one before it stays in the list. Poly keeps the list in its data folder (`provider-keys.json`, readable by your account alone); the CLI's own setting still holds the key in use, and with one key nothing is kept and nothing changes.
+- **When a key runs out or is refused, the provider's next key takes the turn on**, with one line in the chat ("Z.ai: Key 1 ran out. Continued on Key 2."). Only among one provider's keys: which agent or provider takes over at a limit is as before. A key that changes this way never ends a command or sub-agent a chat has running; that chat takes the new key when its work ends. It moves when the agent reports the refusal or the limit: Z.ai answers Codex's bad key with no error Codex can read, so there nothing moves, and Use now picks another key.
+- **Where "Get a key" is Poly's referral link, the dialog says so** under it, with what the link gives you. Z.ai's is the first: 10% off a first GLM Coding Plan subscription. Z.ai is listed first among providers, and where a chat stops at a limit with Codex installed, the row offers "Set up Z.ai for Codex…". Your own Z.ai key works as before.
+- **Providers on a connected machine** have the same key lists, kept on that machine.
+- **Show time** in Pinned's ⋯ menu (on by default; off hides ages on pinned rows while keeping states such as Limited).
+
+### Changed
+- **Pinned reads as its own section again**: a quiet "Pinned" section heading, a full-width divider below it, and a flat list by default showing each chat's project name on its row ("Group by project" stays available in Pinned's ⋯ menu).
+- **Files and side chats join an existing split** instead of opening an unasked third pane (your own drags and Split commands still make new panes).
+- **Remote machine names align at the right edge** of project folder rows, matching Pinned headings.
+- **System sounds are used directly from macOS** on first use instead of bundling Apple's sound files inside the app.
+- **Licensed under Apache-2.0.**
+
+### Fixed
+- **A chat holds the exact line you were reading** across pane moves, width resizes, and sidebar/panel toggles; a file editor keeps its line across hidden moves, Word wrap toggles, and disk reloads when an agent edits it.
+- **Opening a file at a specific line** (from reply links, Search hits, ⌘P `:line`, or Git blame) when its tab is behind another tab now lands on that line instead of the previous scroll position.
+- **Reduced background UI CPU and typing lag**: hidden chat tabs, hidden side-chat tabs, and hidden continued sub-agent tabs stop redrawing or re-reading while out of sight and catch up immediately when shown (keeping companion views, spinners, and unread marks live), and keystroke handling checks top-level dialogs without scanning the whole page.
+- **Kimi's "Coding Plan, China" links its own key page**, and its keys are apart from the overseas plan's.
+- **A provider defined only in a system-wide Codex configuration is no longer passed over** when Codex takes over at a limit.
+
+## [0.2.13] - 2026-12-06
+
+### Added
+- **More providers by name.** OpenRouter, Vercel AI Gateway and Cloudflare AI Gateway for Codex; OpenRouter, Vercel AI Gateway, OpenCode Go and Kimi Code for Claude Code. Each is set up as its own page says, with your key the one thing asked.
+- **A provider for the other agents.** OpenCode, Pi, Hermes, Kilo and Autohand get "Provider · Set up…" in Settings › Agents, which runs the agent's own sign-in command in a terminal tab. Poly holds no key of theirs.
+- **Providers on a connected machine.** The same rows and dialogs for another machine's Claude Code and Codex, written on that machine; each dialog and confirm names the machine.
+- **A new chat with no agent installed** shows the agents to install, in one step, and sends nothing until one is.
+- **"Add a provider…" at the foot of the model menu.**
+- After you save a provider for Claude Code, Poly offers to add it to Codex too, with the key you just typed.
+
+### Changed
+- **The task list, a turn's changed files and the bars over the message box** (queued messages, editing, Full access, a missing folder) are a soft filled surface, matching the hover cards, in place of an outline around them. A changed file shows its folder dimmed and its name in full, with its +/− counts at the row's end.
+
+### Fixed
+- **Dragging a tab no longer moves the window, and tabs drag across splits.** The window is now a plain macOS window, as Tauri and Electron apps use, so macOS no longer takes a press in the title-bar strip, where the tabs sit, as a window drag. The window moves only from empty space along its top. Any tab can be dragged to any pane's tab row, middle or edge, and a mark shows where it will land before you let go.
+- **Every way of placing a tab follows one rule**: a drag, Split, the keys, opening a chat beside another, side chats and new tabs. A tab already open moves where it is dropped rather than staying put, an emptied pane closes, and a moved tab keeps its scroll: a chat following a running turn stays at its end, and one you were reading keeps its message in view.
+- **A drop that would change nothing shows no mark**, such as a chat's sidebar row dropped on the edge of the pane where it already sits alone.
+- **A provider you removed is no longer offered** when another agent takes over at a limit; Codex continues on its own default.
+- **A model ID typed on a provider stays on that provider**, whatever characters it holds.
+
+## [0.2.12] - 2026-12-06
+
+### Fixed
+- **A message you send while Antigravity is writing a reply no longer cuts the reply in two.** A table, code block or list in it stays whole and renders. Your message shows right after the reply, which is when Antigravity reads it, and its answer to you follows as a reply of its own.
+- **A chat whose newest records draw nothing no longer opens empty.** That happened after many permission-mode changes (each ⇧Tab writes one) or with one long turn at the end. The chat now reads back until its messages show. A failed read says so, with Retry.
+- **Remote Control turned on where Claude has no session that has seen the chat** (after another agent's turns, for example) **gives Claude the conversation first.** The process Remote Control starts is given the switch's note before it goes on, so a message from your phone reaches a Claude that knows the chat. Your next message from Poly then carries only what is new since. The Brief tab shows exactly what the next send will carry, and every note a turn carried.
+
+### Changed
+- **Remote Control can't be turned on while a new worktree's setup script runs**; it says so at once, in place of waiting.
+
+## [0.2.11] - 2026-12-05
+
+### Changed
+- **Pinned is grouped by project**, one line a chat, each project named once (a remote one with its machine), its label's ⋯ and right-click the project's own menu. "Group by project" is a checkbox, on by default; off gives the single list back. **Details** (off by default) adds a line under each pinned chat: its branch, tags, pull request, working sub-agents and next run. The project and session lists are unchanged.
+- **The "This chat" card is labelled lines**: Changes, Folder, Agents, MCP and Sources, chosen from its ⋯ or a right-click on its heading, with Reset to Default. MCP is one line: up to three servers by name, else a count per state in Claude Code's own words, failures in red, never a bare number, "+N" for the rest, and one Reconnect while a single server has failed and the agent runs.
+- **The status bar shows the workspace on the left** (This Mac, Git, "N needs you · M working", ports, terminals, computer use) **and the chat on the right** (its background work by kind, model · effort · mode, context left, usage with its window, Settings). "N needs you · M working" opens a filter of exactly those chats. Narrow windows shorten items before cutting any. A saved Minimal bar stays Minimal.
+- **Split panes resize proportionally:** opening or closing the sidebar or the right panel, or resizing the window, no longer takes it all from one pane. Dragging a divider sets the proportion; saved layouts open at the sizes they had.
+- **The message rail's hover is a card**: your message (2 lines), the agent's reply (3), then what the turn made ("part-01.ts, part-02.ts, +13", images as a count), as plain words, in place of the system tooltip's list of every path.
+
+### Fixed
+- **Remote Control turned on while a chat's last Claude process was still ending no longer starts a second process on the same session**; it waits for that process (up to 15 s) and turns on in the turn's own process. Switching back to Claude and turning it on keeps it on through your first message, and a cold cache no longer sends Claude its conversation twice. Remote Control also survives an Edit or a cancelled send, keeps a sub-agent's type, and in a sub-agent's tab forks its transcript as the first turn would.
+- **A Claude turn no longer hangs** after Remote Control started Claude beside another agent's idle process.
+- **Ports no longer list the agent CLI's own port**, nor every port on the Mac for a chat in the home folder; a dev server an agent starts still shows.
+- **Tooltips have their shadow** again.
+
+## [0.2.10] - 2026-12-05
+
+### Fixed
+- **Turning on Message other chats reaches chats that are already open.** An agent got the chat tools only when its process started, so after you switched it on, a chat whose agent was already running still had none until Poly restarted. Now that chat's next turn starts its agent afresh on the same session, with the tools; an agent running background work, scheduled tasks or Remote Control keeps going and picks the change up once that work ends.
+
+## [0.2.9] - 2026-12-05
+
+### Added
+- **A browser tab in Poly** (the Mac app). An HTML file opens in it as Safari opens one, its scripts reading its own folder and nothing outside it; a web page too, with Back, Forward, Reload, the address, find in page and Open in default browser. A page opens a new window only from your click and another app's link only once you allow it; one that keeps raising dialogs or starting downloads is offered a stop. From a file's footer or menu: Open in browser tab.
+- **A chat follows Claude Code into a worktree it moves to.** Where Claude Code enters another worktree of the chat's repository (its EnterWorktree, or a turn that starts in one) or leaves it, the chat's checkout, Files, Changes, terminals and next turns follow, and so does a side chat that has not gone elsewhere. Poly never removes or hands off that worktree: it is Claude Code's. Moving the chat yourself stops the following.
+
+### Changed
+- **Computer use runs in a small helper app of its own, PolyCUA,** started only while computer use is on and quit when you turn it off or Poly quits; Poly itself listens on nothing. macOS asks for Accessibility and Screen Recording when you turn computer use on (from its switch or from MCP servers), or when Poly starts with it on, never in the middle of a task. A helper that cannot start is said under the switch.
+
+## [0.2.8] - 2026-12-05
+
+### Added
+- **Terminal tabs show what runs in them**: the program's own title, and whether it is working, done, waiting on you or failed, where the program says so.
+- **File tabs of the same name show their folder** to tell them apart.
+- **File viewers by type** in Settings › General: open a kind of file in Poly, in its preview, or in an app of your choice.
+- **Save As (⇧⌘S)** for any file tab, and a syntax mode picker in the editor's footer.
+
+### Changed
+- **A new chat starts in Local.** It runs in a new worktree only when you pick Worktree for it.
+- **A turn's "N files changed" folds** under its chevron, open to start.
+- **Return sends inside a code block and a list too.** ⇧Return makes the block, its next line or the list's next item; Tab and ⌘Return do what they do outside a block.
+- **The sidebar shows the worktree line only on chats in a worktree**, unless you choose otherwise.
+- **Hide pane is gone**; Maximize stays in a pane's ⋯. A pane 0.2.7 hid shows again.
+- **Codex's plugin list opens at once** from the last one read, and is read again behind it.
+- **A side chat's tab no longer offers Pin to sidebar**; Pin chat stays.
+
+### Fixed
+- **A message you add while Antigravity works no longer stays "Waiting" after Antigravity has it.** Antigravity takes such a message at once, but Poly showed it as taken only once no command was running, and Antigravity keeps a background command running until it exits: a message could read "Waiting" for over an hour while Antigravity answered it, and a Stop put it back in the box, so sending it again gave it to Antigravity twice. It is now shown as taken as soon as Antigravity accepts it, above the answer to it.
+- **Theme cards and 23 of the restored themes' accents are readable**: each now meets 4.5:1 contrast.
+
+## [0.2.7] - 2026-12-05
+
+### Added
+- **Chats can message each other, where you switch it on.** Settings › Agents › Message other chats, per CLI, off by default. A chat's agent can list your other chats, read one, and send one a message; it arrives as "From ‹chat› (‹agent›)" and waits for that chat's running turn to end, and one from a chat with less access waits for your Send. Each message is a file in Poly's data folder: no port, no server. Loops are cut at 28 messages in a chain and 50 between two chats.
+- **Send now on a waiting message (Claude).** A message you add while Claude works shows as "Waiting"; Send now cuts the running step and Claude takes the message next, by Claude Code's own send-now request. On an Antigravity turn, a queued message's Send now stops the turn and sends it first. Antigravity's waiting messages and Codex have no Send now yet: Antigravity keeps a message through a stop, so sending it again would deliver it twice.
+- **New File (⌥⌘N).** An untitled document in a tab, saved with the Mac's Save panel, and kept when you quit until you save or close it.
+- **Tabs move by dragging**, between panes and to a pane's edge to split it. Each pane has its own row: Split, Restore and ⋯ (Maximize and the tab list).
+- **Side chats open where you choose** (Settings' Open side chats, or where the last one went), and from a pane's +. In the sidebar, side chats can show as rows under their chat, with Pin, Tag and Mark as unread.
+- **All 78 additional themes from before 0.2.0 are back**, each held to the same contrast as the rest.
+
+### Changed
+- **Subtler default borders and dividers.** Turn on **Increase contrast** for stronger lines.
+- **Text at the Codex app's sizes**: 12 px only for ages, times, counts and badges; 13 px for other secondary text.
+- **Explanations in tooltips** in Settings and the project and chat dialogs, not lines under each choice.
+- **An agent's task list shows once**: over the box while it runs, then in its turn's fold.
+- **A shut turn keeps every finished step inside its fold**, in order; a sub-agent's steps nest under it.
+- **The message rail shows only where it has room** beside the text.
+
+### Fixed
+- **A side chat shows a message you add while it works as "Waiting"**, as the main chat does. It showed nothing until the agent took it.
+- **Copy is back in a side chat's right-click menu**, first, and in the main chat's.
+- **Side chats come back at their end, or where you left them.** A side chat whose last reply finished drawing after it opened stopped about 600 px short.
+- **Antigravity no longer reports a sub-agent ended that ended long ago.** Antigravity's files still call a sub-agent "alive" after its process is killed, so every new Antigravity process took it as running, and Poly said "With it ended: 1 sub-agent it had running" each time it started another; one sub-agent of two days before was told ended three times. A sub-agent runs in the process that started it, so one from before a new process is now always past.
+- **Notices follow the status bar** as it shows, hides or changes height.
+- **Sidebar rows keep one height**, a pinned side chat shows once, General's folder is back, and Import projects… is one click in the list's head again.
+- **This chat**, the card under the lists, is back, and /mcp opens its Sources again.
+
+## [0.2.6] - 2026-12-05
+
+### Fixed
+- **The "Thinking…" / "Working…" line stays in view while a turn runs.** It is drawn where the turn begins; in a long turn, with your messages added to it while the agent works, it previously scrolled far above what you were reading, making it seem gone. It now stays pinned at the top of the chat's pane, and of a side chat's, over the turn's steps and over a long reply as it is written; shutting it keeps it where it was, and nothing jumps when the turn ends.
+- **The blinking block shows only while words arrive.** It also blinked while an agent thought or waited on a command after writing, like a waiting terminal.
+- **A side chat moved to another agent is given the main chat's conversation.** A side chat that began on the chat's own agent gave the other agent only its own messages; it now gives the main chat's conversation up to where the side chat branched off, read from the main chat's record, not copied. A side chat whose main chat can no longer be found says so.
+
+## [0.2.5] - 2026-12-04
+
+### Fixed
+- **Dragging a project to a new place no longer shows an error.** The move was kept, but the save also tried to number General, which always stands first; the engine refused that one, and "Standalone chats are a group, not a project." appeared after the drop, with the list not read again. General is now left out of the save.
+- **Rows in the project lists no longer grow under the pointer.** A chat row with a second line (a tag or a worktree) grew 2 pixels when its buttons showed; 0.2.4 fixed this for Pinned alone. Every row now keeps one height.
+
+## [0.2.4] - 2026-12-04
+
+### Fixed
+- **Dragging in the sidebar works in the app.** Reordering pinned chats, a project's chats and projects, dropping a chat on another project, and dragging a chat into the middle to open it there often did nothing in Poly's window, because the drop was refused whenever you let go just as the pointer crossed into another part of what was under it (a row's title or second line, a tab). Every drop now lands where its mark shows.
+- **Reordering pinned chats while they are grouped by project is kept.** The chat moved, then jumped back. A drop now switches Pinned to Manual order, keeping the order you see, with a way back to Group by project.
+- **Pinned chats no longer change height under the pointer.** Each pinned row was 3 pixels shorter than when its buttons showed; it now keeps one height.
+- **A terminal's last line is no longer hidden under the status bar.** Terminals sized themselves a few pixels too tall and too wide, so the prompt's line could sit partly under the status bar, or past the window's foot with the bar hidden, and the last column past the right edge. They now fit the room they have, and still refit when the bar shows or hides or the window changes size.
+
+## [0.2.3] - 2026-12-04
+
+### Fixed
+- **A side chat opens again from Agents in the right panel.** When Poly reopened, the side chats you had open came back as tabs behind the one in front. If you closed one of those before looking at it, clicking its row in Agents did nothing until you restarted Poly, and the tab you closed came back the next time Poly opened. Closing a side chat's tab now always lets it go, whether you looked at it or not.
+
+## [0.2.2] - 2026-12-04
+
+### Fixed
+- **Poly no longer crashes about two seconds after it opens.** The computer-use host's connection handler ran off the main thread inside a main-thread-only class, which Swift 6 stops at run time; 0.2.0 and 0.2.1 crashed as soon as the engine first connected.
+
+## [0.2.1] - 2026-12-04
+
+### Changed
+- **Auto save is a setting, off by default**: an edited file shows a dot on its tab until it is saved, ⌘S saves it, and closing edited tabs asks Save / Don't Save / Cancel, once for several. Quit asks Save / Don't Save / Cancel when auto-save is off, and Save there also writes edits left in a chat that is no longer on screen; a file changed on disk meanwhile is not written over. Turn Auto save on in Settings › General, the file's menu or ⌘K.
+- **Side chats behave like chats**: each is named by its own first message ("Side chat 2" until then), not its parent's name; its tab and its row in Agents have a chat's menu (rename, open in terminal, copy, delete); its tab says "Side chat · Claude"; the ones you had open come back with the window, at the end or where you left them; it no longer counts its parent's spend. `/side <question>` opens one and asks in one step (if it can't, your question goes back in the box), and "Add to main chat" puts a side chat's selected text in the main chat's box. New side chat, Fork chat… and the Fork dialog each say what they make.
+- **The message rail**: a mark down the left of a long chat for each of your messages, at its place, the one you are reading highlighted; hover to see it, click to go to it. Side chats have it too.
+- **Easier to read**: secondary text and dividers are clearer in every theme, and buttons are filled, not outlines. If your theme was one of those removed in 0.2.0, Poly switches you to the closest one left and tells you once, by the theme's own name.
+- **Tabs**: drop a dragged tab on any pane's middle, or near any of its four edges to split it there; dragging selects no text and shows no tooltip. Tabs shrink smoothly and truncate long names with an ellipsis while keeping the active tab and its × fully visible, and ‹ › buttons scroll a crowded row.
+- **Narrow message boxes** keep the model's name and the mode in words as long as they fit, with nothing cut off, in the main chat and side chats alike.
+- **Moving a chat to another folder** asks "Stop and move" first when it would stop the chat's work, a running reply included, and then moves it once that has stopped.
+- **Claude in Chrome** follows Claude Code's own "Enabled by default" setting.
+- The status bar names the permission mode in the message box's words, and the usage popup opens under what you clicked. The Live CUA tab shows its state once, at its top.
+
+### Fixed
+- **Cancel on "Sending…" really cancels**: a message the agent has not got yet is withdrawn; a reply it started is stopped and the message left out of what the next agent is told; a message added to a running reply is taken back where Claude still holds it; otherwise Poly says it was already given or finished. The stuck "Sending…" came from Poly's engine running while its files changed under it; the app now starts its engine from a copy of its files taken at launch, so changes reach it only when you reopen Poly, and a slow read gives up after 30 seconds with a reason instead of waiting forever.
+- **Codex `/memories`** is back as Codex's own picker: turn memories on, choose whether to use and generate them, or reset them.
+- **Codex `/goal`** works again, through Codex's own goal commands, with Codex's own words in the chat.
+- **Antigravity**: a sub-agent you message while its chat is idle asks for permission on the chat's approval cards instead of Poly answering for you, and Full access is only passed to `agy` when you choose it in Poly.
+- **Computer use**: the agent can no longer click Poly's own window or undo your Kill or Take over; Pause and Kill now stop screen reading and typing part-way; Kill tells you when it could not reach Poly's host; separate app instances no longer take over the main app's connection.
+- **Claude's History** loads with the faster reading it had before 0.2.0.
+- **A cancelled message reaches no agent later**: a side chat, the fork offered when another Codex client holds the thread, and Remote Control on a new side chat start from where the main chat resumes, without it; and a chat is named only from messages an agent received.
+- **The engine copy taken at launch**: if Poly can't make it (its folder on another disk, or a disk that isn't APFS), Poly runs from the folder as before and tells you once; reinstalled packages make a new copy; builds from different folders keep separate copies; and copies no open Poly uses are deleted.
+
+## [0.2.0] - 2026-12-04
+
+### Added
+- **Unified Sidebar & Status Bar**: Consolidated top navigation (`New chat`, `Search`, `History`), collapsible `Pinned` section with 1-click unpin and manual/recent/project-grouped layouts, tonal `Tags` bar with live counts and instant `Clear`/`+ Tag`, and `Settings` gear anchored in the bottom status bar.
+- **Session Worktree Switcher & Sidebar Worktrees**: Composer worktree chip displays active checkout (`Local` / `Worktree · <name>`) and lists all project Git worktrees with branch/path details, `+ New worktree…`, and `Choose folder…`; supports dragging chats directly onto sidebar worktree rows and right-click `Switch worktree…`.
+- **Effortless General (`~`) Chats**: Standalone projectless chats now default to `~` (`os.homedir()`), appear as `General` right at the top of the project picker, and have a dedicated 1-click `New general chat (~)` button beside `New chat`.
+- **Self-Describing CLI Defaults & Switch Defaults**: Settings › Agents exposes `When switching agents` (`Use Settings defaults` vs `Use CLI default`) and surfaces each CLI's live default model/effort inline (e.g. `Default (Extra High)`), with reliable default-permissions propagation across Claude Code, Codex, and Antigravity (`agy acp`).
+- **Instant WKWebView Hover Tooltips & Clear Tab Bar Controls**: Fast floating hover tooltips (220 ms initial, 0 ms across sibling icons) across toolbar, sidebar, composer, and message rail controls, plus a disambiguated `CLI` resume button and clearer tab bar icons.
+- **Live CUA, Prompt Jump Rail, Side Chat Upgrades & Semantic Tokens**: Native macOS CUA streaming & zero-port Unix domain socket MCP bridge, floating prompt jump rail (`#message-rail`), Preact Live CUA view and semantic token system across 10 themes, and single-source SemVer bump script (`npm run version:bump`).
+
+### Fixed
+- **Stuck `Sending…` & Cross-Chat Lockout**: Scoped in-flight send/draft state strictly per chat, added `AbortController` support with a 30 s client timeout, inline `Cancel` button, `Esc`/`Stop` cancellation, `chatId` capture in task cards, and timeouts on `sessionRecord()` / `readWorkspace()` during turn delivery.
+- **Settings & Accessibility Polish**: Improved WCAG AA contrast across all 10 themes, enforced a 12 px minimum font size, polished light themes, and verified zero-TCP-port compliance.
+
+## [0.1.0] - 2026-11-30
+
+### Added
+- Initial Mac app and browser backup wrapping Claude Code, Codex, and ACP/Antigravity CLIs 1:1 headlessly with seamless mid-conversation harness and model switching.
+- Multi-pane IDE tabs (Chat, Files, Changes, Terminal, Side chats), Git worktree lifecycle & Trash-safe recovery, SSH remote connections, History across CLIs, Schedules, and Customize.

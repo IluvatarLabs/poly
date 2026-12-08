@@ -1,0 +1,553 @@
+// Lazy-loaded builders for approval, question, hook-review, and plan cards, imported by `cards.js` on first use.
+const RECOMMENDED = /\s*\(recommended\)\s*$/i;
+const CHANGES_FILES = ['Edit', 'MultiEdit', 'Write', 'NotebookEdit'];
+
+export function cardBuilders(view, { planActions, hooksRead }) {
+  const { poly, make, button } = view;
+  function hooksCard(request) {
+    const card = make('article', 'card');
+    const details = make('details');
+    // Its heading is the Codex app's ("Review hooks · {count} need approval", `composer.hooks.review.tooltip`).
+    const needs = count => `Review hooks · ${count} ${count === 1 ? 'needs' : 'need'} approval`;
+    const summary = make('summary', '', needs(request.count));
+    details.append(summary);
+    const body = make('div');
+    const state = make('p');
+    state.setAttribute('role', 'status');
+    details.append(state, body);
+    card.append(details);
+    let loaded = false;
+    let busy = false;
+    async function read(selected) {
+      if (busy) return;
+      busy = true;
+      state.textContent = selected ? 'Saving hook approvals…' : 'Reading hooks…';
+      try {
+        const path = view.chatPath(request.chatId, 'hooks');
+        const result = selected ? await poly.post(`${path}/approve`, { selected }) : await poly.get(path);
+        loaded = true;
+        summary.textContent = needs(hooksRead(request.chatId, result));
+        const pending = [];
+        const checked = [];
+        body.replaceChildren();
+        for (const entry of result.data) {
+          for (const warning of entry.warnings || []) body.append(make('p', '', warning));
+          for (const error of entry.errors || []) body.append(make('p', 'setting-error', `${error.path}: ${error.message}`));
+          for (const hook of entry.hooks) {
+            const row = make('details');
+            // A hook to review is New or Modified, as the Codex app's review names them (`composer.hooks.review.new`,
+            // `.changed`), its box on its own line where it can be ticked without opening the row.
+            const heading = make('summary', '', `${hook.eventName} · ${{ untrusted: 'New', modified: 'Modified' }[hook.trustStatus] || hook.trustStatus}`);
+            if (['untrusted', 'modified'].includes(hook.trustStatus)) {
+              const input = make('input'); input.type = 'checkbox';
+              input.setAttribute('aria-label', `Allow ${hook.eventName}: ${hook.command || hook.tool || hook.key}`);
+              heading.prepend(input);
+              pending.push({ key: hook.key, currentHash: hook.currentHash });
+              checked.push({ input, hook });
+            }
+            row.prepend(heading);
+            row.append(make('pre', '', JSON.stringify(hook, null, 2)));
+            body.append(row);
+          }
+        }
+        // The Codex app's two choices (`composer.hooks.review.allow`, `.allowAll`), in the cards' row of actions.
+        const actions = make('div', 'card-actions');
+        if (pending.length) body.append(actions), actions.append(button('btn', 'Allow selected', () => {
+          const selected = checked.filter(row => row.input.checked).map(({ hook }) => ({ key: hook.key, currentHash: hook.currentHash }));
+          if (selected.length) void read(selected); else state.textContent = 'Select hooks to allow';
+        }), button('btn', 'Allow all', () => read(pending)));
+        state.textContent = result.write?.status === 'okOverridden'
+          ? `Another config layer overrides these hook settings: ${JSON.stringify(result.write.overriddenMetadata)}`
+          : result.write ? 'Hook approvals saved' : '';
+      } catch (error) { state.textContent = error.message; }
+      finally { busy = false; }
+    }
+    details.addEventListener('toggle', () => { if (details.open && !loaded) void read(); });
+    return { node: card };
+  }
+  async function answer(requestId, body, controls) {
+    const targetChatId = poly.state.chatId;
+    if (!targetChatId) return;
+    for (const control of controls) control.disabled = true;
+    try { await poly.post(view.chatPath(targetChatId, 'answer'), { requestId, answer: body }); }
+    catch (error) { view.fail(error); for (const control of controls) control.disabled = false; }
+  }
+  // Plain Tab reaches each card choice: WebKit skips buttons and radios in Tab order unless Full Keyboard Access is
+  // enabled in macOS or the element sets an explicit `tabindex`.
+  const tabbable = list => { for (const control of list) control.tabIndex = 0; };
+  const keyHint = text => { const hint = make('kbd', 'key-hint', text); hint.setAttribute('aria-hidden', 'true'); return hint; };
+  const asker = request => (request.sub ? make('p', 'card-asker', `${request.sub.name} asks`) : null);
+  // Card heading displayed after the asking agent's logo mark.
+  function head(request, title) {
+    const row = make('div', 'card-head');
+    row.append(view.mark(request.agent), title);
+    return row;
+  }
+
+  // ---- Approval or Claude plan card ----------------------------------------------------------------------------------
+  function approvalCard(request) {
+    const ask = request.ask || {};
+    const plan = request.kind === 'plan';
+    const agent = view.agentName(request.agent);
+    const input = ask.input && typeof ask.input === 'object' ? ask.input : null;
+    const command = typeof ask.command === 'string' ? ask.command : Array.isArray(ask.command) ? ask.command.join(' ') : typeof input?.command === 'string' ? input.command : '';
+    const path = input?.file_path || input?.notebook_path || input?.path || '';
+    const diff = input && !command ? view.editDiff(input) : '';
+    // Heading sentence for each request kind. File-changing tools (`src/contract.ts`, `file-change`, and Codex file
+    // changes) get the edit heading; non-modifying requests (reads, searches) fall back to the generic permission sentence.
+    let heading;
+    if (plan) heading = `${agent} · ${request.title || 'Approve this plan?'}`;
+    else if (command) heading = `${agent} wants to run a command`;
+    else if (ask.connector) heading = `${agent} wants to use ${ask.connector}`;
+    else if (ask.kind === 'item/permissions/requestApproval') heading = `${agent} wants more access`;
+    else if (diff || CHANGES_FILES.includes(ask.kind) || String(ask.kind || '').includes('fileChange')) heading = `${agent} wants to change files`;
+    else heading = `${agent} needs your permission`;
+    const card = make('article', `card approval-card${plan ? ' plan-card' : ''}`);
+    card.tabIndex = -1;
+    card.dataset.requestId = request.id;
+    card.append(head(request, make('h3', 'card-title', heading)));
+    // Avoid repeating the same filename twice: if the CLI's title or description already names the file shown on the path
+    // line (full, relative, or `~`-prefixed), omit the duplicate line and keep it as a tooltip—except when the path line
+    // is truncated ("…/" for files outside the project), where the CLI's full line stays visible with the full path tooltip.
+    const short = path && !plan && !command ? view.shortPath(path) : '';
+    const sameFile = value => {
+      const text = value.trim();
+      return Boolean(short) && ([path, short].includes(text) || (text.startsWith('~/') && path.endsWith(text.slice(1))));
+    };
+    const title = !plan && request.title && request.title !== command ? String(request.title) : '';
+    const description = request.description ? String(request.description) : '';
+    const named = [title, description].find(text => text && sameFile(text)) || '';
+    let standing = short.startsWith('…/') ? named : '';
+    const pathShown = Boolean(short) && !standing;
+    const cliLine = text => {
+      if (!text) return;
+      if (sameFile(text)) {
+        if (text !== standing) return;
+        standing = '';
+      }
+      const node = make('p', 'card-description', text);
+      if (sameFile(text)) node.title = path;
+      card.append(node);
+    };
+    const pathLine = () => {
+      const node = make('p', 'card-path', short);
+      if (named) node.title = named;
+      card.append(node);
+    };
+    // The CLI's own title below the heading when it differs from the command itself.
+    cliLine(title);
+    const who = asker(request);
+    if (who) card.append(who);
+    cliLine(description);
+    // Request body: plan markdown, shell command, file diff, target path, or raw tool input.
+    if (plan) {
+      const text = make('div', 'card-plan markdown');
+      view.markdown(text, String(ask.plan || ''));
+      card.append(text);
+      card.append(planActions(String(ask.plan || ''), request.id));
+    } else if (command) card.append(make('pre', 'card-command', command));
+    else if (diff) {
+      const pre = make('pre', 'card-diff');
+      for (const line of diff.split('\n')) {
+        let className = 'diff-row';
+        if (line.startsWith('+ ')) className += ' added';
+        else if (line.startsWith('- ')) className += ' removed';
+        else if (line.startsWith('⋯ ')) className += ' folded';
+        pre.append(make('span', className, `${line}\n`));
+      }
+      if (pathShown) pathLine();
+      card.append(pre);
+    } else if (path) { if (pathShown) pathLine(); }
+    else if (typeof ask.details === 'string' && ask.details) card.append(make('pre', 'card-command', ask.details));
+    else if (input && Object.keys(input).length) card.append(make('pre', 'card-command', JSON.stringify(input, null, 2)));
+    const full = make('details', 'card-full');
+    full.append(make('summary', '', 'Full request'), make('pre', '', JSON.stringify(ask, null, 2)));
+    card.append(full);
+    // Deny accepts an optional feedback note when supported by the CLI (or requested changes for a Claude plan). The input
+    // stays collapsed behind "Deny with a note…" beside Deny until clicked; ⏎ submits the denial with the note, and Esc
+    // collapses back without denying.
+    let note = null;
+    let noteButton = null;
+    if (request.note) {
+      note = make('input', 'card-note');
+      note.type = 'text';
+      note.placeholder = plan ? `Tell ${agent} what to change` : `Tell ${agent} what to do differently`;
+      note.setAttribute('aria-label', note.placeholder);
+      note.hidden = true;
+      noteButton = button('btn card-note-open', plan ? 'Change the plan…' : 'Deny with a note…', () => {
+        noteButton.hidden = true;
+        note.hidden = false;
+        note.focus();
+      });
+      note.addEventListener('keydown', event => {
+        if (event.key !== 'Escape' || event.isComposing) return;
+        event.preventDefault();
+        note.value = '';
+        note.hidden = true;
+        noteButton.hidden = false;
+        noteButton.focus();
+      });
+    }
+    const choices = request.choices || [];
+    const once = choices.find(choice => choice.kind === 'once');
+    const deny = choices.find(choice => choice.kind === 'deny');
+    const controls = [];
+    const take = (choice, allow) => answer(request.id, { allow, ...(choice ? { choice: choice.id } : {}), ...(!allow && note?.value.trim() ? { note: note.value.trim() } : {}) }, [...controls, ...(note ? [note] : [])]);
+    const denyButton = button('btn card-deny', '', () => take(deny, false));
+    denyButton.append(make('span', '', plan ? 'Keep planning' : 'Deny'), keyHint('Esc'));
+    controls.push(denyButton);
+    // Render each persistent-permission choice offered by the CLI in order at the start of the action row, with Deny and
+    // Allow once at the end. Only choices explicitly offered by the CLI are shown.
+    const lasting = choices.filter(choice => choice.kind === 'session' || choice.kind === 'always').map(choice => {
+      const control = button('btn card-choice', choice.label || (choice.kind === 'session' ? 'Allow this conversation' : 'Always allow'), () => take(choice, true));
+      controls.push(control);
+      return control;
+    });
+    const allowButton = button('btn btn-primary card-allow', '', () => take(once, true));
+    allowButton.append(make('span', '', plan ? 'Approve' : 'Allow once'), keyHint('⏎'));
+    controls.push(allowButton);
+    if (noteButton) controls.push(noteButton);
+    const actions = make('div', 'card-actions');
+    actions.append(...lasting, make('span', 'spacer'), ...(note ? [note, noteButton] : []), denyButton, allowButton);
+    card.append(actions);
+    tabbable(controls);
+    // With the card focused, ⏎ allows once unless the CLI marks the request to default to decline.
+    card.addEventListener('keydown', event => {
+      if (event.key !== 'Enter' || event.shiftKey || event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return;
+      if (event.target === note) { event.preventDefault(); denyButton.click(); return; }
+      if (event.target.closest('button, summary, input, textarea')) return;
+      event.preventDefault();
+      if (!request.defaultDeny) allowButton.click();
+    });
+    return {
+      node: card,
+      deny: () => { if (!denyButton.disabled) denyButton.click(); return true; },
+      focus: () => (request.defaultDeny ? denyButton : card).focus(),
+    };
+  }
+
+  // ---- Question card -------------------------------------------------------------------------------------------------
+  // Shows one question at a time with tabbed headers when there are multiple. Heading reads "{agent} has a question"
+  // above the prompt. Supports choosing an option with an optional multi-line note, free-form answers in the same field,
+  // digit shortcuts to select and advance, Next to advance, confirmation before submitting with unanswered questions, and
+  // Skip to let the agent decide. Questions Codex attaches to a reply are non-blocking and submit as a normal message.
+  function questionCard(request, reply = false) {
+    const questions = request.ask?.questions || [];
+    if (questions.length && questions.every(question => question.field)) return formCard(request, questions);
+    const card = make('article', 'card question-card');
+    card.tabIndex = -1;
+    const agent = view.agentName(request.agent);
+    const heading = make('h3', 'card-title', questions.length === 1 ? `${agent} has a question` : `${agent} has ${questions.length} questions`);
+    card.append(head(request, heading));
+    const who = asker(request);
+    if (who) card.append(who);
+    const tabs = questions.length > 1 ? make('div', 'question-tabs') : null;
+    if (tabs) { tabs.setAttribute('role', 'tablist'); card.append(tabs); }
+    let current = 0;
+    let sending = false;
+    const skip = button('btn', 'Skip', () => submit(null));
+    skip.hidden = reply;
+    const last = () => !tabs || current === fields.length - 1;
+    const primary = button('btn btn-primary', 'Submit', async () => {
+      if (!last()) { show(current + 1, true); return; }
+      const open = fields.filter(item => !item.values().length).length;
+      if (open && !reply && !await poly.ui.confirm({ title: 'Submit with unanswered questions?',
+        body: `${open} ${open === 1 ? 'question has' : 'questions have'} no answer.`, confirm: 'Submit' })) {
+        show(fields.findIndex(item => !item.values().length), true);
+        return;
+      }
+      submit(fields.map(field => field.values()));
+    });
+    const fields = questions.map((question, index) => field(question, index));
+    function field(question, index) {
+      const box = make('fieldset', 'question');
+      box.append(make('legend', 'question-text', question.question));
+      if (question.link) {
+        let host = question.link;
+        try { host = new URL(question.link).host; } catch { /* shown as given */ }
+        const open = button('link-btn', `Open ${host}`, () => Promise.resolve(poly.open('browser', { url: question.link })).catch(error => view.fail(error)));
+        open.title = question.link;
+        box.append(open);
+      }
+      if (question.multiple) box.append(make('p', 'question-hint', 'Choose all that apply'));
+      const type = question.multiple ? 'checkbox' : 'radio';
+      const group = `question-${request.id}-${index}`;
+      const inputs = [];
+      (question.options || []).forEach((option, position) => {
+        const label = make('label', 'question-option');
+        const input = make('input');
+        Object.assign(input, { type, name: group, value: option.label });
+        const words = make('span', 'question-option-words');
+        words.append(make('span', '', option.label.replace(RECOMMENDED, '') || option.label));
+        if (option.recommended || RECOMMENDED.test(option.label)) words.append(make('span', 'question-recommended', 'Recommended'));
+        if (option.description) words.append(make('span', 'question-option-description', option.description));
+        label.append(input, words);
+        if (position < 9) label.append(make('kbd', 'key-hint', String(position + 1)));
+        box.append(label);
+        inputs.push(input);
+      });
+      // The person's own answer, where the question takes one, chosen over the options by "Something else".
+      let other = null;
+      if (question.other && inputs.length) {
+        const label = make('label', 'question-option question-option-own');
+        other = make('input');
+        Object.assign(other, { type, name: group, value: '' });
+        const words = make('span', 'question-option-words');
+        words.append(make('span', '', 'Something else'));
+        label.append(other, words);
+        box.append(label);
+      }
+      // One field under the options: a note beside a chosen option, or the answer itself where the question takes its
+      // own (one with no options always does); many lines, growing with them, and no length but the CLI's. A secret
+      // stays one masked line.
+      const takesOwn = question.other || !inputs.length;
+      let own = null;
+      if (takesOwn || inputs.length) {
+        if (question.secret) {
+          own = make('input', 'question-own');
+          Object.assign(own, { type: 'password', autocomplete: 'off' });
+        } else {
+          own = make('textarea', 'question-own');
+          own.rows = 1;
+          own.addEventListener('input', () => { own.style.height = 'auto'; own.style.height = `${own.scrollHeight}px`; });
+        }
+        box.append(own);
+        own.addEventListener('input', () => {
+          if (other && own.value.trim() && !inputs.some(input => input.checked)) mark(other, true);
+          changed();
+        });
+      }
+      const all = [...inputs, other].filter(Boolean);
+      const chosen = () => inputs.filter(input => input.checked);
+      // A single choice keeps exactly one input checked, however it was chosen.
+      function mark(input, on) {
+        if (type === 'radio') for (const item of all) item.checked = item === input && on;
+        else input.checked = on;
+      }
+      for (const input of all) {
+        input.addEventListener('change', () => {
+          mark(input, input.checked);
+          if (input === other && input.checked) own?.focus();
+          changed();
+        });
+      }
+      // The field's words count beside a chosen option, as its note, or alone where the question takes its own answer.
+      const ownWords = () => {
+        const words = own ? own.value.trim() : '';
+        return words && (chosen().length || takesOwn) ? words : '';
+      };
+      // Its words, as Codex's: "Add notes" beside a choice, "Select an option to add notes" before one, its own answer
+      // where the question takes one.
+      function sync() {
+        if (!own) return;
+        const picked = chosen().length > 0;
+        const words = !inputs.length || other?.checked ? 'Your answer' : picked ? 'Add a note' : takesOwn ? 'Your answer, or choose an option and add a note' : 'Choose an option to add a note';
+        own.placeholder = words;
+        own.setAttribute('aria-label', !inputs.length ? question.question : words);
+        own.disabled = !takesOwn && !picked;
+      }
+      sync();
+      card.append(box);
+      return {
+        box, question, sync,
+        values: () => [...chosen().map(input => input.value), ...(ownWords() ? [ownWords()] : [])],
+        pick(position) {
+          const input = inputs[position];
+          if (!input) return;
+          mark(input, type === 'radio' || !input.checked);
+          changed();
+          input.focus();
+          if (type === 'radio' && !last()) show(current + 1, true);
+        },
+        focus() { (all.find(input => input.checked) || inputs[0] || own)?.focus(); },
+      };
+    }
+    if (tabs) {
+      fields.forEach((item, index) => {
+        const tab = button('question-tab', item.question.header || `Question ${index + 1}`, () => show(index, true));
+        tab.setAttribute('role', 'tab');
+        tab.title = item.question.question;
+        tabs.append(tab);
+      });
+    }
+    function show(index, focus = false) {
+      const inside = focus || card.contains(document.activeElement);
+      current = index;
+      fields.forEach((item, position) => { item.box.hidden = position !== index; });
+      changed();
+      if (inside) fields[index]?.focus();
+    }
+    function changed() {
+      for (const item of fields) item.sync();
+      primary.textContent = last() ? (reply ? 'Send answer' : 'Submit') : 'Next';
+      primary.disabled = sending || (reply && last() && !fields.some(item => item.values().length));
+      if (!tabs) return;
+      [...tabs.children].forEach((tab, index) => {
+        tab.setAttribute('aria-selected', String(index === current));
+        tab.classList.toggle('answered', fields[index].values().length > 0);
+      });
+    }
+    async function submit(answers) {
+      const targetChatId = poly.state.chatId;
+      if (sending || (!reply && !targetChatId)) return;
+      sending = true;
+      skip.disabled = true;
+      changed();
+      try {
+        if (reply) await view.composer.send({ text: fields.flatMap((item, index) => (answers[index].length ? [`${item.question.question} → ${answers[index].join(', ')}`] : [])).join('\n') });
+        else await poly.post(view.chatPath(targetChatId, 'answer'), { requestId: request.id, answer: { answers } });
+      } catch (error) {
+        view.fail(error);
+      } finally {
+        sending = false;
+        skip.disabled = false;
+        changed();
+      }
+    }
+    card.addEventListener('keydown', event => {
+      if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return;
+      const target = event.target;
+      if (event.key === 'Enter' && !event.shiftKey && target?.tagName !== 'BUTTON') {
+        event.preventDefault();
+        if (!primary.disabled) primary.click();
+        return;
+      }
+      const writing = target?.tagName === 'TEXTAREA' || (target?.tagName === 'INPUT' && (target.type === 'text' || target.type === 'password'));
+      if (writing || !/^[1-9]$/.test(event.key)) return;
+      event.preventDefault();
+      fields[current]?.pick(Number(event.key) - 1);
+    });
+    const actions = make('div', 'card-actions');
+    actions.append(skip, primary);
+    card.append(actions);
+    tabbable(card.querySelectorAll('button, input[type="radio"], input[type="checkbox"]'));
+    show(0);
+    return { node: card, skip: () => { if (!reply && !skip.disabled) skip.click(); return !reply; }, focus: () => fields[current]?.focus() };
+  }
+
+  function formCard(request, questions) {
+    const card = make('form', 'card question-card');
+    card.append(head(request, make('h3', 'card-title', `${view.agentName(request.agent)} requests input`)));
+    const who = asker(request);
+    if (who) card.append(who);
+    const readers = questions.map(question => {
+      const { schema, required } = question.field;
+      const box = make('fieldset', 'question');
+      box.append(make('legend', 'question-text', `${question.header}${required ? ' *' : ' (optional)'}`));
+      if (question.question !== question.header) box.append(make('p', '', question.question));
+      const spec = schema.type === 'array' ? schema.items : schema;
+      const choices = spec.oneOf || spec.anyOf;
+      let options = choices?.map(row => ({ label: String(row.title ?? row.const), value: row.const }))
+        || spec.enum?.map((value, index) => ({ label: String(spec.enumNames?.[index] ?? value), value }));
+      if (schema.type === 'boolean') options = [{ label: 'Yes', value: true }, { label: 'No', value: false }];
+      let input;
+      let read;
+      if (options) {
+        input = make('select', 'input');
+        input.multiple = schema.type === 'array';
+        if (!input.multiple) input.append(new Option('Choose…', ''));
+        options.forEach((option, index) => {
+          const node = new Option(option.label, String(index));
+          node.selected = input.multiple ? Array.isArray(schema.default) && schema.default.includes(option.value) : schema.default === option.value;
+          input.append(node);
+        });
+        read = () => {
+          if (input.multiple) return [JSON.stringify([...input.selectedOptions].map(node => options[Number(node.value)].value))];
+          return input.value === '' ? [] : [JSON.stringify(options[Number(input.value)].value)];
+        };
+      } else {
+        input = make(schema.type === 'string' && !schema.format ? 'textarea' : 'input', 'input');
+        if (input.tagName === 'INPUT') {
+          input.type = ['number', 'integer'].includes(schema.type) ? 'number' : ({ email: 'email', uri: 'url', date: 'date' }[schema.format] || 'text');
+          if (input.type === 'number') input.step = schema.type === 'integer' ? '1' : 'any';
+        }
+        for (const [from, to] of [['minimum', 'min'], ['maximum', 'max'], ['minLength', 'minLength'], ['maxLength', 'maxLength']]) {
+          if (schema[from] !== undefined) input[to] = schema[from];
+        }
+        input.value = schema.default === undefined ? '' : String(schema.default);
+        read = () => input.value === '' && !required ? [] : [JSON.stringify(['number', 'integer'].includes(schema.type) ? Number(input.value) : input.value)];
+      }
+      input.required = required;
+      input.setAttribute('aria-label', question.header);
+      box.append(input);
+      card.append(box);
+      return read;
+    });
+    const error = make('p', 'setting-error');
+    error.setAttribute('role', 'alert');
+    const submit = button('btn btn-primary', 'Accept', () => card.requestSubmit());
+    const cancel = button('btn', 'Cancel', () => send(null));
+    const send = async answers => {
+      const targetChatId = poly.state.chatId;
+      if (!targetChatId) return;
+      submit.disabled = cancel.disabled = true;
+      try { await poly.post(view.chatPath(targetChatId, 'answer'), { requestId: request.id, answer: { answers } }); }
+      catch (failure) { error.textContent = failure.message; }
+      finally { submit.disabled = cancel.disabled = false; }
+    };
+    card.addEventListener('submit', event => { event.preventDefault(); if (card.reportValidity()) void send(readers.map(read => read())); });
+    const actions = make('div', 'card-actions');
+    actions.append(cancel, submit);
+    card.append(error, actions);
+    return { node: card, skip: () => { cancel.click(); return true; }, focus: () => card.querySelector('input, textarea, select')?.focus() };
+  }
+
+  // ---- "Implement this plan?" card -----------------------------------------------------------------------------------
+  // Shown beneath Codex's proposed plan (`message.plan`) when a planning turn finishes, until the user's next message or
+  // turn. Non-blocking, so it takes no focus or Esc. Clicking Yes sends "Implement the plan." with `plan: false` (the
+  // engine preserves the rest of the chat's selection in `engine.ts` `pick`, and `composer.js` `adopt` updates the Plan
+  // toggle). Staying in Plan mode is just writing the next message.
+  const IMPLEMENT = 'Implement the plan.';
+  function autoReviewCard(request) {
+    const card = make('article', 'card');
+    const denied = request.reviews.filter(review => review.status === 'denied' && !review.approved).length;
+    const details = make('details');
+    details.append(make('summary', '', `Auto-review · ${denied} denied`));
+    if (request.ended) details.append(make('p', '', request.ended));
+    for (const review of request.reviews) {
+      const row = make('section');
+      row.append(make('h4', '', review.approved ? 'Approved for one retry' : review.status),
+        make('p', '', review.rationale || 'No reason was reported'), make('pre', '', JSON.stringify(review.event.action, null, 2)));
+      const supported = review.threadId === view.chat()?.agents?.codex?.session
+        || view.chat()?.background?.some(task => task.agent === 'codex' && task.id === review.threadId && task.canMessage === true);
+      if (review.status === 'denied' && !review.approved && supported) {
+        const retry = button('btn', '/approve · Allow one retry', async () => {
+          const targetChatId = poly.state.chatId;
+          if (!targetChatId) return;
+          retry.disabled = true;
+          try { await poly.post(view.chatPath(targetChatId, 'auto-review/approve'), { id: review.id }); }
+          catch (error) { retry.disabled = false; view.fail(error); }
+        });
+        row.append(retry);
+      }
+      details.append(row);
+    }
+    card.append(details);
+    return { node: card };
+  }
+  function implementCard(request) {
+    const card = make('article', 'card');
+    card.append(head(request, make('h3', 'card-title', 'Implement this plan?')));
+    // The composer's own Plan control is turned off first (its `setPlan`), so that it shows the mode the turn runs in.
+    const yes = button('btn btn-primary', 'Yes, implement this plan', async () => {
+      const chatId = poly.state.chatId;
+      const requestId = crypto.randomUUID();
+      const go = async () => {
+        yes.disabled = true;
+        try { await poly.post(view.chatPath(chatId, 'send'), { text: IMPLEMENT, plan: false, requestId }); }
+        catch (error) { yes.disabled = false; view.fail(error, go); }
+      };
+      yes.disabled = true;
+      await view.composer.setPlan(false);
+      go();
+    });
+    tabbable([yes]);
+    const actions = make('div', 'card-actions');
+    actions.append(yes);
+    card.append(actions);
+    return { node: card };
+  }
+
+  // Covers both the active turn's requests and pending sub-agent requests that wait while no main turn is running (`ChatState.pending`).
+  return { hooksCard, approvalCard, questionCard, autoReviewCard, implementCard };
+}

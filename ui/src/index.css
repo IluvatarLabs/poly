@@ -1,0 +1,316 @@
+/*
+ * The Live CUA tab's own rules, built to public/ui/poly-ui.css (`npm run build:ui`). It is one tab in Preact; its
+ * buttons reuse `.btn` (`public/styles.css`), and its colours and sizes use the shared page tokens with no external
+ * CSS framework. Text stays at or above 13 px (matching Poly's secondary text and status bar), using 12 px only for
+ * key caps.
+ */
+.poly-cua {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font);
+  font-size: var(--text-base);
+  line-height: 1.45;
+}
+
+.poly-cua-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex: none;
+  flex-wrap: wrap;
+  min-height: 48px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-raised);
+}
+
+.poly-cua-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 260px;
+}
+
+.poly-cua-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex: none;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 9999px;
+  background: color-mix(in srgb, var(--fg) 8%, var(--bg));
+  color: var(--fg-strong);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.poly-cua-state[data-state="active"] {
+  background: color-mix(in srgb, var(--success) 16%, var(--bg));
+  color: var(--fg-strong);
+}
+
+.poly-cua-state[data-state="paused"] {
+  background: color-mix(in srgb, var(--warn) 18%, var(--bg));
+  color: var(--fg-strong);
+}
+
+.poly-cua-state[data-state="takeover"] {
+  background: color-mix(in srgb, var(--accent) 20%, var(--bg));
+  color: var(--fg-strong);
+}
+
+.poly-cua-state[data-state="stopped"] {
+  background: color-mix(in srgb, var(--danger) 16%, var(--bg));
+  color: var(--fg-strong);
+}
+
+.poly-cua-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 9999px;
+  flex: none;
+  background: var(--fg-muted);
+}
+
+.poly-cua-state[data-state="active"] .poly-cua-dot {
+  background: var(--success);
+  animation: poly-cua-pulse 1.5s ease-in-out infinite;
+}
+
+.poly-cua-state[data-state="paused"] .poly-cua-dot {
+  background: var(--warn);
+}
+
+.poly-cua-state[data-state="takeover"] .poly-cua-dot {
+  background: var(--accent);
+}
+
+.poly-cua-state[data-state="stopped"] .poly-cua-dot {
+  background: var(--danger);
+}
+
+.poly-cua-target {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 320px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--radius-md);
+  background: var(--chip-bg);
+  color: var(--fg-strong);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.poly-cua-target-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.poly-cua-action-label {
+  min-width: 0;
+  flex: 1 1 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-muted);
+  font-size: 13px;
+}
+
+.poly-cua-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  flex-wrap: wrap;
+}
+
+.poly-cua-kbd {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 5px;
+  border-radius: var(--radius-xs);
+  background: color-mix(in srgb, currentColor 14%, transparent);
+  color: inherit;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1;
+}
+
+.poly-cua-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex: none;
+  flex-wrap: wrap;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--warning-border);
+  background: var(--warning-bg);
+  color: var(--fg-strong);
+  font-size: 13px;
+}
+
+.poly-cua-banner[data-tone="danger"] {
+  border-bottom-color: var(--danger-border);
+  background: var(--danger-bg);
+}
+
+.poly-cua-banner-text {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.poly-cua-stage {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 16px;
+  background: var(--code-bg);
+  overflow: auto;
+}
+
+.poly-cua-frame-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.poly-cua-frame {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--bg);
+  box-shadow: var(--shadow-lg);
+}
+
+.poly-cua-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  flex: 1 1 auto;
+  max-width: 480px;
+  margin: auto;
+  padding: 24px;
+  text-align: center;
+}
+
+.poly-cua-empty-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  border-radius: var(--radius-xl);
+  background: var(--surface-raised);
+  border: 1px solid var(--border);
+  color: var(--fg-strong);
+}
+
+.poly-cua-empty-title {
+  margin: 0;
+  color: var(--fg-strong);
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.poly-cua-empty-desc {
+  margin: 0;
+  color: var(--fg-muted);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.poly-cua-perms {
+  display: grid;
+  gap: 10px;
+  width: 100%;
+  margin-top: 8px;
+  text-align: left;
+}
+
+.poly-cua-perm-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  background: var(--surface-raised);
+}
+
+.poly-cua-perm-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.poly-cua-perm-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--fg-strong);
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.poly-cua-perm-status {
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.poly-cua-perm-status[data-granted="true"] {
+  color: var(--success);
+}
+
+.poly-cua-perm-status[data-granted="false"] {
+  color: var(--warn);
+}
+
+.poly-cua-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex: none;
+  min-height: 34px;
+  padding: 4px 16px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-raised);
+  color: var(--fg-muted);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes poly-cua-pulse {
+  0%, 100% { transform: scale(1); opacity: 1; }
+  50% { transform: scale(0.84); opacity: 0.7; }
+}

@@ -1,0 +1,49 @@
+<!doctype html>
+<!--
+  Poly's window: the sidebar; the middle, under the chat's header, as panes of tabs (with the chat as the first tab);
+  and the right panel beside the whole middle. `shell.js` fills the frame and `#panes`, `conversation.js` fills the
+  chat and the composer, and `workbench.js` fills the terminals, files and Changes. The style nonce is written into
+  the meta tag at each load of the page.
+
+  The core element ids below stay stable across views; the tab frame moves `#conversation` and `#composer` into the
+  chat's tab inside `#panes`, keeping their ids. The style sheets load in this order: base tokens and frame, theme
+  overrides, each feature's own styles, and the tab frame sheet (`final-frame/frame.css`) last. Feature modules are
+  imported by their owning entry module (`history.js` by `sidebar.js`, `checks.js` by `workbench.js`).
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="poly-style-nonce" content="" />
+    <title>Poly</title>
+    <link rel="icon" href="icon.svg" type="image/svg+xml" />
+    <script src="theme.js"></script>
+    <link rel="stylesheet" href="styles.css" />
+    <link rel="stylesheet" href="themes.css" />
+    <link rel="stylesheet" href="chat.css" />
+    <link rel="stylesheet" href="workbench.css" />
+    <link rel="stylesheet" href="sidebar.css" />
+    <link rel="stylesheet" href="palette.css" />
+    <link rel="stylesheet" href="terminals.css" />
+    <link rel="stylesheet" href="final-frame/frame.css" />
+    <script type="module" src="shell.js"></script>
+  </head>
+  <body>
+    <div id="shell" class="shell">
+      <aside id="sidebar" class="sidebar" aria-label="Projects and chats"></aside>
+      <main class="main">
+        <div class="center">
+          <header id="header" class="header" data-drag></header>
+          <div id="offline" class="offline" role="status" hidden>Reconnecting to Poly…</div>
+          <section id="welcome" class="welcome" hidden></section>
+          <div id="panes" class="panes">
+            <section id="conversation" class="conversation" aria-label="Conversation"></section>
+            <section id="composer" class="composer-place" aria-label="Message"></section>
+          </div>
+        </div>
+        <aside id="panel-right" class="panel panel-right" aria-label="Side panel" hidden></aside>
+      </main>
+    </div>
+    <div id="toasts" class="toasts" aria-live="polite" aria-label="Notifications"></div>
+  </body>
+</html>

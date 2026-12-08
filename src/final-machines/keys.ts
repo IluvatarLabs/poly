@@ -1,0 +1,448 @@
+// Multiple API keys per provider with ordered fallback:
+// - Poly keeps a provider's keys in one file of its data folder, `provider-keys.json`, mode 0600, written whole through a
+//   new file made 0600 and renamed over the old, as OpenCode, cc-switch and claude-code-router keep theirs in a database
+//   of their own set to 0600. A connected machine's are its own engine's, in its own data folder. A file that is not
+//   wholly the shape Poly writes, or cannot be read, is never written over and shows nothing of itself.
+// - The CLI's own setting still holds the one key in use, where its Save put it (Claude Code's credential variables,
+//   Codex's table's `experimental_bearer_token`): the list here, the one in use there, as cc-switch's database keeps every
+//   card's key and puts the selected one's into the CLI's file. Which key is in use is read from the CLI's file; it
+//   is kept nowhere else.
+// - A key belongs to a maker by its catalogue id and key page (`provider-catalogue.ts` `keyGroup`), shared by Claude
+//   Code's and Codex's entries where both pages link the same key page, and by its filled address too where the plan's
+//   address holds fields the user fills; or to Claude Code's custom gateway, by its address
+//   (`gatewayGroup`): the address is part of whose keys they are, as cc-switch, claude-code-router and LiteLLM keep a key
+//   with its address.
+// - A new key adds and never replaces (matching OpenCode, T3 Code, cc-switch, claude-code-router, OpenRouter, LiteLLM): "Key 1",
+//   "Key 2"…, renamed at will (OpenCode's "{Provider} 2", "Account name"), in the user's order (OpenRouter and cc-switch
+//   order by drag). A key typed in a provider's dialog is the one its CLI is given, as OpenCode's added key "becomes the
+//   integration's selection" (`credential.ts` `create`); the key it takes over from stays in the list.
+// - A key the CLI holds that this file does not is shown as the next key, in use, and
+//   copied here only on an action on the list, from the CLI's own file, never from `auth.json`, a keychain or a `.env`.
+// - When a turn is refused for the key in use (`src/engine.ts` `keyRefused`), the provider's next key in the order that
+//   its chain of turns has not tried is put where the CLI holds its key, and the same turn goes on by the engine's
+//   Continue. A key refused as invalid (401, 403) is out until the user uses or adds it again; one that ran out is out
+//   until a turn goes through on it, the user uses it, or a later chain's fallback tries it. The key in use stays in use
+//   until it is refused or the user chooses another (OpenCode: the chat "then stays on" the new one). No timer runs,
+//   nothing is probed, nothing is retried in the background.
+// - No method writes a copy of the file it read before an `await`: each reads it again after the wait and applies its own
+//   change to that; and after a wait, a rotation or a Save looks at the list again, so that no CLI is left holding a key the
+//   user has just removed.
+// No key ever goes to the page, a log, an event, an error or a chat's record: the page is given a key's id, name and state.
+import { randomBytes } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { PolyError, type KeyAction, type KeyGroupRows, type KeyRow } from '../contract.ts';
+import { parse as parseToml } from 'smol-toml';
+import { codexHome } from '../../server/explorer.ts';
+import { claudeKeyHeld, claudeProvider, swapClaudeKey } from './permissions.ts';
+import { chosen, filled, isGatewayGroup, keyGroup, matchAddress } from './provider-catalogue.ts';
+
+export type KeyCli = 'claude' | 'codex';
+/** A kept key. `out`: refused for it, a limit or an empty balance (`limit`) or the key itself (`refused`, a 401 or 403). */
+interface Kept { id: string; name: string; key: string; out?: { why: 'limit' | 'refused'; at: string } }
+interface KeysFile { groups: Record<string, Kept[]> }
+/** A key a CLI's own file holds now, and whose it is; Codex's with its table's id. */
+interface Held { cli: KeyCli; group: string; key: string; provider?: string }
+/** The key a process started with and its turns run on (`Proc.key`, `Run.key`), by its id: never its value. */
+export interface TurnKey { cli: KeyCli; group: string; id: string; provider?: string }
+
+/** Error message for a refused keys file: its path, and nothing of what is in it. */
+export class KeysUnreadable extends PolyError {}
+/** A key a fallback may try: any but one refused as invalid, which waits for the person. */
+const triable = (key: Kept): boolean => key.out?.why !== 'refused';
+/** The first key of the order that is not out, else the first. */
+const firstIn = (list: Kept[]): Kept | undefined => list.find(key => !key.out) ?? list[0];
+const nameAfter = (names: string[]): string => {
+  let n = names.length + 1;
+  while (names.includes(`Key ${n}`)) n += 1;
+  return `Key ${n}`;
+};
+const newId = (): string => `k${randomBytes(6).toString('hex')}`;
+/** Exactly the shape `write` writes: `{ groups: { <group>: [{ id, name, key, out? }] } }`, `out` `{ why, at }`; nothing else. */
+const text = (value: unknown): boolean => typeof value === 'string' && value !== '';
+const plain = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+const only = (value: Record<string, unknown>, names: string[]): boolean => Object.keys(value).every(name => names.includes(name));
+function wellFormed(value: unknown): value is KeysFile {
+  if (!plain(value) || !only(value, ['groups']) || !plain(value.groups)) return false;
+  return Object.values(value.groups).every(list => Array.isArray(list) && list.every(each => plain(each) && only(each, ['id', 'name', 'key', 'out'])
+    && text(each.id) && text(each.name) && text(each.key)
+    && (each.out === undefined || (plain(each.out) && only(each.out, ['why', 'at']) && (each.out.why === 'limit' || each.out.why === 'refused') && typeof each.out.at === 'string'))));
+}
+/** A key as a person gives it: one line, at most 10,000 characters, its spaces trimmed; null where none was given. */
+export function keyText(value: unknown): string | null {
+  if (value === undefined || value === null || value === '') return null;
+  if (typeof value !== 'string' || value.length > 10_000 || /[\r\n\0]/.test(value)) throw new PolyError('invalid', 'The API key is one line of text.');
+  return value.trim() || null;
+}
+
+export class ProviderKeys {
+  private readonly root: string;
+  private readonly codexWrite: (provider: string, listed: string[], key: string) => Promise<boolean>;
+  /** Log a refused file once per engine run rather than on every turn. */
+  private told = false;
+  constructor(root: string, codexWrite: (provider: string, listed: string[], key: string) => Promise<boolean>) {
+    this.root = root;
+    this.codexWrite = codexWrite;
+    // A write interrupted by process kill could leave a temporary file with keys in it. Built under the data folder's
+    // lock (`src/engine.ts`, `lockDataFolder` first), so before anything reads keys, no write of this engine's is under way.
+    let names: string[] = [];
+    try { names = fs.readdirSync(root); } catch { /* No folder yet: nothing left in it. */ }
+    for (const name of names) {
+      if (/^provider-keys\.json\.\d+\.[0-9a-f]{8}\.tmp$/.test(name)) {
+        try { fs.rmSync(path.join(root, name), { force: true }); } catch (error) { console.error(`Poly could not remove ${path.join(root, name)}:`, (error as Error).message); }
+      }
+    }
+  }
+
+  private get file(): string { return path.join(this.root, 'provider-keys.json'); }
+  /** Whether Poly keeps a keys file at all: a user with none pays no I/O cost at turn start. */
+  listing(): boolean { return fs.existsSync(this.file); }
+
+  /** The file as it is; none yet is no keys. One Poly cannot read, or not wholly the shape it writes, is refused whole; so
+   *  is a symlink at its path, dangling or not (`O_NOFOLLOW`), never followed and so never replaced by a write. */
+  private read(): KeysFile {
+    let raw: string;
+    try {
+      const fd = fs.openSync(this.file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      try { raw = fs.readFileSync(fd, 'utf8'); } finally { fs.closeSync(fd); }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { groups: {} };
+      return this.unreadable();
+    }
+    let parsed: unknown;
+    try { parsed = JSON.parse(raw); } catch { return this.unreadable(); }
+    return wellFormed(parsed) ? parsed : this.unreadable();
+  }
+  private unreadable(): never {
+    const message = `Poly's keys file can't be read: ${this.file}. Fix or remove it, then try again.`;
+    if (!this.told) {
+      this.told = true;
+      console.error(message);
+    }
+    throw new KeysUnreadable('unavailable', message);
+  }
+
+  /**
+   * The file written whole: a new file opened 0600 that must not exist (`wx`), so no other account can read it at any
+   * moment, its mode set again in case the folder's umask asked for less, synced, then renamed over the old.
+   */
+  private write(data: KeysFile): void {
+    const groups = Object.fromEntries(Object.entries(data.groups).filter(([, keys]) => keys.length));
+    const temporary = `${this.file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+    const fd = fs.openSync(temporary, 'wx', 0o600);
+    try {
+      fs.fchmodSync(fd, 0o600);
+      fs.writeFileSync(fd, `${JSON.stringify({ groups }, null, 2)}\n`);
+      fs.fsyncSync(fd);
+      fs.closeSync(fd);
+      fs.renameSync(temporary, this.file);
+    } catch (error) {
+      try { fs.closeSync(fd); } catch { /* Closed above. */ }
+      fs.rmSync(temporary, { force: true });
+      throw error;
+    }
+  }
+
+  /** The key Claude Code's settings hold, and whose. */
+  private claudeHeld(): Held | null {
+    const claude = claudeKeyHeld();
+    return claude ? { cli: 'claude', group: claude.group, key: claude.key } : null;
+  }
+  /** The keys of each of Codex's tables saved by a maker's name. */
+  private codexHeld(): Held[] {
+    const held: Held[] = [];
+    let tables: Record<string, Record<string, unknown> | null> = {};
+    try {
+      const parsed = parseToml(fs.readFileSync(path.join(codexHome(), 'config.toml'), 'utf8')) as { model_providers?: unknown };
+      if (parsed.model_providers && typeof parsed.model_providers === 'object') tables = parsed.model_providers as typeof tables;
+    } catch { /* No file, or not TOML: Codex holds none Poly can read. */ }
+    for (const [id, table] of Object.entries(tables)) {
+      const key = table?.experimental_bearer_token;
+      if (typeof key !== 'string' || !key.trim() || table!.env_key !== undefined || table!.auth !== undefined) continue;
+      const found = matchAddress('codex', table!.base_url);
+      if (found && found.option.provider.id === id) held.push({ cli: 'codex', group: keyGroup(found.maker.id, found.option, String(table!.base_url)), key: key.trim(), provider: id });
+    }
+    return held;
+  }
+  /** The keys each CLI's own file holds now: Claude Code's settings, and each of Codex's tables saved by a maker's name. */
+  private held(): Held[] {
+    const claude = this.claudeHeld();
+    return [...(claude ? [claude] : []), ...this.codexHeld()];
+  }
+  private heldBy(cli: KeyCli, provider?: string): Held | null {
+    return cli === 'claude' ? this.claudeHeld() : this.codexHeld().find(item => item.provider === provider) ?? null;
+  }
+
+  /** Each held key of `group` that the list lacks is added to it, Claude Code's first, each named as the next key. */
+  private adopt(data: KeysFile, group: string, held = this.held()): Map<string, string> {
+    const list = (data.groups[group] ??= []);
+    const ids = new Map<string, string>();
+    for (const one of held.filter(item => item.group === group)) {
+      const there = list.find(key => key.key === one.key);
+      const id = there?.id ?? newId();
+      if (!there) list.push({ id, name: nameAfter(list.map(key => key.name)), key: one.key });
+      ids.set(heldId(one), id);
+    }
+    return ids;
+  }
+
+  /** What the page is sent: every provider with keys, kept or held, each key's id, name and state. */
+  rows(): KeyGroupRows[] {
+    const data = this.read();
+    const held = this.held();
+    const out: KeyGroupRows[] = [];
+    for (const group of new Set([...Object.keys(data.groups), ...held.map(item => item.group)])) {
+      const list = data.groups[group] ?? [];
+      const keys: KeyRow[] = list.map(key => ({
+        id: key.id, name: key.name, inUse: held.filter(item => item.group === group && item.key === key.key).map(item => item.cli), out: key.out?.why ?? null,
+      }));
+      // A key a CLI holds that the list lacks: the next key, in use, until an act on the list keeps it here.
+      const names = list.map(key => key.name);
+      for (const one of held.filter(item => item.group === group && !list.some(key => key.key === item.key))) {
+        const same = keys.find(row => row.id.startsWith('held:') && held.find(item => heldId(item) === row.id)?.key === one.key);
+        if (same) { same.inUse.push(one.cli); continue; }
+        const name = nameAfter(names);
+        names.push(name);
+        keys.push({ id: heldId(one), name, inUse: [one.cli], out: null });
+      }
+      if (!keys.length) continue;
+      // A maker's group: its id, its key page and, for a plan whose address holds fields, that address (`keyGroup`).
+      const [maker, keyPage] = isGatewayGroup(group) ? [null, null] : group.split(' ');
+      out.push({ id: group, maker, keyPage, keys });
+    }
+    return out;
+  }
+
+  /** A key's value put in each CLI of `holders`, as its Save put the one in use, where its setting holds one of `listed`. */
+  private async put(holders: Held[], listed: string[], key: string): Promise<void> {
+    for (const one of holders) {
+      const done = one.cli === 'claude' ? swapClaudeKey(listed, key) : await this.codexWrite(one.provider!, listed, key);
+      if (!done) throw new PolyError('conflict', `${one.cli === 'claude' ? 'Claude Code' : 'Codex'}’s settings changed since they were read. Open this dialog again.`);
+    }
+  }
+  /**
+   * After a wait: each CLI that holds now one of `keys`, each kept when it was chosen, that has left the list meanwhile
+   * (the person removed it) is given the first key left that is not out, and again, until no CLI holds a key removed so.
+   * What each CLI holds is read from its own file, not assumed from what was put. `holders`: whose entry the CLI holds them
+   * in, where that is not `group` (the offer's Codex plan whose key page is not Claude Code's, `keyFor`).
+   */
+  private async tidy(group: string, keys: string[], holders = group): Promise<void> {
+    const chosen = new Set(keys);
+    for (;;) {
+      const list = (this.read().groups[group] ?? []).map(each => each.key);
+      if (!list.length) return;
+      const stale = this.held().filter(item => item.group === holders && chosen.has(item.key) && !list.includes(item.key));
+      if (!stale.length) return;
+      const next = firstIn(this.read().groups[group] ?? [])!.key;
+      await this.put(stale, [...list, ...stale.map(item => item.key)], next);
+      chosen.add(next);
+    }
+  }
+
+  /** Rename, Move up and down and drag, Use now, Remove: the person's acts on a provider's list, each at once, as OpenCode's
+   *  "Connected accounts" acts (`account-actions.ts`). A held key is kept first, so an act on it keeps it. A held row's id
+   *  (`held:<cli>`) names the key that CLI holds only while the list lacks it, as `rows` gives it: once the list has that
+   *  key (a Save kept the key typed since the dialog was read), the row is stale, and nothing is done. */
+  async act(input: KeyAction): Promise<KeyGroupRows[]> {
+    if (!input || typeof input !== 'object' || typeof input.group !== 'string' || typeof input.id !== 'string') throw new PolyError('invalid', 'Choose a key.');
+    const data = this.read();
+    const held = this.held();
+    const named = held.find(item => item.group === input.group && heldId(item) === input.id);
+    if (named && (data.groups[input.group] ?? []).some(key => key.key === named.key)) throw new PolyError('not-found', 'That key is no longer here. Open this dialog again.');
+    const before = data.groups[input.group]?.length ?? 0;
+    const ids = this.adopt(data, input.group, held);
+    const list = data.groups[input.group];
+    const adopted = list.length !== before;
+    const id = ids.get(input.id) ?? input.id;
+    const at = list.findIndex(key => key.id === id);
+    if (at < 0) throw new PolyError('not-found', 'That key is no longer here. Open this dialog again.');
+    const key = list[at];
+    const holders = held.filter(item => item.group === input.group && item.key === key.key);
+    if (input.action === 'rename') {
+      const name = typeof input.name === 'string' ? input.name.trim() : '';
+      if (!name || name.length > 60 || /[\r\n\0]/.test(name)) throw new PolyError('invalid', 'A key’s name is one line of up to 60 characters.');
+      key.name = name;
+    } else if (input.action === 'move') {
+      const to = Number(input.to);
+      if (!Number.isInteger(to) || to < 0 || to >= list.length) throw new PolyError('invalid', 'Move a key to a place in the list.');
+      list.splice(at, 1);
+      list.splice(to, 0, key);
+    } else if (input.action === 'use') {
+      // Use now: the person chooses this key for the CLI whose dialog it is, which holds one of this provider's keys.
+      const cli = input.cli === 'codex' ? 'codex' : 'claude';
+      const there = held.filter(item => item.cli === cli && item.group === input.group);
+      if (!there.length) throw new PolyError('unavailable', 'Save this provider first.');
+      delete key.out;
+      this.write(data);
+      await this.put(there, [...list.map(each => each.key), ...there.map(each => each.key)], key.key);
+      await this.tidy(input.group, [key.key]);
+      return this.rows();
+    } else if (input.action === 'remove') {
+      const rest = list.filter(each => each !== key);
+      // The last key a CLI uses is taken out of its setting with the provider (Codex's Remove), never left without one.
+      if (holders.length && !rest.length) throw new PolyError('unavailable', 'Choose another provider first.');
+      // The keys a CLI holds kept first, as at any act, so that the removal after the wait applies to the list they are in.
+      if (adopted) this.write(data);
+      const next = holders.length ? firstIn(rest)!.key : null;
+      if (next) await this.put(holders, list.map(each => each.key), next);
+      const fresh = this.read();
+      fresh.groups[input.group] = (fresh.groups[input.group] ?? []).filter(each => each.id !== key.id);
+      this.write(fresh);
+      // A CLI a Save or a move gave the removed key meanwhile, or the key put here if it went meanwhile, takes the next.
+      await this.tidy(input.group, next ? [key.key, next] : [key.key]);
+      return this.rows();
+    } else throw new PolyError('invalid', 'Rename, move, use or remove a key.');
+    this.write(data);
+    return this.rows();
+  }
+
+  /**
+   * A Save of a provider by name, or of Claude Code's gateway, against the keys of its entry (`group`, the address in it
+   * where the address is part of whose keys they are: `keyGroup`, `gatewayGroup`): what the CLI is to hold (`key`, null for
+   * the Save as before) and what to do once the CLI's write has gone through (`after`). One rule, wherever the CLI was
+   * before, whether its address stayed the same or changed:
+   * - A key typed is the key the CLI is given, as the Save before keys wrote it, and as OpenCode's added key "becomes the
+   *   integration's selection" (`credential.ts` `create`), the others staying. Once written, it is kept in the entry's list,
+   *   at the end of the order (one kept already is that key, out no more), and the key this CLI held of the entry before it,
+   *   where another, is kept too, before it: nothing typed is lost. Where that makes the list, every key a CLI holds of the
+   *   entry goes in it first, Claude Code's first, as at any act on a list (`adopt`). Where there is no list and this CLI held
+   *   no other key of the entry, nothing is kept: the Save as before, byte for byte.
+   * - Nothing typed, the entry has kept keys: the CLI keeps the key it holds where that is one of this entry's, else takes the
+   *   first of the order that is not out (a maker chosen again, an address gone back to). It has none: the Save as before
+   *   (the gateway keeps the key in use and carries that one key; a Codex plan whose fields changed asks for a key), but
+   *   where only the other CLI holds one of this entry's, that key is taken.
+   * The other CLI is never changed by a Save. Each return that puts a kept key or the other CLI's in the CLI looks at the
+   * list again once the CLI's write has gone through (`tidy`), so that no CLI is left holding a key the
+   * user removed meanwhile; a key typed is in the list once its Save is done.
+   */
+  saving(cli: KeyCli, group: string, typed: string | null, { provider }: { provider?: string } = {}): { key: string | null; after: (() => Promise<void>) | null } {
+    const data = this.read();
+    const list = data.groups[group] ?? [];
+    const all = this.held();
+    const mine = all.find(item => item.cli === cli && item.group === group && (!provider || item.provider === provider)) ?? null;
+    if (typed) {
+      const before = mine && mine.key !== typed ? mine : null;
+      if (!list.length && !before) return { key: typed, after: null };
+      const wasListed = Boolean(before) && list.some(each => each.key === before!.key);
+      return {
+        key: typed,
+        after: async () => {
+          const fresh = this.read();
+          const kept = (fresh.groups[group] ??= []);
+          const has = (key: string) => kept.some(each => each.key === key);
+          const keep = (key: string) => { if (!has(key)) kept.push({ id: newId(), name: nameAfter(kept.map(each => each.name)), key }); };
+          // The key this CLI held is the person's removed meanwhile where it was in the list then and is not now, or where
+          // this Save found no list and one was made meanwhile without it or the key typed: an act keeps first the key a CLI
+          // holds (`adopt`), so a list made before this write held it, and one made after holds the key typed.
+          const removed = Boolean(before) && !has(before!.key) && (wasListed || (!list.length && kept.length > 0 && !has(typed)));
+          const first = [...(before && !removed ? [before] : []), ...(!list.length ? this.held().filter(item => item.group === group && item.key !== typed) : [])];
+          for (const one of first.sort((a, b) => Number(b.cli === 'claude') - Number(a.cli === 'claude'))) keep(one.key);
+          const there = kept.find(each => each.key === typed);
+          // Re-adding a key that is already stored clears its `out` status so it can be used again.
+          if (there) delete there.out;
+          else keep(typed);
+          this.write(fresh);
+        },
+      };
+    }
+    if (!list.length) {
+      const other = !mine ? all.find(item => item.group === group && item.cli !== cli) : undefined;
+      return other ? { key: other.key, after: () => this.tidy(group, [other.key]) } : { key: null, after: null };
+    }
+    const key = mine?.key ?? firstIn(list)!.key;
+    return { key, after: list.some(each => each.key === key) ? () => this.tidy(group, [key]) : null };
+  }
+
+  /** Whether this file keeps `key` among any provider's keys so switching providers knows no key is lost. If the file
+   *  cannot be read, returns false so the confirmation dialog still names the replaced key. */
+  keeps(key: string | null): boolean {
+    if (!key) return false;
+    try { return Object.values(this.read().groups).some(list => list.some(each => each.key === key)); } catch (error) {
+      if (error instanceof KeysUnreadable) return false;
+      throw error;
+    }
+  }
+
+  /**
+   * The key for Codex's Save of a maker that the offer after Claude Code's Save made (`keysFrom`, `pages.js` `offerCodex`):
+   * only the plan that offer pairs with the one Claude Code is on (the same key page, or where no Codex plan shares it, the
+   * one of the same id), the key Claude Code holds, the one just typed where the offer follows its Save (as the offer
+   * before keys sent the key in the dialog), where it is one of its entry's kept keys and not out or the entry keeps none;
+   * else the first in order that is not marked out. With what to do once Codex's write has gone through (`after`):
+   * re-check the list as after any Save. Null for any other pairing.
+   */
+  keyFor(maker: string, option: string): { key: string; after: () => Promise<void> } | null {
+    const claude = claudeKeyHeld();
+    if (!claude?.maker || claude.maker !== maker) return null;
+    const from = chosen('claude', claude.maker, claude.option);
+    const plans = (() => { try { return chosen('codex', maker, option).maker.codex ?? []; } catch { return []; } })();
+    const atPage = plans.filter(item => item.keyPage === from.option.keyPage);
+    const paired = atPage.length === 1 ? atPage[0] : !atPage.length ? plans.find(item => item.id === from.option.id) : undefined;
+    if (!paired || paired.id !== option) return null;
+    // What it asks is what Claude Code's address says (Codex's plans that ask fill them from it, `offerCodex`).
+    if ((paired.ask ?? []).some(field => !claudeProvider().named?.fields?.[field.id])) return null;
+    const list = this.read().groups[claude.group] ?? [];
+    const held = list.find(each => each.key === claude.key);
+    const key = !list.length || (held && !held.out) ? claude.key : firstIn(list)!.key;
+    return { key, after: () => this.tidy(claude.group, [key], keyGroup(maker, paired, filled(paired.provider.base_url, claudeProvider().named?.fields ?? {}))) };
+  }
+
+  /**
+   * The key a process of `cli` starts with, where Poly keeps a list for its provider and its CLI's setting holds one of
+   * them: `src/engine.ts` `spawn` keeps it with the process (`Proc.key`), and its turns are tracked by it. Null otherwise;
+   * where Poly's file does not exist, nothing is read.
+   */
+  forProcess(cli: KeyCli, provider: string | null): TurnKey | null {
+    if (!this.listing()) return null;
+    const data = this.read();
+    const held = this.heldBy(cli, provider ?? undefined);
+    if (!held) return null;
+    const key = data.groups[held.group]?.find(each => each.key === held.key);
+    return key ? { cli, group: held.group, id: key.id, ...(held.provider ? { provider: held.provider } : {}) } : null;
+  }
+
+  /**
+   * A turn refused for its key (`why`): mark that key out and pick the provider's next key to continue the turn chain:
+   * where another chat has already moved the CLI's setting off the refused key, the key it now holds; else the next in the
+   * order after it, round to the first; in either case one the chain has not tried (`tried`, the turn, its Continues and
+   * the takeovers after them) and not refused as invalid. A key tried by fallback is cleared from out state. Null where none is
+   * left (everything as before, the limit's row and the takeover). `move`: whether that key must still be put in the CLI.
+   */
+  refused(turn: TurnKey, why: 'limit' | 'refused', tried: Set<string>): { from: Kept; to: Kept; move: boolean } | null {
+    const data = this.read();
+    const list = data.groups[turn.group];
+    tried.add(turn.id);
+    const from = list?.find(key => key.id === turn.id);
+    if (!list || !from) return null;
+    from.out = { why, at: new Date().toISOString() };
+    const now = this.heldBy(turn.cli, turn.provider)?.key;
+    const current = now && now !== from.key ? list.find(key => key.key === now) : undefined;
+    const at = list.indexOf(from);
+    const fits = (key: Kept) => !tried.has(key.id) && triable(key);
+    const to = current && fits(current) ? current : [...list.slice(at + 1), ...list.slice(0, at)].find(fits) ?? null;
+    if (to) delete to.out;
+    this.write(data);
+    return to ? { from, to, move: to !== current } : null;
+  }
+
+  /** The next key put where the turn's CLI holds the refused one (`refused`), and, after the wait, the list looked at again
+   *  and returns the key the CLI then holds, as kept. */
+  async move(turn: TurnKey, to: Kept): Promise<Kept> {
+    const holder: Held = { cli: turn.cli, group: turn.group, key: '', ...(turn.provider ? { provider: turn.provider } : {}) };
+    await this.put([holder], [...(this.read().groups[turn.group] ?? []).map(key => key.key), to.key], to.key);
+    await this.tidy(turn.group, [to.key]);
+    const now = this.heldBy(turn.cli, turn.provider)?.key;
+    return (this.read().groups[turn.group] ?? []).find(key => key.key === now) ?? to;
+  }
+
+  /** A turn that went through on a key marked out: it is out no more, as a success clears claude-code-router's set-aside. */
+  succeeded(turn: TurnKey): void {
+    const data = this.read();
+    const key = data.groups[turn.group]?.find(each => each.id === turn.id);
+    if (!key?.out) return;
+    delete key.out;
+    this.write(data);
+  }
+}
+
+const heldId = (one: Held): string => `held:${one.cli}${one.provider ? `:${one.provider}` : ''}`;

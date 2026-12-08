@@ -1,0 +1,30 @@
+/* What `final-frame/hand.js` draws, linked as it loads: a menu's submenus, headings, marks and details; a dialog's
+   parts; the ⌘/ sheet's and Storage's lists; a tab's drag and rename. Each rule as it stood in styles.css. */
+.pane-tab.dragging { opacity: .5; }
+body.tab-dragging { -webkit-user-select: none; user-select: none; }
+body.tab-dragging .poly-tooltip { display: none; }
+.pane-tab .pane-tab-field { flex: 1; height: 24px; font-size: var(--text-sm); }
+.menu-detail { color: var(--fg-muted); font-size: var(--text-sm); line-height: 18px; white-space: normal; }
+.menu-heading { padding: var(--space-2) var(--space-2) var(--space-1); color: var(--fg-muted); font-size: var(--text-sm); font-weight: var(--weight-medium); line-height: 18px; }
+.menu-mark { display: grid; place-items: center; flex: none; width: 16px; height: 16px; }
+.menu-mark .connection-mark { margin-inline-end: 0; }
+.menu-more { display: grid; place-items: center; flex: none; margin-left: var(--space-2); color: var(--fg-muted); }
+.menu-more .icon { width: 14px; height: 14px; }
+.menu-scroll { max-height: calc(100vh - 24px); overflow-y: auto; overscroll-behavior: contain; padding: var(--space-1); }
+.menu.menu-sub, .menu.menu-sub:not(:popover-open) { z-index: 1; opacity: 1; }
+.dialog-form { display: flex; flex-direction: column; gap: var(--space-3); margin: 0; min-height: 0; }
+.dialog-title { margin: 0; color: var(--fg-strong); font-size: var(--text-lg); font-weight: var(--weight-bold); line-height: 24px; }
+.dialog-body { margin: 0; color: var(--fg); font-size: var(--text-sm); line-height: 20px; }
+/* The files a question names (core.js `askToSave`), one a line. */
+.dialog-files { max-height: 160px; margin: 0; padding-left: 20px; overflow: auto; color: var(--fg-strong); font-size: var(--text-sm); line-height: 20px; }
+.dialog-error { margin: 0; color: var(--danger); font-size: var(--text-sm); }
+.dialog-actions { display: flex; align-items: center; gap: var(--space-2); margin-top: var(--space-2); }
+/* A dialog with another over it (`hand.js` `dialog`): out of sight whole where it is a form, kept as it is, so one dialog
+   shows; one with no form (History's full view) stays. */
+.dialog-covered:has(> .dialog-form) { visibility: hidden; }
+.dialog-wide { width: min(560px, calc(100vw - 32px)); max-height: 70vh; }
+.dialog-wide .dialog-form { max-height: calc(70vh - 40px); }
+.dialog-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; margin: 0 calc(-1 * var(--space-2)); padding: 0 var(--space-2); }
+.keys-list { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-1) var(--space-4); margin: 0; font-size: var(--text-sm); }
+.keys-list dt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.keys-list dd { margin: 0; color: var(--fg-muted); text-align: right; white-space: nowrap; }

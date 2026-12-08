@@ -1,0 +1,56 @@
+/* Min Light — palette adapted from miguelsolorio/min-theme (MIT); see THIRD_PARTY_NOTICES.md */
+/* Fetched by theme.js when this palette is in force; `:root:root` so that it wins over styles.css wherever it is linked. */
+:root:root[data-palette="min-light"] {
+  --bg: var(--catalog-bg); --sidebar: var(--catalog-sidebar); --panel-bg: var(--catalog-sidebar);
+  --text: var(--catalog-fg); --text-strong: var(--catalog-fg); --syntax-text: var(--catalog-fg);
+  --overlay-bg: color-mix(in srgb, var(--bg), var(--text) 5%); --surface-raised: var(--overlay-bg);
+  --surface-input: var(--overlay-bg); --surface-strong: color-mix(in srgb, var(--bg), var(--text) 16%);
+  --bubble-bg: var(--surface-strong); --code-bg: var(--bg); --code-inline-bg: color-mix(in srgb, var(--text) 8%, transparent);
+  --hover: color-mix(in srgb, var(--text) 7%, transparent); --list-active: var(--surface-strong); --chip-bg: var(--hover);
+  --border: color-mix(in srgb, var(--bg), var(--text) 12.3%); --border-strong: color-mix(in srgb, var(--bg), var(--text) 21.7%); --input-border: var(--border-strong);
+  --muted: #525252; --faint: var(--muted);
+  --accent: var(--catalog-accent); --accent-strong: var(--accent); --on-accent: var(--catalog-on);
+  --focus: var(--catalog-fg); --link: var(--catalog-fg); --selection: var(--surface-strong);
+  --term-black: #000000;
+  --term-red: #cd3131;
+  --term-green: #107c10;
+  --term-yellow: #949800;
+  --term-blue: #0451a5;
+  --term-magenta: #bc05bc;
+  --term-cyan: #0598bc;
+  --term-white: #555555;
+  --term-bright-black: #666666;
+  --term-bright-red: #cd3131;
+  --term-bright-green: #14ce14;
+  --term-bright-yellow: #b5ba00;
+  --term-bright-blue: #0451a5;
+  --term-bright-magenta: #bc05bc;
+  --term-bright-cyan: #0598bc;
+  --term-bright-white: #a5a5a5;
+  --catalog-bg: #ffffff; --catalog-fg: #212121; --catalog-sidebar: #f6f6f6; --catalog-accent: #757575; --catalog-on: #ffffff;
+  --term-black: #333;
+  --term-red: #D32F2F;
+  --term-green: #77cc00;
+  --term-yellow: #f29718;
+  --term-blue: #e0e0e0;
+  --term-magenta: #9966cc;
+  --term-cyan: #4dbf99;
+  --term-white: #c7c7c7;
+  --term-bright-black: #a1a1a1;
+  --term-bright-red: #d6656a;
+  --term-bright-green: #a3d900;
+  --term-bright-yellow: #e7c547;
+  --term-bright-blue: #6871ff;
+  --term-bright-magenta: #a37acc;
+  --term-bright-cyan: #57d9ad;
+  --term-bright-white: #7E7E7E;
+  /* r1#21: the state colours drawn as text, at 4.5:1 on this palette's surfaces. */
+  --success: #226d28;
+  --warning: #825700;
+}
+/* Increase contrast (Settings › Appearance, or the system's; `theme.js` sets `data-contrast`): the lines at 1.5:1 and 2:1. */
+:root:root[data-palette="min-light"][data-contrast="more"] {
+  --border: #c6c6c6;
+  --border-strong: #ababab;
+  --input-border: var(--border-strong);
+}

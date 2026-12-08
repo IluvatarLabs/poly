@@ -1,0 +1,53 @@
+/* Horizon Bright — palette adapted from alexandernanberg/horizon-theme-vscode (MIT); see THIRD_PARTY_NOTICES.md */
+/* Fetched by theme.js when this palette is in force; `:root:root` so that it wins over styles.css wherever it is linked. */
+:root:root[data-palette="horizon-bright"] {
+  --bg: var(--catalog-bg); --sidebar: var(--catalog-sidebar); --panel-bg: var(--catalog-sidebar);
+  --text: var(--catalog-fg); --text-strong: var(--catalog-fg); --syntax-text: var(--catalog-fg);
+  --overlay-bg: color-mix(in srgb, var(--bg), var(--text) 5%); --surface-raised: var(--overlay-bg);
+  --surface-input: var(--overlay-bg); --surface-strong: color-mix(in srgb, var(--bg), var(--text) 16%);
+  --bubble-bg: var(--surface-strong); --code-bg: var(--bg); --code-inline-bg: color-mix(in srgb, var(--text) 8%, transparent);
+  --hover: color-mix(in srgb, var(--text) 7%, transparent); --list-active: var(--surface-strong); --chip-bg: var(--hover);
+  --border: color-mix(in srgb, var(--bg), var(--text) 11.3%); --border-strong: color-mix(in srgb, var(--bg), var(--text) 19.7%); --input-border: var(--border-strong);
+  --muted: color-mix(in srgb, var(--bg), var(--text) 75%); --faint: var(--muted);
+  --accent: var(--catalog-accent); --accent-strong: var(--accent); --on-accent: var(--catalog-on);
+  --focus: var(--catalog-fg); --link: var(--catalog-fg); --selection: var(--surface-strong);
+  --term-black: #000000;
+  --term-red: #cd3131;
+  --term-green: #107c10;
+  --term-yellow: #949800;
+  --term-blue: #0451a5;
+  --term-magenta: #bc05bc;
+  --term-cyan: #0598bc;
+  --term-white: #555555;
+  --term-bright-black: #666666;
+  --term-bright-red: #cd3131;
+  --term-bright-green: #14ce14;
+  --term-bright-yellow: #b5ba00;
+  --term-bright-blue: #0451a5;
+  --term-bright-magenta: #bc05bc;
+  --term-bright-cyan: #0598bc;
+  --term-bright-white: #a5a5a5;
+  --catalog-bg: #FDF0ED; --catalog-fg: #000000; --catalog-sidebar: #FDF0ED; --catalog-accent: #d51c47; --catalog-on: #ffffff;
+  --term-red: #E95678;
+  --term-green: #29D398;
+  --term-yellow: #FAB795;
+  --term-blue: #26BBD9;
+  --term-magenta: #EE64AC;
+  --term-cyan: #59E1E3;
+  --term-bright-red: #EC6A88;
+  --term-bright-green: #3FDAA4;
+  --term-bright-yellow: #FBC3A7;
+  --term-bright-blue: #3FC4DE;
+  --term-bright-magenta: #F075B5;
+  --term-bright-cyan: #6BE4E6;
+  /* r1#21: the state colours drawn as text, at 4.5:1 on this palette's surfaces. */
+  --success: #15631e;
+  --warning: #744e00;
+  --danger: #aa0d3c;
+}
+/* Increase contrast (Settings › Appearance, or the system's; `theme.js` sets `data-contrast`): the lines at 1.5:1 and 2:1. */
+:root:root[data-palette="horizon-bright"][data-contrast="more"] {
+  --border: #c1b7b5;
+  --border-strong: #a8a09e;
+  --input-border: var(--border-strong);
+}

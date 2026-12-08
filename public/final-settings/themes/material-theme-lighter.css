@@ -1,0 +1,56 @@
+/* Material Theme Lighter — palette adapted from antfu/vsc-material-theme (Apache-2.0); see THIRD_PARTY_NOTICES.md */
+/* Fetched by theme.js when this palette is in force; `:root:root` so that it wins over styles.css wherever it is linked. */
+:root:root[data-palette="material-theme-lighter"] {
+  --bg: var(--catalog-bg); --sidebar: var(--catalog-sidebar); --panel-bg: var(--catalog-sidebar);
+  --text: #485257; --text-strong: #485257; --syntax-text: var(--catalog-fg);
+  --overlay-bg: color-mix(in srgb, var(--bg), var(--text) 5%); --surface-raised: var(--overlay-bg);
+  --surface-input: var(--overlay-bg); --surface-strong: color-mix(in srgb, var(--bg), var(--text) 16%);
+  --bubble-bg: var(--surface-strong); --code-bg: var(--bg); --code-inline-bg: color-mix(in srgb, var(--text) 8%, transparent);
+  --hover: color-mix(in srgb, var(--text) 7%, transparent); --list-active: var(--surface-strong); --chip-bg: var(--hover);
+  --border: color-mix(in srgb, var(--bg), var(--text) 14.3%); --border-strong: color-mix(in srgb, var(--bg), var(--text) 26.2%); --input-border: var(--border-strong);
+  --muted: #485257; --faint: var(--muted);
+  --accent: var(--catalog-accent); --accent-strong: var(--accent); --on-accent: var(--catalog-on);
+  --focus: var(--catalog-fg); --link: var(--catalog-fg); --selection: var(--surface-strong);
+  --term-black: #000000;
+  --term-red: #cd3131;
+  --term-green: #107c10;
+  --term-yellow: #949800;
+  --term-blue: #0451a5;
+  --term-magenta: #bc05bc;
+  --term-cyan: #0598bc;
+  --term-white: #555555;
+  --term-bright-black: #666666;
+  --term-bright-red: #cd3131;
+  --term-bright-green: #14ce14;
+  --term-bright-yellow: #b5ba00;
+  --term-bright-blue: #0451a5;
+  --term-bright-magenta: #bc05bc;
+  --term-bright-cyan: #0598bc;
+  --term-bright-white: #a5a5a5;
+  --catalog-bg: #FAFAFA; --catalog-fg: #58646a; --catalog-sidebar: #FAFAFA; --catalog-accent: #337d77; --catalog-on: #ffffff;
+  --term-black: #000000;
+  --term-red: #E53935;
+  --term-green: #91B859;
+  --term-yellow: #E2931D;
+  --term-blue: #6182B8;
+  --term-magenta: #9C3EDA;
+  --term-cyan: #39ADB5;
+  --term-white: #FFFFFF;
+  --term-bright-black: #90A4AE;
+  --term-bright-red: #E53935;
+  --term-bright-green: #91B859;
+  --term-bright-yellow: #E2931D;
+  --term-bright-blue: #6182B8;
+  --term-bright-magenta: #9C3EDA;
+  --term-bright-cyan: #39ADB5;
+  --term-bright-white: #FFFFFF;
+  /* r1#21: the state colours drawn as text, at 4.5:1 on this palette's surfaces. */
+  --success: #27712c;
+  --warning: #865a00;
+}
+/* Increase contrast (Settings › Appearance, or the system's; `theme.js` sets `data-contrast`): the lines at 1.5:1 and 2:1. */
+:root:root[data-palette="material-theme-lighter"][data-contrast="more"] {
+  --border: #c1c3c3;
+  --border-strong: #a7aaac;
+  --input-border: var(--border-strong);
+}

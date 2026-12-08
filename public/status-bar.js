@@ -1,0 +1,823 @@
+// The bottom status bar (modeled on Orca's `StatusBarSurface.tsx` + `StatusBarVisibilityMenu.tsx` and VS Code):
+// one crisp 26 px row at the window's foot, on by default (`status-bar`), toggled by View › Toggle Status Bar, ⌘K,
+// Settings › Appearance, or its right-click menu. Each segment is individually toggleable via right-click or Settings ›
+// Appearance through the shared `status-bar.items` preference (`prefs` event).
+//
+// Workspace items live on the left, focused-chat items on the right, with "This Mac" kept visible.
+//
+// Left side, the workspace:
+// - Machine & connection state (`machine`): `This Mac` or remote host mark + state; click opens machine menu.
+// - Git branch + worktree + dirty diff (`git`): branch icon, branch name, worktree mark if in a linked worktree, and
+//   `+added −removed` (or changed file count when no line diff); cached per `(chatId, cwd)` and refreshed only on chat
+//   switch, turn end, or git/index changes; click opens the right panel's `Changes` tab.
+// - Activity (`attention`): "1 needs you · 2 working" across every chat, so that from any chat one line says whether
+//   anything elsewhere needs the person; a click shows those chats and no others in the sidebar (the State filter's
+//   Needs you and Running, a chip saying so); shown only while one waits or works. Under 1280 px, icon and figure.
+// - Ports (`ports`): the open project's listening ports (`GET /api/project-ports`, the right panel's Ports), the first
+//   and how many more (under 1100 px its number alone); read at a project's change and every 15 s while the page is in
+//   sight, none of the agent CLIs Poly runs nor in the home folder (`ports.ts`); click opens Ports.
+// - Terminals (`terminals`): open terminals (terminal icon + count, toggles terminal), shown only when there is one.
+//
+// Right side, the chat in front:
+// - Sub-agents (`agents`): what the chat's Agents panel lists at work, by kind ("2 agents · 1 command", side chats too;
+//   spinner, opens `Agents`), shown only when there is some.
+// - Active model · effort · permission mode (`model`): focused chat's agent logo, model name, compact effort, and its
+//   permission mode in the composer's own words (`Full access` in amber, `Plan` in accent, the rest muted, and those
+//   hidden at narrow windows); click brings the chat tab to front if needed and opens `model.pick`. None while no agent
+//   is installed (the new chat's box marks its model control so).
+// - Context (`context`): "{n}% context left" in words ("{n}% ctx" under 1100 px; the box's ring says it on hover), when
+//   the focused chat's CLI reports it (amber at 25% left, red at 10%); click opens the `Brief` tab.
+// - Plan usage (`usage`): focused chat's tightest quota window, by its name (not under 1100 px), with agent mark +
+//   warning/critical tone; click opens `usage.open`.
+import { poly, shell } from './core.js';
+import { connectionMark, machineState } from './final-sidebar/shared.js';
+import { agentMark, agentName, connectionOf, keyOf, machineName, notConnected } from './projects.js';
+import { attentionCounts, showActive } from './sidebar.js';
+import { subagentName } from './final-frame/agents.js';
+
+const { el, icon } = poly.ui;
+const KEY = 'status-bar';
+const ITEMS_KEY = 'status-bar.items';
+export const DEFAULT_ITEMS = Object.freeze({
+  machine: true,
+  git: true,
+  attention: true,
+  ports: true,
+  terminals: true,
+  agents: true,
+  model: true,
+  context: true,
+  usage: true,
+});
+const SEGMENTS = [
+  ['machine', 'Machine'],
+  ['git', 'Git branch & changes'],
+  ['attention', 'Activity'],
+  ['ports', 'Ports'],
+  ['terminals', 'Terminals'],
+  ['agents', 'Sub-agents'],
+  ['model', 'Model & permissions'],
+  ['context', 'Context'],
+  ['usage', 'Usage'],
+];
+const EFFORT_WORDS = { none: 'None', minimal: 'Minimal', low: 'Light', medium: 'Medium', high: 'High', xhigh: 'Extra High', max: 'Max', ultra: 'Ultra' };
+// Poll listening ports while the page is visible.
+const PORTS_EVERY = 15_000;
+
+const shown = () => poly.store.get(KEY, true) !== false;
+// Stored segment visibility: migrates legacy `activity` preference into `agents` and `terminals` when not separately
+// configured, and keeps legacy Minimal presets minimal (leaving `attention` and `ports` off). Also read by Settings.
+const OLD_MINIMAL = { machine: true, git: false, activity: false, model: false, context: false, usage: true };
+export function readItems() {
+  const saved = poly.store.get(ITEMS_KEY, null);
+  const next = { ...DEFAULT_ITEMS };
+  if (saved && typeof saved === 'object') {
+    const oldMinimal = Object.entries(OLD_MINIMAL).every(([key, value]) => saved[key] === value);
+    for (const key of Object.keys(DEFAULT_ITEMS)) {
+      if (typeof saved[key] === 'boolean') next[key] = saved[key];
+      else if ((key === 'agents' || key === 'terminals') && typeof saved.activity === 'boolean') next[key] = saved.activity;
+      else if ((key === 'attention' || key === 'ports') && oldMinimal) next[key] = false;
+    }
+  }
+  return next;
+}
+const isDefaultItems = items => Object.keys(DEFAULT_ITEMS).every(key => items[key] === DEFAULT_ITEMS[key]);
+const setData = (node, name, value) => {
+  if (value) node.dataset[name] = value;
+  else delete node.dataset[name];
+};
+const formatEffort = value => (value ? EFFORT_WORDS[value] || `${String(value).charAt(0).toUpperCase()}${String(value).slice(1)}` : '');
+const shortNumber = value => (value >= 1_000_000 ? `${(value / 1_000_000).toFixed(1)}M` : value >= 1_000 ? `${Math.round(value / 1_000)}k` : String(value));
+
+export function mount(frame) {
+  let items = readItems();
+
+  const bar = el('footer', { id: 'status-bar', class: 'status-bar', 'aria-label': 'Status bar' });
+  const left = el('div', { class: 'status-side status-left' });
+  const right = el('div', { class: 'status-side status-right' });
+
+  const machine = el('button', {
+    type: 'button', class: 'status-item status-machine', 'aria-haspopup': 'menu',
+    onclick: event => machineMenu(event.currentTarget),
+  });
+  const git = el('button', {
+    type: 'button', class: 'status-item status-git', hidden: true,
+    onclick: () => openPanel('changes', 'view.review'),
+  });
+  const attention = el('button', {
+    type: 'button', class: 'status-item status-attention', hidden: true,
+    onclick: () => showActive(),
+  });
+  const ports = el('button', {
+    type: 'button', class: 'status-item status-ports', hidden: true,
+    onclick: () => openPanel('ports', 'view.ports'),
+  });
+  const agents = el('button', {
+    type: 'button', class: 'status-item status-agents', hidden: true,
+    onclick: () => openPanel('agents', 'view.agents'),
+  });
+  const terminals = el('button', {
+    type: 'button', class: 'status-item status-terminals', hidden: true,
+    onclick: () => poly.commands.run('view.bottom'),
+  });
+  // Live CUA pill, shown only when a CUA session is active (zero chrome when idle).
+  const cua = el('button', {
+    type: 'button', class: 'status-item status-cua', hidden: true,
+    onclick: () => poly.commands.run('cua.viewer'),
+  });
+  const model = el('button', {
+    type: 'button', class: 'status-item status-model', hidden: true,
+    onclick: () => openModelPicker(),
+  });
+  const context = el('button', {
+    type: 'button', class: 'status-item status-context', hidden: true,
+    onclick: () => openBrief(),
+  });
+  const usage = el('button', {
+    type: 'button', class: 'status-item status-usage', hidden: true,
+    onclick: event => poly.commands.run('usage.open', event.currentTarget),
+  });
+  // Settings button at the status bar's right end (with a sidebar-top fallback when the bar is hidden).
+  const settingsBtn = el('button', {
+    type: 'button', class: 'status-item status-settings', title: 'Settings (⌘,)', 'aria-label': 'Settings',
+    onclick: () => poly.commands.run('settings.open'),
+  }, icon('settings'));
+  const drawSettingsTitle = () => {
+    const key = keyOf('settings.open') || '⌘,';
+    settingsBtn.title = key ? `Settings (${key})` : 'Settings';
+  };
+  drawSettingsTitle();
+
+  left.append(machine, git, attention, ports, terminals, cua);
+  right.append(agents, model, context, usage, settingsBtn);
+  bar.append(left, right);
+  frame.append(bar);
+
+  function openPanel(id, command) {
+    if (poly.panels?.right?.open) Promise.resolve(poly.panels.right.open(id)).catch(shell.fail);
+    else poly.commands.run(command);
+  }
+  function openBrief() {
+    if (poly.brief?.open) poly.brief.open();
+    else openPanel('brief', 'view.right');
+  }
+  function openModelPicker() {
+    if (!poly.state.project) return;
+    const launch = () => {
+      if (poly.composer?.picker?.open) poly.composer.picker.open();
+      else poly.commands.run('model.pick');
+    };
+    if (poly.tabs?.isShown?.('chat')) {
+      launch();
+      return;
+    }
+    const openTabs = poly.tabs?.list?.() || [];
+    const hasOwnChat = openTabs.some(tab => tab.id === 'chat' || (tab.kind === 'chat' && tab.id === `chat:${poly.state.chatId}`));
+    if (!hasOwnChat) {
+      if (shell.tabs?.reopenChat) shell.tabs.reopenChat();
+      else poly.commands.run('tab.chat');
+      requestAnimationFrame(launch);
+      return;
+    }
+    poly.tabs.front('chat');
+    requestAnimationFrame(launch);
+  }
+
+  function setShown(value) {
+    poly.store.set(KEY, value);
+    apply();
+    shell.emit('prefs', { key: KEY });
+  }
+  function setItems(next) {
+    const before = items.ports;
+    const merged = { ...DEFAULT_ITEMS };
+    for (const key of Object.keys(DEFAULT_ITEMS)) {
+      if (typeof next?.[key] === 'boolean') merged[key] = next[key];
+    }
+    items = merged;
+    poly.store.set(ITEMS_KEY, merged);
+    if (!bar.hidden) {
+      draw();
+      if (items.git) ensureGit();
+    }
+    if (merged.ports !== before) readPorts();
+    shell.emit('prefs', { key: ITEMS_KEY });
+  }
+  function toggleItem(id) {
+    setItems({ ...items, [id]: !items[id] });
+  }
+  function apply() {
+    const on = shown();
+    bar.hidden = !on;
+    frame.classList.toggle('status-on', on);
+    document.documentElement.dataset.statusBar = on ? 'shown' : 'hidden';
+    if (on) {
+      draw();
+      if (items.git) ensureGit();
+    }
+    readPorts();
+  }
+
+  bar.addEventListener('contextmenu', event => {
+    event.preventDefault();
+    const current = readItems();
+    items = current;
+    poly.ui.menu(event, [
+      ...SEGMENTS.map(([id, label]) => ({ label, checked: Boolean(current[id]), run: () => toggleItem(id) })),
+      '-',
+      { label: 'Reset to Default', disabled: isDefaultItems(current), run: () => setItems({ ...DEFAULT_ITEMS }) },
+      { label: 'Hide Status Bar', run: () => setShown(false) },
+    ]);
+  });
+
+  poly.commands.register('view.status-bar', { title: 'Toggle Status Bar', run: () => { setShown(!shown()); return true; } });
+  // Items chosen elsewhere (Settings › Appearance, another window): drawn again, and the ports read where they come on.
+  function itemsChanged() {
+    const portsBefore = items.ports;
+    items = readItems();
+    if (!bar.hidden) {
+      draw();
+      if (items.git) ensureGit();
+    }
+    if (items.ports !== portsBefore) readPorts();
+  }
+  poly.on('prefs', event => {
+    if (event?.key === KEY && bar.hidden === shown()) apply();
+    else if (event?.key === ITEMS_KEY) itemsChanged();
+  });
+  window.addEventListener('storage', event => {
+    if (event.key === `poly:${KEY}`) apply();
+    else if (event.key === `poly:${ITEMS_KEY}`) itemsChanged();
+  });
+
+  // ---- Focused chat helpers ------------------------------------------------------------------------------------------
+  const focusedChat = () => (poly.state.chat && poly.state.chat.id === poly.state.chatId ? poly.state.chat : null);
+  // The focused chat's composer controls: `.tab-body.tab-chat` not set away (`core.js`, `chat-away`), even when behind
+  // another tab (File / Diff / Terminal).
+  const focused = selector => [...document.querySelectorAll(selector)].find(node => !node.closest('.chat-away')) || null;
+
+  // ---- 1. Machine & connection state ---------------------------------------------------------------------------------
+  function drawMachine() {
+    if (!items.machine) { machine.hidden = true; return; }
+    machine.hidden = false;
+    const id = poly.state.project?.connection || null;
+    const status = id ? connectionOf(id) : null;
+    const any = (poly.state.connections || []).length > 0;
+    if (id) {
+      const { word, tone, why } = machineState(status);
+      const away = status?.state !== 'connected';
+      setData(machine, 'tone', away ? tone : '');
+      machine.replaceChildren(
+        ...[connectionMark(id), el('span', { class: 'status-words' }, machineName(id)), away ? el('span', { class: 'status-state' }, word) : null].filter(Boolean),
+      );
+      machine.title = [`${machineName(id)} · ${word}`, why].filter(Boolean).join('\n');
+    } else {
+      setData(machine, 'tone', '');
+      machine.replaceChildren(
+        el('span', { class: 'connection-mark', 'data-tone': 'local' }, icon('server')),
+        el('span', { class: 'status-words' }, 'This Mac'),
+      );
+      machine.title = any ? 'This Mac' : 'This Mac · Add an SSH host';
+    }
+    machine.setAttribute('aria-label', machine.title.replace('\n', '. '));
+  }
+  function machineMenu(anchor) {
+    const id = poly.state.project?.connection || null;
+    import('./machines.js').then(module => {
+      const status = id ? connectionOf(id) : null;
+      if (status) { poly.ui.menu(anchor, module.machineItems(status)); return; }
+      const others = (poly.state.connections || []).map(item => ({
+        mark: connectionMark(item.id), label: item.name, detail: machineState(item).word, items: module.machineItems(item),
+      }));
+      poly.ui.menu(anchor, [
+        ...others,
+        others.length ? '-' : null,
+        { label: 'Add SSH host…', run: () => module.connectionDialog(() => {}).catch(shell.fail) },
+        ...(others.length ? [{ label: 'Manage connections…', run: () => poly.settings.open('connections') }] : []),
+      ]);
+    }).catch(shell.fail);
+  }
+
+  // ---- 2. Git branch + worktree + dirty diff (cached per `(chatId, cwd)`) --------------------------------------------
+  const gitCache = new Map();
+  let lastReviewAt = 0;
+  let lastTurn = { chatId: null, running: false };
+
+  function gitScope() {
+    const project = poly.state.project;
+    if (!project || project.available === false || notConnected(project)) return null;
+    const chatId = poly.state.chatId || null;
+    const chat = focusedChat();
+    const summary = chatId ? shell.chatSummary(chatId) : null;
+    const place = poly.worktree?.place?.();
+    if (chatId && place?.kind === 'missing') return null;
+    const checkout = summary?.checkout || chat?.checkout || null;
+    const cwd = chat?.cwd || checkout?.folder || project.path || '';
+    const key = `${chatId || `project:${project.id}`}:${cwd}`;
+    return { key, chatId, project, chat, summary, checkout, cwd };
+  }
+  function fetchGit(scope, { force = false } = {}) {
+    if (!items.git || bar.hidden || !scope) return;
+    const prev = gitCache.get(scope.key);
+    if (prev?.pending) return;
+    if (!force && prev?.fetchedAt) return;
+    if (force && prev?.fetchedAt && Date.now() - prev.fetchedAt < 800) return;
+    const entry = { ...(prev || {}), pending: true };
+    gitCache.set(scope.key, entry);
+    const path = scope.chatId
+      ? `/api/git?chatId=${encodeURIComponent(scope.chatId)}`
+      : `/api/git?projectId=${encodeURIComponent(scope.project.id)}`;
+    poly.get(path).then(result => {
+      const repo = result?.repositories?.[0];
+      const next = {
+        repo: Boolean(repo?.available),
+        branch: repo?.available ? (repo.branch || null) : null,
+        changed: repo?.available ? (Number(repo.totalChanges) || 0) : 0,
+        added: repo?.available && repo.lines ? (Number(repo.lines.added) || 0) : null,
+        removed: repo?.available && repo.lines ? (Number(repo.lines.removed) || 0) : null,
+        pending: false,
+        fetchedAt: Date.now(),
+      };
+      gitCache.set(scope.key, next);
+      if (gitCache.size > 40) gitCache.delete(gitCache.keys().next().value);
+      if (!bar.hidden && gitScope()?.key === scope.key) drawGit();
+    }, () => {
+      const latest = gitCache.get(scope.key);
+      if (latest === entry) gitCache.set(scope.key, { ...entry, pending: false, fetchedAt: entry.fetchedAt || Date.now() });
+    });
+  }
+  function ensureGit(force = false) {
+    const scope = gitScope();
+    if (scope) fetchGit(scope, { force });
+  }
+  function drawGit() {
+    if (!items.git) { git.hidden = true; return; }
+    const scope = gitScope();
+    if (!scope) { git.hidden = true; return; }
+    const cached = gitCache.get(scope.key) || null;
+    const review = scope.chatId ? poly.review?.reading?.(scope.chatId) || null : null;
+    const isRepo = review ? review.repo !== false
+      : cached?.fetchedAt ? cached.repo
+      : Boolean(scope.checkout?.branch || scope.checkout?.commit || scope.checkout?.kind === 'worktree' || scope.project?.repo);
+    if (!isRepo) { git.hidden = true; return; }
+    const branch = cached?.branch || scope.checkout?.branch || scope.checkout?.tree?.name || scope.checkout?.commit || '';
+    if (!branch) { git.hidden = true; return; }
+
+    const isWorktree = Boolean(
+      scope.checkout?.kind === 'worktree'
+      || scope.chat?.worktree
+      || scope.summary?.worktree
+      || scope.checkout?.tree?.primary === false,
+    );
+    const useReview = Boolean(review?.repo) && (!cached?.fetchedAt || lastReviewAt >= cached.fetchedAt);
+    const diff = useReview ? review : (cached?.fetchedAt ? cached : review);
+    const changed = Number(diff?.changed) || 0;
+    const added = diff?.added !== null && diff?.added !== undefined ? Number(diff.added) || 0 : 0;
+    const removed = diff?.removed !== null && diff?.removed !== undefined ? Number(diff.removed) || 0 : 0;
+
+    let diffNode = null;
+    if (changed > 0) {
+      if (added > 0 || removed > 0) {
+        diffNode = el('span', { class: 'status-diff' },
+          added > 0 ? el('span', { class: 'count-added' }, `+${added}`) : null,
+          removed > 0 ? el('span', { class: 'count-removed' }, `−${removed}`) : null);
+      } else {
+        diffNode = el('span', { class: 'status-diff status-dirty' }, `${changed} changed`);
+      }
+    }
+
+    git.hidden = false;
+    git.replaceChildren(...[
+      icon('branch'),
+      el('span', { class: 'status-words status-branch' }, branch),
+      isWorktree ? el('span', { class: 'status-wt', title: 'Linked worktree', 'aria-hidden': 'true' }, icon('worktrees')) : null,
+      diffNode,
+    ].filter(Boolean));
+    const parts = [
+      `${branch}${isWorktree ? ' · Worktree' : ''}`,
+      changed > 0 ? `${changed} uncommitted ${changed === 1 ? 'change' : 'changes'}${added || removed ? ` (+${added} −${removed})` : ''}` : 'Working tree clean',
+      'Click to open Changes',
+    ];
+    git.title = parts.join('\n');
+    git.setAttribute('aria-label', `Git ${parts.slice(0, 2).join('. ')}`);
+  }
+
+  // ---- 3. Activity: chats needing attention and working chats across the workspace -----------------------------------
+  // The words, and the figure alone that takes their place at narrow windows (`styles.css`), both drawn.
+  function drawAttention() {
+    const { needs, working } = items.attention ? attentionCounts() : { needs: 0, working: 0 };
+    attention.hidden = !needs && !working;
+    if (attention.hidden) return;
+    const part = (tone, mark, words, count) => [mark, el('span', { class: 'status-words status-attn-words', dataset: { tone } }, words),
+      el('span', { class: 'status-num status-attn-num', dataset: { tone } }, String(count))];
+    attention.replaceChildren(...[
+      ...(needs ? part('warn', icon('approval'), `${needs} ${needs === 1 ? 'needs' : 'need'} you`, needs) : []),
+      needs && working ? el('span', { class: 'status-sep', 'aria-hidden': 'true' }, '·') : null,
+      ...(working ? part('work', el('span', { class: 'spinner' }), `${working} working`, working) : []),
+    ].filter(Boolean));
+    const sentence = [needs ? `${needs} ${needs === 1 ? 'chat needs' : 'chats need'} you` : '', working ? `${working} working` : ''].filter(Boolean).join(' · ');
+    // No key named: ⌥⌘U is Activity's, which shows the unread chats too.
+    attention.title = `${sentence}\nClick to show them in the sidebar`;
+    attention.setAttribute('aria-label', `${sentence}. Show them in the sidebar`);
+  }
+
+  // ---- 3b. The open project's listening ports ------------------------------------------------------------------------
+  // Read as the right panel's Ports reads them; a reading for another project, or one overtaken by a newer, is dropped; a
+  // failed reading shows no ports here (the panel says why).
+  let portsAnswer = null;
+  let portsTimer = 0;
+  let portsTicket = 0;
+  function readPorts() {
+    clearTimeout(portsTimer);
+    const project = poly.state.project;
+    if (!items.ports || bar.hidden || !project || project.available === false || notConnected(project) || document.visibilityState !== 'visible') {
+      portsAnswer = null;
+      drawPorts();
+      return;
+    }
+    const ticket = ++portsTicket;
+    poly.get(`/api/project-ports?projectId=${encodeURIComponent(project.id)}`).then(answer => {
+      if (ticket !== portsTicket) return;
+      portsAnswer = { project: project.id, ports: Array.isArray(answer?.ports) ? answer.ports : [] };
+    }, () => {
+      if (ticket === portsTicket) portsAnswer = null;
+    }).finally(() => {
+      if (ticket !== portsTicket) return;
+      drawPorts();
+      portsTimer = setTimeout(readPorts, PORTS_EVERY);
+    });
+  }
+  function drawPorts() {
+    const list = items.ports && portsAnswer && poly.state.project && portsAnswer.project === poly.state.project.id ? [...new Set(portsAnswer.ports.map(port => port.port))] : [];
+    ports.hidden = !list.length;
+    if (ports.hidden) return;
+    // Under 1100 px the port's number alone, how many more in the tooltip (`styles.css`).
+    ports.replaceChildren(...[icon('globe'), el('span', { class: 'status-words' }, el('span', { class: 'status-long' }, ':'), String(list[0])), list.length > 1 ? el('span', { class: 'status-num status-more status-long' }, `+${list.length - 1}`) : null].filter(Boolean));
+    const lines = portsAnswer.ports.map(port => `${port.address && !['*', '0.0.0.0', '::'].includes(port.address) ? port.address : 'localhost'}:${port.port}${port.process ? ` · ${port.process}` : ''}`);
+    ports.title = `Listening: ${lines.join(', ')}\nClick to open Ports`;
+    ports.setAttribute('aria-label', `${list.length === 1 ? 'Port' : 'Ports'} ${list.join(', ')} listening. Open Ports`);
+  }
+  document.addEventListener('visibilitychange', () => readPorts());
+
+  // ---- 3c. The chat's work in the background and the open terminals (shown ONLY when count > 0) -------------------
+  // What the right panel's Agents lists as at work, each by its kind's word (`final-frame/agents.js` `items`, its kind
+  // marks): sub-agents (kind `agent`), commands left running (`command`), the CLI's other tasks (`task`: a monitor, a
+  // workflow) and the side chats a turn runs in (its "Side chats"): "2 agents · 1 command"; the tooltip names each.
+  // Where the bar has no room for those words, and always under 1100 px, "2 agents +2" (`fitWork`); under 600 px the
+  // agent's mark and the whole count (`styles.css`), not a second spinner beside Activity's, or the approval mark while
+  // one waits for the person.
+  const KINDS = { agent: ['agent', 'agents'], command: ['command', 'commands'], task: ['task', 'tasks'], side: ['side chat', 'side chats'] };
+  const kindOf = task => (KINDS[task.kind] ? task.kind : 'task');
+  const workName = task => String((task.kind === 'agent' ? subagentName(task) : task.title || task.name) || (task.kind === 'side' ? 'Side chat' : 'Background task')).trim();
+  function drawActivity() {
+    const chat = focusedChat();
+    const on = items.agents && poly.state.project;
+    const background = on ? (chat?.background || []).filter(task => task.state === 'running' || task.state === 'waiting') : [];
+    const sides = on ? (chat?.sides || []).filter(side => side.status === 'running').map(side => ({ ...side, kind: 'side' })) : [];
+    const live = [...background, ...sides];
+    const waiting = background.some(task => task.state === 'waiting');
+    agents.hidden = live.length === 0;
+    if (!agents.hidden) {
+      const counted = Object.entries(KINDS).map(([kind, [one, many]]) => {
+        const count = live.filter(task => kindOf(task) === kind).length;
+        return count ? { count, words: `${count} ${count === 1 ? one : many}` } : null;
+      }).filter(Boolean);
+      const said = counted.map(part => part.words).join(' · ');
+      // Short, the first kind and how many more, as the ports item says its first and "+N" (`fitWork`, `styles.css`).
+      const short = `${counted[0].words}${live.length > counted[0].count ? ` +${live.length - counted[0].count}` : ''}`;
+      setData(agents, 'tone', waiting ? 'warn' : 'work');
+      // Under 600 px the agent's mark in the spinner's place; one waiting keeps its approval mark there, as above.
+      const mark = waiting ? null : icon('agent');
+      mark?.classList.add('status-narrow');
+      agents.replaceChildren(...[waiting ? icon('approval') : el('span', { class: 'spinner' }), mark,
+        el('span', { class: 'status-words status-wide' }, el('span', { class: 'status-long' }, said), el('span', { class: 'status-short' }, short)),
+        el('span', { class: 'status-num status-narrow' }, String(live.length))].filter(Boolean));
+      const shown = live.slice(0, 8).map(task => `${workName(task)} (${KINDS[kindOf(task)][0]})`);
+      agents.title = [`At work: ${said}`, ...shown, live.length > shown.length ? `and ${live.length - shown.length} more` : '',
+        waiting ? 'One waits for you' : '', 'Click to open Agents'].filter(Boolean).join('\n');
+      agents.setAttribute('aria-label', `At work: ${said}${waiting ? ', one waits for you' : ''}. Open Agents`);
+    }
+
+    const openTerms = items.terminals && poly.state.project && poly.tabs?.list ? poly.tabs.list().filter(tab => tab.kind === 'terminal').length : 0;
+    terminals.hidden = openTerms === 0;
+    if (!terminals.hidden) {
+      terminals.replaceChildren(icon('terminal'), el('span', { class: 'status-num' }, String(openTerms)));
+      const words = `${openTerms} open ${openTerms === 1 ? 'terminal' : 'terminals'}`;
+      terminals.title = `${words}\nClick to toggle terminal`;
+      terminals.setAttribute('aria-label', `${words}. Toggle terminal`);
+    }
+  }
+
+  // ---- 3b. Live CUA pill (shown ONLY when cua.active is true) --------------------------------------------------------
+  let cuaState = null;
+  function drawCua() {
+    const active = Boolean(cuaState?.active);
+    cua.hidden = !active;
+    if (!active) return;
+    const paused = Boolean(cuaState?.paused);
+    const takeover = Boolean(cuaState?.takenOver || cuaState?.takeover || (paused && /\b(take\s*over|takeover|human|manual)\b/i.test(cuaState?.pauseReason || '')));
+    const label = takeover ? 'CUA · Takeover' : paused ? 'CUA · Paused' : 'CUA';
+    setData(cua, 'tone', paused ? 'warn' : 'work');
+    cua.replaceChildren(el('span', { class: 'status-cua-dot', 'aria-hidden': 'true' }), icon('monitor'), el('span', { class: 'status-words' }, label));
+    const lines = [
+      cuaState?.target ? `${label} · ${cuaState.target}` : label,
+      cuaState?.pauseReason || cuaState?.lastAction || '',
+      'Click to open Live CUA Viewer',
+    ].filter(Boolean);
+    cua.title = lines.join('\n');
+    cua.setAttribute('aria-label', `${label}. Open Live CUA Viewer`);
+  }
+  poly.on('cua', event => {
+    const status = event?.status || event;
+    if (!status || typeof status !== 'object') return;
+    cuaState = { ...(cuaState || {}), ...status };
+    if (!bar.hidden) drawCua();
+  });
+  shell.ready.then(() => poly.get('/api/cua/status').then(status => {
+    if (status && typeof status === 'object') {
+      cuaState = status;
+      if (!bar.hidden) drawCua();
+    }
+  }, () => {}));
+
+  // ---- 4. Active model · effort · elevated permission mode -----------------------------------------------------------
+  function drawModel() {
+    if (!items.model || !poly.state.project) { model.hidden = true; return; }
+    const trigger = watched?.[0] || focused('.picker-trigger');
+    const effortEl = watched?.[1] || focused('.effort-control');
+    const permEl = watched?.[2] || focused('.permissions');
+    const planEl = watched?.[3] || focused('.plan-mode');
+    const readOnlyEl = watched?.[4] || focused('.read-only');
+    const chat = focusedChat();
+    const sel = chat?.selection || null;
+    // No agent installed (the new chat's box, `model-picker.js`): no agent or mode named, as the box names none.
+    if (trigger?.hasAttribute('data-no-agent')) { model.hidden = true; return; }
+
+    let mark = null;
+    let agentLabel = '';
+    let modelLabel = '';
+    if (trigger) {
+      mark = trigger.querySelector('.agent-mark')?.cloneNode(true) || null;
+      agentLabel = trigger.querySelector('.picker-agent')?.textContent?.trim() || '';
+      const picked = trigger.querySelector('.picker-model')?.textContent?.trim() || '';
+      modelLabel = picked && picked !== 'Default model' ? picked : '';
+    } else if (sel?.agent || chat?.agent) {
+      const agentId = sel?.agent || chat?.agent;
+      mark = agentMark(agentId);
+      agentLabel = agentName(agentId);
+      modelLabel = sel?.model || '';
+    }
+    const primaryLabel = modelLabel || agentLabel;
+    if (!primaryLabel) { model.hidden = true; return; }
+
+    let effortLabel = '';
+    if (effortEl && !effortEl.hidden) {
+      const level = effortEl.querySelector('.effort-level')?.textContent?.trim() || '';
+      const speed = (effortEl.querySelector('.effort-speed')?.textContent || '').replace(/^\s*·\s*/, '').trim();
+      effortLabel = [level && level !== 'Effort' ? level : '', speed].filter(Boolean).join(' · ');
+    } else if (!effortEl && sel?.effort) {
+      effortLabel = formatEffort(sel.effort);
+    }
+
+    let badge = null;
+    const planOn = planEl ? !planEl.hidden : Boolean(sel?.plan);
+    const readOnlyOn = readOnlyEl ? !readOnlyEl.hidden : sel?.access === 'read';
+    const fullOn = permEl ? (!permEl.hidden && permEl.classList.contains('full')) : sel?.approval === 'full';
+    // Display the active permission mode in the composer's own terminology ("Bypass permissions (CLI)" for Claude Code,
+    // "Full access" for Codex). Always shown; default/plain modes are muted and hidden first on narrow windows (`data-plain`).
+    const modeWord = permEl && !permEl.hidden ? permEl.querySelector('.permission-word')?.textContent?.trim() || '' : '';
+    if (planOn) badge = { label: 'Plan', tone: 'info' };
+    else if (readOnlyOn) badge = { label: 'Read only', tone: 'muted' };
+    else if (fullOn) badge = { label: modeWord || 'Full access', tone: 'warn' };
+    else if (modeWord) badge = { label: modeWord, tone: 'muted', plain: true };
+
+    model.hidden = false;
+    model.replaceChildren(
+      ...[
+        mark,
+        el('span', { class: 'status-words status-model-name' }, primaryLabel),
+        effortLabel ? el('span', { class: 'status-sep', 'aria-hidden': 'true' }, '·') : null,
+        effortLabel ? el('span', { class: 'status-effort' }, effortLabel) : null,
+        badge ? el('span', { class: 'status-sep', 'aria-hidden': 'true', 'data-plain': badge.plain ? '' : null }, '·') : null,
+        badge ? el('span', { class: 'status-mode', 'data-tone': badge.tone, 'data-plain': badge.plain ? '' : null }, badge.label) : null,
+      ].filter(Boolean),
+    );
+    const titleParts = [
+      agentLabel && modelLabel && !modelLabel.toLowerCase().startsWith(agentLabel.toLowerCase()) ? `${agentLabel} · ${modelLabel}` : primaryLabel,
+      effortLabel ? `${effortLabel} effort` : '',
+      badge ? badge.label : '',
+    ].filter(Boolean);
+    model.title = `${titleParts.join(' · ')}\nClick to select model`;
+    model.setAttribute('aria-label', `Model ${titleParts.join(', ')}. Select model`);
+  }
+
+  // ---- 5. Context ----------------------------------------------------------------------------------------------------
+  // Context remaining shown in words ("{n}% context left"), matching Claude Code's prompt footer. Uses each CLI adapter's
+  // own figure: Codex reports percent remaining, Claude reports percent used, and ACP agents report `used` of `window`;
+  // hidden when unavailable. Amber at 25% left, red at 10%.
+  function drawContext() {
+    if (!items.context || !poly.state.project) { context.hidden = true; return; }
+    const chat = focusedChat();
+    const agent = chat?.status === 'running' ? chat.turn?.agent : chat?.selection?.agent || chat?.agent;
+    const reading = (chat?.status === 'running' ? chat.turn?.context : null) || (agent ? chat?.agents?.[agent]?.context : null) || null;
+    let left = null;
+    const figures = reading && [typeof reading.used === 'number' && `${shortNumber(reading.used)} used`, typeof reading.window === 'number' && `of ${shortNumber(reading.window)}`].filter(Boolean).join(' ');
+    const agentList = poly.state.project ? poly.agentsOf?.(poly.state.project.id) || [] : poly.state.agents || [];
+    if (agent && agentList.find(item => item.id === agent)?.kind === 'acp' && typeof reading?.used === 'number' && typeof reading?.window === 'number' && reading.window > 0) {
+      left = Math.round(100 - (reading.used / reading.window) * 100);
+    } else if (typeof reading?.percent === 'number' && (reading.sense === 'left' || reading.sense === 'used')) {
+      left = Math.round(reading.sense === 'left' ? reading.percent : 100 - reading.percent);
+    }
+    context.hidden = left === null;
+    if (context.hidden) return;
+    left = Math.max(0, Math.min(100, left));
+    setData(context, 'level', left <= 10 ? 'critical' : left <= 25 ? 'low' : '');
+    const words = `${left}% context left`;
+    // Under 1100 px use the compact form ("31% ctx") so the branch name keeps room (`styles.css`).
+    context.replaceChildren(el('span', { class: 'status-words status-long' }, words), el('span', { class: 'status-words status-short' }, `${left}% ctx`));
+    context.title = [figures ? `${words} (${figures} tokens)` : words, 'Click to open Brief'].join('\n');
+    context.setAttribute('aria-label', `${words}. Open Brief`);
+  }
+
+  // ---- 6. Plan usage -------------------------------------------------------------------------------------------------
+  function drawUsage() {
+    if (!items.usage || !poly.state.project) { usage.hidden = true; return; }
+    const ring = watched?.[5] || focused('.usage-ring');
+    const figure = watched?.[6] || focused('.usage-figure');
+    const figureShown = Boolean(figure && !figure.hidden && figure.textContent);
+    const ringShown = Boolean(ring && !ring.hidden);
+    const shareEl = ringShown ? ring.querySelector('.usage-ring-share') : null;
+    const share = shareEl && !shareEl.hidden ? shareEl.textContent.trim() : '';
+    const failed = ringShown && ring.dataset.error === 'true';
+    const stale = ringShown && ring.dataset.stale === 'true';
+    // Include the CLI's window name ("5-hour", Codex's "5h", "Weekly") before the percentage so weekly limits are not
+    // misread as 5-hour limits.
+    const windowName = ringShown ? ring.dataset.window || '' : '';
+    const label = figureShown ? figure.textContent : share ? `${share} left` : failed ? 'Usage unavailable' : '';
+    usage.hidden = !label;
+    if (usage.hidden) return;
+    const level = figureShown ? ''
+      : failed && !share ? 'critical'
+      : stale ? (ring.dataset.level === 'critical' ? 'critical' : 'low')
+      : ring.dataset.level || '';
+    setData(usage, 'level', level);
+    const mark = figureShown ? null : ring.querySelector('.agent-mark')?.cloneNode(true) || null;
+    // The window's name given up under 1100 px (`styles.css`), what is left of it kept.
+    const named = !figureShown && share && windowName;
+    usage.replaceChildren(...[mark, el('span', { class: 'status-words' }, named ? [el('span', { class: 'status-long' }, `${windowName} `), label] : label)].filter(Boolean));
+    usage.title = figureShown ? figure.title : ring.title;
+    usage.setAttribute('aria-label', `Usage. ${usage.title.replace(/\n/g, ' ')}`);
+  }
+
+  // ---- Observe only the focused composer's indicator nodes (never the text input) ------------------------------------
+  let watched = null;
+  let queued = false;
+  const scheduleObserved = () => {
+    if (queued || bar.hidden) return;
+    queued = true;
+    queueMicrotask(() => {
+      queued = false;
+      if (bar.hidden) return;
+      drawModel();
+      drawContext();
+      drawUsage();
+    });
+  };
+  const watcher = new MutationObserver(scheduleObserved);
+  function watch() {
+    const next = [
+      focused('.picker-trigger'),
+      focused('.effort-control'),
+      focused('.permissions'),
+      focused('.plan-mode'),
+      focused('.read-only'),
+      focused('.usage-ring'),
+      focused('.usage-figure'),
+    ];
+    if (watched && next.every((node, i) => node === watched[i])) return;
+    watcher.disconnect();
+    watched = next;
+    for (const node of watched) {
+      if (node) watcher.observe(node, { attributes: true, childList: true, characterData: true, subtree: true });
+    }
+  }
+
+  // The bar fitted where it is full, as the composer folds its controls where its row is short (`composer.js` `fit`):
+  // first the work item's whole words give way to its short form ("2 agents +2"; under 1100 px always, `styles.css`),
+  // then the model's effort, so that a name is never cut while a lesser fact beside it stands; then, where an item
+  // would still be cut (the model's name gives way first, as designed), the context (the box's ring says it) and the
+  // model (the composer's picker), as under 600 px. A word cut by its own width cap (a long branch) is no crowding; an
+  // item is cut where its words, not its padding, pass its side's edge. Checked once a frame after the bar's contents or
+  // width change; the classes it sets are no change it watches.
+  const wideBar = window.matchMedia('(min-width: 1100px)');
+  let fitQueued = false;
+  function fitWork() {
+    fitQueued = false;
+    agents.classList.remove('status-brief');
+    model.classList.remove('status-lean', 'status-gone');
+    context.classList.remove('status-gone');
+    if (bar.hidden) return;
+    const shown = node => Boolean(node.offsetParent) && getComputedStyle(node).display !== 'none';
+    const reach = (item, end) => {
+      const boxes = [...item.children].filter(shown).map(node => node.getBoundingClientRect()).filter(box => box.width);
+      return boxes.length ? (end ? Math.max(...boxes.map(box => box.right)) : Math.min(...boxes.map(box => box.left))) : null;
+    };
+    const clipped = () => {
+      const last = [...left.children].filter(item => !item.hidden && shown(item)).at(-1);
+      const first = [...right.children].find(item => !item.hidden && shown(item));
+      const lastEnd = last ? reach(last, true) : null;
+      const firstStart = first ? reach(first, false) : null;
+      return (lastEnd !== null && lastEnd > left.getBoundingClientRect().right + 0.5)
+        || (firstStart !== null && firstStart < right.getBoundingClientRect().left - 0.5);
+    };
+    const squeezed = () => [...bar.querySelectorAll('.status-words')].filter(words => {
+      if (!shown(words) || words.scrollWidth <= words.clientWidth + 1) return false;
+      const cap = parseFloat(getComputedStyle(words).maxWidth);
+      return !(cap > 0) || words.clientWidth < cap - 1;
+    });
+    const crowded = () => clipped() || squeezed().length > 0;
+    const cut = () => clipped() || squeezed().some(words => !words.classList.contains('status-model-name'));
+    if (!agents.hidden && wideBar.matches && crowded()) agents.classList.add('status-brief');
+    if (!model.hidden && crowded()) model.classList.add('status-lean');
+    if (!context.hidden && cut()) context.classList.add('status-gone');
+    if (!model.hidden && cut()) model.classList.add('status-gone');
+  }
+  const fitSoon = () => { if (!fitQueued) { fitQueued = true; requestAnimationFrame(fitWork); } };
+  if (typeof ResizeObserver === 'function') new ResizeObserver(fitSoon).observe(bar);
+  new MutationObserver(fitSoon).observe(bar, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['hidden'] });
+
+  function draw() {
+    drawMachine();
+    drawGit();
+    drawAttention();
+    drawPorts();
+    drawActivity();
+    drawCua();
+    watch();
+    drawModel();
+    drawContext();
+    drawUsage();
+  }
+
+  // Event subscriptions — keep git refreshes bounded strictly to chat switch, turn end, and git/index events.
+  let portsProject = null;
+  poly.on('route', () => {
+    const chat = focusedChat();
+    lastTurn = { chatId: poly.state.chatId || null, running: chat?.status === 'running' };
+    if (bar.hidden) return;
+    draw();
+    ensureGit(false);
+    // A project's ports are read at once when it opens; the chats of one project share its reading.
+    if (poly.state.project?.id !== portsProject) { portsProject = poly.state.project?.id || null; readPorts(); }
+  });
+  // Refresh workspace-wide Activity counts when any chat summary updates.
+  poly.on('summary', () => { if (!bar.hidden) drawAttention(); });
+  poly.on('chat', () => {
+    const chatId = poly.state.chatId || null;
+    const chat = focusedChat();
+    const running = chat?.status === 'running';
+    const ended = lastTurn.chatId === chatId && lastTurn.running && !running;
+    lastTurn = { chatId, running };
+    if (bar.hidden) return;
+    draw();
+    if (ended) ensureGit(true);
+  });
+  poly.on('review', event => {
+    if (event?.chat && event.chat !== poly.state.chatId) return;
+    lastReviewAt = Date.now();
+    if (bar.hidden) return;
+    drawGit();
+    const scope = gitScope();
+    if (scope) fetchGit(scope, { force: true });
+  });
+  poly.on('index', () => {
+    if (bar.hidden) return;
+    const scope = gitScope();
+    if (scope) {
+      const cached = gitCache.get(scope.key);
+      const branchNow = scope.checkout?.branch || null;
+      if (branchNow && cached?.branch && branchNow !== cached.branch) {
+        cached.branch = branchNow;
+        fetchGit(scope, { force: true });
+      } else if (!cached?.fetchedAt) {
+        fetchGit(scope, { force: false });
+      }
+    }
+    draw();
+  });
+  poly.on('worktree', () => {
+    if (bar.hidden) return;
+    draw();
+    ensureGit(true);
+  });
+  poly.on('connection', () => {
+    if (bar.hidden) return;
+    draw();
+    ensureGit(false);
+  });
+  for (const type of ['usage', 'agents', 'tabs', 'layout', 'models', 'settings']) {
+    poly.on(type, () => { if (!bar.hidden) draw(); });
+  }
+  poly.on('keys', drawSettingsTitle);
+  apply();
+}

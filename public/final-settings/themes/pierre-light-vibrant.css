@@ -1,0 +1,53 @@
+/* Pierre Light Vibrant — palette adapted from pierrecomputer/pierre (Apache-2.0); see THIRD_PARTY_NOTICES.md */
+/* Fetched by theme.js when this palette is in force; `:root:root` so that it wins over styles.css wherever it is linked. */
+:root:root[data-palette="pierre-light-vibrant"] {
+  --bg: var(--catalog-bg); --sidebar: var(--catalog-sidebar); --panel-bg: var(--catalog-sidebar);
+  --text: var(--catalog-fg); --text-strong: var(--catalog-fg); --syntax-text: var(--catalog-fg);
+  --overlay-bg: color-mix(in srgb, var(--bg), var(--text) 5%); --surface-raised: var(--overlay-bg);
+  --surface-input: var(--overlay-bg); --surface-strong: color-mix(in srgb, var(--bg), var(--text) 16%);
+  --bubble-bg: var(--surface-strong); --code-bg: var(--bg); --code-inline-bg: color-mix(in srgb, var(--text) 8%, transparent);
+  --hover: color-mix(in srgb, var(--text) 7%, transparent); --list-active: var(--surface-strong); --chip-bg: var(--hover);
+  --border: color-mix(in srgb, var(--bg), var(--text) 11.3%); --border-strong: color-mix(in srgb, var(--bg), var(--text) 20.2%); --input-border: var(--border-strong);
+  --muted: color-mix(in srgb, var(--bg), var(--text) 75%); --faint: var(--muted);
+  --accent: var(--catalog-accent); --accent-strong: var(--accent); --on-accent: var(--catalog-on);
+  --focus: var(--catalog-fg); --link: var(--catalog-fg); --selection: var(--surface-strong);
+  --term-black: #000000;
+  --term-red: #cd3131;
+  --term-green: #107c10;
+  --term-yellow: #949800;
+  --term-blue: #0451a5;
+  --term-magenta: #bc05bc;
+  --term-cyan: #0598bc;
+  --term-white: #555555;
+  --term-bright-black: #666666;
+  --term-bright-red: #cd3131;
+  --term-bright-green: #14ce14;
+  --term-bright-yellow: #b5ba00;
+  --term-bright-blue: #0451a5;
+  --term-bright-magenta: #bc05bc;
+  --term-bright-cyan: #0598bc;
+  --term-bright-white: #a5a5a5;
+  --catalog-bg: color(display-p3 1.000000 1.000000 1.000000); --catalog-fg: color(display-p3 0.039216 0.039216 0.039216); --catalog-sidebar: color(display-p3 0.960784 0.960784 0.960784); --catalog-accent: color(display-p3 0.308664 0.645271 1.000000); --catalog-on: #000000;
+  --term-black: color(display-p3 0.113725 0.113725 0.113725);
+  --term-red: color(display-p3 0.838044 0.219378 0.220424);
+  --term-green: color(display-p3 0.266455 0.667541 0.435918);
+  --term-yellow: color(display-p3 0.883654 0.721037 0.210874);
+  --term-blue: color(display-p3 0.227104 0.537899 0.881328);
+  --term-magenta: color(display-p3 0.733164 0.179473 0.572580);
+  --term-cyan: color(display-p3 0.246852 0.642335 0.817202);
+  --term-white: color(display-p3 0.737255 0.737255 0.737255);
+  --term-bright-black: color(display-p3 0.113725 0.113725 0.113725);
+  --term-bright-red: color(display-p3 0.838044 0.219378 0.220424);
+  --term-bright-green: color(display-p3 0.516667 0.680013 0.208825);
+  --term-bright-yellow: color(display-p3 0.883654 0.721037 0.210874);
+  --term-bright-blue: color(display-p3 0.227104 0.537899 0.881328);
+  --term-bright-magenta: color(display-p3 0.733164 0.179473 0.572580);
+  --term-bright-cyan: color(display-p3 0.246852 0.642335 0.817202);
+  --term-bright-white: color(display-p3 0.737255 0.737255 0.737255);
+}
+/* Increase contrast (Settings › Appearance, or the system's; `theme.js` sets `data-contrast`): the lines at 1.5:1 and 2:1. */
+:root:root[data-palette="pierre-light-vibrant"][data-contrast="more"] {
+  --border: #c4c4c4;
+  --border-strong: #ababab;
+  --input-border: var(--border-strong);
+}

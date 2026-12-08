@@ -1,0 +1,68 @@
+/* Agent-session tabs (`final-conversation/side.js`) and a sub-agent's name and state wherever they are drawn. Loaded
+   with the chat (`background.js`), since the chat's own sub-agent lines are drawn before any tab opens. An agent
+   session's conversation and box are the chat's own containers (`.conversation`, `.composer-place`), so `chat.css`
+   draws them as it draws the chat; what is here is only what a session has and the chat has not. */
+
+/* ---- Sub-agent heading & state: drawn at the chat's own size and contrast, never small grey text; the secondary
+   "tool uses · tokens" count under a row may stay compact. ---- */
+/* The chat's line for a sub-agent (`conversation.js` `agentLine`): its name in its tone and its state in the text's own
+   colour, both at the chat's body size, where the chat drew them at 13 and 12 px, the state faint. */
+.agent-step { font-size: var(--text-base); }
+.agent-step .step-state { font-size: var(--text-base); color: var(--fg); }
+/* The right panel's Agents (`final-frame/agents.js`): the name at the body size, the state and its time readable, its
+   colour kept where it says something (running, waiting, failed). */
+:is(.wb-agent, .wb-trace-agent) .wb-agent-name { font-size: var(--text-base); }
+.wb-agent .wb-agent-state { font-size: var(--text-sm); }
+.wb-agent .wb-agent-state:not([data-state="running"], [data-state="waiting"], [data-state="failed"]) { color: var(--fg); }
+/* A sub-agent's request on its card names it (`final-tasks/cards.js`, "{name} asks"). */
+p.card-asker { font-size: var(--text-base); font-weight: 500; color: var(--fg); }
+/* A command's tab (`final-frame/item.js`): its state readable beside its name. */
+.item-tab .item-head .item-state { font-size: var(--text-sm); color: var(--fg); }
+
+/* Sender label for a message not written by the user (`conversation.js` `messageNode`), over its bubble; and, in the
+   chat that sent it, whom it went to (`sentNode`). */
+:is(.message-user, .message-sent) > .message-from { width: fit-content; margin-bottom: 4px; padding: 0 4px; font-size: var(--text-base); line-height: 22px; color: var(--fg); }
+/* An added-while-working message inside an open turn fold keeps even spacing above and below its bubble, as intermediate
+   replies in the fold do (`chat.css`): its hover actions float in the gap without adding a 28 px dead band. */
+.turn-fold .message-user.message-steer > .message-actions { position: absolute; right: 0; top: 100%; z-index: 1; height: 22px; padding: 0 0 0 var(--space-2); background: var(--bg); }
+
+/* ---- An agent-session tab ---- */
+.agent-session { display: flex; flex-direction: column; flex: 1 1 auto; height: 100%; min-height: 0; }
+.agent-session:focus { outline: none; }
+.agent-session > .conversation { flex: 1 1 0; }
+/* Stop with "Esc" on it once a first Esc has asked to stop, as the Codex app widens its own (`keyboardShortcutLabel`). */
+.agent-session .round-btn.armed { width: auto; padding: 0 8px; grid-auto-flow: column; gap: 4px; }
+/* What the box says of a send it could not make, in the CLI's or the engine's words. */
+.agent-session .session-status { margin: 0; padding: 0 12px; font-size: var(--text-sm); line-height: 20px; color: var(--danger); }
+
+/* A sub-agent's head: one line over its conversation, in the chat's column, at the chat's body size: the agent's mark,
+   the sub-agent's name (and the path a Codex sub-agent was spawned at, where its CLI keeps no words of its task), its
+   state, whose sub-agent it is (the chat's title, which opens it), and what is done to it. In a narrow window the chat's
+   title gives way first, then the name, each ending in an ellipsis; the state and the buttons stay whole. */
+.session-head { flex: none; display: flex; align-items: center; gap: 8px; width: 100%; max-width: var(--chat-outer-width, calc(768px + 48px)); min-width: 0; min-height: 48px; margin: 0 auto; padding: 8px 24px; font-size: var(--text-base); line-height: 20px; color: var(--fg); white-space: nowrap; }
+/* A side chat's line, under its box as the main chat's line of Local and its branch is (`chat.css` `.composer-footer`):
+   its row's height and its text's size, colour and inset those chips' own, so that the boxes beside each other align. */
+.side-conversation-tab .side-foot { flex-wrap: nowrap; min-width: 0; min-height: 28px; font-size: var(--text-sm); line-height: 20px; color: var(--fg-muted); white-space: nowrap; }
+.side-conversation-tab .side-foot > .session-who { padding-left: 8px; }
+.side-conversation-tab .side-foot > .session-who > :first-child { width: 14px; height: 14px; }
+.side-conversation-tab .side-foot .session-of { color: var(--fg-muted); }
+.side-conversation-tab .side-foot .session-tools { gap: 0; }
+.session-tools .btn-small .icon { width: 14px; height: 14px; color: var(--fg-muted); }
+.session-who { display: inline-flex; align-items: center; gap: 8px; flex: 0 1 auto; min-width: 0; }
+.session-who > :first-child:not(.session-name) { flex: none; width: 16px; height: 16px; }
+.session-name { flex: 0 0 auto; max-width: 220px; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 600; color: var(--fg-strong); }
+.session-task { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--fg); }
+.session-of { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--fg); }
+.session-parent { height: auto; padding: 0; border: 0; background: none; color: var(--link); font: inherit; cursor: pointer; }
+.session-parent:hover { text-decoration: underline; }
+.session-state { flex: none; color: var(--fg); }
+.session-state[data-state="running"] { color: var(--link); }
+.session-state[data-state="waiting"] { color: var(--warn); }
+.session-state[data-state="failed"] { color: var(--danger); }
+.session-tools { display: flex; align-items: center; gap: 6px; flex: none; margin-left: auto; }
+.session-tools:empty { display: none; }
+.session-tools .btn-small { padding: 0 8px; }
+/* The line where a sub-agent goes on in a session of its own: the chat's note, at a size and contrast that read. */
+.subagent-session .chat-log .note:not(.note-error) { font-size: var(--text-sm); line-height: 20px; color: var(--fg); }
+/* The one line over a sub-agent's box (`boxWords`), in the chat's column, or where the box would stand. */
+.session-quiet { flex: none; width: 100%; max-width: var(--chat-outer-width, calc(768px + 48px)); margin: 0 auto; padding: 4px 24px 8px; font-size: var(--text-sm); line-height: 20px; color: var(--fg); }

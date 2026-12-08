@@ -1,0 +1,55 @@
+/* Pierre Light Soft — palette adapted from pierrecomputer/pierre (Apache-2.0); see THIRD_PARTY_NOTICES.md */
+/* Fetched by theme.js when this palette is in force; `:root:root` so that it wins over styles.css wherever it is linked. */
+:root:root[data-palette="pierre-light-soft"] {
+  --bg: var(--catalog-bg); --sidebar: var(--catalog-sidebar); --panel-bg: var(--catalog-sidebar);
+  --text: var(--catalog-fg); --text-strong: var(--catalog-fg); --syntax-text: var(--catalog-fg);
+  --overlay-bg: color-mix(in srgb, var(--bg), var(--text) 5%); --surface-raised: var(--overlay-bg);
+  --surface-input: var(--overlay-bg); --surface-strong: color-mix(in srgb, var(--bg), var(--text) 16%);
+  --bubble-bg: var(--surface-strong); --code-bg: var(--bg); --code-inline-bg: color-mix(in srgb, var(--text) 8%, transparent);
+  --hover: color-mix(in srgb, var(--text) 7%, transparent); --list-active: var(--surface-strong); --chip-bg: var(--hover);
+  --border: color-mix(in srgb, var(--bg), var(--text) 14.8%); --border-strong: color-mix(in srgb, var(--bg), var(--text) 26.7%); --input-border: var(--border-strong);
+  --muted: #535353; --faint: var(--muted);
+  --accent: var(--catalog-accent); --accent-strong: var(--accent); --on-accent: var(--catalog-on);
+  --focus: var(--catalog-fg); --link: var(--catalog-fg); --selection: var(--surface-strong);
+  --term-black: #000000;
+  --term-red: #cd3131;
+  --term-green: #107c10;
+  --term-yellow: #949800;
+  --term-blue: #0451a5;
+  --term-magenta: #bc05bc;
+  --term-cyan: #0598bc;
+  --term-white: #555555;
+  --term-bright-black: #666666;
+  --term-bright-red: #cd3131;
+  --term-bright-green: #14ce14;
+  --term-bright-yellow: #b5ba00;
+  --term-bright-blue: #0451a5;
+  --term-bright-magenta: #bc05bc;
+  --term-bright-cyan: #0598bc;
+  --term-bright-white: #a5a5a5;
+  --catalog-bg: #ffffff; --catalog-fg: #525252; --catalog-sidebar: #f7f7f7; --catalog-accent: #009fff; --catalog-on: #000000;
+  --term-black: #1d1d1d;
+  --term-red: #ff2e3f;
+  --term-green: #0dbe4e;
+  --term-yellow: #ffca00;
+  --term-blue: #009fff;
+  --term-magenta: #e130ac;
+  --term-cyan: #08c0ef;
+  --term-white: #bcbcbc;
+  --term-bright-black: #1d1d1d;
+  --term-bright-red: #ff2e3f;
+  --term-bright-green: #86c427;
+  --term-bright-yellow: #ffca00;
+  --term-bright-blue: #009fff;
+  --term-bright-magenta: #e130ac;
+  --term-bright-cyan: #08c0ef;
+  --term-bright-white: #bcbcbc;
+  /* r1#21: the state colours drawn as text, at 4.5:1 on this palette's surfaces. */
+  --success: #28722d;
+}
+/* Increase contrast (Settings › Appearance, or the system's; `theme.js` sets `data-contrast`): the lines at 1.5:1 and 2:1. */
+:root:root[data-palette="pierre-light-soft"][data-contrast="more"] {
+  --border: #c8c8c8;
+  --border-strong: #adadad;
+  --input-border: var(--border-strong);
+}

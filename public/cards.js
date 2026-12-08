@@ -1,0 +1,167 @@
+// Action cards displayed beneath the active turn: pending CLI requests from `ChatState.turn.requests` and
+// `ChatState.pending` (`src/contract.ts`, `PendingRequest`) answered via `Answer`, plus questions Codex attached to its
+// last reply (until the user's next message, answered via a normal send). Each card renders the request's `title`,
+// `description`, and `choices` under a heading naming the asking agent with its logo mark.
+import { subagentName } from './final-frame/agents.js';
+import { taskNative } from './notify.js';
+const RECOMMENDED = /\s*\(recommended\)\s*$/i;
+
+export function createCards(view) {
+  const { poly, make, button } = view;
+  const node = make('div', 'cards');
+  let built = new Map();
+  // Lazy-load the card builders (`final-tasks/cards.js`) on the first card a chat needs.
+  let builders = null, loading = null, latest = null;
+  const load = () => (loading ||= import('./final-tasks/cards.js').then(module => { builders = module.cardBuilders(view, { planActions, hooksRead }); })
+    .catch(error => { loading = null; throw error; }));
+  // Review hooks card is drawn only when the chat's Codex reports hooks needing approval (enabled, unmanaged, untrusted,
+  // or modified). Queried once via `hooks/list` through the running session (`reviewHooks`) the first time a Codex turn
+  // becomes steerable (`turn.steerable`), so merely opening a chat neither queries nor spawns a process.
+  const hookCounts = new Map();
+  function hooksRead(chatId, inventory) {
+    const count = (inventory?.data || []).flatMap(entry => entry.hooks || [])
+      .filter(hook => hook.enabled && !hook.isManaged && ['untrusted', 'modified'].includes(hook.trustStatus)).length;
+    hookCounts.set(chatId, count);
+    if (latest?.id === chatId) update(latest);
+    return count;
+  }
+  // Plan summary actions (open in side panel, download) shown at the head of a plan in the conversation (`conversation.js`
+  // `planCard`). The plan tab is scoped to its own chat (`core.js` `makePanel`).
+  function planActions(text, id) {
+    const actions = make('span', 'plan-message-tools');
+    const tool = (label, name, run) => { const node = button('icon-btn', '', run); node.title = label; node.setAttribute('aria-label', label); node.append(view.svg(name)); return node; };
+    actions.append(tool('Open plan in side panel', 'panel-right', () => {
+      const panelId = `plan:${poly.state.chatId}:${id}`;
+      poly.panels.right.add({ id: panelId, title: 'Plan', closable: true, chat: poly.state.chatId, mount: host => {
+        const body = make('div', 'brief-tab markdown');
+        view.markdown(body, text);
+        host.append(body);
+      } });
+      poly.panels.right.open(panelId);
+    }), tool('Download plan', 'download', async () => {
+      try {
+        if (poly.app.native) await taskNative('savePlan', { text });
+        else {
+          const url = URL.createObjectURL(new Blob([text], { type: 'text/markdown;charset=utf-8' }));
+          const link = make('a');
+          link.href = url;
+          link.download = 'plan.md';
+          link.click();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+        }
+      } catch (error) { view.fail(error); }
+    }));
+    return actions;
+  }
+
+  // Whether the user is currently typing: the composer has text, or focus is in another text input.
+  function typing() {
+    const active = document.activeElement;
+    if (!active || active === document.body) return false;
+    if (active.classList?.contains('composer-input')) return Boolean(active.value.trim());
+    return Boolean(active.closest?.('input, textarea, [contenteditable="true"], .xterm, .cm-editor'));
+  }
+
+  // Questions Codex attached to its last reply (valid until the user sends a follow-up), shaped for a question card.
+  function replyRequest(records) {
+    const index = records.findLastIndex(record => record.type === 'message' && record.role === 'assistant' && record.questions?.length);
+    if (index < 0 || records.slice(index + 1).some(record => record.type === 'message' && record.role === 'user')) return null;
+    const message = records[index];
+    return {
+      id: `reply-${message.id}`, agent: message.agent, sub: null,
+      ask: { questions: message.questions.map((question, position) => ({
+        id: `q${position + 1}`, header: '', question: question.title, multiple: false, other: true, secret: false,
+        options: (question.options || []).map(label => ({ label, description: '', recommended: RECOMMENDED.test(label) })),
+      })) },
+    };
+  }
+  function autoReviewOffer(records) {
+    const chat = view.chat();
+    const review = chat?.automaticReviews;
+    const supported = (chat?.background || []).filter(task => task.canMessage).map(task => task.id).join(',');
+    return review?.items.length ? { id: `reviews-${review.revision}-${chat?.agents?.codex?.session}-${supported}`, kind: 'auto-review', agent: 'codex', reviews: review.items, ended: review.ended } : null;
+  }
+  function planOffer(records) {
+    const index = records.findLastIndex(record => record.type === 'message' && record.role === 'assistant' && record.plan);
+    if (index < 0) return null;
+    const message = records[index];
+    const after = records.slice(index + 1);
+    if (after.some(record => record.type === 'turn' || (record.type === 'message' && record.role === 'user'))) return null;
+    if (!after.some(record => record.type === 'turn-end' && record.turn === message.turn && record.status === 'completed')) return null;
+    return { id: `implement-${message.id}`, kind: 'implement', agent: message.agent, sub: null };
+  }
+  let opening = false;
+  function route() { opening = true; }
+  // Label an asking sub-agent using its canonical `subagentName` from the chat's list so it matches its sidebar row and
+  // tab header, falling back to the name on the request.
+  function asked(request) {
+    const chat = latest;
+    const item = request?.sub && [...(chat?.background || []), ...(chat?.subagents || [])].find(task => task.id === request.sub.id);
+    return item ? { ...request, sub: { ...request.sub, name: subagentName(item) } } : request;
+  }
+  function update(chat) {
+    const requests = [...(chat?.turn?.requests || []), ...(chat?.pending || [])];
+    // Turns withdrawn by a rewind record are excluded from the conversation along with their reply questions and plan,
+    // matching `withdrawnTurns` in `conversation.js`.
+    const all = poly.state.records || [];
+    const undone = new Set(all.filter(record => record.type === 'rewind-undo').map(record => record.rewind));
+    const withdrawn = Array.isArray(chat?.withdrawn) ? new Set(chat.withdrawn)
+      : new Set(all.filter(record => record.type === 'rewind' && !(record.by && undone.has(record.by))).map(record => record.turn));
+    const records = withdrawn.size ? all.filter(record => !(record.turn && withdrawn.has(record.turn))) : all;
+    const reply = chat && chat.status !== 'running' ? replyRequest(records) : null;
+    const offer = chat && chat.status !== 'running' ? planOffer(records) : null;
+    const reviews = autoReviewOffer(records);
+    if (chat?.turn?.agent === 'codex' && chat.turn.steerable && !hookCounts.has(chat.id)) {
+      hookCounts.set(chat.id, 0);
+      poly.get(view.chatPath(chat.id, 'hooks')).then(inventory => hooksRead(chat.id, inventory), () => {});
+    }
+    const hookCount = chat?.selection?.agent === 'codex' ? hookCounts.get(chat.id) : 0;
+    const hooks = hookCount ? { id: `hooks-${chat.id}`, kind: 'hooks', chatId: chat.id, count: hookCount } : null;
+    // What waits for nothing (a reply's questions, the plan's offer) takes no focus. The offer is known by its id, since a
+    // card kept from an earlier drawing holds that drawing's request.
+    const idle = request => request === reply || ['auto-review', 'hooks'].includes(request.kind) || (Boolean(offer) && request.id === offer.id);
+    const wanted = [...requests, ...[reply, offer, reviews, hooks].filter(Boolean)];
+    latest = chat;
+    if (!builders && wanted.some(request => !built.has(request.id))) { load().then(() => update(latest)).catch(view.fail); return; }
+    const { hooksCard, approvalCard, questionCard, autoReviewCard, implementCard } = builders || {};
+    const next = new Map();
+    let fresh = null;
+    for (const request of wanted) {
+      let card = built.get(request.id);
+      if (!card) {
+        if (request === offer) card = implementCard(request);
+        else if (request === reviews) card = autoReviewCard(request);
+        else if (request === hooks) card = hooksCard(request);
+        else card = request.kind === 'approval' || request.kind === 'plan' ? approvalCard(asked(request)) : questionCard(asked(request), request === reply);
+        card.request = request;
+        if (!fresh && !idle(request)) fresh = card;
+      }
+      next.set(request.id, card);
+    }
+    built = next;
+    view.setChildren(node, [...next.values()].map(card => card.node));
+    // Focus a newly appearing blocking card (and bind its keys) unless the user is typing, or when switching to a chat
+    // with an already-waiting card once its records load.
+    const target = fresh || (opening && chat ? [...next.values()].find(card => !idle(card.request)) : null);
+    if (chat) opening = false;
+    // Scroll any newly arriving prompt card into view even while typing so it cannot stay hidden below follow-ups or a
+    // tall composer (`conversation.js` `reveal`).
+    if (target) requestAnimationFrame(() => {
+      if (!target.node.isConnected) return;
+      if (target === fresh) view.reveal?.(target.node);
+      if (!typing()) target.focus();
+    });
+  }
+  // Esc denies a waiting approval regardless of focus: the focused card if any, otherwise the first waiting approval.
+  function deny() {
+    const cards = [...built.values()].filter(card => card.deny);
+    const target = cards.find(card => card.node.contains(document.activeElement)) || cards[0];
+    return target ? target.deny() : false;
+  }
+  // Else Esc skips a focused question card.
+  function skipFocused() {
+    const card = [...built.values()].find(item => item.skip && item.node.contains(document.activeElement));
+    return card ? card.skip() : false;
+  }
+  return { node, update, route, deny, skipFocused, planActions };
+}

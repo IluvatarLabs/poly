@@ -1,0 +1,87 @@
+/* Gruvbox Light: Herdr state.rs:371; terminal: Orca popular-light.ts:129. */
+/* Fetched by theme.js when this palette is in force; `:root:root` so that it wins over styles.css wherever it is linked. */
+:root:root[data-palette="gruvbox-light"] {
+  color-scheme: light;
+  --bg: #fbf1c7;
+  --sidebar: #f3eac1;
+  --panel-bg: #f3eac1;
+  --overlay-bg: #fefbee;
+  --surface-raised: #f5ebc3;
+  --surface-input: #fefbee;
+  --surface-strong: #fefbee;
+  --bubble-bg: #f0e6be;
+  --code-bg: #f3eac1;
+  --code-inline-bg: #3c38360d;
+  --hover: #3c38360a;
+  --list-active: #ece2bb;
+  --chip-bg: #3c38360d;
+  --border: #e4dab5;
+  --border-strong: #cfc6a4;
+  --input-border: #cfc6a3;
+  --text: #3c3836;
+  --text-strong: #242220;
+  --muted: #504945;
+  --faint: #514b46;
+  --accent: #076678;
+  --accent-strong: #065a6a;
+  --on-accent: #ffffff;
+  --focus: #076678;
+  --link: #076678;
+  --selection: #ebdbb2;
+  --search-match: #b5761440;
+  --search-match-current: #b57614;
+  --search-match-current-text: #1f1f1f;
+  --codex: #427b58;
+  --codex-bg: #427b5814;
+  --claude: #af3a03;
+  --claude-bg: #af3a0314;
+  --gemini: #076678;
+  --gemini-bg: #07667814;
+  --success: #6a6500;
+  --success-bg: #79740e14;
+  --warning: #8b5800;
+  --warning-bg: #b5761414;
+  --warning-border: #b5761459;
+  --danger: #9d0006;
+  --danger-bg: #9d00060f;
+  --danger-border: #9d000640;
+  --syntax-text: #3c3836;
+  --syntax-keyword: #8f3f71;
+  --syntax-string: #79740e;
+  --syntax-comment: #504945;
+  --syntax-number: #af3a03;
+  --syntax-function: #076678;
+  --syntax-property: #427b58;
+  --backdrop: #3c38364c;
+  --shadow-sm: 0 1px 2px #3c383614;
+  --shadow-lg: 0 16px 48px #3c383630, 0 0 0 1px #3c38360f;
+  --step-read: #076678;
+  --step-run: #8f3f71;
+  --step-edit: #b57614;
+  --step-add: #79740e;
+  --step-delete: #9d0006;
+  --step-web: #427b58;
+  --step-agent: #af3a03;
+  --term-black: #fbf1c7;
+  --term-red: #cc241d;
+  --term-green: #98971a;
+  --term-yellow: #d79921;
+  --term-blue: #458588;
+  --term-magenta: #b16286;
+  --term-cyan: #689d6a;
+  --term-white: #7c6f64;
+  --term-bright-black: #928374;
+  --term-bright-red: #9d0006;
+  --term-bright-green: #79740e;
+  --term-bright-yellow: #b57614;
+  --term-bright-blue: #076678;
+  --term-bright-magenta: #8f3f71;
+  --term-bright-cyan: #427b58;
+  --term-bright-white: #3c3836;
+}
+/* Increase contrast (Settings › Appearance, or the system's; `theme.js` sets `data-contrast`): the lines at 1.5:1 and 2:1. */
+:root:root[data-palette="gruvbox-light"][data-contrast="more"] {
+  --border: #c5bc9c;
+  --border-strong: #a9a288;
+  --input-border: #aaa387;
+}

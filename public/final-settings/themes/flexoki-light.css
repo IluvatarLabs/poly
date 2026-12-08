@@ -1,0 +1,87 @@
+/* Flexoki Light: OpenCode flexoki.json "light"; terminal: by role (ours). */
+/* Fetched by theme.js when this palette is in force; `:root:root` so that it wins over styles.css wherever it is linked. */
+:root:root[data-palette="flexoki-light"] {
+  color-scheme: light;
+  --bg: #fffcf0;
+  --sidebar: #f5f3e7;
+  --panel-bg: #f5f3e7;
+  --overlay-bg: #fffefa;
+  --surface-raised: #f8f5e9;
+  --surface-input: #fffefa;
+  --surface-strong: #fffefa;
+  --bubble-bg: #f1eee2;
+  --code-bg: #f5f3e7;
+  --code-inline-bg: #100f0f0d;
+  --hover: #100f0f0a;
+  --list-active: #ece9de;
+  --chip-bg: #100f0f0d;
+  --border: #e5e3d8;
+  --border-strong: #d1cec4;
+  --input-border: #d1cec4;
+  --text: #100f0f;
+  --text-strong: #0a0909;
+  --muted: #52514e;
+  --faint: #53514e;
+  --accent: #205ea6;
+  --accent-strong: #1c5392;
+  --on-accent: #ffffff;
+  --focus: #205ea6;
+  --link: #205ea6;
+  --selection: #ced9e0;
+  --search-match: #ad830140;
+  --search-match-current: #ad8301;
+  --search-match-current-text: #100f0f;
+  --codex: #24837b;
+  --codex-bg: #24837b14;
+  --claude: #bc5215;
+  --claude-bg: #bc521514;
+  --gemini: #205ea6;
+  --gemini-bg: #205ea614;
+  --success: #587000;
+  --success-bg: #66800b14;
+  --warning: #836300;
+  --warning-bg: #ad830114;
+  --warning-border: #ad830159;
+  --danger: #af3029;
+  --danger-bg: #af30290f;
+  --danger-border: #af302940;
+  --syntax-text: #100f0f;
+  --syntax-keyword: #66800b;
+  --syntax-string: #24837b;
+  --syntax-comment: #6f6e69;
+  --syntax-number: #bc5215;
+  --syntax-function: #205ea6;
+  --syntax-property: #24837b;
+  --backdrop: #100f0f4c;
+  --shadow-sm: 0 1px 2px #100f0f14;
+  --shadow-lg: 0 16px 48px #100f0f30, 0 0 0 1px #100f0f0f;
+  --step-read: #205ea6;
+  --step-run: #5e409d;
+  --step-edit: #ad8301;
+  --step-add: #66800b;
+  --step-delete: #af3029;
+  --step-web: #24837b;
+  --step-agent: #bc5215;
+  --term-black: #100f0f;
+  --term-red: #af3029;
+  --term-green: #66800b;
+  --term-yellow: #ad8301;
+  --term-blue: #205ea6;
+  --term-magenta: #5e409d;
+  --term-cyan: #24837b;
+  --term-white: #c3c1b8;
+  --term-bright-black: #6f6e69;
+  --term-bright-red: #af3029;
+  --term-bright-green: #66800b;
+  --term-bright-yellow: #ad8301;
+  --term-bright-blue: #205ea6;
+  --term-bright-magenta: #5e409d;
+  --term-bright-cyan: #24837b;
+  --term-bright-white: #e2e0d5;
+}
+/* Increase contrast (Settings › Appearance, or the system's; `theme.js` sets `data-contrast`): the lines at 1.5:1 and 2:1. */
+:root:root[data-palette="flexoki-light"][data-contrast="more"] {
+  --border: #c6c4bb;
+  --border-strong: #aeaba3;
+  --input-border: #acaaa2;
+}

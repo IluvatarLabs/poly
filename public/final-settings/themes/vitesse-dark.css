@@ -1,0 +1,53 @@
+/* Vitesse Dark — palette adapted from antfu/vscode-theme-vitesse (MIT); see THIRD_PARTY_NOTICES.md */
+/* Fetched by theme.js when this palette is in force; `:root:root` so that it wins over styles.css wherever it is linked. */
+:root:root[data-palette="vitesse-dark"] {
+  --bg: var(--catalog-bg); --sidebar: var(--catalog-sidebar); --panel-bg: var(--catalog-sidebar);
+  --text: var(--catalog-fg); --text-strong: var(--catalog-fg); --syntax-text: var(--catalog-fg);
+  --overlay-bg: color-mix(in srgb, var(--bg), var(--text) 5%); --surface-raised: var(--overlay-bg);
+  --surface-input: var(--overlay-bg); --surface-strong: color-mix(in srgb, var(--bg), var(--text) 16%);
+  --bubble-bg: var(--surface-strong); --code-bg: var(--bg); --code-inline-bg: color-mix(in srgb, var(--text) 8%, transparent);
+  --hover: color-mix(in srgb, var(--text) 7%, transparent); --list-active: var(--surface-strong); --chip-bg: var(--hover);
+  --border: color-mix(in srgb, var(--bg), var(--text) 11.4%); --border-strong: color-mix(in srgb, var(--bg), var(--text) 18.6%); --input-border: var(--border-strong);
+  --muted: #aaa79d; --faint: var(--muted);
+  --accent: var(--catalog-accent); --accent-strong: var(--accent); --on-accent: var(--catalog-on);
+  --focus: var(--catalog-fg); --link: var(--catalog-fg); --selection: var(--surface-strong);
+  --term-black: #000000;
+  --term-red: #cd3131;
+  --term-green: #0dbc79;
+  --term-yellow: #e5e510;
+  --term-blue: #2472c8;
+  --term-magenta: #bc3fbc;
+  --term-cyan: #11a8cd;
+  --term-white: #e5e5e5;
+  --term-bright-black: #666666;
+  --term-bright-red: #f14c4c;
+  --term-bright-green: #23d18b;
+  --term-bright-yellow: #f5f543;
+  --term-bright-blue: #3b8eea;
+  --term-bright-magenta: #d670d6;
+  --term-bright-cyan: #29b8db;
+  --term-bright-white: #e5e5e5;
+  --catalog-bg: #121212; --catalog-fg: #dbd7caee; --catalog-sidebar: #121212; --catalog-accent: #4d9375; --catalog-on: #000000;
+  --term-black: #393a34;
+  --term-red: #cb7676;
+  --term-green: #4d9375;
+  --term-yellow: #e6cc77;
+  --term-blue: #6394bf;
+  --term-magenta: #d9739f;
+  --term-cyan: #5eaab5;
+  --term-white: #dbd7ca;
+  --term-bright-black: #777777;
+  --term-bright-red: #cb7676;
+  --term-bright-green: #4d9375;
+  --term-bright-yellow: #e6cc77;
+  --term-bright-blue: #6394bf;
+  --term-bright-magenta: #d9739f;
+  --term-bright-cyan: #5eaab5;
+  --term-bright-white: #ffffff;
+}
+/* Increase contrast (Settings › Appearance, or the system's; `theme.js` sets `data-contrast`): the lines at 1.5:1 and 2:1. */
+:root:root[data-palette="vitesse-dark"][data-contrast="more"] {
+  --border: #3e3e3c;
+  --border-strong: #514f4c;
+  --input-border: var(--border-strong);
+}

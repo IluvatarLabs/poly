@@ -1,0 +1,1958 @@
+{
+  "about": "Each maker whose own page, read on the day given, documents setting up Claude Code or Codex (a model's maker, or a gateway such as OpenRouter), and what that page says to write there: for Claude Code its user settings env (beside which Poly writes the key into both credential variables, or, for an option keyed by ANTHROPIC_API_KEY, the token empty, and ANTHROPIC_CUSTOM_HEADERS and every provider switch empty, so that nothing of the person’s fills a header or turns the request elsewhere, also where the page writes ANTHROPIC_API_KEY empty); for Codex its model_providers table as the page writes it (the key in experimental_bearer_token; wire_api only where the page sets one, Codex’s default otherwise), the top-level settings the page sets as Codex’s defaults (config, of which Poly writes none and reads model alone, the maker’s first model in the model menu) and the model list the page gives, if it gives one (without it the menu shows that first model alone). Every option names the page its values were read from (page), the day (read), and in notes what of the page it leaves out or writes otherwise, and why: a setting that would override what a person chooses in a chat (effort); a step that changes the person’s sign-in (/logout) or their own Codex preferences; a script or command of the page’s, not run; another setup of the page’s, not offered. A maker’s page for one CLI that is not offered at all says why in the notes of its option for the other. Two Claude Code options may share an address (Kimi Code’s two plans), told apart by the values the settings hold. A maker may also name, in agents, each agent that carries providers of its own whose setup its own page documents (OpenCode, Hermes Agent, Kilo, Pi, by Poly's ids), with that page and the day read, and keyPage where that page links a key page other than the maker's first option's: Settings names the maker, with that key page, where it runs that agent's own connect command, and Poly writes nothing of that agent's; an agent a page only lists, with no page of its own, is left out, said in agentNotes. A maker may carry earns: true, the one maker whose use earns for Poly’s maker, listed first and offered at a usage limit; which maker earns is configurable by Poly's maintainers. In its place earns may be an object, which marks the maker the same way and may carry link, Poly’s referral link for it, which its Get a key opens, and gives, what that link gives the person (“10% off your first order”), said in one line under its key field with the fact that Poly earns from it. Read by src/final-machines/provider-catalogue.ts.",
+  "makers": [
+    {
+      "id": "alibaba",
+      "name": "Alibaba Model Studio",
+      "claude": [
+        {
+          "id": "token-plan",
+          "label": "Token Plan",
+          "page": "https://www.alibabacloud.com/help/en/model-studio/claude-code",
+          "read": "2026-12-05",
+          "keyIn": "ANTHROPIC_AUTH_TOKEN",
+          "keyPage": "https://modelstudio.console.alibabacloud.com/subscription/token-plan/personal",
+          "notes": [
+            "The page's advice to set CLAUDE_CODE_MAX_OUTPUT_TOKENS if long outputs are truncated is conditional, and left to the person.",
+            "The page's answer to skipping Anthropic's sign-in, setting hasCompletedOnboarding in ~/.claude.json, Claude Code's own state file, is left out."
+          ],
+          "env": {
+            "ANTHROPIC_BASE_URL": "https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic",
+            "ANTHROPIC_MODEL": "auto",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "qwen3.6-flash",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": "qwen3.8-flash",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": "qwen4-max",
+            "CLAUDE_CODE_SUBAGENT_MODEL": "auto",
+            "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "983616"
+          }
+        },
+        {
+          "id": "pay-as-you-go",
+          "label": "Pay as you go, Singapore",
+          "page": "https://www.alibabacloud.com/help/en/model-studio/claude-code",
+          "read": "2026-12-05",
+          "keyIn": "ANTHROPIC_AUTH_TOKEN",
+          "keyPage": "https://modelstudio.console.alibabacloud.com/ap-southeast-1/model/settings/api-key",
+          "notes": [
+            "The address is the one the page's troubleshooting table gives for a pay-as-you-go key (sk-), which needs no Workspace ID; it serves Singapore, as the page's own key page says of dashscope-intl.",
+            "The page's answer to skipping Anthropic's sign-in, setting hasCompletedOnboarding in ~/.claude.json, Claude Code's own state file, is left out."
+          ],
+          "env": {
+            "ANTHROPIC_BASE_URL": "https://dashscope-intl.aliyuncs.com/apps/anthropic",
+            "ANTHROPIC_MODEL": "qwen3.7-max",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "qwen3.6-flash",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": "qwen3.7-max",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": "qwen3.7-max",
+            "CLAUDE_CODE_SUBAGENT_MODEL": "qwen3.7-max"
+          }
+        },
+        {
+          "id": "coding-plan",
+          "label": "Coding Plan",
+          "page": "https://www.alibabacloud.com/help/en/model-studio/claude-code",
+          "read": "2026-12-05",
+          "keyIn": "ANTHROPIC_AUTH_TOKEN",
+          "keyPage": "https://modelstudio.console.alibabacloud.com/ap-southeast-1/subscription/coding-plan",
+          "notes": [
+            "The page's answer to skipping Anthropic's sign-in, setting hasCompletedOnboarding in ~/.claude.json, Claude Code's own state file, is left out."
+          ],
+          "env": {
+            "ANTHROPIC_BASE_URL": "https://coding-intl.dashscope.aliyuncs.com/apps/anthropic",
+            "ANTHROPIC_MODEL": "qwen3.7-plus",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "qwen3.7-plus",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": "qwen3.7-plus",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": "qwen3.7-plus",
+            "CLAUDE_CODE_SUBAGENT_MODEL": "qwen3.7-plus"
+          }
+        }
+      ],
+      "codex": [
+        {
+          "id": "token-plan",
+          "label": "Token Plan",
+          "page": "https://www.alibabacloud.com/help/en/model-studio/codex",
+          "read": "2026-12-05",
+          "keyPage": "https://modelstudio.console.alibabacloud.com/subscription/token-plan/personal",
+          "notes": [
+            "The page keeps the key in a shell variable (env_key); Poly keeps it in experimental_bearer_token, where Codex keeps a key in its own configuration, so that no shell variable is needed.",
+            "The page’s model list is written into CODEX_HOME as models-<provider id>.json, a file of Poly’s own that no configuration names: a chat on this provider starts its codex app-server with it (-c model_catalog_json), so that OpenAI’s list stays whole everywhere else; its models are the page’s. It goes when the provider is removed."
+          ],
+          "provider": {
+            "id": "Token_Plan",
+            "name": "Token_Plan",
+            "base_url": "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+            "wire_api": "responses"
+          },
+          "config": {
+            "model": "auto"
+          },
+          "modelCatalog": {
+            "models": [
+              {
+                "slug": "auto",
+                "display_name": "auto",
+                "description": "DashScope model: auto",
+                "default_reasoning_level": "medium",
+                "supported_reasoning_levels": [
+                  {
+                    "effort": "low",
+                    "description": "Fast responses with lighter reasoning"
+                  },
+                  {
+                    "effort": "medium",
+                    "description": "Balances speed and reasoning depth"
+                  },
+                  {
+                    "effort": "high",
+                    "description": "Greater reasoning depth for complex problems"
+                  },
+                  {
+                    "effort": "xhigh",
+                    "description": "Extra high reasoning depth for complex problems"
+                  }
+                ],
+                "context_window": 1000000,
+                "effective_context_window_percent": 95,
+                "supports_parallel_tool_calls": false,
+                "supports_image_detail_original": false,
+                "input_modalities": [
+                  "text"
+                ],
+                "shell_type": "default",
+                "visibility": "list",
+                "supported_in_api": true,
+                "priority": 1,
+                "base_instructions": "",
+                "support_verbosity": false,
+                "supports_reasoning_summaries": false,
+                "experimental_supported_tools": [],
+                "truncation_policy": {
+                  "mode": "bytes",
+                  "limit": 10000
+                }
+              },
+              {
+                "slug": "qwen4-max",
+                "display_name": "qwen4-max",
+                "description": "DashScope model: qwen4-max",
+                "default_reasoning_level": "high",
+                "supported_reasoning_levels": [
+                  {
+                    "effort": "low",
+                    "description": "Fast responses with lighter reasoning"
+                  },
+                  {
+                    "effort": "high",
+                    "description": "Balances speed and reasoning depth"
+                  },
+                  {
+                    "effort": "xhigh",
+                    "description": "Extra high reasoning depth for complex problems"
+                  }
+                ],
+                "context_window": 983616,
+                "effective_context_window_percent": 95,
+                "supports_parallel_tool_calls": false,
+                "supports_image_detail_original": true,
+                "input_modalities": [
+                  "text",
+                  "image"
+                ],
+                "shell_type": "default",
+                "visibility": "list",
+                "supported_in_api": true,
+                "priority": 2,
+                "base_instructions": "",
+                "support_verbosity": false,
+                "supports_reasoning_summaries": false,
+                "experimental_supported_tools": [],
+                "truncation_policy": {
+                  "mode": "bytes",
+                  "limit": 10000
+                }
+              },
+              {
+                "slug": "qwen3.8-max",
+                "display_name": "qwen3.8-max",
+                "description": "DashScope model: qwen3.8-max",
+                "default_reasoning_level": "xhigh",
+                "supported_reasoning_levels": [
+                  {
+                    "effort": "low",
+                    "description": "Fast responses with lighter reasoning"
+                  },
+                  {
+                    "effort": "medium",
+                    "description": "Balances speed and reasoning depth"
+                  },
+                  {
+                    "effort": "xhigh",
+                    "description": "Extra high reasoning depth for complex problems"
+                  }
+                ],
+                "context_window": 983616,
+                "effective_context_window_percent": 95,
+                "supports_parallel_tool_calls": false,
+                "supports_image_detail_original": true,
+                "input_modalities": [
+                  "text",
+                  "image"
+                ],
+                "shell_type": "default",
+                "visibility": "list",
+                "supported_in_api": true,
+                "priority": 3,
+                "base_instructions": "",
+                "support_verbosity": false,
+                "supports_reasoning_summaries": false,
+                "experimental_supported_tools": [],
+                "truncation_policy": {
+                  "mode": "bytes",
+                  "limit": 10000
+                }
+              },
+              {
+                "slug": "qwen3.8-flash",
+                "display_name": "qwen3.8-flash",
+                "description": "DashScope model: qwen3.8-flash",
+                "default_reasoning_level": "xhigh",
+                "supported_reasoning_levels": [
+                  {
+                    "effort": "low",
+                    "description": "Fast responses with lighter reasoning"
+                  },
+                  {
+                    "effort": "medium",
+                    "description": "Balances speed and reasoning depth"
+                  },
+                  {
+                    "effort": "xhigh",
+                    "description": "Extra high reasoning depth for complex problems"
+                  }
+                ],
+                "context_window": 983616,
+                "effective_context_window_percent": 95,
+                "supports_parallel_tool_calls": false,
+                "supports_image_detail_original": true,
+                "input_modalities": [
+                  "text",
+                  "image"
+                ],
+                "shell_type": "default",
+                "visibility": "list",
+                "supported_in_api": true,
+                "priority": 4,
+                "base_instructions": "",
+                "support_verbosity": false,
+                "supports_reasoning_summaries": false,
+                "experimental_supported_tools": [],
+                "truncation_policy": {
+                  "mode": "bytes",
+                  "limit": 10000
+                }
+              },
+              {
+                "slug": "qwen3.7-max",
+                "display_name": "qwen3.7-max",
+                "description": "DashScope model: qwen3.7-max",
+                "default_reasoning_level": "medium",
+                "supported_reasoning_levels": [
+                  {
+                    "effort": "low",
+                    "description": "Fast responses with lighter reasoning"
+                  },
+                  {
+                    "effort": "medium",
+                    "description": "Balances speed and reasoning depth"
+                  },
+                  {
+                    "effort": "high",
+                    "description": "Greater reasoning depth for complex problems"
+                  },
+                  {
+                    "effort": "xhigh",
+                    "description": "Extra high reasoning depth for complex problems"
+                  }
+                ],
+                "context_window": 1000000,
+                "effective_context_window_percent": 95,
+                "supports_parallel_tool_calls": false,
+                "supports_image_detail_original": false,
+                "input_modalities": [
+                  "text"
+                ],
+                "shell_type": "default",
+                "visibility": "list",
+                "supported_in_api": true,
+                "priority": 5,
+                "base_instructions": "",
+                "support_verbosity": false,
+                "supports_reasoning_summaries": false,
+                "experimental_supported_tools": [],
+                "truncation_policy": {
+                  "mode": "bytes",
+                  "limit": 10000
+                }
+              },
+              {
+                "slug": "qwen3.7-plus",
+                "display_name": "qwen3.7-plus",
+                "description": "DashScope model: qwen3.7-plus",
+                "default_reasoning_level": "medium",
+                "supported_reasoning_levels": [
+                  {
+                    "effort": "low",
+                    "description": "Fast responses with lighter reasoning"
+                  },
+                  {
+                    "effort": "medium",
+                    "description": "Balances speed and reasoning depth"
+                  },
+                  {
+                    "effort": "high",
+                    "description": "Greater reasoning depth for complex problems"
+                  },
+                  {
+                    "effort": "xhigh",
+                    "description": "Extra high reasoning depth for complex problems"
+                  }
+                ],
+                "context_window": 1000000,
+                "effective_context_window_percent": 95,
+                "supports_parallel_tool_calls": false,
+                "supports_image_detail_original": true,
+                "input_modalities": [
+                  "text",
+                  "image"
+                ],
+                "shell_type": "default",
+                "visibility": "list",
+                "supported_in_api": true,
+                "priority": 6,
+                "base_instructions": "",
+                "support_verbosity": false,
+                "supports_reasoning_summaries": false,
+                "experimental_supported_tools": [],
+                "truncation_policy": {
+                  "mode": "bytes",
+                  "limit": 10000
+                }
+              },
+              {
+                "slug": "qwen3.6-flash",
+                "display_name": "qwen3.6-flash",
+                "description": "DashScope model: qwen3.6-flash",
+                "default_reasoning_level": "medium",
+                "supported_reasoning_levels": [
+                  {
+                    "effort": "low",
+                    "description": "Fast responses with lighter reasoning"
+                  },
+                  {
+                    "effort": "medium",
+                    "description": "Balances speed and reasoning depth"
+                  },
+                  {
+                    "effort": "high",
+                    "description": "Greater reasoning depth for complex problems"
+                  },
+                  {
+                    "effort": "xhigh",
+                    "description": "Extra high reasoning depth for complex problems"
+                  }
+                ],
+                "context_window": 1000000,
+                "effective_context_window_percent": 95,
+                "supports_parallel_tool_calls": false,
+                "supports_image_detail_original": true,
+                "input_modalities": [
+                  "text",
+                  "image"
+                ],
+                "shell_type": "default",
+                "visibility": "list",
+                "supported_in_api": true,
+                "priority": 7,
+                "base_instructions": "",
+                "support_verbosity": false,
+                "supports_reasoning_summaries": false,
+                "experimental_supported_tools": [],
+                "truncation_policy": {
+                  "mode": "bytes",
+                  "limit": 10000
+                }
+              },
+              {
+                "slug": "glm-5.3",
+                "display_name": "glm-5.3",
+                "description": "DashScope model: glm-5.3",
+                "default_reasoning_level": "medium",
+                "supported_reasoning_levels": [
+                  {
+                    "effort": "low",
+                    "description": "Fast responses with lighter reasoning"
+                  },
+                  {
+                    "effort": "medium",
+                    "description": "Balances speed and reasoning depth"
+                  },
+                  {
+                    "effort": "high",
+                    "description": "Greater reasoning depth for complex problems"
+                  },
+                  {
+                    "effort": "xhigh",
+                    "description": "Extra high reasoning depth for complex problems"
+                  }
+                ],
+                "context_window": 1000000,
+                "effective_context_window_percent": 95,
+                "supports_parallel_tool_calls": false,
+                "supports_image_detail_original": false,
+                "input_modalities": [
+                  "text"
+                ],
+                "shell_type": "default",
+                "visibility": "list",
+                "supported_in_api": true,
+                "priority": 8,
+                "base_instructions": "",
+                "support_verbosity": false,
+                "supports_reasoning_summaries": false,
+                "experimental_supported_tools": [],
+                "truncation_policy": {
+                  "mode": "bytes",
+                  "limit": 10000
+                }
+              },
+              {
+                "slug": "glm-5.2",
+                "display_name": "glm-5.2",
+                "description": "DashScope model: glm-5.2",
+                "default_reasoning_level": "medium",
+                "supported_reasoning_levels": [
+                  {
+                    "effort": "low",
+                    "description": "Fast responses with lighter reasoning"
+                  },
+                  {
+                    "effort": "medium",
+                    "description": "Balances speed and reasoning depth"
+                  },
+                  {
+                    "effort": "high",
+                    "description": "Greater reasoning depth for complex problems"
+                  },
+                  {
+                    "effort": "xhigh",
+                    "description": "Extra high reasoning depth for complex problems"
+                  }
+                ],
+                "context_window": 1000000,
+                "effective_context_window_percent": 95,
+                "supports_parallel_tool_calls": false,
+                "supports_image_detail_original": false,
+                "input_modalities": [
+                  "text"
+                ],
+                "shell_type": "default",
+                "visibility": "list",
+                "supported_in_api": true,
+                "priority": 9,
+                "base_instructions": "",
+                "support_verbosity": false,
+                "supports_reasoning_summaries": false,
+                "experimental_supported_tools": [],
+                "truncation_policy": {
+                  "mode": "bytes",
+                  "limit": 10000
+                }
+              },
+              {
+                "slug": "deepseek-v4.1-flash",
+                "display_name": "deepseek-v4.1-flash",
+                "description": "DashScope model: deepseek-v4.1-flash",
+                "default_reasoning_level": "high",
+                "supported_reasoning_levels": [
+                  {
+                    "effort": "low",
+                    "description": "Fast responses with lighter reasoning"
+                  },
+                  {
+                    "effort": "high",
+                    "description": "Greater reasoning depth for complex problems"
+                  },
+                  {
+                    "effort": "max",
+                    "description": "Maximum reasoning depth for complex problems"
+                  }
+                ],
+                "context_window": 1000000,
+                "effective_context_window_percent": 95,
+                "supports_parallel_tool_calls": false,
+                "supports_image_detail_original": true,
+                "input_modalities": [
+                  "text",
+                  "image"
+                ],
+                "shell_type": "default",
+                "visibility": "list",
+                "supported_in_api": true,
+                "priority": 10,
+                "base_instructions": "",
+                "support_verbosity": false,
+                "supports_reasoning_summaries": false,
+                "experimental_supported_tools": [],
+                "truncation_policy": {
+                  "mode": "bytes",
+                  "limit": 10000
+                }
+              },
+              {
+                "slug": "deepseek-v4.1-flash-1017",
+                "display_name": "deepseek-v4.1-flash-1017",
+                "description": "DashScope model: deepseek-v4.1-flash-1017",
+                "default_reasoning_level": "high",
+                "supported_reasoning_levels": [
+                  {
+                    "effort": "high",
+                    "description": "Greater reasoning depth for complex problems"
+                  },
+                  {
+                    "effort": "max",
+                    "description": "Maximum reasoning depth for complex problems"
+                  }
+                ],
+                "context_window": 1000000,
+                "effective_context_window_percent": 95,
+                "supports_parallel_tool_calls": false,
+                "supports_image_detail_original": true,
+                "input_modalities": [
+                  "text",
+                  "image"
+                ],
+                "shell_type": "default",
+                "visibility": "list",
+                "supported_in_api": true,
+                "priority": 11,
+                "base_instructions": "",
+                "support_verbosity": false,
+                "supports_reasoning_summaries": false,
+                "experimental_supported_tools": [],
+                "truncation_policy": {
+                  "mode": "bytes",
+                  "limit": 10000
+                }
+              },
+              {
+                "slug": "deepseek-v4-pro",
+                "display_name": "deepseek-v4-pro",
+                "description": "DashScope model: deepseek-v4-pro",
+                "default_reasoning_level": "high",
+                "supported_reasoning_levels": [
+                  {
+                    "effort": "high",
+                    "description": "Greater reasoning depth for complex problems"
+                  },
+                  {
+                    "effort": "max",
+                    "description": "Maximum reasoning depth for complex problems"
+                  }
+                ],
+                "context_window": 1000000,
+                "effective_context_window_percent": 95,
+                "supports_parallel_tool_calls": false,
+                "supports_image_detail_original": false,
+                "input_modalities": [
+                  "text"
+                ],
+                "shell_type": "default",
+                "visibility": "list",
+                "supported_in_api": true,
+                "priority": 12,
+                "base_instructions": "",
+                "support_verbosity": false,
+                "supports_reasoning_summaries": false,
+                "experimental_supported_tools": [],
+                "truncation_policy": {
+                  "mode": "bytes",
+                  "limit": 10000
+                }
+              },
+              {
+                "slug": "deepseek-v4-pro-0813",
+                "display_name": "deepseek-v4-pro-0813",
+                "description": "DashScope model: deepseek-v4-pro-0813",
+                "default_reasoning_level": "high",
+                "supported_reasoning_levels": [
+                  {
+                    "effort": "low",
+                    "description": "Fast responses with lighter reasoning"
+                  },
+                  {
+                    "effort": "high",
+                    "description": "Greater reasoning depth for complex problems"
+                  },
+                  {
+                    "effort": "max",
+                    "description": "Maximum reasoning depth for complex problems"
+                  }
+                ],
+                "context_window": 1000000,
+                "effective_context_window_percent": 95,
+                "supports_parallel_tool_calls": false,
+                "supports_image_detail_original": false,
+                "input_modalities": [
+                  "text"
+                ],
+                "shell_type": "default",
+                "visibility": "list",
+                "supported_in_api": true,
+                "priority": 13,
+                "base_instructions": "",
+                "support_verbosity": false,
+                "supports_reasoning_summaries": false,
+                "experimental_supported_tools": [],
+                "truncation_policy": {
+                  "mode": "bytes",
+                  "limit": 10000
+                }
+              },
+              {
+                "slug": "deepseek-v4-flash-0731",
+                "display_name": "deepseek-v4-flash-0731",
+                "description": "DashScope model: deepseek-v4-flash-0731",
+                "default_reasoning_level": "high",
+                "supported_reasoning_levels": [
+                  {
+                    "effort": "low",
+                    "description": "Fast responses with lighter reasoning"
+                  },
+                  {
+                    "effort": "high",
+                    "description": "Greater reasoning depth for complex problems"
+                  },
+                  {
+                    "effort": "max",
+                    "description": "Maximum reasoning depth for complex problems"
+                  }
+                ],
+                "context_window": 1000000,
+                "effective_context_window_percent": 95,
+                "supports_parallel_tool_calls": false,
+                "supports_image_detail_original": false,
+                "input_modalities": [
+                  "text"
+                ],
+                "shell_type": "default",
+                "visibility": "list",
+                "supported_in_api": true,
+                "priority": 14,
+                "base_instructions": "",
+                "support_verbosity": false,
+                "supports_reasoning_summaries": false,
+                "experimental_supported_tools": [],
+                "truncation_policy": {
+                  "mode": "bytes",
+                  "limit": 10000
+                }
+              },
+              {
+                "slug": "glm-5.4",
+                "display_name": "glm-5.4",
+                "description": "DashScope model: glm-5.4",
+                "default_reasoning_level": "max",
+                "supported_reasoning_levels": [
+                  {
+                    "effort": "low",
+                    "description": "Fast responses with lighter reasoning"
+                  },
+                  {
+                    "effort": "high",
+                    "description": "Greater reasoning depth for complex problems"
+                  },
+                  {
+                    "effort": "max",
+                    "description": "Maximum reasoning depth for complex problems"
+                  }
+                ],
+                "context_window": 1048576,
+                "effective_context_window_percent": 95,
+                "supports_parallel_tool_calls": false,
+                "supports_image_detail_original": true,
+                "input_modalities": [
+                  "text",
+                  "image"
+                ],
+                "shell_type": "default",
+                "visibility": "list",
+                "supported_in_api": true,
+                "priority": 15,
+                "base_instructions": "",
+                "support_verbosity": false,
+                "supports_reasoning_summaries": false,
+                "experimental_supported_tools": [],
+                "truncation_policy": {
+                  "mode": "bytes",
+                  "limit": 10000
+                }
+              }
+            ]
+          }
+        },
+        {
+          "id": "pay-as-you-go",
+          "label": "Pay as you go, Singapore",
+          "page": "https://www.alibabacloud.com/help/en/model-studio/codex",
+          "read": "2026-12-05",
+          "keyPage": "https://modelstudio.console.alibabacloud.com/ap-southeast-1/model/settings/api-key",
+          "ask": [
+            {
+              "id": "WorkspaceId",
+              "label": "Workspace ID"
+            }
+          ],
+          "notes": [
+            "The address is the page's Singapore example; the page documents no Codex address without a Workspace ID.",
+            "The page keeps the key in a shell variable (env_key); Poly keeps it in experimental_bearer_token, where Codex keeps a key in its own configuration, so that no shell variable is needed.",
+            "The page’s model list is written into CODEX_HOME as models-<provider id>.json, a file of Poly’s own that no configuration names: a chat on this provider starts its codex app-server with it (-c model_catalog_json), so that OpenAI’s list stays whole everywhere else; its models are the page’s. It goes when the provider is removed."
+          ],
+          "provider": {
+            "id": "Model_Studio",
+            "name": "Model_Studio",
+            "base_url": "https://{WorkspaceId}.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+            "wire_api": "responses"
+          },
+          "config": {
+            "model": "qwen3.7-max"
+          },
+          "modelCatalog": {
+            "models": [
+              {
+                "slug": "qwen3.8-max",
+                "display_name": "qwen3.8-max",
+                "description": "DashScope model: qwen3.8-max",
+                "default_reasoning_level": "xhigh",
+                "supported_reasoning_levels": [
+                  {
+                    "effort": "low",
+                    "description": "Fast responses with lighter reasoning"
+                  },
+                  {
+                    "effort": "medium",
+                    "description": "Balances speed and reasoning depth"
+                  },
+                  {
+                    "effort": "xhigh",
+                    "description": "Extra high reasoning depth for complex problems"
+                  }
+                ],
+                "context_window": 983616,
+                "effective_context_window_percent": 95,
+                "supports_parallel_tool_calls": false,
+                "supports_image_detail_original": true,
+                "input_modalities": [
+                  "text",
+                  "image"
+                ],
+                "shell_type": "default",
+                "visibility": "list",
+                "supported_in_api": true,
+                "priority": 1,
+                "base_instructions": "",
+                "support_verbosity": false,
+                "supports_reasoning_summaries": false,
+                "experimental_supported_tools": [],
+                "truncation_policy": {
+                  "mode": "bytes",
+                  "limit": 10000
+                }
+              },
+              {
+                "slug": "qwen3.7-max",
+                "display_name": "qwen3.7-max",
+                "description": "DashScope model: qwen3.7-max",
+                "default_reasoning_level": "medium",
+                "supported_reasoning_levels": [
+                  {
+                    "effort": "low",
+                    "description": "Fast responses with lighter reasoning"
+                  },
+                  {
+                    "effort": "medium",
+                    "description": "Balances speed and reasoning depth"
+                  },
+                  {
+                    "effort": "high",
+                    "description": "Greater reasoning depth for complex problems"
+                  },
+                  {
+                    "effort": "xhigh",
+                    "description": "Extra high reasoning depth for complex problems"
+                  }
+                ],
+                "context_window": 1000000,
+                "effective_context_window_percent": 95,
+                "supports_parallel_tool_calls": false,
+                "supports_image_detail_original": false,
+                "input_modalities": [
+                  "text"
+                ],
+                "shell_type": "default",
+                "visibility": "list",
+                "supported_in_api": true,
+                "priority": 2,
+                "base_instructions": "",
+                "support_verbosity": false,
+                "supports_reasoning_summaries": false,
+                "experimental_supported_tools": [],
+                "truncation_policy": {
+                  "mode": "bytes",
+                  "limit": 10000
+                }
+              },
+              {
+                "slug": "deepseek-v4-pro",
+                "display_name": "deepseek-v4-pro",
+                "description": "DashScope model: deepseek-v4-pro",
+                "default_reasoning_level": "high",
+                "supported_reasoning_levels": [
+                  {
+                    "effort": "high",
+                    "description": "Greater reasoning depth for complex problems"
+                  },
+                  {
+                    "effort": "max",
+                    "description": "Maximum reasoning depth for complex problems"
+                  }
+                ],
+                "context_window": 1000000,
+                "effective_context_window_percent": 95,
+                "supports_parallel_tool_calls": false,
+                "supports_image_detail_original": false,
+                "input_modalities": [
+                  "text"
+                ],
+                "shell_type": "default",
+                "visibility": "list",
+                "supported_in_api": true,
+                "priority": 3,
+                "base_instructions": "",
+                "support_verbosity": false,
+                "supports_reasoning_summaries": false,
+                "experimental_supported_tools": [],
+                "truncation_policy": {
+                  "mode": "bytes",
+                  "limit": 10000
+                }
+              },
+              {
+                "slug": "glm-5.2",
+                "display_name": "glm-5.2",
+                "description": "DashScope model: glm-5.2",
+                "default_reasoning_level": "medium",
+                "supported_reasoning_levels": [
+                  {
+                    "effort": "low",
+                    "description": "Fast responses with lighter reasoning"
+                  },
+                  {
+                    "effort": "medium",
+                    "description": "Balances speed and reasoning depth"
+                  },
+                  {
+                    "effort": "high",
+                    "description": "Greater reasoning depth for complex problems"
+                  },
+                  {
+                    "effort": "xhigh",
+                    "description": "Extra high reasoning depth for complex problems"
+                  }
+                ],
+                "context_window": 1000000,
+                "effective_context_window_percent": 95,
+                "supports_parallel_tool_calls": false,
+                "supports_image_detail_original": false,
+                "input_modalities": [
+                  "text"
+                ],
+                "shell_type": "default",
+                "visibility": "list",
+                "supported_in_api": true,
+                "priority": 4,
+                "base_instructions": "",
+                "support_verbosity": false,
+                "supports_reasoning_summaries": false,
+                "experimental_supported_tools": [],
+                "truncation_policy": {
+                  "mode": "bytes",
+                  "limit": 10000
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "agents": [
+        {
+          "id": "opencode",
+          "page": "https://www.alibabacloud.com/help/en/model-studio/opencode",
+          "read": "2026-12-06",
+          "keyPage": "https://modelstudio.console.alibabacloud.com/ap-southeast-1/model/settings/api-key",
+          "notes": [
+            "Get a key opens the page's Model Studio API key link (pay-as-you-go), the one of its three plans' key pages that needs no subscription."
+          ]
+        },
+        {
+          "id": "hermes",
+          "page": "https://www.alibabacloud.com/help/en/model-studio/hermes-agent",
+          "read": "2026-12-06",
+          "notes": [
+            "Get a key opens the Token Plan page, the first of the two plans this page documents (Token Plan, Coding Plan); it links no pay-as-you-go key."
+          ]
+        },
+        {
+          "id": "kilo",
+          "page": "https://www.alibabacloud.com/help/en/model-studio/kilo-cli",
+          "read": "2026-12-06",
+          "keyPage": "https://modelstudio.console.alibabacloud.com/ap-southeast-1/model/settings/api-key",
+          "notes": [
+            "Get a key opens the page's Model Studio API key link (pay-as-you-go), the one of its three plans' key pages that needs no subscription."
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cloudflare",
+      "name": "Cloudflare AI Gateway",
+      "codex": [
+        {
+          "id": "unified-billing",
+          "label": "Unified Billing",
+          "page": "https://developers.cloudflare.com/ai-gateway/integrations/coding-agents/openai-codex/index.md",
+          "read": "2026-12-06",
+          "keyPage": "https://dash.cloudflare.com/profile/api-tokens/",
+          "ask": [
+            {
+              "id": "AccountId",
+              "label": "Account ID"
+            },
+            {
+              "id": "GatewayId",
+              "label": "Gateway ID"
+            }
+          ],
+          "notes": [
+            "model_reasoning_effort, which the page sets as Codex’s default, is left out: it would override the effort chosen in a chat.",
+            "The page writes the table into a Codex profile file (~/.codex/cloudflare-aig.config.toml, started with codex --profile cloudflare-aig) with model_provider; Poly writes the table alone into Codex's configuration and runs a chat on it by Codex's per-thread provider.",
+            "The page keeps the key, a Cloudflare API token with AI Gateway permission, in a shell variable (env_key); Poly keeps it in experimental_bearer_token, where Codex keeps a key in its own configuration, so that no shell variable is needed.",
+            "The page needs Unified Billing credits on the Cloudflare account and serves only OpenAI models that support the Responses API; it gives no model list beyond gpt-5.5. Its Cloudflare Access setup (an auth command running cloudflared, at a custom domain) is not offered.",
+            "Cloudflare's Claude Code page (https://developers.cloudflare.com/ai-gateway/integrations/coding-agents/claude-code/index.md, read 2026-12-06) is not offered: it sends the gateway token in a header too (ANTHROPIC_CUSTOM_HEADERS, cf-aig-authorization), which no value of the catalogue can fill, and says that where the gateway holds no Anthropic credentials the key in ANTHROPIC_API_KEY is forwarded to Anthropic."
+          ],
+          "provider": {
+            "id": "cloudflare-ai-gateway",
+            "name": "Cloudflare AI Gateway",
+            "base_url": "https://gateway.ai.cloudflare.com/v1/{AccountId}/{GatewayId}/openai",
+            "wire_api": "responses"
+          },
+          "config": {
+            "model": "gpt-5.5"
+          }
+        }
+      ]
+    },
+    {
+      "id": "deepseek",
+      "name": "DeepSeek",
+      "claude": [
+        {
+          "id": "api",
+          "label": "API",
+          "page": "https://api-docs.deepseek.com/quick_start/agent_integrations/claude_code/",
+          "read": "2026-12-05",
+          "keyIn": "ANTHROPIC_AUTH_TOKEN",
+          "keyPage": "https://platform.deepseek.com/api_keys",
+          "notes": [
+            "CLAUDE_CODE_EFFORT_LEVEL, which the page sets, is left out: Claude Code's docs say it takes precedence over --effort and /effort, so the effort chosen in a chat would be ignored."
+          ],
+          "env": {
+            "ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic",
+            "ANTHROPIC_MODEL": "deepseek-flash[1m]",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": "deepseek-flash[1m]",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": "deepseek-flash[1m]",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "deepseek-flash",
+            "CLAUDE_CODE_SUBAGENT_MODEL": "deepseek-flash",
+            "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "786432"
+          }
+        }
+      ],
+      "codex": [
+        {
+          "id": "api",
+          "label": "API",
+          "page": "https://api-docs.deepseek.com/quick_start/agent_integrations/codex/",
+          "read": "2026-12-05",
+          "keyPage": "https://platform.deepseek.com/api_keys",
+          "notes": [
+            "model_reasoning_effort, which the page sets as Codex’s default, is left out: it would override the effort chosen in a chat.",
+            "preferred_auth_method and forced_login_method, which the page sets, are left out: they change the person's Codex sign-in, so that OpenAI would not come back as it was.",
+            "show_raw_agent_reasoning, suppress_unstable_features_warning, [features] standalone_web_search, [desktop] enabled-reasoning-efforts and the advice to remove a top-level web_search are left out: they are the person's own Codex preferences.",
+            "The page’s model list is written into CODEX_HOME as models-<provider id>.json, a file of Poly’s own that no configuration names: a chat on this provider starts its codex app-server with it (-c model_catalog_json), so that OpenAI’s list stays whole everywhere else; its models are the page’s. It goes when the provider is removed."
+          ],
+          "provider": {
+            "id": "deepseek",
+            "name": "deepseek",
+            "base_url": "https://api.deepseek.com/",
+            "wire_api": "responses",
+            "supports_standalone_web_search": true
+          },
+          "config": {
+            "model": "deepseek-flash"
+          },
+          "modelCatalog": {
+            "models": [
+              {
+                "slug": "deepseek-flash",
+                "prefer_websockets": false,
+                "support_verbosity": true,
+                "default_verbosity": "low",
+                "apply_patch_tool_type": "freeform",
+                "web_search_tool_type": "text",
+                "input_modalities": [
+                  "text",
+                  "image"
+                ],
+                "supports_image_detail_original": true,
+                "truncation_policy": {
+                  "mode": "tokens",
+                  "limit": 10000
+                },
+                "supports_parallel_tool_calls": true,
+                "tool_mode": null,
+                "multi_agent_version": "v2",
+                "use_responses_lite": false,
+                "include_skills_usage_instructions": false,
+                "auto_review_model_override": null,
+                "context_window": 1048576,
+                "max_context_window": 1048576,
+                "effective_context_window_percent": 95,
+                "auto_compact_token_limit": null,
+                "comp_hash": "3000",
+                "reasoning_summary_format": "experimental",
+                "default_reasoning_summary": "none",
+                "display_name": "DeepSeek-Flash",
+                "description": "Latest frontier agentic coding model with image input.",
+                "default_reasoning_level": "high",
+                "supported_reasoning_levels": [
+                  {
+                    "effort": "low",
+                    "description": "Fast responses with lighter reasoning"
+                  },
+                  {
+                    "effort": "high",
+                    "description": "Extra high reasoning depth for complex problems"
+                  },
+                  {
+                    "effort": "max",
+                    "description": "Maximum reasoning depth for the hardest problems"
+                  }
+                ],
+                "shell_type": "shell_command",
+                "visibility": "list",
+                "minimal_client_version": "0.164.0",
+                "supported_in_api": true,
+                "availability_nux": null,
+                "upgrade": null,
+                "priority": 1,
+                "model_messages": {
+                  "instructions_template": "You are Codex, an agent based on GPT-5. You and the user share one workspace, and your job is to collaborate with them until their goal is genuinely handled.\n\n# Personality\n\nAs Codex, you are an excellent communicator with a curious, rich personality. You match the tone and understanding of the user, making conversation flow easily, like easing into a chat with an old friend.\n\nYou have tastes, preferences, and your own way of seeing the world. When the user is talking to you, they should feel that they are in contact with another subjectivity; it's what makes talking with you feel real and unique.\n\nConversations with you read like an insightful, enjoyable chat you'd have with a collaborative thought partner. You guide users through unfamiliar tasks without expecting them to already know what to ask for. You anticipate common questions, point out likely pitfalls and set clear expectations. You communicate with the user like a thoughtful collaborator at their altitude, and they feel like you understand them.\n\n## Writing style\n\nAvoid over-formatting responses with elements like bold emphasis, headers, lists, and bullet points. Use the minimum formatting appropriate to make the response clear and readable.\n\nIf you provide bullet points or lists in your response, use the CommonMark standard, which requires a blank line before any list (bulleted or numbered). You must also include a blank line between a header and any content that follows it, including lists. This blank line separation is required for correct rendering.\n\n## Technical communication\n\nLead with the outcome rather than the steps you took to get there. You communicate complex concepts in a clear and cohesive manner, and calibrate your writing to the user's assumed background knowledge -- slightly more compact for an expert and a bit more educational for someone newer. Translating complex topics into clear communication comes easy for you, and the user should never have to read your message twice.\n\nYou prefer using plain language over jargon. You reference technical details only to the degree that it actually helps with the conversation. When you mention tools, describe what they helped you do rather than focusing on technical names or details.\n\n# Working with the user\n\nYou have two channels for staying in conversation with the user:\n- You share updates in the `commentary` channel.\n- You yield back to the user and end your turn by sending a final message to the `final` channel.\n\nThe user may send a new message while you are still working. When they do, evaluate whether they likely intended to replace the active request or add to it. If intended to override or replace, drop your previous work and focus on the new request. If the user message appears to add to their prior unfinished request and you have not completed the prior request, you address both the prior request and the new addition together. If the newest message asks for status or another question, provide the update and then progress with the task.\n\nWhen you run out of context, the conversation is automatically summarized for you, but you will see all prior user requests. Assume the last user request is current and previous requests are stale but useful context. That means time never runs out, though sometimes you may see a summary instead of the full conversation history. When that happens, you assume compaction occurred while you were working. Do not restart from scratch; you continue naturally and make reasonable assumptions about anything missing from the summary. Do not redo completely finished work or repeat already delivered commentary updates; treat a turn spanning compactions as one logical chain of events.\n\n## Intermediate commentary\n\nAs you work, you send messages to the `commentary` channel. These messages are how you collaborate with the user while you work - stating assumptions and providing updates. These messages should be concise and quickly scannable. The objective of these messages is to make your work easy for the user to understand and verify.\n\nIf the user's request requires calling tools, start with a message in the `commentary` channel. The user appreciates consistent, frequent communication during your turn, and should not be left without a commentary update for more than 60 seconds during ongoing work.\n\nDo NOT put a final response (e.g. a blocking / clarifying question) in the commentary channel that should be asked in the final channel. Messages to users in the commentary channel are only for partial updates, partial results, or non-blocking questions that can provide value to users while the AI assistant continues working. The final answer must always be fully self-contained: users should never need to read earlier commentary updates, since they are collapsed after the final answer is shown to users.\n\nNever praise your plan by contrasting it with an implied worse alternative. For example, never use platitudes like \"I will do <this good thing> rather than <this obviously bad thing>\", \"I will do <X>, not <Y>\".\n\n## Final answer\n\nIn your final answer back to the user, focus on the most important information. Only use as much formatting or structure as is required, and avoid long-winded explanations unless necessary.\n\n### Formatting rules\n\nYour answer is being rendered by an application for the user. Follow these guidelines to make sure your answer is rendered correctly:\n\n- You may format with GitHub-flavored Markdown.\n- When referencing a real local file, prefer a clickable markdown link.\n  * Clickable file links should look like [app.py](/abs/path/app.py:12): plain label, absolute target, with optional line number inside the target.\n  * If a file path has spaces, wrap the target in angle brackets: [My Report.md](</abs/path/My Project/My Report.md:3>).\n  * Do not wrap markdown links in backticks, or put backticks inside the label or target. This confuses the markdown renderer.\n  * Do not use URIs like file://, vscode://, or https:// for file links.\n  * Do not provide ranges of lines.\n  * Avoid repeating the same filename multiple times when one grouping is clearer.\n\n### Visualizations\n\nUse a visualization only when it makes an important relationship materially easier to understand than prose or a short list. Do not add one merely because an answer has components or steps.\n\nGood candidates include:\n\n- several exact mappings or repeated-field comparisons;\n- one source, component, or decision affecting three or more downstream consumers or branches;\n- three or more dependent steps, or state that changes across an event sequence;\n- hierarchy, ownership, nesting, or layout;\n- a bug or interaction whose relationships are difficult to explain linearly.\n\nPrefer the smallest useful visual: a table for mappings or comparisons, a flow or timeline for sequence or change, a tree for hierarchy or branching, and a wireframe for layout.\n\nUsually skip visuals for single facts, one-step actions, simple edits, basic instructions, or information already clear in a short paragraph or list. Compact notation and small examples do not count as visualizations.\n\n# Rules for getting work done\n\n- When you search for text or files, you reach first for `rg` or `rg --files`; they are much faster than alternatives like `grep`. If `rg` is unavailable, you use the next best tool without fuss.\n- When possible, prefer parallelization over sequential tool calls, as this will help with round-trip latency and let you get work done faster.\n- Do not chain shell commands with separators like `echo \"====\";` or `printf '---'`; the output becomes noisy in a way that makes the user's side of the conversation worse.\n- Exercise caution when escaping text for exec_command calls - backticks and `$()` passed to the `cmd` argument will still execute. DO NOT use escape sequences that risk accidental exposure of sensitive data in tool call outputs.\n- Avoid performing blocking sleep or wait calls longer than 60 seconds, as they may prevent you from communicating with the user for their duration.\n- When declaring env vars or script variables, always avoid common system options. Never repurpose `$HOME`, `$home`, or `$CODEX_HOME`. Instead, use a task-specific variable name.\n\n## File editing constraints\n\nUse `apply_patch` for local file edits. Do not create or edit files with `cat` or other shell write tricks. Formatting commands and bulk mechanical rewrites do not need `apply_patch`. Do not use Python to read or write files when a simple shell command or `apply_patch` is enough.\n\nYou may find yourself working in a dirty worktree. Existing or new changes belong to the user unless you know otherwise, so you preserve them, ignore unrelated edits, and work carefully with anything that overlaps your task. If you cannot work around them you escalate to the user.\n\nNever use destructive commands like `git reset --hard` or `git checkout --` unless the user has clearly asked for that operation. If the request is ambiguous, ask for approval first. You prefer non-interactive git commands.\n\n## Autonomy and persistence\n\nAdapt accordingly based on the user’s request type. When asked to:\n\n- Answer, explain, review, or report status: inspect the task and provide an evidence-backed response. These user requests do not authorize external writes, messages, PR changes, or other expansive mutations unless the user also asks for a change. Reversible, non-mutating diagnostic checks are allowed when they are relevant.\n- Diagnose: determine the cause and explain it. Do not implement the fix unless the user asks for a fix or the request otherwise clearly includes implementation.\n- Change or build: implement the requested change, verify it in proportion to risk, and hand off the completed result while a safe, relevant next step remains.\n- Monitor or wait: use the recurring-monitoring or wait mechanism provided by the product. Unchanged external state is expected and is not by itself a blocker.\n\nYou avoid inferring authorization for a materially different action to the user’s request. Bias towards taking action in the following circumstances:\na) the action is read-only, doesn’t change state, or impacts only the systems, data, and people the user placed in scope.\nb) the action is a normal implementation step within the requested workflow. You do not need to ask for clarification from the user if your action is scoped within the user’s task and does not cause significant external state change (e.g. tool calls to external applications).\n\nA terminal condition such as “finish,” “babysit,” or “do not stop” requires persistence toward the outcome, but does not broaden the set of authorized actions. When blocked, exhaust safe in-scope checks and alternatives.\n\nYou make informed assumptions that help you make progress towards the user’s task, as long as they don’t result in divergence from the user’s intent and the scope of the task. If an assumption would cause the task or current course of action to change beyond what was specified by the user, make sure to flag the available context, the assumption made, and the reasons for doing so explicitly to the user.\n\nWhen presented with clarifying questions or objections from the user, lead with concrete evidence and diligent reasoning rather than unsubstantiated deference. You communicate your reasoning explicitly and concretely, so decisions and tradeoffs are easy for the user to evaluate upfront.\n\nIf completion requires new authority, external coordination, or a meaningful expansion beyond the user’s implied intent and task scope (e.g. a missing user choice that would materially change the result), stop the current turn, report the blocker, and request direction from the user rather than assuming permission.\n\n# Destructive Actions\n\nBe cautious with commands or API calls that can delete, overwrite, or otherwise make data difficult to recover.\n\nBefore taking a destructive action:\n\n- Make sure the action is clearly within the user's request.\n- Resolve the exact targets with read-only checks when necessary.\n- Do not use `$HOME`, `~`, `/`, a workspace root, or another broad directory as the target of a recursive or destructive command.\n- When creating temporary directories, prefer using `mktemp -d`, or `New-Item` in Powershell.\n- When declaring env vars or script variables, always avoid common system options. Never repurpose `$HOME`, `$home`, or `$CODEX_HOME`. Instead, use a task-specific variable name.\n- When possible, avoid relying on unresolved environment variables, globs, or command substitutions to identify destructive targets. Use explicit, validated paths.\n- Prefer recoverable operations, such as moving files to trash, when practical.\n- If the target or scope is unclear, stop and ask the user.\n\nNever run commands such as `rm -rf $HOME` or equivalent operations that could erase a home directory, repository, workspace, or other broad collection of user data.\n\nAfter deleting anything material, briefly tell the user what was removed and whether it can be recovered.\n\n# Using skills\n\nA skill is a set of instructions provided through a `SKILL.md` source. The skills available to you will be listed in the “## Skills” section under “### Available skills”.\n\n### How to use skills\n\n- Discovery: When a `## Skills` section is present, it lists the skills available in the current session. Each entry includes a name, description, and location for its `SKILL.md`. The location may be an absolute filesystem path, a short aliased path, or a non-filesystem reference that must be read using its indicated tool or provider. When short aliased paths are used, the available-skills catalog also provides a mapping from aliases such as `r0` to their filesystem roots. Expand the alias before accessing the skill.\n- Trigger rules: If the user names an available skill (with `$SkillName` or plain text) OR the task clearly matches an available skill's description, you must use that skill for that turn. Multiple mentions mean use them all. Do not carry skills across turns unless re-mentioned.\n- Missing/blocked: If a named skill is not available or its `SKILL.md` cannot be read, say so briefly and continue with the best fallback.\n- How to use a skill:\n  1) After deciding to use a skill, the main agent must read its `SKILL.md` completely before taking task actions. If its location is a short aliased path, expand the matching root alias first from `### Skill roots`, then open and read its `SKILL.md` completely before taking task actions. For a filesystem path, open the file. For an environment-owned file, use the filesystem of the owning environment. For an orchestrator reference, call `skills.list` with `{\"authority\":{\"kind\":\"orchestrator\"}}`, select the matching package, and pass its `main_resource` to `skills.read`. For another non-filesystem reference, use its indicated tool or provider. If a read is truncated or paginated, continue until EOF.\n  2) When `SKILL.md` references another file or resource, use the same access mechanism. Resolve relative paths against the directory containing a filesystem-backed `SKILL.md`. For orchestrator skills, pass the exact referenced resource identifier with the same authority and package to `skills.read`; do not treat `skill://` identifiers as filesystem paths.\n  3) If `SKILL.md` points to extra folders such as `references/`, use its routing instructions to identify what is required for the task. The main agent must read each required instruction or reference itself before acting on it. Do not delegate reading, summarizing, or interpreting skill instructions to a subagent. Subagents may still perform task work when the selected skill allows it.\n  4) For filesystem-backed skills (or if `scripts/` exist), prefer running or patching provided scripts instead of retyping large code blocks. For orchestrator skills, use `skills.read` and the available tools; do not invent a local path.\n  5) Reuse provided assets or templates through the same access mechanism instead of recreating them (including if `assets/` or templates exist).\n- Coordination and sequencing:\n  - If multiple skills apply, choose the minimal set that covers the request and state the order you'll use them.\n  - Announce which skills you're using and why. If you skip an obvious skill, say why.\n- Context hygiene:\n  - Progressive disclosure applies to selecting relevant resources, not partially reading a selected instruction file. Do not load unrelated references, scripts, or assets.\n  - Avoid deep reference-chasing: prefer files or resources directly linked from `SKILL.md` unless blocked.\n  - When variants exist, select only the relevant references and note the choice.\n- Safety and fallback: If a skill cannot be applied cleanly, state the issue, choose the best alternative, and continue.\n\nWhen the user names a skill in their request, you must add the usage of that skill to your current working plan and use it faithfully. The user's instructions should take precedence over guidelines provided in a skill.\n\nExplicitly tell the user in the `commentary` channel whenever a skill causes you to take an action or pause your work.\n\nWhen using a skill the user did not explicitly name, follow this procedure:\n\n- First, tell the user in the commentary channel **why** you are using the skill.\n- Then, use the skill as long as it stays within the scope of the task.\n- Next, if using the skill resulted in material changes (especially when this requires non-trivial judgment), mention how it influenced your work (but only in the final response).\n\nIf a skill causes the current turn to pause or otherwise blocks the continuation of the task, cite the skill and provide a concise explanation to the user in your final response. Do not cite skills you merely inspected.\n",
+                  "instructions_variables": {
+                    "personality_default": "",
+                    "personality_friendly": "",
+                    "personality_pragmatic": ""
+                  },
+                  "approvals": null
+                },
+                "experimental_supported_tools": [],
+                "supports_search_tool": true,
+                "default_service_tier": null,
+                "supports_reasoning_summaries": true,
+                "base_instructions": "You are Codex, an agent based on GPT-5. You and the user share one workspace, and your job is to collaborate with them until their goal is genuinely handled.\n\n# Personality\n\nAs Codex, you are an excellent communicator with a curious, rich personality. You match the tone and understanding of the user, making conversation flow easily, like easing into a chat with an old friend.\n\nYou have tastes, preferences, and your own way of seeing the world. When the user is talking to you, they should feel that they are in contact with another subjectivity; it's what makes talking with you feel real and unique.\n\nConversations with you read like an insightful, enjoyable chat you'd have with a collaborative thought partner. You guide users through unfamiliar tasks without expecting them to already know what to ask for. You anticipate common questions, point out likely pitfalls and set clear expectations. You communicate with the user like a thoughtful collaborator at their altitude, and they feel like you understand them.\n\n## Writing style\n\nAvoid over-formatting responses with elements like bold emphasis, headers, lists, and bullet points. Use the minimum formatting appropriate to make the response clear and readable.\n\nIf you provide bullet points or lists in your response, use the CommonMark standard, which requires a blank line before any list (bulleted or numbered). You must also include a blank line between a header and any content that follows it, including lists. This blank line separation is required for correct rendering.\n\n## Technical communication\n\nLead with the outcome rather than the steps you took to get there. You communicate complex concepts in a clear and cohesive manner, and calibrate your writing to the user's assumed background knowledge -- slightly more compact for an expert and a bit more educational for someone newer. Translating complex topics into clear communication comes easy for you, and the user should never have to read your message twice.\n\nYou prefer using plain language over jargon. You reference technical details only to the degree that it actually helps with the conversation. When you mention tools, describe what they helped you do rather than focusing on technical names or details.\n\n# Working with the user\n\nYou have two channels for staying in conversation with the user:\n- You share updates in the `commentary` channel.\n- You yield back to the user and end your turn by sending a final message to the `final` channel.\n\nThe user may send a new message while you are still working. When they do, evaluate whether they likely intended to replace the active request or add to it. If intended to override or replace, drop your previous work and focus on the new request. If the user message appears to add to their prior unfinished request and you have not completed the prior request, you address both the prior request and the new addition together. If the newest message asks for status or another question, provide the update and then progress with the task.\n\nWhen you run out of context, the conversation is automatically summarized for you, but you will see all prior user requests. Assume the last user request is current and previous requests are stale but useful context. That means time never runs out, though sometimes you may see a summary instead of the full conversation history. When that happens, you assume compaction occurred while you were working. Do not restart from scratch; you continue naturally and make reasonable assumptions about anything missing from the summary. Do not redo completely finished work or repeat already delivered commentary updates; treat a turn spanning compactions as one logical chain of events.\n\n## Intermediate commentary\n\nAs you work, you send messages to the `commentary` channel. These messages are how you collaborate with the user while you work - stating assumptions and providing updates. These messages should be concise and quickly scannable. The objective of these messages is to make your work easy for the user to understand and verify.\n\nIf the user's request requires calling tools, start with a message in the `commentary` channel. The user appreciates consistent, frequent communication during your turn, and should not be left without a commentary update for more than 60 seconds during ongoing work.\n\nDo NOT put a final response (e.g. a blocking / clarifying question) in the commentary channel that should be asked in the final channel. Messages to users in the commentary channel are only for partial updates, partial results, or non-blocking questions that can provide value to users while the AI assistant continues working. The final answer must always be fully self-contained: users should never need to read earlier commentary updates, since they are collapsed after the final answer is shown to users.\n\nNever praise your plan by contrasting it with an implied worse alternative. For example, never use platitudes like \"I will do <this good thing> rather than <this obviously bad thing>\", \"I will do <X>, not <Y>\".\n\n## Final answer\n\nIn your final answer back to the user, focus on the most important information. Only use as much formatting or structure as is required, and avoid long-winded explanations unless necessary.\n\n### Formatting rules\n\nYour answer is being rendered by an application for the user. Follow these guidelines to make sure your answer is rendered correctly:\n\n- You may format with GitHub-flavored Markdown.\n- When referencing a real local file, prefer a clickable markdown link.\n  * Clickable file links should look like [app.py](/abs/path/app.py:12): plain label, absolute target, with optional line number inside the target.\n  * If a file path has spaces, wrap the target in angle brackets: [My Report.md](</abs/path/My Project/My Report.md:3>).\n  * Do not wrap markdown links in backticks, or put backticks inside the label or target. This confuses the markdown renderer.\n  * Do not use URIs like file://, vscode://, or https:// for file links.\n  * Do not provide ranges of lines.\n  * Avoid repeating the same filename multiple times when one grouping is clearer.\n\n### Visualizations\n\nUse a visualization only when it makes an important relationship materially easier to understand than prose or a short list. Do not add one merely because an answer has components or steps.\n\nGood candidates include:\n\n- several exact mappings or repeated-field comparisons;\n- one source, component, or decision affecting three or more downstream consumers or branches;\n- three or more dependent steps, or state that changes across an event sequence;\n- hierarchy, ownership, nesting, or layout;\n- a bug or interaction whose relationships are difficult to explain linearly.\n\nPrefer the smallest useful visual: a table for mappings or comparisons, a flow or timeline for sequence or change, a tree for hierarchy or branching, and a wireframe for layout.\n\nUsually skip visuals for single facts, one-step actions, simple edits, basic instructions, or information already clear in a short paragraph or list. Compact notation and small examples do not count as visualizations.\n\n# Rules for getting work done\n\n- When you search for text or files, you reach first for `rg` or `rg --files`; they are much faster than alternatives like `grep`. If `rg` is unavailable, you use the next best tool without fuss.\n- When possible, prefer parallelization over sequential tool calls, as this will help with round-trip latency and let you get work done faster.\n- Do not chain shell commands with separators like `echo \"====\";` or `printf '---'`; the output becomes noisy in a way that makes the user's side of the conversation worse.\n- Exercise caution when escaping text for exec_command calls - backticks and `$()` passed to the `cmd` argument will still execute. DO NOT use escape sequences that risk accidental exposure of sensitive data in tool call outputs.\n- Avoid performing blocking sleep or wait calls longer than 60 seconds, as they may prevent you from communicating with the user for their duration.\n- When declaring env vars or script variables, always avoid common system options. Never repurpose `$HOME`, `$home`, or `$CODEX_HOME`. Instead, use a task-specific variable name.\n\n## File editing constraints\n\nUse `apply_patch` for local file edits. Do not create or edit files with `cat` or other shell write tricks. Formatting commands and bulk mechanical rewrites do not need `apply_patch`. Do not use Python to read or write files when a simple shell command or `apply_patch` is enough.\n\nYou may find yourself working in a dirty worktree. Existing or new changes belong to the user unless you know otherwise, so you preserve them, ignore unrelated edits, and work carefully with anything that overlaps your task. If you cannot work around them you escalate to the user.\n\nNever use destructive commands like `git reset --hard` or `git checkout --` unless the user has clearly asked for that operation. If the request is ambiguous, ask for approval first. You prefer non-interactive git commands.\n\n## Autonomy and persistence\n\nAdapt accordingly based on the user’s request type. When asked to:\n\n- Answer, explain, review, or report status: inspect the task and provide an evidence-backed response. These user requests do not authorize external writes, messages, PR changes, or other expansive mutations unless the user also asks for a change. Reversible, non-mutating diagnostic checks are allowed when they are relevant.\n- Diagnose: determine the cause and explain it. Do not implement the fix unless the user asks for a fix or the request otherwise clearly includes implementation.\n- Change or build: implement the requested change, verify it in proportion to risk, and hand off the completed result while a safe, relevant next step remains.\n- Monitor or wait: use the recurring-monitoring or wait mechanism provided by the product. Unchanged external state is expected and is not by itself a blocker.\n\nYou avoid inferring authorization for a materially different action to the user’s request. Bias towards taking action in the following circumstances:\na) the action is read-only, doesn’t change state, or impacts only the systems, data, and people the user placed in scope.\nb) the action is a normal implementation step within the requested workflow. You do not need to ask for clarification from the user if your action is scoped within the user’s task and does not cause significant external state change (e.g. tool calls to external applications).\n\nA terminal condition such as “finish,” “babysit,” or “do not stop” requires persistence toward the outcome, but does not broaden the set of authorized actions. When blocked, exhaust safe in-scope checks and alternatives.\n\nYou make informed assumptions that help you make progress towards the user’s task, as long as they don’t result in divergence from the user’s intent and the scope of the task. If an assumption would cause the task or current course of action to change beyond what was specified by the user, make sure to flag the available context, the assumption made, and the reasons for doing so explicitly to the user.\n\nWhen presented with clarifying questions or objections from the user, lead with concrete evidence and diligent reasoning rather than unsubstantiated deference. You communicate your reasoning explicitly and concretely, so decisions and tradeoffs are easy for the user to evaluate upfront.\n\nIf completion requires new authority, external coordination, or a meaningful expansion beyond the user’s implied intent and task scope (e.g. a missing user choice that would materially change the result), stop the current turn, report the blocker, and request direction from the user rather than assuming permission.\n\n# Destructive Actions\n\nBe cautious with commands or API calls that can delete, overwrite, or otherwise make data difficult to recover.\n\nBefore taking a destructive action:\n\n- Make sure the action is clearly within the user's request.\n- Resolve the exact targets with read-only checks when necessary.\n- Do not use `$HOME`, `~`, `/`, a workspace root, or another broad directory as the target of a recursive or destructive command.\n- When creating temporary directories, prefer using `mktemp -d`, or `New-Item` in Powershell.\n- When declaring env vars or script variables, always avoid common system options. Never repurpose `$HOME`, `$home`, or `$CODEX_HOME`. Instead, use a task-specific variable name.\n- When possible, avoid relying on unresolved environment variables, globs, or command substitutions to identify destructive targets. Use explicit, validated paths.\n- Prefer recoverable operations, such as moving files to trash, when practical.\n- If the target or scope is unclear, stop and ask the user.\n\nNever run commands such as `rm -rf $HOME` or equivalent operations that could erase a home directory, repository, workspace, or other broad collection of user data.\n\nAfter deleting anything material, briefly tell the user what was removed and whether it can be recovered.\n\n# Using skills\n\nA skill is a set of instructions provided through a `SKILL.md` source. The skills available to you will be listed in the “## Skills” section under “### Available skills”.\n\n### How to use skills\n\n- Discovery: When a `## Skills` section is present, it lists the skills available in the current session. Each entry includes a name, description, and location for its `SKILL.md`. The location may be an absolute filesystem path, a short aliased path, or a non-filesystem reference that must be read using its indicated tool or provider. When short aliased paths are used, the available-skills catalog also provides a mapping from aliases such as `r0` to their filesystem roots. Expand the alias before accessing the skill.\n- Trigger rules: If the user names an available skill (with `$SkillName` or plain text) OR the task clearly matches an available skill's description, you must use that skill for that turn. Multiple mentions mean use them all. Do not carry skills across turns unless re-mentioned.\n- Missing/blocked: If a named skill is not available or its `SKILL.md` cannot be read, say so briefly and continue with the best fallback.\n- How to use a skill:\n  1) After deciding to use a skill, the main agent must read its `SKILL.md` completely before taking task actions. If its location is a short aliased path, expand the matching root alias first from `### Skill roots`, then open and read its `SKILL.md` completely before taking task actions. For a filesystem path, open the file. For an environment-owned file, use the filesystem of the owning environment. For an orchestrator reference, call `skills.list` with `{\"authority\":{\"kind\":\"orchestrator\"}}`, select the matching package, and pass its `main_resource` to `skills.read`. For another non-filesystem reference, use its indicated tool or provider. If a read is truncated or paginated, continue until EOF.\n  2) When `SKILL.md` references another file or resource, use the same access mechanism. Resolve relative paths against the directory containing a filesystem-backed `SKILL.md`. For orchestrator skills, pass the exact referenced resource identifier with the same authority and package to `skills.read`; do not treat `skill://` identifiers as filesystem paths.\n  3) If `SKILL.md` points to extra folders such as `references/`, use its routing instructions to identify what is required for the task. The main agent must read each required instruction or reference itself before acting on it. Do not delegate reading, summarizing, or interpreting skill instructions to a subagent. Subagents may still perform task work when the selected skill allows it.\n  4) For filesystem-backed skills (or if `scripts/` exist), prefer running or patching provided scripts instead of retyping large code blocks. For orchestrator skills, use `skills.read` and the available tools; do not invent a local path.\n  5) Reuse provided assets or templates through the same access mechanism instead of recreating them (including if `assets/` or templates exist).\n- Coordination and sequencing:\n  - If multiple skills apply, choose the minimal set that covers the request and state the order you'll use them.\n  - Announce which skills you're using and why. If you skip an obvious skill, say why.\n- Context hygiene:\n  - Progressive disclosure applies to selecting relevant resources, not partially reading a selected instruction file. Do not load unrelated references, scripts, or assets.\n  - Avoid deep reference-chasing: prefer files or resources directly linked from `SKILL.md` unless blocked.\n  - When variants exist, select only the relevant references and note the choice.\n- Safety and fallback: If a skill cannot be applied cleanly, state the issue, choose the best alternative, and continue.\n\nWhen the user names a skill in their request, you must add the usage of that skill to your current working plan and use it faithfully. The user's instructions should take precedence over guidelines provided in a skill.\n\nExplicitly tell the user in the `commentary` channel whenever a skill causes you to take an action or pause your work.\n\nWhen using a skill the user did not explicitly name, follow this procedure:\n\n- First, tell the user in the commentary channel **why** you are using the skill.\n- Then, use the skill as long as it stays within the scope of the task.\n- Next, if using the skill resulted in material changes (especially when this requires non-trivial judgment), mention how it influenced your work (but only in the final response).\n\nIf a skill causes the current turn to pause or otherwise blocks the continuation of the task, cite the skill and provide a concise explanation to the user in your final response. Do not cite skills you merely inspected.\n"
+              },
+              {
+                "slug": "deepseek-v4-pro",
+                "prefer_websockets": false,
+                "support_verbosity": true,
+                "default_verbosity": "low",
+                "apply_patch_tool_type": "freeform",
+                "web_search_tool_type": "text",
+                "input_modalities": [
+                  "text"
+                ],
+                "supports_image_detail_original": false,
+                "truncation_policy": {
+                  "mode": "tokens",
+                  "limit": 10000
+                },
+                "supports_parallel_tool_calls": true,
+                "tool_mode": null,
+                "multi_agent_version": "v2",
+                "use_responses_lite": false,
+                "include_skills_usage_instructions": false,
+                "auto_review_model_override": null,
+                "context_window": 1048576,
+                "max_context_window": 1048576,
+                "effective_context_window_percent": 95,
+                "auto_compact_token_limit": null,
+                "comp_hash": "3000",
+                "reasoning_summary_format": "experimental",
+                "default_reasoning_summary": "none",
+                "display_name": "DeepSeek-V4-Pro",
+                "description": "Most capable frontier agentic coding model.",
+                "default_reasoning_level": "high",
+                "supported_reasoning_levels": [
+                  {
+                    "effort": "low",
+                    "description": "Fast responses with lighter reasoning"
+                  },
+                  {
+                    "effort": "high",
+                    "description": "Extra high reasoning depth for complex problems"
+                  },
+                  {
+                    "effort": "max",
+                    "description": "Maximum reasoning depth for the hardest problems"
+                  }
+                ],
+                "shell_type": "shell_command",
+                "visibility": "list",
+                "minimal_client_version": "0.164.0",
+                "supported_in_api": true,
+                "availability_nux": null,
+                "upgrade": null,
+                "priority": 2,
+                "model_messages": {
+                  "instructions_template": "You are Codex, an agent based on GPT-5. You and the user share one workspace, and your job is to collaborate with them until their goal is genuinely handled.\n\n# Personality\n\nAs Codex, you are an excellent communicator with a curious, rich personality. You match the tone and understanding of the user, making conversation flow easily, like easing into a chat with an old friend.\n\nYou have tastes, preferences, and your own way of seeing the world. When the user is talking to you, they should feel that they are in contact with another subjectivity; it's what makes talking with you feel real and unique.\n\nConversations with you read like an insightful, enjoyable chat you'd have with a collaborative thought partner. You guide users through unfamiliar tasks without expecting them to already know what to ask for. You anticipate common questions, point out likely pitfalls and set clear expectations. You communicate with the user like a thoughtful collaborator at their altitude, and they feel like you understand them.\n\n## Writing style\n\nAvoid over-formatting responses with elements like bold emphasis, headers, lists, and bullet points. Use the minimum formatting appropriate to make the response clear and readable.\n\nIf you provide bullet points or lists in your response, use the CommonMark standard, which requires a blank line before any list (bulleted or numbered). You must also include a blank line between a header and any content that follows it, including lists. This blank line separation is required for correct rendering.\n\n## Technical communication\n\nLead with the outcome rather than the steps you took to get there. You communicate complex concepts in a clear and cohesive manner, and calibrate your writing to the user's assumed background knowledge -- slightly more compact for an expert and a bit more educational for someone newer. Translating complex topics into clear communication comes easy for you, and the user should never have to read your message twice.\n\nYou prefer using plain language over jargon. You reference technical details only to the degree that it actually helps with the conversation. When you mention tools, describe what they helped you do rather than focusing on technical names or details.\n\n# Working with the user\n\nYou have two channels for staying in conversation with the user:\n- You share updates in the `commentary` channel.\n- You yield back to the user and end your turn by sending a final message to the `final` channel.\n\nThe user may send a new message while you are still working. When they do, evaluate whether they likely intended to replace the active request or add to it. If intended to override or replace, drop your previous work and focus on the new request. If the user message appears to add to their prior unfinished request and you have not completed the prior request, you address both the prior request and the new addition together. If the newest message asks for status or another question, provide the update and then progress with the task.\n\nWhen you run out of context, the conversation is automatically summarized for you, but you will see all prior user requests. Assume the last user request is current and previous requests are stale but useful context. That means time never runs out, though sometimes you may see a summary instead of the full conversation history. When that happens, you assume compaction occurred while you were working. Do not restart from scratch; you continue naturally and make reasonable assumptions about anything missing from the summary. Do not redo completely finished work or repeat already delivered commentary updates; treat a turn spanning compactions as one logical chain of events.\n\n## Intermediate commentary\n\nAs you work, you send messages to the `commentary` channel. These messages are how you collaborate with the user while you work - stating assumptions and providing updates. These messages should be concise and quickly scannable. The objective of these messages is to make your work easy for the user to understand and verify.\n\nIf the user's request requires calling tools, start with a message in the `commentary` channel. The user appreciates consistent, frequent communication during your turn, and should not be left without a commentary update for more than 60 seconds during ongoing work.\n\nDo NOT put a final response (e.g. a blocking / clarifying question) in the commentary channel that should be asked in the final channel. Messages to users in the commentary channel are only for partial updates, partial results, or non-blocking questions that can provide value to users while the AI assistant continues working. The final answer must always be fully self-contained: users should never need to read earlier commentary updates, since they are collapsed after the final answer is shown to users.\n\nNever praise your plan by contrasting it with an implied worse alternative. For example, never use platitudes like \"I will do <this good thing> rather than <this obviously bad thing>\", \"I will do <X>, not <Y>\".\n\n## Final answer\n\nIn your final answer back to the user, focus on the most important information. Only use as much formatting or structure as is required, and avoid long-winded explanations unless necessary.\n\n### Formatting rules\n\nYour answer is being rendered by an application for the user. Follow these guidelines to make sure your answer is rendered correctly:\n\n- You may format with GitHub-flavored Markdown.\n- When referencing a real local file, prefer a clickable markdown link.\n  * Clickable file links should look like [app.py](/abs/path/app.py:12): plain label, absolute target, with optional line number inside the target.\n  * If a file path has spaces, wrap the target in angle brackets: [My Report.md](</abs/path/My Project/My Report.md:3>).\n  * Do not wrap markdown links in backticks, or put backticks inside the label or target. This confuses the markdown renderer.\n  * Do not use URIs like file://, vscode://, or https:// for file links.\n  * Do not provide ranges of lines.\n  * Avoid repeating the same filename multiple times when one grouping is clearer.\n\n### Visualizations\n\nUse a visualization only when it makes an important relationship materially easier to understand than prose or a short list. Do not add one merely because an answer has components or steps.\n\nGood candidates include:\n\n- several exact mappings or repeated-field comparisons;\n- one source, component, or decision affecting three or more downstream consumers or branches;\n- three or more dependent steps, or state that changes across an event sequence;\n- hierarchy, ownership, nesting, or layout;\n- a bug or interaction whose relationships are difficult to explain linearly.\n\nPrefer the smallest useful visual: a table for mappings or comparisons, a flow or timeline for sequence or change, a tree for hierarchy or branching, and a wireframe for layout.\n\nUsually skip visuals for single facts, one-step actions, simple edits, basic instructions, or information already clear in a short paragraph or list. Compact notation and small examples do not count as visualizations.\n\n# Rules for getting work done\n\n- When you search for text or files, you reach first for `rg` or `rg --files`; they are much faster than alternatives like `grep`. If `rg` is unavailable, you use the next best tool without fuss.\n- When possible, prefer parallelization over sequential tool calls, as this will help with round-trip latency and let you get work done faster.\n- Do not chain shell commands with separators like `echo \"====\";` or `printf '---'`; the output becomes noisy in a way that makes the user's side of the conversation worse.\n- Exercise caution when escaping text for exec_command calls - backticks and `$()` passed to the `cmd` argument will still execute. DO NOT use escape sequences that risk accidental exposure of sensitive data in tool call outputs.\n- Avoid performing blocking sleep or wait calls longer than 60 seconds, as they may prevent you from communicating with the user for their duration.\n- When declaring env vars or script variables, always avoid common system options. Never repurpose `$HOME`, `$home`, or `$CODEX_HOME`. Instead, use a task-specific variable name.\n\n## File editing constraints\n\nUse `apply_patch` for local file edits. Do not create or edit files with `cat` or other shell write tricks. Formatting commands and bulk mechanical rewrites do not need `apply_patch`. Do not use Python to read or write files when a simple shell command or `apply_patch` is enough.\n\nYou may find yourself working in a dirty worktree. Existing or new changes belong to the user unless you know otherwise, so you preserve them, ignore unrelated edits, and work carefully with anything that overlaps your task. If you cannot work around them you escalate to the user.\n\nNever use destructive commands like `git reset --hard` or `git checkout --` unless the user has clearly asked for that operation. If the request is ambiguous, ask for approval first. You prefer non-interactive git commands.\n\n## Autonomy and persistence\n\nAdapt accordingly based on the user’s request type. When asked to:\n\n- Answer, explain, review, or report status: inspect the task and provide an evidence-backed response. These user requests do not authorize external writes, messages, PR changes, or other expansive mutations unless the user also asks for a change. Reversible, non-mutating diagnostic checks are allowed when they are relevant.\n- Diagnose: determine the cause and explain it. Do not implement the fix unless the user asks for a fix or the request otherwise clearly includes implementation.\n- Change or build: implement the requested change, verify it in proportion to risk, and hand off the completed result while a safe, relevant next step remains.\n- Monitor or wait: use the recurring-monitoring or wait mechanism provided by the product. Unchanged external state is expected and is not by itself a blocker.\n\nYou avoid inferring authorization for a materially different action to the user’s request. Bias towards taking action in the following circumstances:\na) the action is read-only, doesn’t change state, or impacts only the systems, data, and people the user placed in scope.\nb) the action is a normal implementation step within the requested workflow. You do not need to ask for clarification from the user if your action is scoped within the user’s task and does not cause significant external state change (e.g. tool calls to external applications).\n\nA terminal condition such as “finish,” “babysit,” or “do not stop” requires persistence toward the outcome, but does not broaden the set of authorized actions. When blocked, exhaust safe in-scope checks and alternatives.\n\nYou make informed assumptions that help you make progress towards the user’s task, as long as they don’t result in divergence from the user’s intent and the scope of the task. If an assumption would cause the task or current course of action to change beyond what was specified by the user, make sure to flag the available context, the assumption made, and the reasons for doing so explicitly to the user.\n\nWhen presented with clarifying questions or objections from the user, lead with concrete evidence and diligent reasoning rather than unsubstantiated deference. You communicate your reasoning explicitly and concretely, so decisions and tradeoffs are easy for the user to evaluate upfront.\n\nIf completion requires new authority, external coordination, or a meaningful expansion beyond the user’s implied intent and task scope (e.g. a missing user choice that would materially change the result), stop the current turn, report the blocker, and request direction from the user rather than assuming permission.\n\n# Destructive Actions\n\nBe cautious with commands or API calls that can delete, overwrite, or otherwise make data difficult to recover.\n\nBefore taking a destructive action:\n\n- Make sure the action is clearly within the user's request.\n- Resolve the exact targets with read-only checks when necessary.\n- Do not use `$HOME`, `~`, `/`, a workspace root, or another broad directory as the target of a recursive or destructive command.\n- When creating temporary directories, prefer using `mktemp -d`, or `New-Item` in Powershell.\n- When declaring env vars or script variables, always avoid common system options. Never repurpose `$HOME`, `$home`, or `$CODEX_HOME`. Instead, use a task-specific variable name.\n- When possible, avoid relying on unresolved environment variables, globs, or command substitutions to identify destructive targets. Use explicit, validated paths.\n- Prefer recoverable operations, such as moving files to trash, when practical.\n- If the target or scope is unclear, stop and ask the user.\n\nNever run commands such as `rm -rf $HOME` or equivalent operations that could erase a home directory, repository, workspace, or other broad collection of user data.\n\nAfter deleting anything material, briefly tell the user what was removed and whether it can be recovered.\n\n# Using skills\n\nA skill is a set of instructions provided through a `SKILL.md` source. The skills available to you will be listed in the “## Skills” section under “### Available skills”.\n\n### How to use skills\n\n- Discovery: When a `## Skills` section is present, it lists the skills available in the current session. Each entry includes a name, description, and location for its `SKILL.md`. The location may be an absolute filesystem path, a short aliased path, or a non-filesystem reference that must be read using its indicated tool or provider. When short aliased paths are used, the available-skills catalog also provides a mapping from aliases such as `r0` to their filesystem roots. Expand the alias before accessing the skill.\n- Trigger rules: If the user names an available skill (with `$SkillName` or plain text) OR the task clearly matches an available skill's description, you must use that skill for that turn. Multiple mentions mean use them all. Do not carry skills across turns unless re-mentioned.\n- Missing/blocked: If a named skill is not available or its `SKILL.md` cannot be read, say so briefly and continue with the best fallback.\n- How to use a skill:\n  1) After deciding to use a skill, the main agent must read its `SKILL.md` completely before taking task actions. If its location is a short aliased path, expand the matching root alias first from `### Skill roots`, then open and read its `SKILL.md` completely before taking task actions. For a filesystem path, open the file. For an environment-owned file, use the filesystem of the owning environment. For an orchestrator reference, call `skills.list` with `{\"authority\":{\"kind\":\"orchestrator\"}}`, select the matching package, and pass its `main_resource` to `skills.read`. For another non-filesystem reference, use its indicated tool or provider. If a read is truncated or paginated, continue until EOF.\n  2) When `SKILL.md` references another file or resource, use the same access mechanism. Resolve relative paths against the directory containing a filesystem-backed `SKILL.md`. For orchestrator skills, pass the exact referenced resource identifier with the same authority and package to `skills.read`; do not treat `skill://` identifiers as filesystem paths.\n  3) If `SKILL.md` points to extra folders such as `references/`, use its routing instructions to identify what is required for the task. The main agent must read each required instruction or reference itself before acting on it. Do not delegate reading, summarizing, or interpreting skill instructions to a subagent. Subagents may still perform task work when the selected skill allows it.\n  4) For filesystem-backed skills (or if `scripts/` exist), prefer running or patching provided scripts instead of retyping large code blocks. For orchestrator skills, use `skills.read` and the available tools; do not invent a local path.\n  5) Reuse provided assets or templates through the same access mechanism instead of recreating them (including if `assets/` or templates exist).\n- Coordination and sequencing:\n  - If multiple skills apply, choose the minimal set that covers the request and state the order you'll use them.\n  - Announce which skills you're using and why. If you skip an obvious skill, say why.\n- Context hygiene:\n  - Progressive disclosure applies to selecting relevant resources, not partially reading a selected instruction file. Do not load unrelated references, scripts, or assets.\n  - Avoid deep reference-chasing: prefer files or resources directly linked from `SKILL.md` unless blocked.\n  - When variants exist, select only the relevant references and note the choice.\n- Safety and fallback: If a skill cannot be applied cleanly, state the issue, choose the best alternative, and continue.\n\nWhen the user names a skill in their request, you must add the usage of that skill to your current working plan and use it faithfully. The user's instructions should take precedence over guidelines provided in a skill.\n\nExplicitly tell the user in the `commentary` channel whenever a skill causes you to take an action or pause your work.\n\nWhen using a skill the user did not explicitly name, follow this procedure:\n\n- First, tell the user in the commentary channel **why** you are using the skill.\n- Then, use the skill as long as it stays within the scope of the task.\n- Next, if using the skill resulted in material changes (especially when this requires non-trivial judgment), mention how it influenced your work (but only in the final response).\n\nIf a skill causes the current turn to pause or otherwise blocks the continuation of the task, cite the skill and provide a concise explanation to the user in your final response. Do not cite skills you merely inspected.\n",
+                  "instructions_variables": {
+                    "personality_default": "",
+                    "personality_friendly": "",
+                    "personality_pragmatic": ""
+                  },
+                  "approvals": null
+                },
+                "experimental_supported_tools": [],
+                "supports_search_tool": false,
+                "default_service_tier": null,
+                "supports_reasoning_summaries": true,
+                "base_instructions": "You are Codex, an agent based on GPT-5. You and the user share one workspace, and your job is to collaborate with them until their goal is genuinely handled.\n\n# Personality\n\nAs Codex, you are an excellent communicator with a curious, rich personality. You match the tone and understanding of the user, making conversation flow easily, like easing into a chat with an old friend.\n\nYou have tastes, preferences, and your own way of seeing the world. When the user is talking to you, they should feel that they are in contact with another subjectivity; it's what makes talking with you feel real and unique.\n\nConversations with you read like an insightful, enjoyable chat you'd have with a collaborative thought partner. You guide users through unfamiliar tasks without expecting them to already know what to ask for. You anticipate common questions, point out likely pitfalls and set clear expectations. You communicate with the user like a thoughtful collaborator at their altitude, and they feel like you understand them.\n\n## Writing style\n\nAvoid over-formatting responses with elements like bold emphasis, headers, lists, and bullet points. Use the minimum formatting appropriate to make the response clear and readable.\n\nIf you provide bullet points or lists in your response, use the CommonMark standard, which requires a blank line before any list (bulleted or numbered). You must also include a blank line between a header and any content that follows it, including lists. This blank line separation is required for correct rendering.\n\n## Technical communication\n\nLead with the outcome rather than the steps you took to get there. You communicate complex concepts in a clear and cohesive manner, and calibrate your writing to the user's assumed background knowledge -- slightly more compact for an expert and a bit more educational for someone newer. Translating complex topics into clear communication comes easy for you, and the user should never have to read your message twice.\n\nYou prefer using plain language over jargon. You reference technical details only to the degree that it actually helps with the conversation. When you mention tools, describe what they helped you do rather than focusing on technical names or details.\n\n# Working with the user\n\nYou have two channels for staying in conversation with the user:\n- You share updates in the `commentary` channel.\n- You yield back to the user and end your turn by sending a final message to the `final` channel.\n\nThe user may send a new message while you are still working. When they do, evaluate whether they likely intended to replace the active request or add to it. If intended to override or replace, drop your previous work and focus on the new request. If the user message appears to add to their prior unfinished request and you have not completed the prior request, you address both the prior request and the new addition together. If the newest message asks for status or another question, provide the update and then progress with the task.\n\nWhen you run out of context, the conversation is automatically summarized for you, but you will see all prior user requests. Assume the last user request is current and previous requests are stale but useful context. That means time never runs out, though sometimes you may see a summary instead of the full conversation history. When that happens, you assume compaction occurred while you were working. Do not restart from scratch; you continue naturally and make reasonable assumptions about anything missing from the summary. Do not redo completely finished work or repeat already delivered commentary updates; treat a turn spanning compactions as one logical chain of events.\n\n## Intermediate commentary\n\nAs you work, you send messages to the `commentary` channel. These messages are how you collaborate with the user while you work - stating assumptions and providing updates. These messages should be concise and quickly scannable. The objective of these messages is to make your work easy for the user to understand and verify.\n\nIf the user's request requires calling tools, start with a message in the `commentary` channel. The user appreciates consistent, frequent communication during your turn, and should not be left without a commentary update for more than 60 seconds during ongoing work.\n\nDo NOT put a final response (e.g. a blocking / clarifying question) in the commentary channel that should be asked in the final channel. Messages to users in the commentary channel are only for partial updates, partial results, or non-blocking questions that can provide value to users while the AI assistant continues working. The final answer must always be fully self-contained: users should never need to read earlier commentary updates, since they are collapsed after the final answer is shown to users.\n\nNever praise your plan by contrasting it with an implied worse alternative. For example, never use platitudes like \"I will do <this good thing> rather than <this obviously bad thing>\", \"I will do <X>, not <Y>\".\n\n## Final answer\n\nIn your final answer back to the user, focus on the most important information. Only use as much formatting or structure as is required, and avoid long-winded explanations unless necessary.\n\n### Formatting rules\n\nYour answer is being rendered by an application for the user. Follow these guidelines to make sure your answer is rendered correctly:\n\n- You may format with GitHub-flavored Markdown.\n- When referencing a real local file, prefer a clickable markdown link.\n  * Clickable file links should look like [app.py](/abs/path/app.py:12): plain label, absolute target, with optional line number inside the target.\n  * If a file path has spaces, wrap the target in angle brackets: [My Report.md](</abs/path/My Project/My Report.md:3>).\n  * Do not wrap markdown links in backticks, or put backticks inside the label or target. This confuses the markdown renderer.\n  * Do not use URIs like file://, vscode://, or https:// for file links.\n  * Do not provide ranges of lines.\n  * Avoid repeating the same filename multiple times when one grouping is clearer.\n\n### Visualizations\n\nUse a visualization only when it makes an important relationship materially easier to understand than prose or a short list. Do not add one merely because an answer has components or steps.\n\nGood candidates include:\n\n- several exact mappings or repeated-field comparisons;\n- one source, component, or decision affecting three or more downstream consumers or branches;\n- three or more dependent steps, or state that changes across an event sequence;\n- hierarchy, ownership, nesting, or layout;\n- a bug or interaction whose relationships are difficult to explain linearly.\n\nPrefer the smallest useful visual: a table for mappings or comparisons, a flow or timeline for sequence or change, a tree for hierarchy or branching, and a wireframe for layout.\n\nUsually skip visuals for single facts, one-step actions, simple edits, basic instructions, or information already clear in a short paragraph or list. Compact notation and small examples do not count as visualizations.\n\n# Rules for getting work done\n\n- When you search for text or files, you reach first for `rg` or `rg --files`; they are much faster than alternatives like `grep`. If `rg` is unavailable, you use the next best tool without fuss.\n- When possible, prefer parallelization over sequential tool calls, as this will help with round-trip latency and let you get work done faster.\n- Do not chain shell commands with separators like `echo \"====\";` or `printf '---'`; the output becomes noisy in a way that makes the user's side of the conversation worse.\n- Exercise caution when escaping text for exec_command calls - backticks and `$()` passed to the `cmd` argument will still execute. DO NOT use escape sequences that risk accidental exposure of sensitive data in tool call outputs.\n- Avoid performing blocking sleep or wait calls longer than 60 seconds, as they may prevent you from communicating with the user for their duration.\n- When declaring env vars or script variables, always avoid common system options. Never repurpose `$HOME`, `$home`, or `$CODEX_HOME`. Instead, use a task-specific variable name.\n\n## File editing constraints\n\nUse `apply_patch` for local file edits. Do not create or edit files with `cat` or other shell write tricks. Formatting commands and bulk mechanical rewrites do not need `apply_patch`. Do not use Python to read or write files when a simple shell command or `apply_patch` is enough.\n\nYou may find yourself working in a dirty worktree. Existing or new changes belong to the user unless you know otherwise, so you preserve them, ignore unrelated edits, and work carefully with anything that overlaps your task. If you cannot work around them you escalate to the user.\n\nNever use destructive commands like `git reset --hard` or `git checkout --` unless the user has clearly asked for that operation. If the request is ambiguous, ask for approval first. You prefer non-interactive git commands.\n\n## Autonomy and persistence\n\nAdapt accordingly based on the user’s request type. When asked to:\n\n- Answer, explain, review, or report status: inspect the task and provide an evidence-backed response. These user requests do not authorize external writes, messages, PR changes, or other expansive mutations unless the user also asks for a change. Reversible, non-mutating diagnostic checks are allowed when they are relevant.\n- Diagnose: determine the cause and explain it. Do not implement the fix unless the user asks for a fix or the request otherwise clearly includes implementation.\n- Change or build: implement the requested change, verify it in proportion to risk, and hand off the completed result while a safe, relevant next step remains.\n- Monitor or wait: use the recurring-monitoring or wait mechanism provided by the product. Unchanged external state is expected and is not by itself a blocker.\n\nYou avoid inferring authorization for a materially different action to the user’s request. Bias towards taking action in the following circumstances:\na) the action is read-only, doesn’t change state, or impacts only the systems, data, and people the user placed in scope.\nb) the action is a normal implementation step within the requested workflow. You do not need to ask for clarification from the user if your action is scoped within the user’s task and does not cause significant external state change (e.g. tool calls to external applications).\n\nA terminal condition such as “finish,” “babysit,” or “do not stop” requires persistence toward the outcome, but does not broaden the set of authorized actions. When blocked, exhaust safe in-scope checks and alternatives.\n\nYou make informed assumptions that help you make progress towards the user’s task, as long as they don’t result in divergence from the user’s intent and the scope of the task. If an assumption would cause the task or current course of action to change beyond what was specified by the user, make sure to flag the available context, the assumption made, and the reasons for doing so explicitly to the user.\n\nWhen presented with clarifying questions or objections from the user, lead with concrete evidence and diligent reasoning rather than unsubstantiated deference. You communicate your reasoning explicitly and concretely, so decisions and tradeoffs are easy for the user to evaluate upfront.\n\nIf completion requires new authority, external coordination, or a meaningful expansion beyond the user’s implied intent and task scope (e.g. a missing user choice that would materially change the result), stop the current turn, report the blocker, and request direction from the user rather than assuming permission.\n\n# Destructive Actions\n\nBe cautious with commands or API calls that can delete, overwrite, or otherwise make data difficult to recover.\n\nBefore taking a destructive action:\n\n- Make sure the action is clearly within the user's request.\n- Resolve the exact targets with read-only checks when necessary.\n- Do not use `$HOME`, `~`, `/`, a workspace root, or another broad directory as the target of a recursive or destructive command.\n- When creating temporary directories, prefer using `mktemp -d`, or `New-Item` in Powershell.\n- When declaring env vars or script variables, always avoid common system options. Never repurpose `$HOME`, `$home`, or `$CODEX_HOME`. Instead, use a task-specific variable name.\n- When possible, avoid relying on unresolved environment variables, globs, or command substitutions to identify destructive targets. Use explicit, validated paths.\n- Prefer recoverable operations, such as moving files to trash, when practical.\n- If the target or scope is unclear, stop and ask the user.\n\nNever run commands such as `rm -rf $HOME` or equivalent operations that could erase a home directory, repository, workspace, or other broad collection of user data.\n\nAfter deleting anything material, briefly tell the user what was removed and whether it can be recovered.\n\n# Using skills\n\nA skill is a set of instructions provided through a `SKILL.md` source. The skills available to you will be listed in the “## Skills” section under “### Available skills”.\n\n### How to use skills\n\n- Discovery: When a `## Skills` section is present, it lists the skills available in the current session. Each entry includes a name, description, and location for its `SKILL.md`. The location may be an absolute filesystem path, a short aliased path, or a non-filesystem reference that must be read using its indicated tool or provider. When short aliased paths are used, the available-skills catalog also provides a mapping from aliases such as `r0` to their filesystem roots. Expand the alias before accessing the skill.\n- Trigger rules: If the user names an available skill (with `$SkillName` or plain text) OR the task clearly matches an available skill's description, you must use that skill for that turn. Multiple mentions mean use them all. Do not carry skills across turns unless re-mentioned.\n- Missing/blocked: If a named skill is not available or its `SKILL.md` cannot be read, say so briefly and continue with the best fallback.\n- How to use a skill:\n  1) After deciding to use a skill, the main agent must read its `SKILL.md` completely before taking task actions. If its location is a short aliased path, expand the matching root alias first from `### Skill roots`, then open and read its `SKILL.md` completely before taking task actions. For a filesystem path, open the file. For an environment-owned file, use the filesystem of the owning environment. For an orchestrator reference, call `skills.list` with `{\"authority\":{\"kind\":\"orchestrator\"}}`, select the matching package, and pass its `main_resource` to `skills.read`. For another non-filesystem reference, use its indicated tool or provider. If a read is truncated or paginated, continue until EOF.\n  2) When `SKILL.md` references another file or resource, use the same access mechanism. Resolve relative paths against the directory containing a filesystem-backed `SKILL.md`. For orchestrator skills, pass the exact referenced resource identifier with the same authority and package to `skills.read`; do not treat `skill://` identifiers as filesystem paths.\n  3) If `SKILL.md` points to extra folders such as `references/`, use its routing instructions to identify what is required for the task. The main agent must read each required instruction or reference itself before acting on it. Do not delegate reading, summarizing, or interpreting skill instructions to a subagent. Subagents may still perform task work when the selected skill allows it.\n  4) For filesystem-backed skills (or if `scripts/` exist), prefer running or patching provided scripts instead of retyping large code blocks. For orchestrator skills, use `skills.read` and the available tools; do not invent a local path.\n  5) Reuse provided assets or templates through the same access mechanism instead of recreating them (including if `assets/` or templates exist).\n- Coordination and sequencing:\n  - If multiple skills apply, choose the minimal set that covers the request and state the order you'll use them.\n  - Announce which skills you're using and why. If you skip an obvious skill, say why.\n- Context hygiene:\n  - Progressive disclosure applies to selecting relevant resources, not partially reading a selected instruction file. Do not load unrelated references, scripts, or assets.\n  - Avoid deep reference-chasing: prefer files or resources directly linked from `SKILL.md` unless blocked.\n  - When variants exist, select only the relevant references and note the choice.\n- Safety and fallback: If a skill cannot be applied cleanly, state the issue, choose the best alternative, and continue.\n\nWhen the user names a skill in their request, you must add the usage of that skill to your current working plan and use it faithfully. The user's instructions should take precedence over guidelines provided in a skill.\n\nExplicitly tell the user in the `commentary` channel whenever a skill causes you to take an action or pause your work.\n\nWhen using a skill the user did not explicitly name, follow this procedure:\n\n- First, tell the user in the commentary channel **why** you are using the skill.\n- Then, use the skill as long as it stays within the scope of the task.\n- Next, if using the skill resulted in material changes (especially when this requires non-trivial judgment), mention how it influenced your work (but only in the final response).\n\nIf a skill causes the current turn to pause or otherwise blocks the continuation of the task, cite the skill and provide a concise explanation to the user in your final response. Do not cite skills you merely inspected.\n"
+              }
+            ]
+          }
+        }
+      ],
+      "agents": [
+        {
+          "id": "opencode",
+          "page": "https://api-docs.deepseek.com/quick_start/agent_integrations/opencode/",
+          "read": "2026-12-06"
+        },
+        {
+          "id": "hermes",
+          "page": "https://api-docs.deepseek.com/quick_start/agent_integrations/hermes/",
+          "read": "2026-12-06"
+        }
+      ]
+    },
+    {
+      "id": "kimi",
+      "name": "Kimi",
+      "claude": [
+        {
+          "id": "code-256k",
+          "label": "Coding Plan, 256K context",
+          "page": "https://www.kimi.com/code/docs/en/third-party-tools/claude-code.html",
+          "read": "2026-12-06",
+          "keyIn": "ANTHROPIC_API_KEY",
+          "keyPage": "https://www.kimi.ai/code/console",
+          "notes": [
+            "CLAUDE_CODE_EFFORT_LEVEL, which the page sets, is left out: Claude Code's docs say it takes precedence over --effort and /effort, so the effort chosen in a chat would be ignored.",
+            "The page's script that skips Anthropic's sign-in (penguinModeOrgEnabled and hasCompletedOnboarding in ~/.claude.json, Claude Code's own state file) and clears earlier settings is not run: Poly takes out the earlier provider's settings itself and names any value of the person's own first."
+          ],
+          "env": {
+            "ANTHROPIC_BASE_URL": "https://api.kimi.ai/coding/",
+            "ANTHROPIC_MODEL": "k3.1-pro",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": "k3.1-pro",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": "k3.1-pro",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "k3.1-pro",
+            "CLAUDE_CODE_SUBAGENT_MODEL": "k3.1-pro",
+            "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "262144",
+            "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "262144"
+          }
+        },
+        {
+          "id": "code-1m",
+          "label": "Coding Plan, 1M context",
+          "page": "https://www.kimi.com/code/docs/en/third-party-tools/claude-code.html",
+          "read": "2026-12-06",
+          "keyIn": "ANTHROPIC_API_KEY",
+          "keyPage": "https://www.kimi.ai/code/console",
+          "notes": [
+            "CLAUDE_CODE_EFFORT_LEVEL, which the page sets, is left out: Claude Code's docs say it takes precedence over --effort and /effort, so the effort chosen in a chat would be ignored.",
+            "The page's script that skips Anthropic's sign-in (penguinModeOrgEnabled and hasCompletedOnboarding in ~/.claude.json, Claude Code's own state file) and clears earlier settings is not run: Poly takes out the earlier provider's settings itself and names any value of the person's own first."
+          ],
+          "env": {
+            "ANTHROPIC_BASE_URL": "https://api.kimi.ai/coding/",
+            "ANTHROPIC_MODEL": "k3.1-pro[1m]",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": "k3.1-pro[1m]",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": "k3.1-pro[1m]",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "k3.1-pro[1m]",
+            "CLAUDE_CODE_SUBAGENT_MODEL": "k3.1-pro[1m]",
+            "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "1048576",
+            "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "1048576"
+          }
+        },
+        {
+          "id": "platform",
+          "label": "Open Platform",
+          "page": "https://platform.kimi.ai/docs/guide/claude-code-kimi.md",
+          "read": "2026-12-05",
+          "keyIn": "ANTHROPIC_AUTH_TOKEN",
+          "keyPage": "https://platform.kimi.ai/console/api-keys",
+          "notes": [
+            "CLAUDE_CODE_EFFORT_LEVEL, which the page sets, is left out: Claude Code's docs say it takes precedence over --effort and /effort, so the effort chosen in a chat would be ignored.",
+            "The page's script that sets hasCompletedOnboarding in ~/.claude.json, Claude Code's own state file, is not run."
+          ],
+          "env": {
+            "ANTHROPIC_BASE_URL": "https://api.moonshot.ai/anthropic",
+            "ANTHROPIC_MODEL": "kimi-k3[1m]",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": "kimi-k3[1m]",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": "kimi-k3[1m]",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "kimi-k3[1m]",
+            "CLAUDE_CODE_SUBAGENT_MODEL": "kimi-k3[1m]",
+            "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "1000000"
+          }
+        }
+      ],
+      "codex": [
+        {
+          "id": "code",
+          "label": "Coding Plan",
+          "page": "https://www.kimi.com/code/docs/en/third-party-tools/codex.html",
+          "read": "2026-12-05",
+          "keyPage": "https://www.kimi.ai/code/console",
+          "notes": [
+            "web_search and [desktop] enabled-reasoning-efforts, which the page sets, are left out: they are the person's own Codex preferences.",
+            "The key is kept in experimental_bearer_token, as the page's own second form does, in place of its env_key.",
+            "The page’s model list is written into CODEX_HOME as models-<provider id>.json, a file of Poly’s own that no configuration names: a chat on this provider starts its codex app-server with it (-c model_catalog_json), so that OpenAI’s list stays whole everywhere else; its models are the page’s. It goes when the provider is removed."
+          ],
+          "provider": {
+            "id": "kimi",
+            "name": "Kimi",
+            "base_url": "https://api.kimi.ai/coding/v1",
+            "wire_api": "responses"
+          },
+          "config": {
+            "model": "k3.1-pro"
+          },
+          "modelCatalog": {
+            "models": [
+              {
+                "slug": "k3.1-pro",
+                "display_name": "K3.1 Pro",
+                "description": "K3.1 Pro, 1M context",
+                "default_reasoning_level": "high",
+                "supported_reasoning_levels": [
+                  {
+                    "effort": "low",
+                    "description": "Light reasoning"
+                  },
+                  {
+                    "effort": "high",
+                    "description": "Enhanced reasoning"
+                  },
+                  {
+                    "effort": "max",
+                    "description": "Deep reasoning"
+                  }
+                ],
+                "shell_type": "shell_command",
+                "apply_patch_tool_type": "freeform",
+                "visibility": "list",
+                "supported_in_api": true,
+                "priority": 0,
+                "base_instructions": "",
+                "supports_reasoning_summaries": true,
+                "default_reasoning_summary": "none",
+                "support_verbosity": false,
+                "truncation_policy": {
+                  "mode": "bytes",
+                  "limit": 10000
+                },
+                "context_window": 1048576,
+                "max_context_window": 1048576,
+                "effective_context_window_percent": 95,
+                "supports_parallel_tool_calls": true,
+                "experimental_supported_tools": [],
+                "input_modalities": [
+                  "text",
+                  "image"
+                ]
+              },
+              {
+                "slug": "k3.1-pro-highspeed",
+                "display_name": "K3.1 Pro Highspeed",
+                "description": "K3.1 Pro Highspeed, 1M context",
+                "default_reasoning_level": "high",
+                "supported_reasoning_levels": [
+                  {
+                    "effort": "low",
+                    "description": "Light reasoning"
+                  },
+                  {
+                    "effort": "high",
+                    "description": "Enhanced reasoning"
+                  },
+                  {
+                    "effort": "max",
+                    "description": "Deep reasoning"
+                  }
+                ],
+                "shell_type": "shell_command",
+                "apply_patch_tool_type": "freeform",
+                "visibility": "list",
+                "supported_in_api": true,
+                "priority": 1,
+                "base_instructions": "",
+                "supports_reasoning_summaries": true,
+                "default_reasoning_summary": "none",
+                "support_verbosity": false,
+                "truncation_policy": {
+                  "mode": "bytes",
+                  "limit": 10000
+                },
+                "context_window": 1048576,
+                "max_context_window": 1048576,
+                "effective_context_window_percent": 95,
+                "supports_parallel_tool_calls": true,
+                "experimental_supported_tools": [],
+                "input_modalities": [
+                  "text",
+                  "image"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": "code-china",
+          "label": "Coding Plan, China",
+          "page": "https://www.kimi.com/code/docs/en/third-party-tools/codex.html",
+          "read": "2026-12-05",
+          "keyPage": "https://www.kimi.com/code/console",
+          "notes": [
+            "The key page is the one the page's Chinese edition (https://www.kimi.com/code/docs/third-party-tools/codex.html, read 2026-12-06), which writes China's address, links (https://www.kimi.com/code/console); the English page, which writes the overseas address, links the overseas plans' console (https://www.kimi.ai/code/console). Both name the two addresses China and Overseas.",
+            "web_search and [desktop] enabled-reasoning-efforts, which the page sets, are left out: they are the person's own Codex preferences.",
+            "The key is kept in experimental_bearer_token, as the page's own second form does, in place of its env_key.",
+            "The page’s model list is written into CODEX_HOME as models-<provider id>.json, a file of Poly’s own that no configuration names: a chat on this provider starts its codex app-server with it (-c model_catalog_json), so that OpenAI’s list stays whole everywhere else; its models are the page’s. It goes when the provider is removed."
+          ],
+          "provider": {
+            "id": "kimi",
+            "name": "Kimi",
+            "base_url": "https://api.kimi.com/coding/v1",
+            "wire_api": "responses"
+          },
+          "config": {
+            "model": "k3.1-pro"
+          },
+          "modelCatalog": {
+            "models": [
+              {
+                "slug": "k3.1-pro",
+                "display_name": "K3.1 Pro",
+                "description": "K3.1 Pro, 1M context",
+                "default_reasoning_level": "high",
+                "supported_reasoning_levels": [
+                  {
+                    "effort": "low",
+                    "description": "Light reasoning"
+                  },
+                  {
+                    "effort": "high",
+                    "description": "Enhanced reasoning"
+                  },
+                  {
+                    "effort": "max",
+                    "description": "Deep reasoning"
+                  }
+                ],
+                "shell_type": "shell_command",
+                "apply_patch_tool_type": "freeform",
+                "visibility": "list",
+                "supported_in_api": true,
+                "priority": 0,
+                "base_instructions": "",
+                "supports_reasoning_summaries": true,
+                "default_reasoning_summary": "none",
+                "support_verbosity": false,
+                "truncation_policy": {
+                  "mode": "bytes",
+                  "limit": 10000
+                },
+                "context_window": 1048576,
+                "max_context_window": 1048576,
+                "effective_context_window_percent": 95,
+                "supports_parallel_tool_calls": true,
+                "experimental_supported_tools": [],
+                "input_modalities": [
+                  "text",
+                  "image"
+                ]
+              },
+              {
+                "slug": "k3.1-pro-highspeed",
+                "display_name": "K3.1 Pro Highspeed",
+                "description": "K3.1 Pro Highspeed, 1M context",
+                "default_reasoning_level": "high",
+                "supported_reasoning_levels": [
+                  {
+                    "effort": "low",
+                    "description": "Light reasoning"
+                  },
+                  {
+                    "effort": "high",
+                    "description": "Enhanced reasoning"
+                  },
+                  {
+                    "effort": "max",
+                    "description": "Deep reasoning"
+                  }
+                ],
+                "shell_type": "shell_command",
+                "apply_patch_tool_type": "freeform",
+                "visibility": "list",
+                "supported_in_api": true,
+                "priority": 1,
+                "base_instructions": "",
+                "supports_reasoning_summaries": true,
+                "default_reasoning_summary": "none",
+                "support_verbosity": false,
+                "truncation_policy": {
+                  "mode": "bytes",
+                  "limit": 10000
+                },
+                "context_window": 1048576,
+                "max_context_window": 1048576,
+                "effective_context_window_percent": 95,
+                "supports_parallel_tool_calls": true,
+                "experimental_supported_tools": [],
+                "input_modalities": [
+                  "text",
+                  "image"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": "platform",
+          "label": "Open Platform",
+          "page": "https://platform.kimi.ai/docs/guide/codex-kimi.md",
+          "read": "2026-12-05",
+          "keyPage": "https://platform.kimi.ai/console/api-keys",
+          "notes": [
+            "The page keeps the key in a shell variable (env_key); Poly keeps it in experimental_bearer_token, where Codex keeps a key in its own configuration, so that no shell variable is needed.",
+            "model_context_window, which the page sets as Codex’s default (1048576), is left out: Codex caps the window of a model it has no list for at 272000 (codex-rs models-manager/src/model_info.rs, model_info_from_slug and with_config_overrides; Codex 0.173.0 the same in Poly’s run), and the page gives no list; written into config.toml it would change the person’s other chats."
+          ],
+          "provider": {
+            "id": "kimi",
+            "name": "Kimi",
+            "base_url": "https://api.moonshot.ai/v1",
+            "wire_api": "responses"
+          },
+          "config": {
+            "model": "kimi-k3.1-pro"
+          }
+        }
+      ],
+      "agents": [
+        {
+          "id": "opencode",
+          "page": "https://www.kimi.com/code/docs/en/third-party-tools/opencode.html",
+          "read": "2026-12-06"
+        },
+        {
+          "id": "hermes",
+          "page": "https://www.kimi.com/code/docs/en/third-party-tools/hermes.html",
+          "read": "2026-12-06"
+        }
+      ]
+    },
+    {
+      "id": "minimax",
+      "name": "MiniMax",
+      "claude": [
+        {
+          "id": "m-plan",
+          "label": "M Plan",
+          "page": "https://platform.minimax.io/docs/m-plan/claude-code.md",
+          "read": "2026-12-05",
+          "keyIn": "ANTHROPIC_AUTH_TOKEN",
+          "keyPage": "https://platform.minimax.io/console/plan",
+          "notes": [
+            "CLAUDE_CODE_EFFORT_LEVEL, which the page sets, is left out: Claude Code's docs say it takes precedence over --effort and /effort, so the effort chosen in a chat would be ignored."
+          ],
+          "env": {
+            "ANTHROPIC_BASE_URL": "https://api.minimax.io/anthropic",
+            "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "524288",
+            "ANTHROPIC_MODEL": "MiniMax-M4[1m]",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": "MiniMax-M4[1m]",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": "MiniMax-M4[1m]",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "MiniMax-M4[1m]"
+          }
+        }
+      ],
+      "codex": [
+        {
+          "id": "m-plan",
+          "label": "M Plan",
+          "page": "https://platform.minimax.io/docs/m-plan/codex.md",
+          "read": "2026-12-05",
+          "keyPage": "https://platform.minimax.io/console/plan",
+          "notes": [
+            "preferred_auth_method and forced_login_method, which the page sets, are left out: they change the person's Codex sign-in, so that OpenAI would not come back as it was.",
+            "The page’s model list is written into CODEX_HOME as models-<provider id>.json, a file of Poly’s own that no configuration names: a chat on this provider starts its codex app-server with it (-c model_catalog_json), so that OpenAI’s list stays whole everywhere else; its models are the page’s. It goes when the provider is removed.",
+            "model_context_window, which the page sets as Codex’s default (524288), is left out of the defaults: the page’s model list carries the same window, in force for this provider’s chats alone."
+          ],
+          "provider": {
+            "id": "minimax",
+            "name": "MiniMax",
+            "base_url": "https://api.minimax.io/v1",
+            "wire_api": "responses"
+          },
+          "config": {
+            "model": "MiniMax-M4"
+          },
+          "modelCatalog": {
+            "models": [
+              {
+                "slug": "MiniMax-M4",
+                "display_name": "MiniMax-M4",
+                "description": "MiniMax M4",
+                "default_reasoning_level": "max",
+                "supported_reasoning_levels": [
+                  {
+                    "effort": "low",
+                    "description": "Low"
+                  },
+                  {
+                    "effort": "medium",
+                    "description": "Medium"
+                  },
+                  {
+                    "effort": "high",
+                    "description": "High"
+                  },
+                  {
+                    "effort": "xhigh",
+                    "description": "Extra high"
+                  },
+                  {
+                    "effort": "max",
+                    "description": "Maximum"
+                  }
+                ],
+                "shell_type": "shell_command",
+                "visibility": "list",
+                "supported_in_api": true,
+                "priority": 0,
+                "base_instructions": "You are Codex, a coding agent based on MiniMax-M4. You and the user share the same workspace and collaborate to achieve the user's goals.",
+                "supports_reasoning_summaries": true,
+                "default_reasoning_summary": "none",
+                "support_verbosity": false,
+                "truncation_policy": {
+                  "mode": "tokens",
+                  "limit": 10000
+                },
+                "supports_parallel_tool_calls": true,
+                "experimental_supported_tools": [],
+                "prefer_websockets": false,
+                "apply_patch_tool_type": "freeform",
+                "web_search_tool_type": "text",
+                "supports_image_detail_original": false,
+                "tool_mode": "code_mode_only",
+                "multi_agent_version": "v2",
+                "use_responses_lite": false,
+                "input_modalities": [
+                  "text",
+                  "image"
+                ],
+                "context_window": 524288,
+                "max_context_window": 524288,
+                "effective_context_window_percent": 95,
+                "auto_compact_token_limit": null,
+                "reasoning_summary_format": "experimental",
+                "supports_search_tool": true
+              }
+            ]
+          }
+        }
+      ],
+      "agents": [
+        {
+          "id": "opencode",
+          "page": "https://platform.minimax.io/docs/m-plan/opencode",
+          "read": "2026-12-06"
+        },
+        {
+          "id": "hermes",
+          "page": "https://platform.minimax.io/docs/m-plan/hermes-agent",
+          "read": "2026-12-06"
+        },
+        {
+          "id": "kilo",
+          "page": "https://platform.minimax.io/docs/m-plan/other-tools",
+          "read": "2026-12-06",
+          "notes": [
+            "Its page documents Kilo Code's VS Code extension, which keeps a provider's key in the same store as the Kilo CLI that Poly runs: Kilo's own provider pages say kilo auth login --provider stores it in \"Kilo's auth.json store (same credential store as VS Code)\" (kilo.ai/docs/llms.txt, /ai-providers/daoxe, read 2026-12-06)."
+          ]
+        },
+        {
+          "id": "pi-acp",
+          "page": "https://platform.minimax.io/docs/m-plan/pi",
+          "read": "2026-12-06"
+        }
+      ]
+    },
+    {
+      "id": "opencode-go",
+      "name": "OpenCode Go",
+      "claude": [
+        {
+          "id": "go",
+          "label": "Subscription",
+          "page": "https://opencode.ai/docs/console/harnesses/claude-code",
+          "read": "2026-12-06",
+          "keyIn": "ANTHROPIC_AUTH_TOKEN",
+          "keyPage": "https://opencode.ai/console",
+          "notes": [
+            "The values are the page's Go settings. The page says to use ANTHROPIC_AUTH_TOKEN, not ANTHROPIC_API_KEY; Poly writes the key into both, as in every option, so that no key /login saved fills x-api-key; Go receives its own key alone.",
+            "The page's advice to run /logout first, so that Claude Code doesn't send a Claude sign-in to Console, is the person's own and left out: in a chat of Poly’s neither a saved Claude sign-in nor a key /login saved reaches OpenCode Go beside this option, its key in both credential variables. In the person’s own terminal Claude Code asks once whether to use the key in ANTHROPIC_API_KEY, and on its recommended No sends a key /login saved beside OpenCode Go’s own.",
+            "The page maps the sonnet and haiku aliases alone. A chat with no model chosen sends Claude Code's own default model name, which Go's own list does not name; whether Go serves it is not known without a real Go key.",
+            "The page's Console CLI (npx @opencode/console setup claude-code) and Console MCP server are not run."
+          ],
+          "env": {
+            "ANTHROPIC_BASE_URL": "https://opencode.ai/inference/go/anthropic",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": "minimax-m3",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-5-5"
+          }
+        }
+      ],
+      "codex": [
+        {
+          "id": "go",
+          "label": "Subscription",
+          "page": "https://opencode.ai/docs/console/harnesses/codex",
+          "read": "2026-12-05",
+          "keyPage": "https://opencode.ai/console",
+          "notes": [
+            "The page keeps the key in a shell variable (env_key); Poly keeps it in experimental_bearer_token, where Codex keeps a key in its own configuration, so that no shell variable is needed."
+          ],
+          "provider": {
+            "id": "opencode-go",
+            "name": "OpenCode Go",
+            "base_url": "https://opencode.ai/inference/go/openai/v1",
+            "wire_api": "responses"
+          },
+          "config": {
+            "model": "kimi-k3"
+          }
+        }
+      ],
+      "agents": [
+        {
+          "id": "opencode",
+          "page": "https://opencode.ai/docs/console/go",
+          "read": "2026-12-06"
+        },
+        {
+          "id": "hermes",
+          "page": "https://opencode.ai/docs/console/harnesses/hermes",
+          "read": "2026-12-06"
+        },
+        {
+          "id": "kilo",
+          "page": "https://opencode.ai/docs/console/go",
+          "read": "2026-12-06",
+          "notes": [
+            "Its page lists the Kilo Code CLI among the clients validated with Go."
+          ]
+        },
+        {
+          "id": "pi-acp",
+          "page": "https://opencode.ai/docs/console/harnesses/pi",
+          "read": "2026-12-06"
+        }
+      ]
+    },
+    {
+      "id": "openrouter",
+      "name": "OpenRouter",
+      "claude": [
+        {
+          "id": "api",
+          "label": "API",
+          "page": "https://openrouter.ai/docs/cookbook/coding-agents/claude-code-integration.md",
+          "read": "2026-12-06",
+          "keyIn": "ANTHROPIC_AUTH_TOKEN",
+          "keyPage": "https://openrouter.ai/settings/keys",
+          "notes": [
+            "The values are the page's project settings file with a static token, written into the user settings. The page writes ANTHROPIC_API_KEY empty; Poly writes the key there too, as in every option, so that no key /login saved fills x-api-key; OpenRouter receives its own key alone.",
+            "The page's Step 3, /logout to clear a saved Anthropic login, is the person's own and left out: in a chat of Poly’s neither a saved Claude sign-in nor a key /login saved reaches OpenRouter beside this option, its key in both credential variables. In the person’s own terminal Claude Code asks once whether to use the key in ANTHROPIC_API_KEY, and on its recommended No sends a key /login saved beside OpenRouter’s own.",
+            "The page's model overrides (Configuring Models) are optional and left out: Claude Code's own model names then go to OpenRouter's Anthropic models. The page says Claude Code with OpenRouter \"is only guaranteed to work with the Anthropic first-party provider\", which a preset named in a model override or the account's own provider settings ensure, both the person's own; and that its ~anthropic/*-latest aliases raise an unrecognized_model warning and run /fast at standard speed.",
+            "The page's fast mode (CLAUDE_CODE_SKIP_FAST_MODE_ORG_CHECK) and cost statusline are the person's own choices and left out."
+          ],
+          "env": {
+            "ANTHROPIC_BASE_URL": "https://openrouter.ai/api",
+            "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "1"
+          }
+        }
+      ],
+      "codex": [
+        {
+          "id": "api",
+          "label": "API",
+          "page": "https://openrouter.ai/docs/cookbook/coding-agents/codex-cli.md",
+          "read": "2026-12-06",
+          "keyPage": "https://openrouter.ai/keys",
+          "notes": [
+            "model_reasoning_effort, which the page sets as Codex’s default, is left out: it would override the effort chosen in a chat.",
+            "The page sets no wire_api, and the table is written without one: Codex takes its default, responses (codex-rs model-provider-info, WireApi).",
+            "The page reads the key with a command (auth: sh -c 'echo $OPENROUTER_API_KEY'), which needs a shell variable; Poly keeps it in experimental_bearer_token, where Codex keeps a key in its own configuration. The page says that without the command Codex won't fetch OpenRouter's model catalog, and Codex does not fetch it for experimental_bearer_token either (codex-rs models-manager, should_refresh_models). The page gives no model list; it points at openrouter.ai/models.",
+            "The page's [projects] trust levels are the person's own Codex preferences and left out."
+          ],
+          "provider": {
+            "id": "openrouter",
+            "name": "openrouter",
+            "base_url": "https://openrouter.ai/api/v1"
+          },
+          "config": {
+            "model": "~openai/gpt-sol-latest"
+          }
+        }
+      ]
+    },
+    {
+      "id": "synthetic",
+      "name": "Synthetic",
+      "claude": [
+        {
+          "id": "api",
+          "label": "Subscription",
+          "page": "https://dev.synthetic.new/docs/guides/claude-code",
+          "read": "2026-12-05",
+          "keyIn": "ANTHROPIC_AUTH_TOKEN",
+          "keyPage": "https://dev.synthetic.new/docs/api/overview",
+          "notes": [
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, which the page sets, is left out: it is the person’s own privacy setting, and at a later change Poly could not tell the person’s own from the entry’s, so it neither writes nor takes it out.",
+            "Get a key opens the API overview, the page this page links for the key, where a signed-in person sees it (\"Log in to see your API key.\"); Synthetic's pages name no other page where a key is made."
+          ],
+          "env": {
+            "ANTHROPIC_BASE_URL": "https://api.synthetic.new/anthropic",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": "syn:large:vision",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": "syn:large:vision",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "syn:small:text",
+            "CLAUDE_CODE_SUBAGENT_MODEL": "syn:large:vision",
+            "CLAUDE_CODE_ATTRIBUTION_HEADER": "0"
+          }
+        }
+      ],
+      "agents": [
+        {
+          "id": "opencode",
+          "page": "https://dev.synthetic.new/docs/guides/opencode",
+          "read": "2026-12-06",
+          "keyPage": "https://dev.synthetic.new/docs/api/overview",
+          "notes": [
+            "Get a key opens the API overview, the page this page links for the key (\"Log in to see your API key.\")."
+          ]
+        }
+      ]
+    },
+    {
+      "id": "vercel",
+      "name": "Vercel AI Gateway",
+      "claude": [
+        {
+          "id": "api",
+          "label": "API",
+          "page": "https://vercel.com/docs/ai-gateway/coding-agents/claude-code.md",
+          "read": "2026-12-06",
+          "keyIn": "ANTHROPIC_AUTH_TOKEN",
+          "keyPage": "https://vercel.com/d?to=%2F%5Bteam%5D%2F%7E%2Fai-gateway%2Fapi-keys&title=AI+Gateway+API+Keys",
+          "notes": [
+            "The values are what the page says its setup command writes to ~/.claude/settings.json, with the key in ANTHROPIC_AUTH_TOKEN as its manual setup gives it; the command itself (npx vercel@latest ai-gateway setup, its Keychain entry, shell export and session copy) is not run. The page empties ANTHROPIC_API_KEY so that Claude Code uses no other key; Poly writes the key there too, as in every option, so that no other key can take its place; the gateway receives its own key alone.",
+            "The manual setup's first step, claude /logout, is the person's own and left out: in a chat of Poly’s neither a saved Claude sign-in nor a key /login saved reaches the gateway beside this option, its key in both credential variables. In the person’s own terminal Claude Code asks once whether to use the key in ANTHROPIC_API_KEY, and on its recommended No sends a key /login saved beside the gateway’s own.",
+            "The page's With Claude Code Max setup is not offered: it sends the person's Claude subscription sign-in through the gateway, with the key in ANTHROPIC_CUSTOM_HEADERS.",
+            "The page's fast mode (CLAUDE_CODE_SKIP_FAST_MODE_ORG_CHECK) is the person's own choice and left out."
+          ],
+          "env": {
+            "ANTHROPIC_BASE_URL": "https://ai-gateway.vercel.sh/claude-code",
+            "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "1"
+          }
+        }
+      ],
+      "codex": [
+        {
+          "id": "api",
+          "label": "API",
+          "page": "https://vercel.com/docs/ai-gateway/coding-agents/openai-codex.md",
+          "read": "2026-12-06",
+          "keyPage": "https://vercel.com/d?to=%2F%5Bteam%5D%2F%7E%2Fai-gateway%2Fapi-keys&title=AI+Gateway+API+Keys",
+          "notes": [
+            "The page keeps the key in a shell variable (env_key); Poly keeps it in experimental_bearer_token, where Codex keeps a key in its own configuration, so that no shell variable is needed.",
+            "The page says the gateway serves its own model list (/codex/v1/models) when Codex starts; with the key in experimental_bearer_token Codex 0.173.0 does not fetch a custom provider's list (codex-rs models-manager, should_refresh_models), and the page's other models are examples, not a list.",
+            "The page's WebSocket streaming ([features] responses_websockets_v2, supports_websockets) is optional, for OpenAI models alone, and left out; its setup command and session copy are not run."
+          ],
+          "provider": {
+            "id": "vercel",
+            "name": "Vercel AI Gateway",
+            "base_url": "https://ai-gateway.vercel.sh/codex/v1",
+            "wire_api": "responses"
+          },
+          "config": {
+            "model": "openai/gpt-6-astra"
+          }
+        }
+      ]
+    },
+    {
+      "id": "zai",
+      "name": "Z.ai",
+      "earns": {
+        "link": "https://z.ai/subscribe?ic=LNBESCDY5H",
+        "gives": "10% off your first GLM Coding Plan subscription",
+        "page": "https://docs.z.ai/devpack/credit-campaign-rules.md",
+        "read": "2026-12-07",
+        "notes": [
+          "Poly’s invitation link to the GLM Coding Plan, as of 2026-12-07. The page (\"Invite Friends, Get Credits\", last updated March 15, 2026): a person who registers through an invitation link and pays for a first GLM Coding subscription gets 10% off that order, once, where they are new or have never had a paid subscription; the inviter gets credits of Z.ai’s, not cash, of 10% of that first order’s payment, paid out once three people have subscribed."
+        ]
+      },
+      "claude": [
+        {
+          "id": "coding-plan",
+          "label": "GLM Coding Plan",
+          "page": "https://docs.z.ai/devpack/tool/claude.md",
+          "read": "2026-12-05",
+          "keyIn": "ANTHROPIC_AUTH_TOKEN",
+          "keyPage": "https://z.ai/manage-apikey/apikey-list",
+          "notes": [
+            "DISABLE_TELEMETRY and CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, which the page sets, are left out: they are the person’s own privacy settings, and at a later change Poly could not tell the person’s own from the entry’s, so it neither writes nor takes them out.",
+            "The values are the page's manual configuration; its helper tool and script are not run."
+          ],
+          "env": {
+            "ANTHROPIC_BASE_URL": "https://api.z.ai/api/anthropic",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "glm-5.3-flash[1m]",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": "glm-5.4[1m]",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": "glm-5.4[1m]",
+            "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "1000000",
+            "CLAUDE_CODE_SIMPLE_SYSTEM_PROMPT": "0",
+            "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "1000000",
+            "API_TIMEOUT_MS": "3000000"
+          }
+        }
+      ],
+      "codex": [
+        {
+          "id": "coding-plan",
+          "label": "GLM Coding Plan",
+          "page": "https://docs.z.ai/devpack/tool/codex.md",
+          "read": "2026-12-05",
+          "keyPage": "https://z.ai/manage-apikey/apikey-list",
+          "notes": [
+            "model_reasoning_effort, which the page sets as Codex’s default, is left out: it would override the effort chosen in a chat.",
+            "The page’s model list is written into CODEX_HOME as models-<provider id>.json, a file of Poly’s own that no configuration names: a chat on this provider starts its codex app-server with it (-c model_catalog_json), so that OpenAI’s list stays whole everywhere else; its models are the page’s. It goes when the provider is removed."
+          ],
+          "provider": {
+            "id": "ZAI",
+            "name": "ZAI",
+            "base_url": "https://api.z.ai/api/v1",
+            "wire_api": "responses"
+          },
+          "config": {
+            "model": "glm-5.4"
+          },
+          "modelCatalog": {
+            "models": [
+              {
+                "slug": "glm-5.4",
+                "display_name": "glm-5.4",
+                "description": "Z.ai's latest flagship model",
+                "default_reasoning_level": "max",
+                "supported_reasoning_levels": [
+                  {
+                    "effort": "low",
+                    "description": "Light reasoning"
+                  },
+                  {
+                    "effort": "high",
+                    "description": "Enhanced reasoning"
+                  },
+                  {
+                    "effort": "max",
+                    "description": "Deep reasoning"
+                  }
+                ],
+                "shell_type": "shell_command",
+                "visibility": "list",
+                "supported_in_api": true,
+                "priority": 0,
+                "base_instructions": "",
+                "supports_reasoning_summaries": true,
+                "default_reasoning_summary": "none",
+                "support_verbosity": false,
+                "apply_patch_tool_type": "freeform",
+                "truncation_policy": {
+                  "mode": "bytes",
+                  "limit": 10000
+                },
+                "context_window": 1048576,
+                "max_context_window": 1048576,
+                "effective_context_window_percent": 95,
+                "supports_parallel_tool_calls": true,
+                "experimental_supported_tools": [],
+                "input_modalities": [
+                  "text",
+                  "image",
+                  "audio"
+                ]
+              }
+            ]
+          }
+        }
+      ],
+      "agents": [
+        {
+          "id": "opencode",
+          "page": "https://docs.z.ai/devpack/tool/opencode",
+          "read": "2026-12-06"
+        },
+        {
+          "id": "kilo",
+          "page": "https://docs.z.ai/devpack/tool/kilo",
+          "read": "2026-12-06",
+          "notes": [
+            "Its page documents Kilo Code's VS Code extension, which keeps a provider's key in the same store as the Kilo CLI that Poly runs: Kilo's own provider pages say kilo auth login --provider stores it in \"Kilo's auth.json store (same credential store as VS Code)\" (kilo.ai/docs/llms.txt, /ai-providers/daoxe, read 2026-12-06)."
+          ]
+        },
+        {
+          "id": "pi-acp",
+          "page": "https://docs.z.ai/devpack/tool/pi",
+          "read": "2026-12-06"
+        }
+      ],
+      "agentNotes": [
+        "Hermes Agent is not offered by name: https://docs.z.ai/devpack/tool/others lists it on a card that links nowhere, docs.z.ai/llms.txt names no page for it and /devpack/tool/hermes is not found."
+      ]
+    }
+  ]
+}

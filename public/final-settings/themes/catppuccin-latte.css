@@ -1,0 +1,87 @@
+/* Catppuccin Latte: Herdr state.rs:120; terminal: Orca popular-light.ts:54. */
+/* Fetched by theme.js when this palette is in force; `:root:root` so that it wins over styles.css wherever it is linked. */
+:root:root[data-palette="catppuccin-latte"] {
+  color-scheme: light;
+  --bg: #eff1f5;
+  --sidebar: #e8ebef;
+  --panel-bg: #e8ebef;
+  --overlay-bg: #fafbfc;
+  --surface-raised: #eaecf1;
+  --surface-input: #fafbfc;
+  --surface-strong: #fafbfc;
+  --bubble-bg: #e5e7ed;
+  --code-bg: #e8ebef;
+  --code-inline-bg: #4c4f690d;
+  --hover: #4c4f690a;
+  --list-active: #e2e4ea;
+  --chip-bg: #4c4f690d;
+  --border: #d9dbe1;
+  --border-strong: #c6c7cf;
+  --input-border: #c5c7cf;
+  --text: #484b64;
+  --text-strong: #2e2f3f;
+  --muted: #4a4c5f;
+  --faint: #4a4c5e;
+  --accent: #1e66f5;
+  --accent-strong: #1a5ad8;
+  --on-accent: #ffffff;
+  --focus: #1e66f5;
+  --link: #1f63ec;
+  --selection: #bdd0f5;
+  --search-match: #df8e1d40;
+  --search-match-current: #df8e1d;
+  --search-match-current-text: #1f1f1f;
+  --codex: #179299;
+  --codex-bg: #17929914;
+  --claude: #fe640b;
+  --claude-bg: #fe640b14;
+  --gemini: #1e66f5;
+  --gemini-bg: #1e66f514;
+  --success: #1d7400;
+  --success-bg: #40a02b14;
+  --warning: #905800;
+  --warning-bg: #df8e1d14;
+  --warning-border: #df8e1d59;
+  --danger: #cb0034;
+  --danger-bg: #d20f390f;
+  --danger-border: #d20f3940;
+  --syntax-text: #4c4f69;
+  --syntax-keyword: #8839ef;
+  --syntax-string: #40a02b;
+  --syntax-comment: #6c6f85;
+  --syntax-number: #fe640b;
+  --syntax-function: #1e66f5;
+  --syntax-property: #179299;
+  --backdrop: #4c4f694c;
+  --shadow-sm: 0 1px 2px #4c4f6914;
+  --shadow-lg: 0 16px 48px #4c4f6930, 0 0 0 1px #4c4f690f;
+  --step-read: #1e66f5;
+  --step-run: #8839ef;
+  --step-edit: #df8e1d;
+  --step-add: #40a02b;
+  --step-delete: #d20f39;
+  --step-web: #179299;
+  --step-agent: #fe640b;
+  --term-black: #5c5f77;
+  --term-red: #d20f39;
+  --term-green: #40a02b;
+  --term-yellow: #df8e1d;
+  --term-blue: #1e66f5;
+  --term-magenta: #ea76cb;
+  --term-cyan: #179299;
+  --term-white: #acb0be;
+  --term-bright-black: #6c6f85;
+  --term-bright-red: #d20f39;
+  --term-bright-green: #40a02b;
+  --term-bright-yellow: #df8e1d;
+  --term-bright-blue: #1e66f5;
+  --term-bright-magenta: #ea76cb;
+  --term-bright-cyan: #179299;
+  --term-bright-white: #bcc0cc;
+}
+/* Increase contrast (Settings › Appearance, or the system's; `theme.js` sets `data-contrast`): the lines at 1.5:1 and 2:1. */
+:root:root[data-palette="catppuccin-latte"][data-contrast="more"] {
+  --border: #bcbec3;
+  --border-strong: #a2a3a9;
+  --input-border: #a2a4aa;
+}

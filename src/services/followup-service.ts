@@ -1,0 +1,212 @@
+// Follow-up queue management: enqueue, edit, delete, undo-restore, steer/send, Send now, pause/resume, and post-turn drain.
+import { randomUUID } from 'node:crypto';
+import { PolyError, type FollowUp, type FollowUpInput, type LogRecord, type Selection, type SendInput } from '../contract.ts';
+import type { Turn } from '../turn.ts';
+import { invalid, type ChatEntry, type Meta, type Run, type SendAnswer } from './engine-types.ts';
+import { copyFollowUp, derive, followUpsOf, shellOf } from './log-derive.ts';
+
+export interface FollowUpHost {
+  isClosed: () => boolean;
+  entries: Map<string, ChatEntry>;
+  entry: (chatId: string) => ChatEntry;
+  holds: (entry: ChatEntry) => boolean;
+  load: (entry: ChatEntry) => LogRecord[];
+  resolve: (entry: ChatEntry, input: Partial<Selection>) => Selection;
+  setMeta: (entry: ChatEntry, patch: Partial<Meta>) => void;
+  imageFile: (entry: ChatEntry, file: unknown) => string;
+  deliver: (
+    chatId: string,
+    input: SendInput,
+    options?: { wait?: true; taken?: () => void; rewind?: string; shell?: boolean; from?: FollowUp['from'] },
+  ) => Promise<SendAnswer>;
+  /** The person's Stop of the chat's running turn. */
+  stop: (chatId: string) => void;
+}
+
+export class FollowUpService {
+  private readonly host: FollowUpHost;
+
+  constructor(host: FollowUpHost) {
+    this.host = host;
+  }
+
+  /**
+   * `from`: a message another chat sent (`src/services/mailbox-service.ts`), queued as the person's own are; `held`, one
+   * that waits for the person's Send, which the queue passes over; `later`, answered once queued, its turn started after
+   * (a send waits for its turn to start); `made`, told its id before anything starts it.
+   */
+  async addFollowUp(chatId: string, input: FollowUpInput, from?: FollowUp['from'], options: { held?: boolean; later?: boolean; made?: (id: string) => void } = {}): Promise<FollowUp> {
+    const held = options.held === true;
+    if (this.host.isClosed()) throw new Error('Poly is shutting down.');
+    const entry = this.host.entry(chatId);
+    let before = input?.before;
+    if (before !== undefined && before !== null && typeof before !== 'string') throw invalid('Name the queued message it goes before.');
+    const restore = input?.restore;
+    let restoredShell: boolean | undefined;
+    let restoredFrom: FollowUp['from'];
+    let restoredHeld = false;
+    if (restore !== undefined) {
+      if (typeof restore !== 'string' || !restore) throw invalid('Name the deleted queued message.');
+      if (entry.meta.followUps.some(each => each.id === restore)) throw invalid('That message is still queued.');
+      const saved = this.host.load(entry).findLast(record => record.type === 'meta' && record.followUps?.some(each => each.id === restore));
+      // As the log keeps it, the words of another chat's message once (`storedFollowUp`), read back whole.
+      const previous = saved?.type === 'meta' ? followUpsOf(saved.followUps) : undefined;
+      const at = previous?.findIndex(each => each.id === restore) ?? -1;
+      if (!previous || at < 0) throw new PolyError('not-found', 'There is no such deleted queued message.');
+      input = previous[at];
+      restoredShell = previous[at].shell === true;
+      restoredFrom = previous[at].from;
+      restoredHeld = previous[at].held === true;
+      before = previous[at + 1]?.id;
+    }
+    const sender = from ?? restoredFrom;
+    const item: FollowUp = {
+      id: randomUUID(), ...this.followUpContent(entry, input, null, restoredShell), ...(sender ? { from: sender } : {}),
+      ...(held || restoredHeld ? { held: true as const } : {}), state: 'queued',
+    };
+    const queue = [...entry.meta.followUps];
+    const at = before ? queue.findIndex(each => each.id === before) : -1;
+    queue.splice(at < 0 ? queue.length : at, 0, item);
+    options.made?.(item.id);
+    // A message put back by Undo waits rather than starting at once: the queue pauses, where it holds one that would go by
+    // itself; one holding only held messages, which go by the person's Send alone, does not.
+    this.host.setMeta(entry, {
+      followUps: queue,
+      ...(restore !== undefined && !entry.run && queue.some(each => !each.held) ? { followUpsPaused: true, followUpsPausedReason: entry.meta.followUpsPausedReason ?? 'interrupted' } : {}),
+    });
+    if (restore === undefined && options.later) void this.drain(entry);
+    else if (restore === undefined) await this.drain(entry);
+    const now = this.host.entries.get(chatId)?.meta.followUps.find(each => each.id === item.id) ?? item;
+    return copyFollowUp(now);
+  }
+
+  updateFollowUp(chatId: string, id: string, input: FollowUpInput): FollowUp {
+    const entry = this.host.entry(chatId);
+    const base = this.followUp(entry, id);
+    if (base.from) throw invalid('Another chat’s message is sent or deleted, not edited.');
+    const item: FollowUp = { id, ...this.followUpContent(entry, input, base), state: 'queued' };
+    this.host.setMeta(entry, { followUps: entry.meta.followUps.map(each => (each.id === id ? item : each)) });
+    void this.drain(entry);
+    return copyFollowUp(item);
+  }
+
+  deleteFollowUp(chatId: string, id: string): void {
+    const entry = this.host.entry(chatId);
+    this.followUp(entry, id);
+    const queue = entry.meta.followUps.filter(each => each.id !== id);
+    // A queue of held messages alone has nothing to resume: each goes only by the person's Send.
+    const paused = entry.meta.followUpsPaused && queue.some(each => !each.held);
+    this.host.setMeta(entry, { followUps: queue, followUpsPaused: paused, followUpsPausedReason: paused ? entry.meta.followUpsPausedReason : undefined });
+    void this.drain(entry);
+  }
+
+  async sendFollowUp(chatId: string, id: string): Promise<SendAnswer> {
+    this.followUp(this.host.entry(chatId), id);
+    return this.startFollowUp(chatId, id, true);
+  }
+
+  /**
+   * Send now on a queued message, as Zed's queue sends one now (`agent_ui/src/conversation_view/message_queue.rs`,
+   * `send_now`, `on_generation_stopped`): while a turn runs, that turn is stopped as Stop stops it (an ACP agent's
+   * `session/cancel`), its stop pausing no queue, and the message goes first, as the next turn, once the turn has ended
+   * (`afterTurn`); with none running, as its Send. It stays listed until its turn begins; a start that fails marks it
+   * failed, as Send's does. Answers Send's answer, or `{ next: true }` while the turn stops.
+   */
+  async sendFollowUpNow(chatId: string, id: string): Promise<SendAnswer | { next: true }> {
+    const entry = this.host.entry(chatId);
+    this.followUp(entry, id);
+    const run = entry.run;
+    if (!run) return this.startFollowUp(chatId, id, true);
+    run.sendNext = id;
+    if (!run.ending) this.host.stop(chatId);
+    return { next: true };
+  }
+
+  async resumeFollowUps(chatId: string): Promise<void> {
+    const entry = this.host.entry(chatId);
+    if (entry.meta.followUpsPaused) this.host.setMeta(entry, { followUpsPaused: false, followUpsPausedReason: undefined });
+    await this.drain(entry);
+  }
+
+  private followUp(entry: ChatEntry, id: string): FollowUp {
+    const item = typeof id === 'string' ? entry.meta.followUps.find(each => each.id === id) : undefined;
+    if (!item) throw new PolyError('not-found', 'There is no such queued message.');
+    return item;
+  }
+
+  private followUpContent(entry: ChatEntry, input: FollowUpInput, base: FollowUp | null, keptShell?: boolean): Pick<FollowUp, 'text' | 'images' | 'imageNames' | 'shell'> {
+    if (!input || typeof input !== 'object') throw invalid('Send an object.');
+    const text = input.text !== undefined ? input.text : base?.text ?? '';
+    if (typeof text !== 'string') throw invalid('A message is text.');
+    const images = input.images !== undefined ? input.images : base?.images ?? [];
+    if (!Array.isArray(images)) throw invalid('Images are a list.');
+    for (const image of images) this.host.imageFile(entry, image);
+    const imageNames = input.imageNames !== undefined ? input.imageNames : input.images !== undefined ? undefined : base?.imageNames;
+    if (imageNames !== undefined && (!Array.isArray(imageNames) || imageNames.length !== images.length
+      || !imageNames.every(name => typeof name === 'string' && name.length <= 1000))) {
+      throw invalid('Give each image\'s name, in the images\' order.');
+    }
+    if (!text.trim() && !images.length) throw invalid('Write a message, or add an image.');
+    const isShell = keptShell !== undefined ? keptShell : shellOf(entry.run?.agent ?? this.host.resolve(entry, {}).agent, text) !== null;
+    if (isShell && !(text.startsWith('!') ? text.slice(1) : text).trim()) throw invalid('Write a command after the !.');
+    return {
+      text,
+      ...(images.length ? { images: [...images], ...(imageNames ? { imageNames: [...imageNames] } : {}) } : {}),
+      ...(isShell ? { shell: true as const } : {}),
+    };
+  }
+
+  afterTurn(entry: ChatEntry, run: Run, outcome: ReturnType<Turn['end']> | null): void {
+    if (this.host.isClosed() || !this.host.holds(entry) || entry.run || entry.switching) return;
+    // Send now: the message the turn was stopped for goes first, as its Send sends it; the stop paused nothing.
+    const next = run.sendNext;
+    if (next !== undefined && entry.meta.followUps.some(each => each.id === next)) {
+      void this.startFollowUp(entry.id, next, true).catch(error => {
+        if (!(error instanceof PolyError)) console.error(`Poly could not send a queued message of chat ${entry.id}:`, (error as Error).message);
+      });
+      return;
+    }
+    if (!entry.meta.followUps.some(each => !each.held) || entry.meta.followUpsPaused) return;
+    if (run.turn.stopped || outcome?.status !== 'completed') this.host.setMeta(entry, { followUpsPaused: true, followUpsPausedReason: 'interrupted' });
+    else void this.drain(entry);
+  }
+
+  async drain(entry: ChatEntry): Promise<void> {
+    // A held message goes only by the person's Send: the queue passes over it.
+    const head = entry.meta.followUps.find(each => !each.held);
+    if (this.host.isClosed() || !this.host.holds(entry) || entry.run || entry.meta.followUpsPaused || head?.state !== 'queued') return;
+    try {
+      await this.startFollowUp(entry.id, head.id, false);
+    } catch (error) {
+      if (!(error instanceof PolyError)) console.error(`Poly could not send a queued message of chat ${entry.id}:`, (error as Error).message);
+    }
+  }
+
+  private async startFollowUp(chatId: string, id: string, now: boolean): Promise<SendAnswer> {
+    const entry = this.host.entry(chatId);
+    const item = this.followUp(entry, id);
+    const steering = now && entry.run !== null;
+    const requestId = `follow-up:${id}`;
+    const taken = (release: boolean) => {
+      const held = this.host.entries.get(chatId);
+      if (!held?.meta.followUps.some(each => each.id === id)) return;
+      const queue = held.meta.followUps.filter(each => each.id !== id);
+      const paused = held.meta.followUpsPaused && queue.some(each => !each.held) && !release;
+      this.host.setMeta(held, { followUps: queue, followUpsPaused: paused, followUpsPausedReason: paused ? held.meta.followUpsPausedReason : undefined });
+    };
+    const { text, images, imageNames, shell, from } = copyFollowUp(item);
+    const message: SendInput = { text, ...(images ? { images, ...(imageNames ? { imageNames } : {}) } : {}), requestId };
+    try {
+      return await this.host.deliver(chatId, message, { taken: () => taken(now && !steering), ...(now ? {} : { wait: true as const }), shell: shell === true, ...(from ? { from } : {}) });
+    } catch (error) {
+      const code = error instanceof PolyError ? error.code : null;
+      if (steering || code === 'not-steerable' || (!now && code === 'running')) throw error;
+      const held = this.host.entries.get(chatId);
+      if (held?.meta.followUps.some(each => each.id === id)) {
+        if (derive(this.host.load(held)).turns.some(info => info.rec.requestId === requestId)) taken(false);
+        else this.host.setMeta(held, { followUps: held.meta.followUps.map((each): FollowUp => (each.id === id ? { ...each, state: 'failed', error: (error as Error).message } : each)) });
+      }
+      throw error;
+    }
+  }
+}

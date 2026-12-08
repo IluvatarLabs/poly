@@ -1,0 +1,852 @@
+// Another machine of the user's, reached with the system's `ssh` and `scp`, found on the login shell's `PATH` as the
+// CLIs are (`findCommand`), with the user's own SSH configuration, which `ssh` reads and Poly never does (nothing under
+// `~/.ssh` is read). Every call adds seven options: `-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15
+// -o ServerAliveCountMax=4 -o ControlMaster=auto -o ControlPath=/tmp/poly-ssh-<uid>/<16 hex>-%C -o ControlPersist=600`,
+// and every `ssh` (the copied sign-in command too) an eighth, `-o ClearAllForwardings=yes`, so that the `ssh` process
+// forwards no port regardless of the user's own configuration for that host; `scp` sets that option itself
+// (`man ssh_config`), so it takes the seven. Then `--`, then the host: no `-L`, `-R`, `-D`, `-A` or `-X`;
+// `/tmp/poly-ssh-<uid>/` is mode 700 (`CONTROL_BASE`).
+// On the machine Poly runs its own engine, `server/stdio.ts --remote <connection id>`, from `~/.poly/engine/<version>/`
+// (the version is the first 12 hex of the SHA-256 of `package.json`, `package-lock.json`, `src/` and `server/`;
+// installed by `scp` and `npm ci --omit=dev --omit=optional --no-audit --no-fund` through the login shell), with Poly's
+// own Node.js, `~/.poly/node/node-v26.7.0-<build>/` (downloaded there from nodejs.org with `curl` or `wget`, checked
+// against its pinned SHA-256, unpacked with `tar`; the machine's own Node.js, if any, is never used), started as
+// `ssh … -- {host} 'exec "$SHELL" -lc "exec ~/.poly/node/<node>/bin/node ~/.poly/engine/<version>/server/stdio.ts
+// --remote <id>"'`. Poly's Node.js is named by its path and put on no `PATH` the engine hands on: the login shell's
+// environment reaches the user's CLIs as in a terminal. Only the install's `npm ci` runs with it first on `PATH`, so
+// that `node-pty` is built for the Node.js that loads it, against its own headers (`npm_config_nodedir`, which node-gyp
+// reads, `lib/node-gyp.js:124-157`, `lib/configure.js:56-59`), with npm's cache in the engine's folder: nothing is
+// written outside `~/.poly/` there. Its wire protocol matches the app's stdio pipe: a request goes as one line and its
+// answer comes back as one; its events come as `{"event", "data"}` lines; a line that is not JSON goes to the log; its
+// stderr goes to this engine's log with "[{name}]" before each line. This engine writes `{}` to it every 5 s, and it
+// ends 60 s after the last line it received.
+// Merging answers across machines is `server/routes.ts`'s job; carrying them over SSH is this file's, paired with
+// `server/stdio.ts`.
+//
+// Design inspirations: the options, the private ControlPath, `scp` with the same, and the sign-in made once in a
+// terminal over that ControlPath follow Herdr (`src/remote/attach.rs:1403-1462`, `:793-815`; `connecting-machines.mdx:14-16`).
+// Which `ssh` words need a sign-in follow Herdr's `ssh_error_requires_authentication` (`attach.rs:745-760`), including
+// a new host key, since `BatchMode=yes` refuses a key not yet known and the sign-in command asks for it; a key that
+// changed is not, as Herdr has it. The retries follow Herdr's supervisor (`src/client/endpoint/supervisor.rs:11-17`,
+// `:280-313`, `:563-570`): 0.5 s doubling to 120 s, the count starting over after a connection held 60 s, 30 s while it
+// needs a sign-in. The time a command gets follows Herdr's 15 s for a background `ssh` command and 3 s for a control
+// command (`attach.rs:35`, `:37`). Installing its own back end at the Mac's version where missing and carrying it on
+// `ssh`'s standard input and output follows Zed (`crates/remote/src/transport/ssh.rs:571-704`, `:1018-1149`). The Node.js
+// it runs on, pinned with its hashes, downloaded on the machine, checked before it is unpacked, and kept apart from the
+// machine's own, follows Orca (`src/shared/node-runtime/node-runtime-pin.ts:77-134`;
+// `remote-node-runtime-host-download.ts:45-105`; `orcad-remote-node-runtime.ts:148-185`), with `uname -sm` read as Orca
+// reads it (`ssh-remote-platform.ts:9-38`); `curl`, else `wget`, with a 10 s connect timeout and one try, and a folder
+// renamed into place once whole follow Zed (`ssh.rs:1151-1249`, `:1309-1342`). A problem that needs the user (the
+// install, the lock there) waits for Connect, as its words say ("Quit it there, then Connect.").
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { PassThrough, type Readable } from 'node:stream';
+import { fileURLToPath } from 'node:url';
+import { findCommand } from './binaries.ts';
+import { connectionArgs, type ConnectionOptions } from './final-machines/connections.ts';
+import {
+  PolyError, type Connection, type ConnectionState, type ConnectionStatus, type EngineEvent, type RelayReply, type Remotes,
+  type SettingsPatch,
+} from './contract.ts';
+
+// Files carried to and from a machine by the system's `scp`.
+declare module './contract.ts' {
+  interface Remotes {
+    /** A file or folder of the machine copied to this Mac's Downloads by `scp`, under a free name; its path here. */
+    download(id: string, remotePath: string): Promise<{ path: string }>;
+    /** Files of this Mac dropped on a chat of the machine, copied there by `scp` into a folder of their own
+     *  under its `~/.poly/drops/`, so that nothing there is written over; their paths there, for the message. */
+    upload(id: string, localPaths: string[]): Promise<{ paths: string[] }>;
+    /** A GET may carry the page's `Range` (`server/routes.ts`, `carried`). */
+    request(id: string, request: { method: 'GET' | 'POST'; path: string; body?: string; range?: string }): Promise<RelayReply>;
+  }
+  interface RelayReply {
+    /** The headers that machine's engine gave its answer. */
+    headers?: Record<string, string>;
+    /** An answer that engine sent in pieces (`server/stdio.ts`): its bytes as they come, `body` then empty. Whoever takes
+     *  it reads it to its end or destroys it, which tells that engine to stop. */
+    pieces?: Readable;
+  }
+}
+
+/** The checkout this engine runs from: what is copied to another machine, and hashed for its version. */
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const SOURCES = ['package.json', 'package-lock.json', 'src', 'server'];
+/**
+ * Poly's own Node.js on another machine, matching `package.json`'s `engines.node` (">=26.7"): one nodejs.org archive
+ * per build, with its SHA-256 from `https://nodejs.org/dist/v26.7.0/SHASUMS256.txt`, pinned as Orca pins its runtime
+ * (`src/shared/node-runtime/node-runtime-pin.ts:77-134`). Each needs glibc 2.28 or later on Linux and macOS 13.5 or
+ * later (Node.js 26.7.0's `BUILDING.md:109-121`).
+ */
+const NODE_VERSION = '26.7.0';
+const NODE_SHA256: Record<string, string> = {
+  'linux-x64': 'bd6b6c31e377bad9ad579bed72e5bc11f4c879ac9452ad51d30e646ea3d828df',
+  'linux-arm64': '925aa6157dd37542d0d7f2e28b7bf61e7b39284411210b0498bc3788db4aef68',
+  'darwin-x64': 'f279d1ed28ce57f7788bf23435d2ad7fdd7438904ad5c4d8a1081a7cde3d4b96',
+  'darwin-arm64': '7ee659a7768e641bbfd5360940660b8e8fd0052f77488f365562bac522fc15d4',
+};
+/** The folder of a build's Node.js under `~/.poly/node/`: the archive's own top folder, its version and build. */
+const nodeName = (build: string) => `node-v${NODE_VERSION}-${build}`;
+/** The build for what `uname -sm` printed, read as Orca reads it (`ssh-remote-platform.ts:9-38`); null if none. */
+function nodeBuild(uname: string | null): string | null {
+  const [system = '', processor = ''] = (uname ?? '').toLowerCase().split(/\s+/);
+  const os = system === 'linux' || system === 'darwin' ? system : null;
+  const arch = ['x86_64', 'amd64', 'x64'].includes(processor) ? 'x64' : ['aarch64', 'arm64'].includes(processor) ? 'arm64' : null;
+  return os && arch ? `${os}-${arch}` : null;
+}
+const HEARTBEAT = 5_000;
+const CHECK_TIME = 15_000;
+/**
+ * Ending a machine: its engine there is given `END_TIME` to end once its input is closed, its `ssh` then `KILL_TIME`
+ * after SIGTERM, and `ssh -O exit` `CONTROL_TIME`: 9 s at worst, all machines at once and beside this engine's own
+ * end, inside the 15 s after which the app kills this engine (`macos/Poly/Engine.swift:197-202`). The engine there
+ * needs none of it to end: once its input closes, or the master's going ends its session, it stops its turns and their
+ * agents itself (`server/stdio.ts`, `shutdown`), and with a link already dead it ends 60 s after the last line. The
+ * wait is for an engine there that ends in the usual second, so that one turned off and on again is not refused by its
+ * own lock ("In use").
+ */
+const END_TIME = 5_000;
+const KILL_TIME = 1_000;
+const CONTROL_TIME = 3_000;
+/**
+ * Where the control sockets go, as Herdr puts its own (`src/platform/unix_common.rs`, `shared_ssh_control_path` and
+ * `validate_shared_ssh_dir`): `/tmp/poly-ssh-<uid>/`, by `/tmp`'s short name (on macOS it leads to `/private/tmp`, and
+ * the system's temporary folder there is 48 bytes), so that the socket's path fits whatever the data folder's path:
+ * `/tmp/poly-ssh-`, a uid of at most 10 digits, `/`, 16 hex, `-` and `%C`'s 40 hex make at most 82 bytes, within macOS's
+ * 104 for a socket's path less the 18 Orca keeps for the temporary name OpenSSH listens on before it moves its socket
+ * into place (`src/main/ssh/system-transport/ssh-control-socket.ts:25-27`). `/tmp` is used only while it is the
+ * system's, root's with the sticky bit, and the folder only while it is a folder (not a link) of this account's, mode
+ * 700, as Herdr checks them; else the connection says so and no `ssh` starts. Each data folder has its own sockets in
+ * it, the first 16 hex of the SHA-256 of its path before `%C`, as Herdr names each by its namespace, so that one Poly's
+ * `ssh -O exit` never ends a master another Poly, on other data, still uses.
+ */
+const CONTROL_BASE = '/tmp';
+function controlFolder(folder: string, uid: number): void {
+  const base = fs.lstatSync(fs.realpathSync(CONTROL_BASE));
+  if (!base.isDirectory() || base.uid !== 0 || !(base.mode & 0o1000)) {
+    throw new Error(`${CONTROL_BASE} is not the system’s shared temporary folder, so ssh’s control socket can’t go there.`);
+  }
+  try {
+    fs.mkdirSync(folder, { mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+  }
+  const own = fs.lstatSync(folder);
+  if (!own.isDirectory() || own.uid !== uid || (own.mode & 0o7777) !== 0o700) {
+    throw new Error(`${folder} is not a folder of this account’s alone (mode 700), so ssh’s control socket can’t go there.`);
+  }
+}
+const FIRST_RETRY = 500;
+const LAST_RETRY = 120_000;
+const HELD = 60_000;
+const SIGN_IN_RETRY = 30_000;
+/** What is kept of a command's output: npm's last 40 lines go behind Details. */
+const KEPT = 256 * 1024;
+const TAIL = 40;
+
+/** A value as a POSIX shell takes it: as it is where every character is plain, else in single quotes (Herdr's `shell_quote`). */
+const quote = shellWord;
+/** A command for the other machine, run by its account's login shell, as the Codex app starts its own there. */
+const login = (script: string) => `exec "$SHELL" -lc ${shellWord(script, true)}`;
+
+const lines = (text: string) => text.split(/\r?\n/).map(line => line.trimEnd()).filter(Boolean);
+const lastLine = (text: string): string | null => lines(text).at(-1) ?? null;
+/** POSIX shell-word formatter, shared by remote launch and resume commands. */
+export function shellWord(value: string, always = false): string {
+  return !always && /^[A-Za-z0-9@%_+=:,./-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`;
+}
+const tail = (text: string): string | null => lines(text).slice(-TAIL).join('\n') || null;
+
+/** The words of a connection that `ssh` would ask a password, a passphrase, a code or a new host key of. */
+function needsSignIn(words: string): boolean {
+  const text = words.toLowerCase();
+  if (text.includes('remote host identification has changed')) return false;
+  return text.includes('host key verification failed')
+    || (text.includes('permission denied') && ['(publickey', '(keyboard-interactive', '(password'].some(method => text.includes(method)))
+    || (text.includes('signing failed') && (text.includes('sign_and_send_pubkey') || text.includes('agent')));
+}
+
+/**
+ * The user, host name and port `ssh` would connect `host` with, from the user's configuration, as `ssh -G` prints
+ * them, which connects to nothing; Zed asks `ssh -G` the same (`crates/remote/src/transport/ssh.rs:731-766`). Run when
+ * adding a connection, with `BatchMode=yes` and `ClearAllForwardings=yes` (other options apply to live connections,
+ * which this is not). Null where `ssh` is not found or cannot say.
+ */
+export function destination(host: string, options: ConnectionOptions = {}): Promise<string | null> {
+  const ssh = findCommand('ssh');
+  if (!ssh) return Promise.resolve(null);
+  return new Promise(resolve => {
+    execFile(ssh, [...connectionArgs(options), '-o', 'BatchMode=yes', '-o', 'ClearAllForwardings=yes', '-G', '--', host], { timeout: CONTROL_TIME }, (error, out) => {
+      const value = (key: string) => lines(String(out)).find(line => line.startsWith(`${key} `))?.slice(key.length + 1);
+      const [user, name, port] = ['user', 'hostname', 'port'].map(value);
+      resolve(!error && user && name && port ? `${user}@${name}:${port}` : null);
+    });
+  });
+}
+
+/** The first 12 hex of the SHA-256 of the files the engine runs from, each with its path and size. */
+function engineVersion(): string {
+  const files: string[] = [];
+  const walk = (relative: string) => {
+    const stat = fs.lstatSync(path.join(ROOT, relative));
+    if (stat.isDirectory()) for (const name of fs.readdirSync(path.join(ROOT, relative))) walk(path.posix.join(relative, name));
+    else if (stat.isFile()) files.push(relative);
+  };
+  for (const source of SOURCES) walk(source);
+  const hash = createHash('sha256');
+  for (const file of files.sort()) {
+    const data = fs.readFileSync(path.join(ROOT, file));
+    hash.update(`${file}\0${data.length}\0`);
+    hash.update(data);
+  }
+  return hash.digest('hex').slice(0, 12);
+}
+
+/**
+ * Where `scp` puts a file of the other machine: `host:path`, `path` from its home; or, for a host typed as an `ssh://`
+ * address, `scp`'s own `scp://` form with the absolute path, percent-encoded as Herdr encodes it (`attach.rs:1343-1359`).
+ */
+function scpTarget(host: string, home: string, relative: string): string {
+  if (host.startsWith('ssh://')) {
+    const authority = host.slice('ssh://'.length).replace(/\/.*$/, '');
+    const encoded = (home ? `${home}/${relative}` : relative).replace(/[^A-Za-z0-9\-_.~/:]/g, character =>
+      [...Buffer.from(character)].map(byte => `%${byte.toString(16).toUpperCase().padStart(2, '0')}`).join(''));
+    // With the absolute path after the authority's own slash, the path is the same whether `scp` keeps that slash or not.
+    return `scp://${authority}/${encoded}`;
+  }
+  const at = host.lastIndexOf('@');
+  const name = host.slice(at + 1);
+  return `${host.slice(0, at + 1)}${name.includes(':') && !name.startsWith('[') ? `[${name}]` : name}:${relative}`;
+}
+
+interface Ran { code: number | null; out: string; err: string; all: string; late: boolean }
+
+interface Machine {
+  conn: Connection;
+  state: ConnectionState;
+  line: string | null;
+  details: string | null;
+  /** It has been Connected since it was turned on: a failure reads Reconnecting… and is tried again. */
+  held: boolean;
+  attempts: number;
+  readyAt: number;
+  timer: NodeJS.Timeout | null;
+  /** Counts each attempt and each end: an attempt, or a process of one, from before the last of them changes nothing. */
+  turn: number;
+  busy: boolean;
+  /** The check, the copy or the install now running. */
+  step: ChildProcess | null;
+  /** The `ssh` that carries this machine's engine. */
+  engine: ChildProcess | null;
+  heartbeat: NodeJS.Timeout | null;
+  pending: Map<number, { resolve: (reply: RelayReply) => void; reject: (error: Error) => void }>;
+  /** The answers coming in pieces, by their ids: a file's bytes as a stream, JSON gathered whole. */
+  streams: Map<number, PassThrough | { chunks: Buffer[]; done: (error: Error | null) => void }>;
+  next: number;
+  /** The chats whose turn runs there, as its engine last said. */
+  running: Set<string>;
+  /** An `ssh` was started for it in this run, so a control master may stand in `/tmp/poly-ssh-<uid>/`. */
+  mastered: boolean;
+  /** Its home folder, as the last check read it; the copies to and from it now running. */
+  home: string | null; transfers: Set<ChildProcess>;
+}
+
+// Answers that can name a chat or a terminal this engine has not heard of: the project list, a project's chats and a
+// new one, History's chats and a continue, search, and a chat's terminals (for `machineOf`). A chat's own records are
+// not read for it: the chat was routed there by its machine already.
+const NAMING = /^\/api\/(projects|history\/(chats|continue)|search|chats\/[^/]+\/terminals)(\/|$)/;
+
+/**
+ * This engine's remote machines (`Remotes`, `src/contract.ts`). `dataDir` names the control sockets (`CONTROL_BASE`).
+ * With `remote` (this engine runs on another machine itself) it connects to none, whatever it is given. Each connection
+ * `on` connects in the background when `update` gives it, and again by itself after a drop (0.5 s, doubling to 120 s,
+ * the count starting over after 60 s held; 30 s apart while it needs a sign-in); each connect runs the check, installs
+ * Poly's Node.js and the engine where missing, starts the engine, then gives it the `settings` fields. It learns which
+ * machine holds each chat and terminal from what each engine answers and sends (`machineOf`), adds `connection` to each
+ * `usage` event it passes on, and sends a `connection` event at each change of state.
+ */
+import { eachLine } from './final-machines/lines.ts';
+export function openRemotes(options: { dataDir: string; remote: string | null }): Remotes {
+  const uid = process.geteuid!();
+  const sshDir = path.join(CONTROL_BASE, `poly-ssh-${uid}`);
+  // Hex, `-` and `%C` only: nothing `ssh` reads as a token or quotes.
+  const controlPath = `${sshDir}/${createHash('sha256').update(path.resolve(options.dataDir)).digest('hex').slice(0, 16)}-%C`;
+  const OPTIONS = [
+    '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4',
+    '-o', 'ControlMaster=auto', '-o', `ControlPath=${controlPath}`, '-o', 'ControlPersist=600',
+  ];
+  // Every `ssh` Poly starts forwards no port, whatever the user's configuration says for that host:
+  // OpenSSH's own option clears them. `scp` sets it by itself (`man ssh_config`, ClearAllForwardings), so it is not given there.
+  const SSH_OPTIONS = [...OPTIONS, '-o', 'ClearAllForwardings=yes'];
+  /** The command the user runs once in a terminal; its connection then serves Poly's next try. */
+  const signIn = (conn: Connection) =>
+    `ssh -f -N ${connectionArgs(conn).map(word => quote(word)).join(' ')} -o ControlMaster=auto -o ControlPersist=600 -o ControlPath='${controlPath.replace(/'/g, `'\\''`)}' -o ClearAllForwardings=yes -- ${quote(conn.host)}`;
+
+  const machines = new Map<string, Machine>();
+  let order: string[] = [];
+  const endings = new Map<string, Promise<void>>();
+  // Which machine holds each chat and terminal, kept for the launch as the list's last chats are (`server/routes.ts`,
+  // `lastChats`), a removed connection's too, so that every chat the list shows is placed, after Undo as before.
+  const chats = new Map<string, string>();
+  const terminals = new Map<string, string>();
+  const listeners = new Set<(event: EngineEvent) => void>();
+  let fields: SettingsPatch | null = null;
+  let version: string | null = null;
+  let closed = false;
+
+  function emit(event: EngineEvent): void {
+    for (const listener of [...listeners]) {
+      try { listener(event); } catch (error) { console.error('A Poly listener failed:', error); }
+    }
+  }
+  const status = (m: Machine): ConnectionStatus =>
+    ({ ...m.conn, state: m.state, line: m.line, details: m.details, signIn: signIn(m.conn) });
+  const changed = (m: Machine) => emit({ type: 'connection', status: status(m) });
+  function set(m: Machine, state: ConnectionState, line: string | null = null, details: string | null = null): void {
+    if (m.state === state && m.line === line && m.details === details) return;
+    m.state = state;
+    m.line = line;
+    m.details = details;
+    changed(m);
+  }
+  const notConnected = (m: Machine) => new PolyError('unavailable', `${m.conn.name} is not connected.`);
+  /** A machine that is Connected, for a copy to or from it; refused as a request to it is refused. */
+  function connectedMachine(id: string): Machine {
+    const m = machines.get(id);
+    if (!m) throw new PolyError('not-found', 'No such connection.');
+    if (m.state !== 'connected' || !m.engine) throw notConnected(m);
+    return m;
+  }
+
+  function machine(conn: Connection): Machine {
+    return {
+      conn: { ...conn }, state: 'off', line: null, details: null, held: false, attempts: 0, readyAt: 0, timer: null, turn: 0,
+      busy: false, step: null, engine: null, heartbeat: null, pending: new Map(), streams: new Map(), next: 0, running: new Set(), mastered: false,
+      home: null, transfers: new Set(),
+    };
+  }
+
+  /** One command for the machine, its output kept; `time` ends it, as Herdr bounds a background `ssh` command. With
+   *  `transfer`, a copy beside the connection's own steps, ended with the connection all the same (`end`). */
+  function run(m: Machine, file: string, args: string[], { cwd, time, transfer = false }: { cwd?: string; time?: number; transfer?: boolean } = {}): Promise<Ran> {
+    return new Promise(resolve => {
+      const ran: Ran = { code: null, out: '', err: '', all: '', late: false };
+      const child = spawn(file, [...connectionArgs(m.conn), ...args], { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+      if (transfer) { m.transfers.add(child); child.once('close', () => m.transfers.delete(child)); } else m.step = child;
+      m.mastered = true;
+      child.stdout.setEncoding('utf8').on('data', (text: string) => { ran.out = (ran.out + text).slice(-KEPT); ran.all = (ran.all + text).slice(-KEPT); });
+      child.stderr.setEncoding('utf8').on('data', (text: string) => { ran.err = (ran.err + text).slice(-KEPT); ran.all = (ran.all + text).slice(-KEPT); });
+      const timer = time ? setTimeout(() => { ran.late = true; child.kill('SIGTERM'); }, time) : null;
+      let settled = false;
+      const settle = (code: number | null) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        if (m.step === child) m.step = null;
+        ran.code = code;
+        resolve(ran);
+      };
+      child.on('error', error => { ran.err += `${error.message}\n`; settle(null); });
+      child.on('close', code => settle(code));
+    });
+  }
+
+  /** `ssh -O exit` on the machine's control master, once its engine has ended. */
+  function exitMaster(m: Machine): Promise<void> {
+    const ssh = findCommand('ssh');
+    if (!ssh || !m.mastered) return Promise.resolve();
+    m.mastered = false;
+    return new Promise(resolve => {
+      const child = spawn(ssh, [...connectionArgs(m.conn), ...SSH_OPTIONS, '-O', 'exit', '--', m.conn.host], { stdio: 'ignore' });
+      // Bounded by its own timer, not by its `close`, which a wedged `ssh` might never give.
+      const timer = setTimeout(() => { child.kill('SIGTERM'); resolve(); }, CONTROL_TIME);
+      const done = () => { clearTimeout(timer); resolve(); };
+      child.on('error', done);
+      child.on('close', done);
+    });
+  }
+
+  function stopHeartbeat(m: Machine): void {
+    if (m.heartbeat) clearInterval(m.heartbeat);
+    m.heartbeat = null;
+  }
+  function refusePending(m: Machine): void {
+    const error = notConnected(m);
+    for (const { reject } of m.pending.values()) reject(error);
+    m.pending.clear();
+    // An answer cut off with its link fails where it is read, never ends as if it were whole.
+    const streams = [...m.streams.values()];
+    m.streams.clear();
+    for (const stream of streams) if (stream instanceof PassThrough) stream.destroy(error); else stream.done(error);
+  }
+
+  /** Ends the machine's engine (its input closed, then waited for), then its control master. */
+  async function end(m: Machine): Promise<void> {
+    m.turn++;
+    m.busy = false;
+    if (m.timer) clearTimeout(m.timer);
+    m.timer = null;
+    stopHeartbeat(m);
+    const step = m.step;
+    step?.kill('SIGTERM');
+    m.step = null;
+    for (const copy of m.transfers) copy.kill('SIGTERM');
+    refusePending(m);
+    m.running.clear();
+    const child = m.engine;
+    m.engine = null;
+    if (child && child.exitCode === null && child.signalCode === null) {
+      const gone = new Promise<void>(resolve => child.once('close', () => resolve()));
+      child.stdin?.end();
+      const wait = (time: number) => new Promise<boolean>(resolve => { const timer = setTimeout(() => resolve(false), time); void gone.then(() => { clearTimeout(timer); resolve(true); }); });
+      if (!await wait(END_TIME)) {
+        child.kill('SIGTERM');
+        await wait(KILL_TIME);
+      }
+    }
+    // The `ssh` ended above is waited for, as Zed waits for the one it kills (`crates/remote/src/transport/ssh.rs:434-435`):
+    // a master it was setting up listens on its ControlPath before it goes to the background, so once that `ssh` has gone,
+    // `ssh -O exit` reaches any master it left.
+    if (step && step.exitCode === null && step.signalCode === null) {
+      await new Promise<void>(resolve => { const timer = setTimeout(resolve, KILL_TIME); step.once('exit', () => { clearTimeout(timer); resolve(); }); });
+    }
+    await exitMaster(m);
+  }
+  function ending(m: Machine): void {
+    const id = m.conn.id;
+    const done: Promise<void> = end(m).catch(error => console.error(`[${m.conn.name}] Ending its connection failed:`, error))
+      .finally(() => { if (endings.get(id) === done) endings.delete(id); });
+    endings.set(id, done);
+  }
+
+  /** The next try, on Herdr's ladder; a connection that held 60 s starts the count again. */
+  function retry(m: Machine, delay?: number): void {
+    if (closed || !m.conn.on) return;
+    if (delay === undefined) {
+      m.attempts += 1;
+      delay = Math.min(FIRST_RETRY * 2 ** Math.min(m.attempts - 1, 8), LAST_RETRY);
+    }
+    if (m.timer) clearTimeout(m.timer);
+    m.timer = setTimeout(() => { m.timer = null; void attempt(m, null); }, delay);
+    m.timer.unref();
+  }
+
+  /** An `ssh` that did not get through, or a shell there that did not run: sign-in if needed, else Can't connect, or Reconnecting while held. */
+  function unreached(m: Machine, ran: Ran): void {
+    const words = ran.err;
+    if (needsSignIn(words)) {
+      set(m, 'sign-in', null, tail(words));
+      retry(m, SIGN_IN_RETRY);
+      return;
+    }
+    const line = lastLine(words) ?? (ran.late ? `${m.conn.host} did not answer in ${CHECK_TIME / 1000} s.` : `ssh ended with ${ran.code ?? 'a signal'}.`);
+    if (m.held) set(m, 'reconnecting', null, tail(words) ?? line);
+    else set(m, 'cannot-connect', line, tail(words) ?? line);
+    retry(m);
+  }
+
+  /** Runs the check, installs Poly's Node.js and this version of the engine where missing, then starts the engine. */
+  async function attempt(m: Machine, show: ConnectionState | null): Promise<void> {
+    if (closed || options.remote !== null || !m.conn.on || m.busy || m.engine) return;
+    const turn = ++m.turn;
+    const stale = () => closed || m.turn !== turn;
+    m.busy = true;
+    if (m.timer) clearTimeout(m.timer);
+    m.timer = null;
+    if (show) set(m, show);
+    try {
+      await endings.get(m.conn.id);
+      if (stale()) return;
+      const host = m.conn.host;
+      const ssh = findCommand('ssh');
+      if (!ssh) {
+        set(m, 'cannot-connect', 'ssh is not on the login shell’s PATH.');
+        return;
+      }
+      // Made again at each connect: the system may clear `/tmp`, and OpenSSH cannot listen in a folder that is gone.
+      controlFolder(sshDir, uid);
+      // Taken at the first connect, which for a connection kept on is the engine's start: so no Mac with no connection
+      // reads its files for it, and the files copied are the ones the version names.
+      version ??= engineVersion();
+      const folder = `~/.poly/engine/${version}`;
+      // One round trip: the home, the system and processor, which of Poly's Node.js builds and whether this engine
+      // are there, and which download tool. The machine's own `node` is not asked about: it is never used.
+      const nodes = Object.keys(NODE_SHA256).map(build => `test -d ~/.poly/node/${nodeName(build)} && echo "POLY-NODE ${build}"`);
+      const check = await run(m, ssh, [...SSH_OPTIONS, '--', host, login([
+        'echo "POLY-HOME $HOME"', 'echo POLY-SYSTEM', 'uname -sm', ...nodes, `test -d ${folder} && echo POLY-INSTALLED`,
+        'command -v curl >/dev/null && echo POLY-CURL', 'command -v wget >/dev/null && echo POLY-WGET', 'echo POLY-DONE',
+      ].join('; '))], { time: CHECK_TIME });
+      if (stale()) return;
+      const said = lines(check.out);
+      if (check.code !== 0 || !said.includes('POLY-DONE')) return unreached(m, check);
+      const after = (marker: string) => { const at = said.indexOf(marker); const next = at >= 0 ? said[at + 1] : undefined; return next && !next.startsWith('POLY-') ? next : null; };
+      const home = said.find(line => line.startsWith('POLY-HOME '))?.slice('POLY-HOME '.length) ?? '';
+      const system = after('POLY-SYSTEM');
+      m.home = home || null;
+      const build = nodeBuild(system);
+      // A system or processor nodejs.org has no build of the four for: said in plain words, and nothing is installed.
+      if (!build) return set(m, 'needs-node', `Poly has no Node.js for ${system ?? 'this system'}.`, null);
+      const name = nodeName(build);
+      const there = said.includes(`POLY-NODE ${build}`);
+      const installed = said.includes('POLY-INSTALLED');
+      if (!there || !installed) set(m, 'installing');
+      if (!there) {
+        // One command over the same `ssh`: the archive downloaded into a `.partial` folder, its SHA-256 checked
+        // before anything is unpacked, unpacked there, and the folder renamed into place only once whole, so an
+        // interrupted download leaves nothing a later check takes for Poly's Node.js (Zed's order, `ssh.rs:1018-1149`).
+        const url = `https://nodejs.org/dist/v${NODE_VERSION}/${name}.tar.gz`;
+        const fetch = said.includes('POLY-CURL') ? `curl -fsSL --connect-timeout 10 -o node.tar.gz ${url}`
+          : said.includes('POLY-WGET') ? `wget -nv --connect-timeout=10 --tries=1 -O node.tar.gz ${url}` : null;
+        if (!fetch) return set(m, 'install-failed', null, `Neither curl nor wget is on the login shell’s PATH on ${m.conn.name}.`);
+        const sum = build.startsWith('darwin') ? 'shasum -a 256' : 'sha256sum';
+        const download = await run(m, ssh, [...SSH_OPTIONS, '--', host, login(
+          `mkdir -p ~/.poly/node && cd ~/.poly/node && rm -rf ${name}.partial && mkdir ${name}.partial && cd ${name}.partial && ${fetch} && echo "${NODE_SHA256[build]}  node.tar.gz" | ${sum} -c - && tar --strip-components 1 -xzf node.tar.gz && rm node.tar.gz && cd .. && mv ${name}.partial ${name}`,
+        )]);
+        if (stale()) return;
+        if (download.code === 255) return unreached(m, download);
+        if (download.code !== 0) return set(m, 'install-failed', null, tail(download.all));
+      }
+      if (!installed) {
+        const partial = `${folder}.partial`;
+        const prepare = await run(m, ssh, [...SSH_OPTIONS, '--', host, login(`rm -rf ${partial} && mkdir -p ${partial}`)]);
+        if (stale()) return;
+        if (prepare.code === 255) return unreached(m, prepare);
+        if (prepare.code !== 0) return set(m, 'install-failed', null, tail(prepare.all));
+        const scp = findCommand('scp');
+        if (!scp) return set(m, 'install-failed', null, 'scp is not on the login shell’s PATH.');
+        const copy = await run(m, scp, ['-r', ...OPTIONS, '--', ...SOURCES, scpTarget(host, home, `.poly/engine/${version}.partial/`)], { cwd: ROOT });
+        if (stale()) return;
+        if (copy.code !== 0) return set(m, 'install-failed', null, tail(copy.all));
+        // Poly's Node.js leads `PATH` here and nowhere else, with its own npm named by path, so that npm
+        // and node-gyp build `node-pty` for the Node.js that loads it, against its own headers (`npm_config_nodedir`);
+        // npm's cache is the engine's folder's own, so nothing is written outside `~/.poly/`.
+        const own = `$HOME/.poly/node/${name}`;
+        const install = await run(m, ssh, [...SSH_OPTIONS, '--', host, login(
+          `cd ${partial} && PATH="${own}/bin:$PATH" npm_config_nodedir="${own}" npm_config_cache="$HOME/.poly/engine/${version}.partial/.npm" "${own}/bin/npm" ci --omit=dev --omit=optional --no-audit --no-fund && cd .. && mv ${version}.partial ${version}`,
+        )]);
+        if (stale()) return;
+        if (install.code === 255 && !install.out) return unreached(m, install);
+        if (install.code !== 0) return set(m, 'install-failed', null, tail(install.all));
+      }
+      await start(m, ssh, `~/.poly/node/${name}/bin/node`, `${folder}/server/stdio.ts`);
+    } catch (error) {
+      if (!stale()) set(m, 'cannot-connect', (error as Error).message, null);
+    } finally {
+      if (m.turn === turn) m.busy = false;
+    }
+  }
+
+  /**
+   * Runs the remote engine on `ssh`'s input and output with Poly's Node.js named by path (`node`), so the `PATH` it
+   * hands on is the login shell's; resolves once it is ready or has gone.
+   */
+  function start(m: Machine, ssh: string, node: string, script: string): Promise<void> {
+    return new Promise(resolve => {
+      const name = m.conn.name;
+      const child = spawn(ssh, [...connectionArgs(m.conn), ...SSH_OPTIONS, '--', m.conn.host, login(`exec ${node} ${script} --remote ${quote(m.conn.id)}`)], { stdio: ['pipe', 'pipe', 'pipe'] });
+      m.engine = child;
+      m.mastered = true;
+      let ready = false;
+      let said = '';
+      // A write after the engine there has gone fails; its end is heard on `close`.
+      child.stdin.on('error', () => {});
+      eachLine(child.stdout, line => {
+        let message: Record<string, unknown>;
+        try {
+          message = JSON.parse(line);
+          if (!message || typeof message !== 'object' || Array.isArray(message)) throw new Error('not an object');
+        } catch {
+          console.error(`[${name}] ${line}`);
+          return;
+        }
+        if (m.engine !== child) return;
+        if (typeof message.event === 'string') {
+          if (message.event === 'ready') {
+            ready = true;
+            connected(m);
+            resolve();
+            return;
+          }
+          let event: EngineEvent;
+          try { event = JSON.parse(String(message.data)); } catch { return; }
+          passOn(m, event);
+          return;
+        }
+        if (typeof message.id === 'number') answered(m, message);
+      });
+      eachLine(child.stderr, line => {
+        console.error(`[${name}] ${line}`);
+        said = `${said}${line}\n`.slice(-KEPT);
+      });
+      let gone = false;
+      const close = (code: number | null) => {
+        if (gone) return;
+        gone = true;
+        resolve();
+        if (m.engine !== child) return;
+        m.engine = null;
+        stopHeartbeat(m);
+        refusePending(m);
+        m.running.clear();
+        if (ready) return dropped(m);
+        if (said.includes('Another Poly is using')) {
+          if (m.held) {
+            set(m, 'reconnecting', null, tail(said));
+            retry(m);
+          } else {
+            set(m, 'in-use', null, tail(said));
+          }
+          return;
+        }
+        unreached(m, { code, out: '', err: said, all: said, late: false });
+      };
+      child.on('error', error => { said += `${error.message}\n`; close(null); });
+      child.on('close', code => close(code));
+    });
+  }
+
+  /** Ready there: the user's settings first, then the 5 s heartbeat line, then Connected. */
+  function connected(m: Machine): void {
+    m.readyAt = Date.now();
+    m.held = true;
+    m.busy = false;
+    if (fields) giveSettings(m);
+    stopHeartbeat(m);
+    m.heartbeat = setInterval(() => m.engine?.stdin?.write('{}\n'), HEARTBEAT);
+    m.heartbeat.unref();
+    set(m, 'connected');
+  }
+
+  /** The link is gone, and that machine's engine with it; Poly tries again by itself. */
+  function dropped(m: Machine): void {
+    if (Date.now() - m.readyAt >= HELD) m.attempts = 0;
+    set(m, 'reconnecting');
+    retry(m);
+  }
+
+  function send(m: Machine, request: { method: 'GET' | 'POST'; path: string; body?: string; range?: string }): Promise<RelayReply> {
+    const id = ++m.next;
+    return new Promise<RelayReply>((resolve, reject) => {
+      m.pending.set(id, { resolve, reject });
+      m.engine!.stdin!.write(`${JSON.stringify({ id, method: request.method, path: request.path, ...(request.body !== undefined ? { body: request.body } : {}), ...(request.range !== undefined ? { range: request.range } : {}) })}\n`);
+    }).then(reply => {
+      const where = request.path.split('?')[0];
+      if (typeof reply.body === 'string' && reply.status < 300 && reply.type.startsWith('application/json') && NAMING.test(where)) {
+        try { learn(m, JSON.parse(reply.body), 0); } catch { /* Not JSON after all: nothing to learn. */ }
+      }
+      return reply;
+    });
+  }
+
+  function giveSettings(m: Machine): void {
+    send(m, { method: 'POST', path: '/api/settings', body: JSON.stringify(fields) })
+      .then(reply => { if (reply.status >= 300) console.error(`[${m.conn.name}] Its engine did not take the settings: ${String(reply.body).slice(0, 300)}`); })
+      .catch(() => { /* The link went: they are given again at the next connect. */ });
+  }
+
+  function answered(m: Machine, message: Record<string, unknown>): void {
+    const id = message.id as number;
+    // Streamed reply: `more` on its head, then `piece64` lines, then `end` (with `error` where its reading failed).
+    // A file's bytes are relayed as they come into the stream its reply carries, which holds what its reader has not
+    // taken yet: this machine's lines are never paused for one reader, so its chats' events and other answers keep
+    // coming, and a media file comes in parts of at most 8 MiB (`server/routes.ts`, `media`), so a paused movie holds
+    // no more than one here. A JSON answer, which this engine reads itself (`learn`, `server/routes.ts` `answerOf`), is
+    // gathered whole.
+    const stream = m.streams.get(id);
+    if (stream) {
+      if (typeof message.piece64 === 'string') {
+        const piece = Buffer.from(message.piece64, 'base64');
+        if (stream instanceof PassThrough) stream.write(piece);
+        else stream.chunks.push(piece);
+      } else if (message.end === true) {
+        m.streams.delete(id);
+        const failed = typeof message.error === 'string' ? new Error(message.error) : null;
+        if (!(stream instanceof PassThrough)) stream.done(failed);
+        else if (failed) stream.destroy(failed);
+        else stream.end();
+      }
+      return;
+    }
+    const waiting = m.pending.get(id);
+    if (!waiting) return;
+    m.pending.delete(id);
+    const given = (message.headers && typeof message.headers === 'object' ? message.headers : {}) as Record<string, unknown>;
+    const headers = Object.fromEntries(Object.entries(given).filter((entry): entry is [string, string] => typeof entry[1] === 'string'));
+    const type = headers['Content-Type'] ?? '';
+    const status = typeof message.status === 'number' ? message.status : 500;
+    if (message.more === true && type.startsWith('application/json')) {
+      const chunks: Buffer[] = [];
+      m.streams.set(id, { chunks, done: error => (error ? waiting.reject(error) : waiting.resolve({ status, type, headers, body: Buffer.concat(chunks).toString('utf8') })) });
+      return;
+    }
+    if (message.more === true) {
+      const pieces = new PassThrough();
+      m.streams.set(id, pieces);
+      // Destroyed before its end (the page gave up): that engine stops reading the file (`{cancel}`), and what it still
+      // sends is dropped.
+      pieces.on('close', () => {
+        if (m.streams.get(id) !== pieces) return;
+        m.streams.delete(id);
+        m.engine?.stdin?.write(`${JSON.stringify({ cancel: id })}\n`);
+      });
+      waiting.resolve({ status, type, headers, body: '', pieces });
+      return;
+    }
+    const body = typeof message.body64 === 'string' ? Buffer.from(message.body64, 'base64') : typeof message.body === 'string' ? message.body : '';
+    waiting.resolve({ status, type, headers, body });
+  }
+
+  /** Records the chats and terminals an answer names, and whether each chat's turn runs. */
+  function learn(m: Machine, value: unknown, depth: number): void {
+    if (depth > 3 || !value || typeof value !== 'object') return;
+    if (Array.isArray(value)) {
+      for (const item of value) learn(m, item, depth + 1);
+      return;
+    }
+    const item = value as Record<string, unknown>;
+    const id = m.conn.id;
+    if (typeof item.id === 'string' && typeof item.chat === 'string' && typeof item.cols === 'number') {
+      terminals.set(item.id, id);
+      chats.set(item.chat, id);
+    } else if (typeof item.id === 'string' && typeof item.project === 'string') {
+      chats.set(item.id, id);
+      if (item.status === 'running') m.running.add(item.id);
+      else if (item.status === 'idle') m.running.delete(item.id);
+    } else if (typeof item.chat === 'string' && typeof item.project === 'string') {
+      chats.set(item.chat, id);
+    }
+    if (Array.isArray(item.chats)) learn(m, item.chats, depth + 1);
+  }
+
+  /** An event of that machine's engine, passed on as it sent it, tagging `usage` with its connection. */
+  function passOn(m: Machine, event: EngineEvent): void {
+    if (!event || typeof event !== 'object' || typeof event.type !== 'string') return;
+    const id = m.conn.id;
+    if (event.type === 'chat' || event.type === 'terminals') chats.set(event.chat, id);
+    else if (event.type === 'terminal') {
+      terminals.set(event.id, id);
+      chats.set(event.chat, id);
+    } else if (event.type === 'summary') learn(m, event.summary, 0);
+    emit(event.type === 'usage' ? { ...event, connection: id } : event);
+  }
+
+  return {
+    // An engine that runs as another machine's has no machines of its own to list.
+    list: () => options.remote !== null ? [] : order.flatMap(id => { const m = machines.get(id); return m ? [status(m)] : []; }),
+
+    update(connections) {
+      if (closed) return;
+      order = connections.map(conn => conn.id);
+      const kept = new Set(order);
+      for (const [id, m] of machines) {
+        if (kept.has(id)) continue;
+        machines.delete(id);
+        ending(m);
+      }
+      for (const conn of connections) {
+        const m = machines.get(conn.id);
+        if (!m) {
+          const added = machine(conn);
+          machines.set(conn.id, added);
+          // An engine that runs as another machine's connects to none and tells of none.
+          if (options.remote !== null) continue;
+          if (!conn.on) changed(added);
+          else void attempt(added, 'connecting');
+          continue;
+        }
+        const was = m.conn;
+        m.conn = { ...conn };
+        if (options.remote !== null) continue;
+        if (was.on && !conn.on) {
+          ending(m);
+          m.held = false;
+          m.attempts = 0;
+          set(m, 'off');
+        } else if (conn.on && (!was.on || was.host !== conn.host || (was.port ?? null) !== (conn.port ?? null) || (was.identityFile ?? null) !== (conn.identityFile ?? null))) {
+          if (was.on) ending(m);
+          m.held = false;
+          m.attempts = 0;
+          void attempt(m, 'connecting');
+        } else if (was.name !== conn.name || was.color !== conn.color) {
+          changed(m);
+        }
+      }
+    },
+
+    connect(id) {
+      const m = machines.get(id);
+      if (!m) throw new PolyError('not-found', 'No such connection.');
+      if (m.state === 'connected' || m.busy) return;
+      m.attempts = 0;
+      void attempt(m, m.held ? 'reconnecting' : 'connecting');
+    },
+
+    settings(given) {
+      fields = given;
+      for (const m of machines.values()) if (m.state === 'connected' && m.engine) giveSettings(m);
+    },
+
+    request(id: string, request: { method: 'GET' | 'POST'; path: string; body?: string; range?: string }) {
+      const m = machines.get(id);
+      if (!m) return Promise.reject(new PolyError('not-found', 'No such connection.'));
+      if (m.state !== 'connected' || !m.engine) return Promise.reject(notConnected(m));
+      return send(m, request);
+    },
+
+    machineOf({ chat, terminal }) {
+      return (terminal ? terminals.get(terminal) : undefined) ?? (chat ? chats.get(chat) : undefined) ?? null;
+    },
+
+    turns: () => [...machines.values()].reduce((count, m) => count + (m.state === 'connected' ? m.running.size : 0), 0),
+
+    async download(id, remotePath) {
+      const m = connectedMachine(id);
+      if (typeof remotePath !== 'string' || !remotePath.startsWith('/') || remotePath.includes('\0')) throw new PolyError('invalid', 'Name the file by its full path there.');
+      const scp = findCommand('scp');
+      if (!scp) throw new PolyError('unavailable', 'scp is not on the login shell’s PATH.');
+      // A free name in Downloads, "name (1).ext" after "name.ext", as a browser names a second download of one name.
+      const folder = path.join(os.homedir(), 'Downloads');
+      fs.mkdirSync(folder, { recursive: true });
+      const base = path.posix.basename(remotePath) || 'download';
+      const extension = path.extname(base);
+      const stem = extension ? base.slice(0, -extension.length) : base;
+      let target = path.join(folder, base);
+      for (let count = 1; fs.existsSync(target); count++) target = path.join(folder, `${stem} (${count})${extension}`);
+      const copied = await run(m, scp, ['-r', ...OPTIONS, '--', scpTarget(m.conn.host, '', remotePath), target], { time: 30 * 60_000, transfer: true });
+      if (copied.code !== 0) throw new Error(lastLine(copied.err) ?? `scp ended with ${copied.code ?? 'a signal'}.`);
+      return { path: target };
+    },
+
+    async upload(id, localPaths) {
+      const m = connectedMachine(id);
+      if (!Array.isArray(localPaths) || !localPaths.length || localPaths.some(file => typeof file !== 'string' || !path.isAbsolute(file) || !fs.existsSync(file))) {
+        throw new PolyError('invalid', 'Drop files of this Mac, by their full paths.');
+      }
+      const scp = findCommand('scp');
+      const ssh = findCommand('ssh');
+      if (!scp || !ssh) throw new PolyError('unavailable', 'ssh and scp are not on the login shell’s PATH.');
+      if (!m.home) throw new PolyError('unavailable', `${m.conn.name}'s home folder is not known yet. Connect again.`);
+      const relative = `.poly/drops/${randomUUID()}`;
+      const made = await run(m, ssh, [...SSH_OPTIONS, '--', m.conn.host, login(`mkdir -p ${relative}`)], { time: CHECK_TIME, transfer: true });
+      if (made.code !== 0) throw new Error(lastLine(made.err) ?? `ssh ended with ${made.code ?? 'a signal'}.`);
+      const copied = await run(m, scp, ['-r', ...OPTIONS, '--', ...localPaths, scpTarget(m.conn.host, m.home, `${relative}/`)], { time: 30 * 60_000, transfer: true });
+      if (copied.code !== 0) throw new Error(lastLine(copied.err) ?? `scp ended with ${copied.code ?? 'a signal'}.`);
+      return { paths: localPaths.map(file => path.posix.join(m.home!, relative, path.basename(file))) };
+    },
+
+    on(listener) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+
+    async close() {
+      closed = true;
+      // One being ended already (turned off) is waited for, not ended twice.
+      const all = [...machines.values()].filter(m => !endings.has(m.conn.id));
+      await Promise.all([...all.map(m => end(m).catch(error => console.error(`[${m.conn.name}] Ending its connection failed:`, error))), ...endings.values()]);
+    },
+  };
+}

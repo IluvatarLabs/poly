@@ -1,0 +1,9 @@
+// PolyCUA's signature. Ad hoc, as Poly's own is, unless `PolyCUA.local.xcconfig` beside this file (not in Git) names a
+// stable identity, for example:
+//   CODE_SIGN_IDENTITY = Apple Development
+//   DEVELOPMENT_TEAM = YOUR_TEAM_ID
+// macOS keeps a grant of Accessibility or Screen Recording for the app it was given to: for an ad hoc signature that is
+// this one build of the helper, for an identity's every build signed with it.
+CODE_SIGN_IDENTITY = -
+CODE_SIGN_STYLE = Manual
+#include? "PolyCUA.local.xcconfig"

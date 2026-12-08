@@ -1,0 +1,87 @@
+/* Kanagawa: Herdr state.rs:501; terminal: Orca popular-dark-extended.ts:76. */
+/* Fetched by theme.js when this palette is in force; `:root:root` so that it wins over styles.css wherever it is linked. */
+:root:root[data-palette="kanagawa"] {
+  color-scheme: dark;
+  --bg: #1f1f28;
+  --sidebar: #191920;
+  --panel-bg: #191920;
+  --overlay-bg: #2a2a37;
+  --surface-raised: #2a2a37;
+  --surface-input: #2f2f3b;
+  --surface-strong: #3d3c3f;
+  --bubble-bg: #2e2e34;
+  --code-bg: #191920;
+  --code-inline-bg: #dcd7ba14;
+  --hover: #dcd7ba0f;
+  --list-active: #36353a;
+  --chip-bg: #dcd7ba12;
+  --border: #35353a;
+  --border-strong: #434245;
+  --input-border: #434245;
+  --text: #dcd7ba;
+  --text-strong: #eae7d6;
+  --muted: #c8c3aa;
+  --faint: #bcb8a1;
+  --accent: #7e9cd8;
+  --accent-strong: #6f89be;
+  --on-accent: #16161c;
+  --focus: #91abde;
+  --link: #7e9cd8;
+  --selection: #32384b;
+  --search-match: #c0a36e4c;
+  --search-match-current: #c0a36e;
+  --search-match-current-text: #1f1f1f;
+  --codex: #7fb4ca;
+  --codex-bg: #7fb4ca1f;
+  --claude: #ffa066;
+  --claude-bg: #ffa0661f;
+  --gemini: #7e9cd8;
+  --gemini-bg: #7e9cd81f;
+  --success: #89a87d;
+  --success-bg: #76946a1a;
+  --warning: #c0a36e;
+  --warning-bg: #c0a36e14;
+  --warning-border: #c0a36e4c;
+  --danger: #fd7573;
+  --danger-bg: #c340431a;
+  --danger-border: #c3404359;
+  --syntax-text: #dcd7ba;
+  --syntax-keyword: #957fb8;
+  --syntax-string: #76946a;
+  --syntax-comment: #c8c3aa;
+  --syntax-number: #ffa066;
+  --syntax-function: #7e9cd8;
+  --syntax-property: #7fb4ca;
+  --backdrop: #0c0c108c;
+  --shadow-sm: 0 1px 2px #0000004d;
+  --shadow-lg: 0 16px 48px #00000080, 0 0 0 1px #ffffff0a;
+  --step-read: #7e9cd8;
+  --step-run: #957fb8;
+  --step-edit: #c0a36e;
+  --step-add: #76946a;
+  --step-delete: #c34043;
+  --step-web: #7fb4ca;
+  --step-agent: #ffa066;
+  --term-black: #090618;
+  --term-red: #c34043;
+  --term-green: #76946a;
+  --term-yellow: #c0a36e;
+  --term-blue: #7e9cd8;
+  --term-magenta: #957fb8;
+  --term-cyan: #6a9589;
+  --term-white: #c8c093;
+  --term-bright-black: #727169;
+  --term-bright-red: #e82424;
+  --term-bright-green: #98bb6c;
+  --term-bright-yellow: #e6c384;
+  --term-bright-blue: #7fb4ca;
+  --term-bright-magenta: #938aa9;
+  --term-bright-cyan: #7aa89f;
+  --term-bright-white: #dcd7ba;
+}
+/* Increase contrast (Settings › Appearance, or the system's; `theme.js` sets `data-contrast`): the lines at 1.5:1 and 2:1. */
+:root:root[data-palette="kanagawa"][data-contrast="more"] {
+  --border: #49494d;
+  --border-strong: #5c5b5e;
+  --input-border: #5c5b5e;
+}

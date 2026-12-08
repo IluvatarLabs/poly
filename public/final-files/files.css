@@ -1,0 +1,115 @@
+/* Files' own rules: the Files tab, ⌘P and a file's tab, linked by `files.js` with `final-files/pane.js` the first time
+   either is used. */
+.wb-field { flex: 1; min-width: 0; height: 28px; border-radius: var(--radius-md, 8px); font-size: var(--text-sm); }
+/* Find in files' Match case (Aa) and Use regular expression (.*) at 13 px, the page's size for every text but ages,
+   counts, ids and key caps (styles.css, the Codex app's steps). */
+.wb-option { flex: none; min-width: 28px; height: 28px; padding: 0 4px; border: 0; border-radius: var(--radius-md, 8px); background: none; color: var(--fg-muted); font: 500 var(--text-sm) var(--mono); cursor: default; }
+.wb-option[aria-pressed="true"] { background: var(--list-active); color: var(--fg); }
+.wb-find-scope { display: flex; flex: 1 0 100%; align-items: center; gap: 8px; min-width: 0; }
+.wb-in { display: inline-flex; align-items: center; gap: 4px; flex: 0 1 auto; min-width: 0; max-width: 50%; }
+.wb-in[hidden] { display: none; }
+.wb-find-scope { flex-wrap: wrap; }
+.wb-find-scope[hidden] { display: none; }
+.wb-bar[hidden] { display: none; }
+.wb-preview-editing { display: flex; }
+.wb-preview-editing > .cm-editor, .wb-preview-editing > .wb-markdown { flex: 1 1 50%; min-width: 0; width: 50%; }
+.wb-preview-editing > .wb-markdown { border-left: 1px solid var(--border); }
+.wb-blaming > .cm-editor, .wb-blaming > .wb-markdown, .wb-blaming > .wb-html { display: none !important; }
+.wb-blame { border-collapse: collapse; width: 100%; font: var(--code-size)/1.5 var(--mono); }
+.wb-blame td { border-bottom: 1px solid var(--border); padding: 0 6px; }
+.wb-blame-who { color: var(--fg-muted); white-space: nowrap; }
+.wb-blame-text { white-space: pre; width: 100%; }
+.wb-media { display: block; width: 100%; max-height: 100%; }
+.wb-html { display: block; width: 100%; height: 100%; border: 0; background: white; }
+/* Placeholder for files exceeding the large-file confirmation limit: message and "Open Anyway" centred in the tab. */
+.wb-placeholder { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--space-3); height: 100%; padding: var(--space-6); text-align: center; }
+.wb-placeholder-words { margin: 0; max-width: 440px; color: var(--fg); font-size: var(--text-sm); overflow-wrap: anywhere; }
+.wb-tree, .wb-found { display: flex; flex-direction: column; }
+/* A CLI's own folder: its name whole, where it is after it, cut from its left when short of room, as Changes cuts a
+   path, so that its last folder's or file's name stays. */
+/* One cut, one ellipsis, in CSS alone: the folder's own name (`.wb-cli-tail`) never shrinks; the place before
+   it is cut from its left by `text-overflow: ellipsis`, and gives way wholly before the row's label gives any: its
+   shrink weight outweighs the label's so far that the label's share stays under a layout unit until the place is gone. */
+.wb-cli > .wb-name { flex: 0 1 auto; min-width: 0; }
+.wb-cli > .wb-cli-where { display: flex; flex: 0 1000000000 auto; min-width: 0; overflow: hidden; }
+.wb-cli-head { flex: 0 1 auto; min-width: 0; overflow: hidden; direction: rtl; text-align: left; text-overflow: ellipsis; white-space: nowrap; }
+.wb-cli-tail { flex: none; white-space: nowrap; }
+.wb-found-file { color: var(--fg); font-weight: 500; }
+.wb-found-line { padding-left: 36px; color: var(--fg-muted); font-family: var(--mono); font-size: var(--code-size); }
+.wb-found-number { flex: none; min-width: 32px; color: var(--fg-muted); font-size: var(--text-xs); text-align: right; }
+/* A changed file's name in the colour Changes gives its letter. */
+.wb-file[data-git="modified"] .wb-name, .wb-file[data-git="conflict"] .wb-name { color: var(--warn); }
+.wb-file[data-git="added"] .wb-name { color: var(--success); }
+.wb-file[data-git="renamed"] .wb-name, .wb-file[data-git="copied"] .wb-name { color: var(--link); }
+/* The tree's filter: a found file's folder after its name, cut from its left and before the name where short of room. */
+.wb-file > .wb-where { flex: 0 1000 auto; min-width: 0; overflow: hidden; color: var(--fg-muted); font-size: var(--text-sm); text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
+/* The name field of New file, New folder and Rename, where the entry will stand. */
+.wb-editing:hover { background: none; }
+.wb-name-field { flex: 1; min-width: 0; height: 24px; padding: 0 6px; border-radius: 6px; font: var(--weight) var(--text-base) var(--font); }
+/* ⌘P: a file by name, over the window as the palette is. */
+.wb-quick { width: min(600px, calc(100vw - 32px)); max-height: min(480px, calc(100dvh - 160px)); margin: 80px auto auto; padding: 8px; border: 1px solid var(--border); border-radius: 12px; background: var(--bg-raised); color: var(--fg); box-shadow: var(--shadow-lg); }
+.wb-quick[open] { display: flex; flex-direction: column; gap: 8px; }
+.wb-quick::backdrop { background: var(--backdrop); }
+.wb-quick > .wb-field { flex: none; }
+.wb-quick-list { display: flex; flex-direction: column; min-height: 0; overflow: auto; }
+.wb-pick[aria-selected="true"] { background: var(--list-active); }
+.wb-pick .wb-name { flex: none; max-width: 60%; }
+/* Side-by-side Markdown preview rendered in a 768 px column matching conversation replies (`.item-tab`, `.markdown`);
+   live Preview renders directly inside the CodeMirror editor. */
+/* CodeMirror's base theme makes the editor `display: flex !important`; hide it only while an HTML file is previewed. */
+.wb-doc-body.wb-previewing > .cm-editor { display: none !important; }
+.wb-markdown > .markdown { width: 100%; max-width: 768px; margin: 0 auto; }
+/* A pinch zooms the image, a drag pans it once zoomed. */
+.wb-doc-body.wb-zoom { overflow: hidden; touch-action: none; }
+.wb-zoomed { cursor: grab; }
+.wb-zoomed.wb-dragging { cursor: grabbing; }
+.wb-doc-bar { display: flex; align-items: center; gap: 8px; flex: none; padding: 4px 12px 4px 20px; border-bottom: 1px solid var(--border); background: var(--bg-raised); }
+.wb-doc-bar[hidden] { display: none; }
+/* Hide a file tab's footer whenever explicitly hidden. */
+.wb-foot[hidden] { display: none; }
+.wb-doc-bar-words { flex: 1; min-width: 0; font-size: var(--text-sm); }
+/* YAML front matter metadata card rendered above the Markdown preview editor. */
+.wb-doc-meta { flex: none; max-height: 20rem; overflow-y: auto; padding: 12px 16px 0; }
+.wb-doc-meta:empty { display: none; }
+.wb-md-meta { margin-bottom: 12px; padding: 8px 12px; border: 1px solid color-mix(in srgb, var(--border) 60%, transparent); border-radius: 6px; background: color-mix(in srgb, var(--fg) 5%, transparent); font-size: var(--text-sm); line-height: 18px; }
+.wb-md-meta-title { margin-bottom: 8px; font-weight: 500; color: var(--fg-muted); }
+.wb-md-meta-list { display: grid; grid-template-columns: minmax(0, 8rem) minmax(0, 1fr); gap: 6px 12px; margin: 0; }
+.wb-md-meta-list dt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); color: var(--fg-muted); }
+.wb-md-meta-list dd { min-width: 0; margin: 0; color: var(--fg); }
+.wb-md-meta-value { font-family: var(--mono); overflow-wrap: anywhere; }
+.wb-md-meta-chips { display: flex; flex-wrap: wrap; gap: 4px; min-width: 0; }
+.wb-md-meta-chip { max-width: 100%; padding: 2px 6px; border-radius: 4px; background: color-mix(in srgb, var(--fg) 10%, transparent); font-family: var(--mono); overflow-wrap: anywhere; }
+.wb-md-meta-more { display: inline-flex; align-items: center; gap: 6px; margin-top: 6px; padding: 0; border: 0; background: none; color: var(--fg-muted); font: inherit; cursor: pointer; }
+.wb-md-meta-more:hover { color: var(--fg); }
+.wb-md-meta-more::after { content: ''; width: 5px; height: 5px; margin-top: -3px; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: rotate(45deg); transition: transform .15s; }
+.wb-md-meta-more[aria-expanded="true"]::after { margin-top: 3px; transform: rotate(225deg); }
+
+/* ---- Files pane header & controls ------------------------------------------------------------------------------------ */
+/* Names or Contents, one field at a time (Orca's `FileExplorerViewSwitch`, a segmented control), Refresh beside it. */
+.wb-files-head { min-height: 0; padding-top: var(--space-2); padding-bottom: 0; border-bottom: 0; }
+.wb-files-head + .wb-bar { min-height: 0; }
+.wb-switch { display: flex; flex: 1; min-width: 0; gap: 2px; padding: 2px; border-radius: var(--radius-md, 8px); background: var(--chip-bg); }
+.wb-switch-item { flex: 1; min-width: 0; height: 24px; padding: 0 var(--space-2); border: 0; border-radius: var(--radius-sm, 6px); background: none; color: var(--fg-muted); font: var(--weight-medium) var(--text-sm) var(--font); cursor: default; }
+.wb-switch-item:hover { color: var(--fg); }
+.wb-switch-item[aria-pressed="true"] { background: var(--bg); color: var(--fg-strong); box-shadow: 0 0 0 1px var(--border); }
+/* Search details' ⋯ marked while a mask or a folder is set (Orca's "{count} active"). */
+.wb-find .icon-btn.is-on { color: var(--fg-strong); background: var(--active); }
+/* A file's own icon under its folder's chevron column, in its language's colour (`fileIcon`, files.js). */
+.wb-row > .file-icon { flex: none; width: 16px; height: 16px; color: var(--fg-muted); }
+.wb-indent { flex: none; width: 16px; }
+.wb-link-mark { flex: none; width: 14px; height: 14px; color: var(--fg-muted); }
+.wb-agent-folders > .icon:nth-child(2) { color: var(--fg-muted); }
+/* A folder a dragged file or a Finder file would go into, or the top of the tree. */
+.wb-row.wb-drop { background: var(--active); box-shadow: inset 0 0 0 1px var(--border-strong); }
+.wb-scroll.wb-drop { box-shadow: inset 0 0 0 2px var(--border-strong); }
+/* Highlighted search match within a Find in files result line. */
+.wb-hit { padding: 0 1px; border-radius: var(--radius-xs, 4px); background: var(--search-match); color: var(--fg-strong); }
+.wb-found-line .wb-name { color: var(--fg); }
+/* An agent working in the file's folder: a line, not an alarm. */
+.wb-doc-bar.wb-doc-bar-note { color: var(--fg); }
+.wb-doc-bar.wb-doc-bar-note > .icon { flex: none; width: 16px; height: 16px; color: var(--warn); }
+/* Editor footer syntax-mode picker and Save As target folder line. */
+.wb-lang-btn { display: inline-flex; align-items: center; gap: 4px; }
+.wb-lang-btn > .icon { flex: none; width: 12px; height: 12px; color: var(--fg-muted); }
+.wb-lang-btn:disabled { opacity: 0.5; }
+.wb-save-where { margin: 0; color: var(--fg-muted); font-size: var(--text-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

@@ -1,0 +1,88 @@
+/* Poly Black: Poly Dark's own tokens (styles.css), with neutral greys; terminal: VS Code's, as Poly Dark's.
+   Poly Dark's orange accent, and its faint tier at 4.5:1 on a selected row. */
+/* Fetched by theme.js when this palette is in force; `:root:root` so that it wins over styles.css wherever it is linked. */
+:root:root[data-palette="poly-black"] {
+  color-scheme: dark;
+  --bg: #181818;
+  --sidebar: #141414;
+  --panel-bg: #141414;
+  --overlay-bg: #202020;
+  --surface-raised: #202020;
+  --surface-input: #242424;
+  --surface-strong: #343434;
+  --bubble-bg: #262626;
+  --code-bg: #141414;
+  --code-inline-bg: #ffffff14;
+  --hover: #ffffff0f;
+  --list-active: #303030;
+  --chip-bg: #ffffff12;
+  --border: #ffffff12;
+  --border-strong: #ffffff26;
+  --input-border: #ffffff26;
+  --text: #cfcfcf;
+  --text-strong: #eeeeee;
+  --muted: #b5b5b5;
+  --faint: #b5b5b5;
+  --accent: #d97757;
+  --accent-strong: #c6613f;
+  --on-accent: #0d0d0d;
+  --focus: #e0875f;
+  --link: #e8956f;
+  --selection: #5a3526;
+  --search-match: #e2c08d4d;
+  --search-match-current: #e2c08d;
+  --search-match-current-text: #1f1f1f;
+  --codex: #4ec9b0;
+  --codex-bg: #4ec9b01f;
+  --claude: #e3a47a;
+  --claude-bg: #e3a47a1f;
+  --gemini: #8ab4f8;
+  --gemini-bg: #8ab4f81f;
+  --success: #73c991;
+  --success-bg: #73c9911a;
+  --warning: #e2c08d;
+  --warning-bg: #e2c08d14;
+  --warning-border: #e2c08d4d;
+  --danger: #f26b85;
+  --danger-bg: #f26b851a;
+  --danger-border: #f26b8559;
+  --syntax-text: #d4d4d4;
+  --syntax-keyword: #569cd6;
+  --syntax-string: #ce9178;
+  --syntax-comment: #6a9955;
+  --syntax-number: #b5cea8;
+  --syntax-function: #dcdcaa;
+  --syntax-property: #9cdcfe;
+  --backdrop: #0000008c;
+  --shadow-sm: 0 1px 2px #0000004d;
+  --shadow-lg: 0 16px 48px #00000080, 0 0 0 1px #ffffff0a;
+  --step-read: #6cb6ff;
+  --step-run: #c792ea;
+  --step-edit: #e5c07b;
+  --step-add: #89d185;
+  --step-delete: #f28b82;
+  --step-web: #4ec9b0;
+  --step-agent: #f0a35e;
+  --term-black: #000000;
+  --term-red: #cd3131;
+  --term-green: #0dbc79;
+  --term-yellow: #e5e510;
+  --term-blue: #2472c8;
+  --term-magenta: #bc3fbc;
+  --term-cyan: #11a8cd;
+  --term-white: #e5e5e5;
+  --term-bright-black: #666666;
+  --term-bright-red: #f14c4c;
+  --term-bright-green: #23d18b;
+  --term-bright-yellow: #f5f543;
+  --term-bright-blue: #3b8eea;
+  --term-bright-magenta: #d670d6;
+  --term-bright-cyan: #29b8db;
+  --term-bright-white: #e5e5e5;
+}
+/* Increase contrast (Settings › Appearance, or the system's; `theme.js` sets `data-contrast`): the lines at 1.5:1 and 2:1. */
+:root:root[data-palette="poly-black"][data-contrast="more"] {
+  --border: #3f3f3f;
+  --border-strong: #505050;
+  --input-border: #505050;
+}

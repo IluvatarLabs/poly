@@ -1,0 +1,255 @@
+/*
+ * Settings layout and dialogs: theme cards, model and effort selectors, shortcut rows, Worktrees help, SSH hosts,
+ * Prompts, Customize rows, and their dialogs. No text under 12 px, headings in `--fg`, shared `.link` style. Loaded
+ * after `styles.css` and scoped to `.settings-page` or Settings dialogs; theme token values live in `themes.css`.
+ * Linked with `final-settings/pages.js` the first time Settings is opened (`settings.js`, `pages`).
+ */
+
+/* A row with full-width content beneath its line: theme cards, connection Details. */
+.settings-page .setting.has-body { flex-wrap: wrap; row-gap: var(--space-3); }
+.settings-page .setting-body { flex: 1 0 100%; min-width: 0; }
+/* The row highlighted by `poly.settings.open(page, row)`, until the user interacts with the page. */
+.settings-page .setting.marked { outline: 2px solid var(--focus); outline-offset: -2px; border-radius: var(--radius-card); }
+.settings-page .setting-error .btn { height: 24px; margin: var(--space-1) 0 0 var(--space-1); }
+
+/* The notice at the top of Settings (e.g. "Removed {name}" with Undo, or "Copied"), matching the toast look. */
+.settings-page .settings-notice { flex: none; }
+.settings-page .settings-notice:empty { display: none; }
+
+/* An agent's name with its mark before it; its detail line shows status and program path, cut from the left so the
+   program's name stays whole. */
+.settings-page .settings-agent-name { display: inline-flex; align-items: center; gap: var(--space-2); }
+/* An agent's group: its logo, its name, and what it runs on after them. */
+.settings-page .settings-agent-heading { display: inline-flex; align-items: center; gap: var(--space-2); color: var(--fg-strong); font-size: var(--text-md); font-weight: var(--weight-bold); }
+.settings-page .settings-agent-heading .settings-runs-on { color: var(--fg-muted); font-weight: var(--weight); }
+.settings-page .settings-agent-line { display: flex; min-width: 0; }
+.settings-page .settings-runs-on { flex: none; white-space: pre; }
+.settings-page .settings-runs-on:empty { display: none; }
+.settings-page .settings-path { flex: 0 1 auto; min-width: 0; overflow: hidden; direction: rtl; text-align: left; text-overflow: ellipsis; white-space: nowrap; }
+/* A path cut in the middle (pages.js `cutPath`): its head gives way with an ellipsis, its last part stays whole, and
+   both stay inside the row's text, clear of its button. */
+.settings-page .settings-midpath { display: inline-flex; max-width: 100%; min-width: 0; vertical-align: bottom; white-space: nowrap; }
+.settings-page .settings-midpath > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.settings-page .settings-midpath > span:last-child { flex: none; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.settings-page .settings-models { display: inline-flex; align-items: center; gap: var(--space-1); min-width: 0; }
+
+/* Numeric pixel inputs, counts, and the code font name field. */
+.settings-page .settings-number { display: inline-flex; align-items: center; gap: var(--space-1); color: var(--fg-muted); font-size: var(--text-sm); }
+.settings-page .settings-number .input { width: 64px; }
+.settings-page .settings-font { width: 200px; }
+
+/* The theme chooser: a theme's mark, "Aa" in its accent on its background, on the button and in the menu, whose
+   colours are each theme's own, set in theme-cards.css. */
+.theme-glyph.theme-card { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 22px; height: 22px; padding: 0; border: 1px solid color-mix(in srgb, var(--card-accent) 30%, var(--card-bg)); border-radius: 9999px; background: var(--card-bg); color: var(--card-accent); font-size: var(--text-xs); font-weight: var(--weight-bold); line-height: 1; }
+.settings-page .theme-pick { display: inline-flex; align-items: center; gap: var(--space-2); }
+/* The menu of a mode's themes, longer than the window, scrolls within it, as the Codex app's theme list does. */
+.menu:has(.theme-glyph) { max-height: calc(100vh - 16px); overflow-y: auto; }
+
+/* Keyboard shortcuts: page search, Reset all, each command's key, and the key currently being recorded. */
+.settings-page .settings-keys-bar { display: flex; align-items: center; gap: var(--space-2); margin-bottom: var(--space-4); }
+.settings-page .settings-keys-bar .input { flex: 1; min-width: 0; }
+.settings-page .filtered { display: none !important; }
+.settings-page .settings-key { min-width: 64px; height: var(--control); padding: 0 var(--space-2); border: 1px solid var(--border-strong); border-radius: var(--radius); background: var(--input-bg); color: var(--fg); font-size: var(--text-sm); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.settings-page .settings-key.capturing { border-color: var(--focus); color: var(--fg-muted); }
+.settings-page .settings-key.fixed { display: inline-flex; align-items: center; border-color: transparent; background: transparent; color: var(--fg-muted); font-family: var(--font); }
+
+/* Connections: the host after the name, and Details in mono, selectable. */
+.settings-page .settings-host { margin-left: var(--space-2); color: var(--fg-muted); font-weight: var(--weight); }
+.settings-page .settings-details summary { width: max-content; color: var(--fg-muted); font-size: var(--text-sm); line-height: 18px; }
+.settings-page .settings-details pre { max-height: 240px; margin: var(--space-2) 0 0; padding: var(--space-2) var(--space-3); overflow: auto; border-radius: var(--radius); background: var(--code-bg); color: var(--fg); font: var(--code-size)/1.5 var(--mono); white-space: pre-wrap; user-select: text; -webkit-user-select: text; }
+.settings-navigation { min-height: 0; overflow: auto; }
+/* The host filter beside the search field, tinted while a machine is chosen, and the list's trailing status line. */
+.settings-search-row { display: flex; align-items: center; gap: var(--space-1); }
+.settings-search-row .settings-search { flex: 1; min-width: 0; }
+.settings-host-filter.active { color: var(--link); }
+.settings-host-clear { margin: var(--space-3) var(--space-2); color: var(--fg-muted); font-size: var(--text-sm); }
+/* The page's links, drawn as `.link`: "Clear filter", a row's "Learn more", a worktree's chat. */
+.settings-host-clear button, .settings-link { padding: 0; border: 0; background: none; color: var(--link); font: inherit; text-decoration: none; cursor: pointer; }
+.settings-host-clear button:hover, .settings-link:hover { text-decoration: underline; }
+.settings-nav-heading { margin: var(--space-4) var(--space-2) var(--space-1); color: var(--fg-strong); font-size: var(--text-base); font-weight: var(--weight-bold); line-height: 20px; }
+.settings-page-list .side-row { width: 100%; }
+/* A skill's, a server's or a plugin's description: one line, whole on Read and in its tooltip. */
+.settings-page .setting-hint.one-line { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.settings-page .setting-body .settings-keys-bar .input[type="search"] { flex: 1 1 180px; min-width: 140px; max-width: 360px; }
+.settings-page .setting-name .settings-link { color: inherit; }
+.settings-page .settings-more-chats { margin-left: var(--space-2); color: var(--fg-muted); font-size: var(--text-sm); }
+.settings-page .settings-filter { display: inline-flex; align-items: center; gap: var(--space-1); color: var(--fg-muted); font-size: var(--text-sm); white-space: nowrap; }
+.settings-page .segmented.choices { flex-wrap: wrap; }
+/* Colors (Appearance › Customize…): the mode's choice over its rows of swatches. */
+.settings-colors { display: grid; gap: var(--space-3); }
+.settings-colors-mode { display: flex; }
+.settings-colors .setting { min-height: 48px; }
+/* The page's accent on a slider, and a colour as a round swatch, as the sidebar draws a connection's. */
+:is(.settings-page, .settings-dialog) input[type="range"] { accent-color: var(--accent); }
+:is(.settings-page, .settings-dialog) input[type="color"] { flex: none; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 9999px; background: none; cursor: pointer; }
+:is(.settings-page, .settings-dialog) input[type="color"]::-webkit-color-swatch-wrapper { padding: 0; }
+:is(.settings-page, .settings-dialog) input[type="color"]::-webkit-color-swatch { border: 1px solid var(--border-strong); border-radius: 9999px; }
+
+/* Uniform select width across settings rows so right-column control edges align down the page. */
+.settings-page .setting-control .select-box { width: 200px; max-width: 100%; }
+.settings-page .setting-control .select-box select { width: 100%; }
+
+/* SSH hosts: the bar over the list; a host's colour dot, name and address; its state as a dot and a word. */
+.settings-page .settings-hosts-bar .spacer { flex: 1; }
+.settings-page .settings-count { color: var(--fg-muted); font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
+.settings-page .settings-hosts-empty { padding: var(--space-6) 0; text-align: center; }
+.settings-page .settings-host-name { display: inline-flex; align-items: center; gap: var(--space-2); min-width: 0; }
+.settings-page .settings-host-name .settings-host { margin-left: 0; font-family: var(--mono); font-size: var(--text-sm); }
+.settings-page input.settings-host-color { width: 14px; height: 14px; }
+.settings-page .settings-host-state { display: inline-flex; align-items: center; gap: var(--space-1); color: var(--fg-muted); font-size: var(--text-sm); white-space: nowrap; }
+.settings-page .settings-host-state > i { width: 6px; height: 6px; border-radius: 9999px; background: currentColor; }
+.settings-page .settings-host-state.ok > i { color: var(--success); }
+.settings-page .settings-host-state.warn { color: var(--warn); }
+.settings-page .settings-host-state.bad { color: var(--danger); }
+
+/* Prompts: skill command prefix before the prompt text, clamped to two lines inside the card clear of action controls. */
+.settings-page .setting-text > .setting-hint { min-width: 0; }
+.settings-page .settings-clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
+.settings-page .settings-prompt { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
+/* Multiline textareas in Settings grow to match their row count; single-line fields keep the default input height. */
+:is(.settings-page, .settings-dialog) textarea.input { height: auto; padding: var(--space-2); line-height: 20px; resize: vertical; }
+.settings-page .settings-prompt code { font-family: var(--mono); font-size: var(--code-size); color: var(--fg); }
+
+/* Customize: an item's logo and name open its file; its level, its words and its path under them; a tab's count. */
+.settings-page .settings-customize-name { display: inline-flex; align-items: center; gap: var(--space-2); width: fit-content; max-width: 100%; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.settings-page .settings-customize-name:hover .setting-name { text-decoration: underline; }
+.settings-page .setting-hint.settings-path { display: block; max-width: 100%; }
+.settings-page .side-key.settings-count { opacity: 1; font-size: var(--text-xs); }
+/* A dialog's own toolbar: a choice and its small buttons on one line. */
+.settings-dialog .dialog-toolbar { display: flex; align-items: center; gap: var(--space-2); margin-bottom: var(--space-2); }
+/* The ports' table, as a reply's table is drawn (`chat.css`, `.md-table`): left-aligned cells, lines between rows. */
+.settings-dialog table { width: 100%; border-collapse: collapse; font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
+.settings-dialog :is(th, td) { padding: var(--space-1) var(--space-2); border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
+.settings-dialog th { color: var(--fg-muted); font-weight: var(--weight-medium); }
+
+/* A command shown before it runs (an agent's installer, a plugin's install command), styled as a reply's code block:
+   monospace, wrapped, selectable. */
+.settings-command { margin: 0 0 var(--space-2); padding: var(--space-2) var(--space-3); overflow: auto; border-radius: var(--radius); background: var(--code-bg); color: var(--fg); font: var(--code-size)/1.5 var(--mono); white-space: pre-wrap; word-break: break-all; user-select: text; -webkit-user-select: text; }
+.settings-command + .setting-hint { margin: 0; }
+/* The provider dialog's fields, spaced as the dialog's own; a label's text above its field. */
+.settings-dialog .provider-fields:not([hidden]) { display: grid; gap: var(--space-4); }
+/* A maker's key field: its label, and the plain link to the maker's own key page at the line's end. */
+.settings-dialog .provider-key-head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-3); }
+/* Multi-key provider list: 32 px rows with key name, muted status text, hover/focus ⋯ menu, muted "Add key" row,
+   and drag-drop landing line. All tracks allow shrinking so long key names truncate cleanly with ellipsis (full text in
+   tooltip) without widening the dialog. */
+.settings-dialog .provider-keys { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); }
+.settings-dialog .provider-keys > .field { min-width: 0; }
+.settings-dialog .provider-keys > .setting-hint, .settings-dialog .provider-keys > .setting-error { margin: 0; }
+.settings-dialog .provider-key-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; margin: 0; padding: 0; list-style: none; }
+.settings-dialog .provider-key { display: flex; align-items: center; gap: var(--space-2); min-height: 32px; padding: 0 var(--space-1) 0 var(--space-2); border-radius: var(--radius); color: var(--fg); font-size: var(--text-sm); }
+.settings-dialog .provider-key:hover, .settings-dialog .provider-key:focus-within { background: var(--hover); }
+.settings-dialog .provider-key[draggable="true"] { cursor: grab; }
+.settings-dialog .provider-key.dragging { opacity: 0.5; }
+.settings-dialog .provider-key-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.settings-dialog .provider-key-state { flex: none; color: var(--fg-muted); }
+.settings-dialog .provider-key-more { flex: none; opacity: 0; transition: opacity var(--basic) ease; }
+.settings-dialog .provider-key:hover .provider-key-more, .settings-dialog .provider-key:focus-within .provider-key-more { opacity: 1; }
+.settings-dialog .provider-key-rename { flex: 1 1 auto; min-width: 0; height: 26px; }
+.settings-dialog .provider-key-asking { cursor: default; }
+.settings-dialog .provider-key-add { display: flex; align-items: center; gap: var(--space-2); width: 100%; height: 32px; padding: 0 var(--space-2); border: 0; border-radius: var(--radius); background: none; color: var(--fg-muted); font: inherit; font-size: var(--text-sm); text-align: start; cursor: pointer; }
+.settings-dialog .provider-key-add:hover { background: var(--hover); color: var(--fg); }
+.settings-dialog .provider-key-list .provider-key-drop { height: 2px; border-radius: 9999px; background: var(--focus); pointer-events: none; }
+/* Keep Save and Cancel always in view. The dialog is a column bounded by the window height (as every modal dialog is),
+   and each box from its form down to the list of keys is a flex column with `min-height: 0` so only the list scrolls
+   inside the dialog once it exceeds the available room. With room enough, nothing moves. */
+.settings-dialog[open]:has(.provider-key-list) { display: flex; flex-direction: column; }
+.settings-dialog :is(.provider-fields:not([hidden]), .provider-keys, .provider-keys > .field):has(.provider-key-list) { display: flex; flex-direction: column; min-height: 0; }
+.settings-dialog .provider-key-list { overflow-y: auto; overscroll-behavior: contain; }
+/* Supported provider list in an agent's connect dialog: provider name on the left, key page link on the right, separated
+   by subtle row dividers. */
+.settings-dialog .connect-makers { margin: 0; padding: 0; list-style: none; color: var(--fg); }
+.settings-dialog .connect-makers li { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-3); padding: var(--space-1) 0; border-bottom: 1px solid var(--border); }
+.settings-dialog .connect-makers li:last-child { border-bottom: 0; }
+/* At a narrow window the bar's filters go onto a second line, the search with room to type in, never out of the card. */
+.settings-page .settings-keys-bar { flex-wrap: wrap; }
+/* The provider dialog's choices fill their fields, as its inputs do. */
+.settings-dialog .field > .select-box { display: flex; max-width: none; }
+.settings-dialog .field > .select-box select { width: 100%; }
+
+/* Multi-harness segmented switcher (MCP, Plugins, Customize), integration panels, sub-agent defaults, CUA, status bar. */
+.settings-page .segmented button:not([aria-pressed="true"]):hover:enabled { background: var(--hover); color: var(--fg); }
+.settings-page .segmented.settings-agent-tabs button { display: inline-flex; align-items: center; gap: 6px; }
+
+.settings-page .settings-integration-section > .settings-rows { min-width: 0; border: 0; background: transparent; border-radius: 0; }
+.settings-page .settings-integration-section > .settings-rows > .setting { min-width: 0; min-height: 0; padding: 0; gap: 0; }
+.settings-page .settings-integration-section > .settings-rows > .setting > .setting-text,
+.settings-page .settings-integration-section > .settings-rows > .setting > .setting-control { display: none; }
+.settings-page .settings-integration-panel { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-3); min-width: 0; }
+.settings-page .settings-integration-panel > * { min-width: 0; }
+.settings-page .settings-integration-toolbar { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); min-width: 0; }
+.settings-page .settings-integration-panel .settings-keys-bar { margin-bottom: 0; min-width: 0; }
+.settings-page .settings-integration-panel .settings-filter { min-width: 0; }
+.settings-page .settings-integration-panel .settings-filter .select-box { max-width: 180px; }
+.settings-page .settings-integration-panel .settings-bar-actions { display: inline-flex; align-items: center; gap: var(--space-2); margin-left: auto; flex: none; }
+.settings-page .settings-integration-panel .settings-rows { min-width: 0; }
+.settings-page .settings-entry { display: flex; align-items: center; gap: var(--space-4); min-width: 0; min-height: 60px; padding: var(--space-3) var(--space-4); }
+.settings-page .settings-entry > .setting-text { min-width: 0; }
+.settings-page .settings-entry + .settings-entry { border-top: 1px solid var(--border); }
+.settings-page .settings-entry-head { display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); min-width: 0; max-width: 100%; }
+.settings-page .settings-entry-head .setting-name { min-width: 0; overflow-wrap: anywhere; }
+.settings-page .settings-market-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); margin: var(--space-3) 0 var(--space-2); }
+.settings-page .settings-market-head h3 { margin: 0; color: var(--fg-strong); font-size: var(--text-md); font-weight: var(--weight-bold); line-height: 22px; }
+.settings-page .settings-warnings { display: grid; gap: var(--space-1); padding: var(--space-2) var(--space-3); border: 1px solid var(--warning-border); border-radius: var(--radius); background: var(--warn-bg); color: var(--fg); font-size: var(--text-sm); line-height: 18px; }
+.settings-page .settings-warnings p { margin: 0; }
+.settings-dialog .mcp-fields,
+.settings-dialog .mcp-section:not([hidden]) { display: grid; gap: var(--space-3); }
+
+/* Sub-agent default model + effort controls in Settings › Agents. */
+.settings-page .settings-subagent-controls { display: inline-flex; align-items: center; justify-content: flex-end; gap: var(--space-2); flex-wrap: wrap; }
+.settings-page .setting-control .settings-subagent-controls .select-box.subagent-model { width: 176px; }
+.settings-page .setting-control .settings-subagent-controls .select-box.subagent-effort { width: 112px; }
+
+/* Computer & Browser Use section inside Settings › General. */
+.settings-page .cua-prereqs { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.settings-page .cua-prereq { display: inline-flex; align-items: center; gap: 6px; min-height: 26px; padding: 2px var(--space-2); border-radius: 9999px; background: var(--chip-bg); color: var(--fg); font-size: var(--text-sm); line-height: 18px; white-space: nowrap; }
+.settings-page .cua-prereq > i { flex: none; width: 6px; height: 6px; border-radius: 9999px; background: var(--fg-muted); }
+.settings-page .cua-prereq.ok > i { background: var(--success); }
+.settings-page .cua-prereq.warn > i { background: var(--warn); }
+.settings-page .badge.cua-badge-ok { background: var(--success-bg); color: var(--success); font-weight: var(--weight-medium); }
+.settings-page .badge.cua-badge-warn { background: var(--warn-bg); color: var(--warn); font-weight: var(--weight-medium); }
+.settings-page .badge.cua-badge-ok .icon { width: 12px; height: 12px; }
+.settings-page .cua-pills { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-2); }
+.settings-page .cua-pill { height: var(--control); padding: 0 10px; gap: 6px; font-size: var(--text-sm); }
+.settings-page .cua-pill[aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 16%, var(--bg)); border-color: color-mix(in srgb, var(--accent) 42%, transparent); color: var(--fg-strong); }
+.settings-page .cua-pill[aria-pressed="true"]:hover:enabled { background: color-mix(in srgb, var(--accent) 22%, var(--bg)); border-color: color-mix(in srgb, var(--accent) 54%, transparent); }
+.settings-page .cua-pill .cua-pill-check { width: 13px; height: 13px; color: var(--accent); }
+
+/* Status bar customization controls in Settings › Appearance. */
+.settings-page .setting-control .select-box.settings-status-preset { width: 120px; }
+.settings-page .settings-status-items { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-4); padding-top: var(--space-1); }
+.settings-page .settings-status-item { display: inline-flex; align-items: center; gap: 6px; color: var(--fg); font-size: var(--text-sm); line-height: 20px; cursor: pointer; user-select: none; -webkit-user-select: none; }
+.settings-page .settings-status-item input[type="checkbox"] { flex: none; margin: 0; accent-color: var(--accent); cursor: pointer; }
+
+/* Customize toolbar with multi-harness segmented filter chips. */
+.settings-page .settings-customize-bar { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); margin-bottom: var(--space-3); }
+.settings-page .settings-customize-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-width: 0; }
+.settings-page .settings-customize-search-row { display: flex; align-items: center; min-width: 0; }
+.settings-page .settings-customize-search-row .input[type="search"] { flex: 1 1 auto; width: 100%; min-width: 0; }
+.settings-page .settings-customize-results { min-width: 0; }
+
+/* Extensions top tabs, embedded Customize kind tabs, and macOS TCC permission cards. */
+.settings-page .settings-ext-header { margin-bottom: var(--space-4); }
+.settings-page .settings-ext-header + .settings-section { margin-top: 0; }
+.settings-page .settings-ext-tabs,
+.settings-page .settings-customize-kinds { flex-wrap: wrap; }
+.settings-page .settings-tab-count { color: var(--fg-muted); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.settings-page .settings-keys-wrap .settings-section + .settings-section { margin-top: var(--space-4); }
+.settings-page .cua-perm-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: var(--space-2); }
+.settings-page .cua-perm-card { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); padding: var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--bg); min-width: 0; }
+.settings-page .cua-perm-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.settings-page .cua-perm-name { display: inline-flex; align-items: center; gap: 8px; color: var(--fg-strong); font-size: var(--text-base); font-weight: var(--weight-medium); line-height: 20px; }
+.settings-page .cua-perm-name > i { flex: none; width: 7px; height: 7px; border-radius: 9999px; background: var(--fg-muted); }
+.settings-page .cua-perm-name.ok > i { background: var(--success); }
+.settings-page .cua-perm-name.warn > i { background: var(--warn); }
+.settings-page .cua-perm-status { color: var(--fg-muted); font-size: var(--text-sm); font-weight: var(--weight-medium); line-height: 18px; }
+.settings-page .cua-perm-status.ok { color: var(--success); }
+.settings-page .cua-perm-status.warn { color: var(--warn); }
+
+/* Per-file-type viewer overrides inside Settings › General. */
+.settings-page .settings-viewers { display: flex; flex-direction: column; gap: var(--space-2); padding-top: var(--space-1); }
+.settings-page .settings-viewer-row { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); min-height: var(--control); }
+.settings-page .settings-viewer-ext { color: var(--fg-strong); font-family: var(--mono); font-size: var(--text-sm); font-weight: var(--weight-medium); }
+.settings-page .settings-viewer-actions { display: inline-flex; align-items: center; gap: var(--space-2); }
+.settings-page .settings-viewer-actions .select-box { width: 200px; max-width: 100%; }
+.settings-page .settings-viewer-actions .select-box select { width: 100%; }

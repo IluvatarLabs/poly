@@ -1,0 +1,25 @@
+/*
+ * Terminal styles: the find bar at a terminal's top right, and what a terminal in a tab needs beyond the base
+ * `.wb-term*` rules in `workbench.css`. Loaded after `styles.css` and scoped strictly to `.wb-term*` classes.
+ */
+
+/* The find bar, over the top right of the shell it finds in, 340 px and never wider than the shell less 8 px each
+   side, as Orca's (`TerminalSearch.tsx:142-146`), in the look of the chat's own find bar (`chat.css`, `.find-bar`).
+   Above every layer xterm.js draws (`xterm.css` goes to 11). Its Previous and Next, disabled with no match, take
+   `workbench.css`'s `.wb-term button:disabled`. */
+.wb-term-find {
+  position: absolute; top: 8px; right: 8px; z-index: 20;
+  display: flex; align-items: center; gap: 2px;
+  width: 340px; max-width: calc(100% - 16px); padding: 2px 4px 2px 12px;
+  border: 1px solid var(--border); border-radius: 12px;
+  background: var(--surface-raised, var(--bg-raised)); box-shadow: var(--shadow-sm);
+}
+.wb-term-find[hidden] { display: none; }
+.wb-term-warning { display: flex; align-items: center; gap: 8px; padding: 6px 10px; color: var(--fg); background: var(--bg-raised); border-bottom: 1px solid var(--border); }
+.wb-term-warning[hidden] { display: none; }
+.wb-term-warning span { flex: 1; }
+.wb-term-find-field { flex: 1; min-width: 0; height: 28px; border: 0; outline: none; background: none; color: var(--fg); font-size: 13px; }
+.wb-term-find-field::placeholder { color: var(--fg-faint); }
+/* Aa and .*, as Find in files writes them (`workbench.css`, `.wb-option`); pressed, `.icon-btn`'s own pressed look. */
+.wb-term-find-option { font: 500 var(--text-sm) var(--mono); }
+.wb-term-find-count { flex: none; padding: 0 4px; color: var(--fg-muted); font-size: var(--text-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }

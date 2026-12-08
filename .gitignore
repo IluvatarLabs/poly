@@ -1,0 +1,12 @@
+node_modules/
+ui/node_modules/
+src/codex-protocol/
+.data/
+
+# The macOS app
+macos/.build/
+xcuserdata/
+*.xcresult
+
+# A checkout's own signing identity for computer use's helper (macos/PolyCUA.xcconfig)
+macos/PolyCUA.local.xcconfig

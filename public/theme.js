@@ -1,0 +1,203 @@
+// Light, dark or as the system is, the theme of each, Increase contrast and the appearance preferences, applied
+// before the page draws: a plain script in the head, no global. The mode is kept under `poly:appearance`, each mode's
+// theme under `poly:theme-light` and `poly:theme-dark`, as `poly.store` writes them. The root's `data-theme-choice`
+// is the mode chosen, `data-theme` the one in force, `data-palette` the theme in force, `data-contrast` "more" with
+// Increase contrast. Settings changes them by the `poly-theme` event (detail: a mode, `{ light }` or `{ dark }` with
+// a theme's id, `{ codeFont }`, `{ codeFontSize }`, or `{}` for the rest); another window follows by `storage`. Poly
+// Dark's and Poly Light's values are in styles.css and themes.css; every other theme is its own sheet,
+// `final-settings/themes/<id>.css`, linked before its theme is put in force: while the page is read, by the parser,
+// which draws nothing until it has it; later, once it has loaded.
+(() => {
+  'use strict';
+  const KEY = 'poly:appearance';
+  // Every theme (`settings.js` `THEMES`, with their names), their tokens' contrast held by `npm run check:tokens`. A saved
+  // theme not among them takes its mode's first (`paint`).
+  const THEMES = {
+    light: [
+      'poly-light', 'poly-white', 'codex-light', 'ayu-light', 'catppuccin-latte', 'everforest-light', 'flexoki-light',
+      'gruvbox-light', 'kanagawa-lotus', 'one-light', 'rose-pine-dawn', 'solarized-light', 'tokyo-night-day',
+      'github-light', 'github-light-default', 'github-light-high-contrast', 'gruvbox-light-hard',
+      'gruvbox-light-medium', 'gruvbox-light-soft', 'horizon-bright', 'light-plus', 'material-theme-lighter',
+      'min-light', 'night-owl-light', 'pierre-light', 'pierre-light-protanopia-deuteranopia', 'pierre-light-soft',
+      'pierre-light-tritanopia', 'pierre-light-vibrant', 'slack-ochin', 'snazzy-light', 'vitesse-light',
+    ],
+    dark: [
+      'poly-dark', 'poly-black', 'codex-dark', 'ayu-dark', 'ayu-mirage', 'catppuccin-mocha', 'dracula',
+      'everforest-dark', 'flexoki-dark', 'gruvbox-dark', 'kanagawa', 'nord', 'one-dark', 'rose-pine',
+      'solarized-dark', 'tokyo-night', 'andromeeda', 'catppuccin-frappe', 'catppuccin-macchiato',
+      'dark-plus', 'dracula-soft', 'github-dark', 'github-dark-default', 'github-dark-dimmed',
+      'github-dark-high-contrast', 'gruvbox-dark-hard', 'gruvbox-dark-medium', 'gruvbox-dark-soft', 'horizon',
+      'houston', 'kanagawa-dragon', 'kanagawa-wave', 'laserwave', 'material-theme', 'material-theme-darker',
+      'material-theme-ocean', 'material-theme-palenight', 'min-dark', 'monokai', 'night-owl', 'one-dark-pro',
+      'pierre-dark', 'pierre-dark-protanopia-deuteranopia', 'pierre-dark-soft', 'pierre-dark-tritanopia',
+      'pierre-dark-vibrant', 'plastic', 'poimandres', 'red', 'rose-pine-moon', 'slack-dark', 'synthwave-84', 'vesper',
+      'vitesse-black', 'vitesse-dark',
+    ],
+  };
+  const PAGE = { light: 'poly:theme-light', dark: 'poly:theme-dark', codeFont: 'poly:code-font', codeFontSize: 'poly:code-font-size' };
+  // Default code font (`styles.css`'s `--mono`), after a user-specified font, so that a name not on this Mac falls back.
+  const MONO = 'ui-monospace, "SF Mono", Menlo, monospace';
+  const root = document.documentElement;
+  const system = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+  const moreContrast = window.matchMedia ? window.matchMedia('(prefers-contrast: more)') : null;
+  const read = key => { try { return localStorage.getItem(key); } catch { return null; } };
+  const write = (key, value) => { try { localStorage.setItem(key, value); } catch { /* the choice holds until the page closes */ } };
+  const stored = key => { try { return JSON.parse(read(key)); } catch { return null; } };
+  const fail = detail => document.dispatchEvent(new CustomEvent('poly-appearance-error', { detail }));
+  // Today's page stored Dark as "graphite", its palette's name.
+  const choiceOf = value => (value === 'graphite' || value === 'dark' ? 'dark' : value === 'light' ? 'light' : 'system');
+  const linked = new Set(['poly-light', 'poly-dark']);
+  let painting = 0;
+  function sheet(id, then) {
+    if (linked.has(id)) return then();
+    const href = `final-settings/themes/${id}.css`;
+    if (document.currentScript && document.readyState === 'loading') {
+      document.write(`<link rel="stylesheet" href="${href}">`);
+      linked.add(id);
+      return then();
+    }
+    const link = Object.assign(document.createElement('link'), { rel: 'stylesheet', href });
+    link.onload = () => { linked.add(id); then(); };
+    link.onerror = () => { link.remove(); fail(`The theme ${id} could not be loaded.`); };
+    document.head.append(link);
+  }
+  function paint(value) {
+    const choice = choiceOf(value);
+    const mode = choice === 'system' ? (system && system.matches === false ? 'light' : 'dark') : choice;
+    const rawTheme = stored(PAGE[mode]) || stored('poly:theme');
+    const palette = THEMES[mode].includes(rawTheme) ? rawTheme : THEMES[mode][0];
+    const ticket = ++painting;
+    sheet(palette, () => {
+      if (ticket !== painting) return;
+      // Each is written only when it changes: the page hears a change of `data-theme` or `data-palette` (`core.js`).
+      const set = (name, value) => { if (root.dataset[name] !== value) root.dataset[name] = value; };
+      set('themeChoice', choice);
+      set('theme', mode);
+      set('palette', palette);
+      customColors(mode);
+    });
+  }
+  function customColors(mode) {
+    const colors = stored(`poly:colors-${mode}`) || {};
+    const tokens = ['bg', 'sidebar', 'panel-bg', 'overlay-bg', 'surface-raised', 'surface-input', 'surface-strong', 'bubble-bg', 'code-bg',
+      'text', 'text-strong', 'syntax-text', 'accent', 'accent-strong', 'focus', 'on-accent', 'muted', 'faint', 'border', 'border-strong', 'input-border'];
+    for (const key of tokens) root.style.removeProperty(`--${key}`);
+    const put = (key, value) => root.style.setProperty(`--${key}`, value);
+    const valid = value => typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value);
+    if (valid(colors.surface)) {
+      for (const key of ['bg', 'sidebar', 'panel-bg', 'code-bg']) put(key, colors.surface);
+      for (const key of ['overlay-bg', 'surface-raised', 'surface-input']) put(key, 'color-mix(in srgb, var(--bg), var(--text) 6%)');
+      for (const key of ['surface-strong', 'bubble-bg']) put(key, 'color-mix(in srgb, var(--bg), var(--text) 12%)');
+    }
+    if (valid(colors.ink)) for (const key of ['text', 'text-strong', 'syntax-text']) put(key, colors.ink);
+    if (valid(colors.accent)) {
+      for (const key of ['accent', 'accent-strong', 'focus']) put(key, colors.accent);
+      const rgb = colors.accent.slice(1).match(/../g).map(value => parseInt(value, 16) / 255).map(value => value <= .04045 ? value / 12.92 : ((value + .055) / 1.055) ** 2.4);
+      put('on-accent', rgb[0] * .2126 + rgb[1] * .7152 + rgb[2] * .0722 > .179 ? '#000000' : '#ffffff');
+    }
+    if (typeof colors.contrast === 'number' && colors.contrast >= 0 && colors.contrast <= 100) {
+      for (const key of ['muted', 'faint']) put(key, `color-mix(in srgb, var(--bg), var(--text) ${55 + colors.contrast * .45}%)`);
+      // The person's lines are written on the root, over every sheet, where Increase contrast's own blocks cannot reach
+      // them; with it on, each is drawn at the stronger of theirs and its floor (`MORE_FLOOR`).
+      const line = 10 + colors.contrast * .6;
+      const floor = moreWanted() ? MORE_FLOOR[mode] || MORE_FLOOR.dark : { border: 0, edge: 0 };
+      put('border', `color-mix(in srgb, var(--bg), var(--text) ${Math.max(line, floor.border)}%)`);
+      for (const key of ['border-strong', 'input-border']) put(key, `color-mix(in srgb, var(--bg), var(--text) ${Math.max(line, floor.edge)}%)`);
+    }
+  }
+  // Increase contrast over the Colors dialog's Contrast: the share of the text mixed into the page that draws a line at
+  // Increase contrast's 1.5:1 (`--border`) and 2:1 (`--border-strong`, `--input-border`) on the page, the sidebar and a
+  // raised surface of every theme of the mode, the least that holds for all of them (`npm run check:tokens` holds them).
+  const MORE_FLOOR = { light: { border: 34, edge: 48 }, dark: { border: 27, edge: 38 } };
+  // Code font and size on the root; '' and no size restore the defaults (`--mono`, 13 px).
+  function code() {
+    const font = String(stored(PAGE.codeFont) || '').trim();
+    const size = Number(stored(PAGE.codeFontSize));
+    // A name is quoted as one family; a list the user wrote (a comma or a quote in it) is taken as written.
+    if (font) root.style.setProperty('--mono', `${/[,"']/.test(font) ? font : `"${font}"`}, ${MONO}`);
+    else root.style.removeProperty('--mono');
+    if (Number.isInteger(size) && size >= 10 && size <= 20) root.style.setProperty('--code-size', `${size}px`);
+    else root.style.removeProperty('--code-size');
+  }
+  // Increase contrast: every theme's stronger lines (`[data-contrast="more"]`, styles.css and each theme's sheet). The
+  // person's switch (Settings › Appearance, `poly:increase-contrast`) where they have set it; else the system's Increase
+  // contrast, followed as it changes, as VS Code follows it by default (`window.autoDetectHighContrast`, on).
+  function moreWanted() {
+    const choice = stored('poly:increase-contrast');
+    return typeof choice === 'boolean' ? choice : moreContrast?.matches === true;
+  }
+  // The person's own line colours (`customColors`) follow it as it changes, so that it takes effect over them too.
+  function contrast() {
+    const more = moreWanted();
+    const was = root.dataset.contrast === 'more';
+    if (more) { if (!was) root.dataset.contrast = 'more'; } else if ('contrast' in root.dataset) delete root.dataset.contrast;
+    if (more !== was && root.dataset.theme) customColors(root.dataset.theme);
+  }
+  function appearance() {
+    motion();
+    contrast();
+    const translucent = stored('poly:translucent-sidebar') === true;
+    root.dataset.translucentSidebar = String(translucent);
+    if (document.readyState !== 'loading') window.webkit?.messageHandlers?.appearance?.postMessage({ translucent }).catch(error => {
+      root.dataset.translucentSidebar = 'false';
+      fail(error.message);
+    });
+    root.dataset.agentMarks = 'logo';
+    root.style.setProperty('-webkit-font-smoothing', 'antialiased');
+    // UI font size moves the whole scale (styles.css): captions two under the body, secondary text one under, the
+    // headings one, two and four over; none under 12 px, whatever is chosen.
+    const size = Number(stored('poly:ui-font-size'));
+    for (const [name, offset] of [['xs', -2], ['sm', -1], ['base', 0], ['md', 1], ['lg', 2], ['heading', 4]]) {
+      if (Number.isInteger(size) && size >= 12 && size <= 24) root.style.setProperty(`--text-${name}`, `${Math.max(12, size + offset)}px`);
+      else root.style.removeProperty(`--text-${name}`);
+    }
+    // Apply chat content width and message jump rail visibility before first paint.
+    const widthChoice = stored('poly:chat-width');
+    root.dataset.chatWidth = widthChoice === 'wide' || widthChoice === 'full' ? widthChoice : 'standard';
+    root.dataset.jumpRail = stored('poly:show-message-rail') === false ? 'off' : 'on';
+    root.dataset.statusBar = stored('poly:status-bar') === false ? 'hidden' : 'shown';
+    root.style.removeProperty('--text-xl');
+    for (const kind of ['ui', 'content']) {
+      const font = stored(`poly:${kind}-font`);
+      const property = kind === 'ui' ? '--font' : '--content-font';
+      if (typeof font === 'string' && font.trim()) root.style.setProperty(property, `${JSON.stringify(font.trim())}, system-ui, sans-serif`);
+      else root.style.removeProperty(property);
+    }
+  }
+  // Reuse the page's existing reduced-motion rules, including its slower spinners.
+  // CSSOM changes their condition only; Off restores the normal authored animations.
+  const motionRules = new Set();
+  function motion() {
+    const choice = stored('poly:reduce-motion');
+    for (const sheet of document.styleSheets) {
+      for (const rule of sheet.cssRules) {
+        if (rule instanceof CSSMediaRule && rule.conditionText === '(prefers-reduced-motion: reduce)') motionRules.add(rule);
+      }
+    }
+    for (const rule of motionRules) rule.media.mediaText = choice === 'on' ? 'all' : choice === 'off' ? 'not all' : '(prefers-reduced-motion: reduce)';
+  }
+  document.addEventListener('DOMContentLoaded', appearance, { once: true });
+  paint(read(KEY));
+  code();
+  appearance();
+  if (system && system.addEventListener) system.addEventListener('change', () => paint(read(KEY)));
+  if (moreContrast && moreContrast.addEventListener) moreContrast.addEventListener('change', contrast);
+  window.addEventListener('storage', event => {
+    appearance();
+    if (event.key === KEY || event.key === PAGE.light || event.key === PAGE.dark || event.key?.startsWith('poly:colors-')) paint(read(KEY));
+    if (event.key === PAGE.codeFont || event.key === PAGE.codeFontSize) code();
+  });
+  document.addEventListener('poly-theme', event => {
+    const detail = event.detail;
+    if (typeof detail === 'string') {
+      write(KEY, choiceOf(detail));
+    } else if (detail && typeof detail === 'object') {
+      for (const mode of ['light', 'dark']) if (THEMES[mode].includes(detail[mode])) write(PAGE[mode], JSON.stringify(detail[mode]));
+      if ('codeFont' in detail) write(PAGE.codeFont, JSON.stringify(String(detail.codeFont || '').trim()));
+      if ('codeFontSize' in detail) write(PAGE.codeFontSize, JSON.stringify(detail.codeFontSize));
+    }
+    paint(read(KEY));
+    code();
+    appearance();
+  });
+})();

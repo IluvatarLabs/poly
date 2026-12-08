@@ -1,0 +1,3405 @@
+// Settings pages, loaded lazily on first use: 7 pages with aliases preserving legacy deep links.
+import { poly, shell } from '../core.js';
+import { THEMES, resolveTheme, button, prefer, mac, macNative } from '../settings.js';
+import { mediaCapabilities, chooseMicrophone } from '../final-media/controls.js';
+import { SOUNDS, test as testNotification, notificationRefusal } from '../notify.js';
+import { agentMark } from '../projects.js';
+import { autoSaveOn } from '../files.js';
+import { connectionMark, connectionLabel, machineState } from '../final-sidebar/shared.js';
+import { copySignIn as copyMachineSignIn, disconnectMachine, machineItems, retryMachine, updateMachine } from '../machines.js';
+import { buildCustomizePanel } from './customize.js';
+import { mountSchedules } from '../schedules.js';
+import { agentMakers, gatewayGroup, keyGroup, keysField, makerFields, makerLabel, makersOf, makerWords, namedWords, providerSaved, readCatalogue, readKeys } from './provider-catalogue.js';
+import { readItems as readStatusBarItems } from '../status-bar.js';
+
+const { el, icon } = poly.ui;
+// 7 settings pages grouped by area, with ALIASES preserving retired/merged page IDs.
+const PAGES = [
+  ['agents', 'Agents', 'AI Capabilities'],
+  ['general', 'General', 'Set Up'],
+  ['extensions', 'Extensions', 'Set Up'],
+  ['appearance', 'Appearance & Keys', 'Interface'],
+  ['git', 'Git & Worktrees', 'Workflows'],
+  ['terminal', 'Terminal', 'Workflows'],
+  ['connections', 'SSH hosts', 'Remote Hosts'],
+];
+const ALIASES = {
+  worktrees: 'git',
+  'code-review': 'git',
+  mcp: 'extensions',
+  plugins: 'extensions',
+  customize: 'extensions',
+  prompts: 'extensions',
+  skills: 'extensions',
+  notifications: 'appearance',
+  keys: 'appearance',
+  browser: 'general',
+  archived: 'general',
+  sitrep: 'general',
+  scheduled: 'general',
+  'file-viewers': 'general',
+  configuration: 'agents',
+};
+const EXTENSION_TABS = [
+  ['mcp', 'MCP servers', 'mcp servers integrations tools claude codex antigravity stdio http'],
+  ['plugins', 'Plugins', 'plugins marketplaces install enable disable share claude codex antigravity'],
+  ['customize', 'Customize', 'customize skills commands sub-agents hooks instructions claude codex antigravity'],
+  ['prompts', 'Prompts', 'prompts prompt skill command templates continue review repair scheduled'],
+];
+let extensionsTab = 'mcp';
+let customizeSubTab = 'skills';
+const pageTitle = name => PAGES.find(([key]) => key === name)?.[1] || 'General';
+// Group assignments for Keyboard shortcuts. Fixed shortcuts and untitled commands are omitted; uncategorized titled
+// commands default to App.
+const GROUPS = {
+  Chat: ['chat.prev', 'chat.next', 'chat.needs-you', 'chat.rename', 'chat.pin', 'chat.archive', 'chat.stop'],
+  Composer: ['composer.focus', 'model.pick', 'file.goto-line'],
+};
+const FIXED_COMMANDS = new Set(['tab.close', 'chat.find', 'chat.find-next', 'chat.find-prev', 'terminal.find', 'terminal.find-next', 'terminal.find-prev']);
+const groupOf = id => Object.keys(GROUPS).find(group => GROUPS[group].includes(id)) || 'App';
+// Reserved shortcuts that cannot be bound to user commands: system/app defaults plus ⌘1 through ⌘9 (`keys.js` `bind`).
+const TAKEN = [['⌘W', 'Close'], ['⌘F', 'Find'], ['⌘G', 'Find Next'], ['⇧⌘G', 'Find Previous'], ['⌘=', 'Zoom In'], ['⇧⌘=', 'Zoom In'],
+  ['⌘-', 'Zoom Out'], ['⌘0', 'Actual Size'], ['⌃⌘F', 'Full Screen'], ['⌘Q', 'Quit'], ['⌘H', 'Hide'],
+  ...[1, 2, 3, 4, 5, 6, 7, 8, 9].map(n => [`⌘${n}`, 'Chats 1 to 9'])];
+const MOD = shell.isMac ? '⌘' : 'Ctrl';
+const names = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity' };
+const agentName = id => hostAgentsList().find(agent => agent.id === id)?.name || names[id] || id;
+const enc = encodeURIComponent;
+
+let page = null;
+let pageName = 'general';
+let returnFocus = null;
+let content;
+let title;
+let search;
+let notice;
+let navButtons = [];
+let empty;
+const sections = new Map();
+// Cleanup callbacks for mounted page controls (such as the model picker) invoked on redraw or Settings close.
+const disposers = new Map();
+
+// ---- Rows ------------------------------------------------------------------------------------------------------------
+// A row is `{ id, title, hint?, keywords, controls?(), body?() }`: `id` is used by `poly.settings.open(page, row)` and
+// `poly.settings.rows()`; `hint` is an optional single line of state; `body` renders full-width below the row (such as
+// theme cards or connection details). A page is a list of sections `{ heading?, rows, note? }`.
+import { EFFORT_WORD } from '../model-picker.js';
+// Effort picker menu: each effort is checkable when shown in model controls, and the button displays "{count} selected".
+function composeAgentRows() {
+  return { rows: [{ id: 'reasoning-efforts', title: 'Efforts in the effort menu', keywords: 'reasoning effort model levels available',
+    controls: () => {
+      const values = Object.keys(EFFORT_WORD);
+      const words = el('span');
+      const count = () => {
+        const shown = values.filter(value => !poly.store.get('hidden-efforts', []).includes(value));
+        words.textContent = shown.length === values.length ? 'All' : shown.length ? shown.map(value => EFFORT_WORD[value]).join(', ') : 'None';
+      };
+      const control = el('button', { type: 'button', class: 'btn', 'aria-haspopup': 'menu', 'aria-label': 'Available reasoning efforts',
+        onclick: () => poly.ui.menu(control, values.map(value => {
+          const shown = !poly.store.get('hidden-efforts', []).includes(value);
+          return { label: EFFORT_WORD[value], checked: shown, run: () => {
+            const hidden = poly.store.get('hidden-efforts', []).filter(item => item !== value);
+            prefer('hidden-efforts', shown ? [...hidden, value] : hidden);
+            count();
+          } };
+        })) }, words, icon('chevron-down'));
+      count();
+      return control;
+    } }] };
+}
+// A row has a title, its control, and at most one line of live state underneath (`hint`: a path, count, or error). Any
+// extra explanation goes in the title's hover tooltip (`tip`), which is also indexed by Settings search.
+function rowNode(spec) {
+  const error = el('span', { class: 'setting-error', role: 'alert', hidden: true });
+  const body = spec.body ? spec.body() : null;
+  const hint = typeof spec.hint === 'function' ? spec.hint() : spec.hint;
+  const tip = spec.tip || null;
+  const node = el('div', { class: `setting${body ? ' has-body' : ''}`, dataset: { keywords: [spec.keywords, tip].filter(Boolean).join(' '), row: spec.id } },
+    el('div', { class: 'setting-text' }, el('span', { class: `setting-name${spec.untitled ? ' sr-only' : ''}`, title: tip }, spec.title),
+      hint ? el('span', { class: 'setting-hint' }, hint) : null, error),
+    el('div', { class: 'setting-control' }, ...[spec.controls ? spec.controls() : null].flat().filter(Boolean)),
+    body ? el('div', { class: 'setting-body' }, body) : null);
+  node.showError = (text, ...extra) => { error.replaceChildren(text || '', ...extra); error.hidden = !text; };
+  return node;
+}
+const rowOf = id => page?.querySelector(`.setting[data-row="${CSS.escape(id)}"]`) || null;
+// Styled select control with the composer's chevron; clicking or keyboard activation still opens the native menu.
+function select(options, value, onChange, label) {
+  const node = el('select', { 'aria-label': label });
+  for (const [optionValue, text] of options) node.append(el('option', { value: optionValue }, text));
+  node.value = value;
+  node.addEventListener('change', () => onChange(node.value, node));
+  return el('span', { class: 'select-box' }, node, icon('chevron-down'));
+}
+function toggle(checked, label, onChange) {
+  const node = el('input', { type: 'checkbox', class: 'toggle', role: 'switch', checked: Boolean(checked), 'aria-label': label });
+  node.addEventListener('change', () => onChange(node.checked, node));
+  return node;
+}
+// Numeric pixel input clamped between `min` and `max`, with a "px" unit suffix.
+function pixels(value, min, max, label, onChange) {
+  const input = el('input', { type: 'number', class: 'input', min: String(min), max: String(max), step: '1', value: String(value), 'aria-label': label });
+  input.addEventListener('change', () => {
+    const next = Math.min(max, Math.max(min, Math.round(Number(input.value) || value)));
+    input.value = String(next);
+    onChange(next);
+  });
+  return el('span', { class: 'settings-number' }, input, el('span', { class: 'settings-unit' }, 'px'));
+}
+// Middle-truncated path display keeping the final path segment intact and exposing the full path in its tooltip so long
+// paths never collide with trailing controls.
+const cutPath = path => {
+  const at = path.lastIndexOf('/', path.length - 2);
+  return el('span', { class: 'settings-midpath', title: path },
+    el('span', null, at > 0 ? path.slice(0, at) : ''), el('span', null, at > 0 ? path.slice(at) : path));
+};
+// Client-side preference helper that broadcasts immediately via `prefs`.
+import { notificationStatus, openNotificationSettings, taskNative, sound as chosenSound } from '../notify.js';
+function notificationSoundRow() {
+  if (!poly.app.native) return null;
+  return { id: 'notify-sound', title: 'Notification sound', keywords: 'notifications sound custom classic test', controls: () => {
+    const chosen = chosenSound();
+    const custom = poly.store.get('notify-custom-sound', '');
+    const options = SOUNDS.map(value => [value, value === 'default' ? 'Default' : value === 'none' ? 'None' : value]);
+    if (custom) options.push([custom, 'Custom sound']);
+    return [select(options, chosen, value => prefer('notify-sound', value), 'Notification sound'),
+      button('Choose custom sound…', async () => {
+        try {
+          const value = await taskNative('chooseSound');
+          if (value) { poly.store.set('notify-custom-sound', value); prefer('notify-sound', value); draw('appearance'); }
+        } catch (error) { rowOf('notify-sound')?.showError(error.message || String(error)); }
+      }), button('Test', () => { rowOf('notify-sound')?.showError(''); testNotification().catch(error => rowOf('notify-sound')?.showError(error.message || String(error))); })];
+  } };
+}
+function notificationPermissionRow() {
+  return { id: 'notification-permission', title: 'System notifications', keywords: 'notifications off system settings permission', controls: () => {
+    const state = el('span', { class: 'setting-hint' });
+    const action = button(poly.app.native ? 'Open System Settings' : 'Allow…', async () => {
+      try {
+        if (poly.app.native) await openNotificationSettings();
+        else await Notification.requestPermission();
+        await read();
+      } catch (error) { state.textContent = error.message || String(error); }
+    });
+    const read = async () => {
+      try {
+        const status = await notificationStatus();
+        // A notification refused since (kept by `deliver`, never shown as a pop-up) is said here, in the system's words.
+        const refused = notificationRefusal();
+        state.textContent = status === 'denied' ? (poly.app.native ? 'Notifications are off. Turn them on in System Settings.' : 'Notifications are off. Allow this site in your browser’s notification settings.')
+          : refused ? `The last notification was not shown: ${refused.words}`
+          : status === 'granted' ? 'Allowed' : status === 'default' ? 'Not allowed yet' : 'Unknown';
+        action.hidden = poly.app.native ? status === 'granted' && !refused : status !== 'default';
+      } catch (error) { state.textContent = error.message || String(error); action.hidden = true; }
+    };
+    void read();
+    // Read again when the window comes back, from System Settings or the browser's own, while the row is drawn.
+    const again = () => { if (state.isConnected) void read(); else removeEventListener('focus', again); };
+    addEventListener('focus', again);
+    return [state, action];
+  } };
+}
+function waitNotificationRows() {
+  return [['permissions', 'Permission notifications'], ['questions', 'Question notifications']].map(([kind, title]) => ({
+    id: `notify-${kind}`, title, keywords: 'notifications approval question permission waiting',
+    controls: () => toggle(poly.store.get(`notify-${kind}`, poly.store.get('notify-waits', true)) !== false,
+      title, checked => prefer(`notify-${kind}`, checked)),
+  }));
+}
+
+// Saves a patch of the engine's settings. `saveEngine` does it from a row: on a refusal the row says why and its
+// control is drawn again from what the engine holds. While a save is pending the page does not close, so that a
+// refused save's error is seen.
+let pending = 0;
+async function saveSettings(patch) {
+  pending += 1;
+  page?.setAttribute('aria-busy', 'true');
+  try {
+    const selected = settingsHost;
+    const saved = await poly.post(hostAddress('/api/settings', selected), patch);
+    if (selected) {
+      hostSettings.set(selected, saved);
+      hostAgents.set(selected, await poly.get(hostAddress('/api/agents', selected)));
+    }
+    rememberHostSettings(selected, saved);
+    return saved;
+  } finally {
+    pending -= 1;
+    if (!pending) page?.removeAttribute('aria-busy');
+  }
+}
+async function saveEngine(line, patch) {
+  const id = line?.dataset.row;
+  const where = line?.closest('.settings-group')?.dataset.page || pageName;
+  line?.showError('');
+  try {
+    await saveSettings(patch);
+    return true;
+  } catch (error) {
+    draw(where);
+    rowOf(id)?.showError(error.message);
+    return false;
+  }
+}
+const unreadable = name => el('p', { class: 'settings-empty' }, 'Settings could not be read. ',
+  el('button', { type: 'button', class: 'btn', onclick: () => readHostSettings().then(() => draw(name), shell.fail) }, 'Retry'));
+
+// Banner notice at the top of Settings (matching the chat toast bar): message, optional Undo action, and dismiss button,
+// placed inside Settings' own container so only subsequent Settings notices replace it.
+function projectlessFolderRow() {
+  // The field's placeholder is the default, ~; the title's tooltip says it again for when the field holds a folder.
+  return { id: 'projectless-folder', title: 'General chat folder', tip: 'Default: ~ (Home folder)', keywords: 'general standalone projectless folder home', controls: () => {
+    const input = el('input', { class: 'input settings-font', value: poly.state.settings?.projectlessFolder || '', placeholder: '~ (Home folder)', 'aria-label': 'General chat folder' });
+    input.addEventListener('change', () => saveEngine(rowOf('projectless-folder'), { projectlessFolder: input.value.trim() }));
+    return input;
+  } };
+}
+function upstreamRefreshRow() {
+  return { id: 'upstream-refresh', title: 'Always fetch upstream before creating worktrees', keywords: 'worktrees upstream fetch',
+    controls: () => toggle(Boolean(poly.state.settings.upstreamRefresh), 'Always fetch upstream before creating worktrees',
+      checked => saveEngine(rowOf('upstream-refresh'), { upstreamRefresh: checked })) };
+}
+function tell(text, { action = null, run = null } = {}) {
+  if (!notice) { poly.ui.toast(text, { action, run }); return; }
+  poly.ui.notice(notice, text, { actions: action && run ? [{ label: action, run }] : [] });
+}
+
+// ---- General ---------------------------------------------------------------------------------------------------------
+// Editors detected on this Mac (`GET /api/editors`), loaded when General opens.
+let editors = null;
+let editorsError = null;
+function readEditors() {
+  poly.get('/api/editors').then(list => { editors = Array.isArray(list) ? list : []; editorsError = null; },
+    error => { editorsError = error.message; }).then(() => {
+    draw('general');
+    if (editorsError) rowOf('open-files-in')?.showError(editorsError);
+  });
+}
+function general() {
+  const settings = selectedSettings();
+  // "Send shortcut" choices (Enter vs. Cmd+Enter).
+  const send = {
+    id: 'send-shortcut', title: 'Send shortcut', keywords: 'send shortcut enter return new line multiline cmd command composer',
+    controls: () => select([['enter', 'Enter'], ['cmd-multiline', `${MOD} + Enter for multiline prompts`], ['cmd', `${MOD} + Enter always`]],
+      poly.store.get('send-shortcut', 'enter'), value => prefer('send-shortcut', value), 'Send shortcut'),
+  };
+  // "Follow-up behavior": Queue or Steer, stored in client prefs (`follow-up`) for the composer. Defaults to Steer;
+  // pressing Tab toggles the opposite behavior for a single message.
+  const followUp = {
+    id: 'follow-up', title: 'Follow-up behavior', tip: 'Tab does the other for one message',
+    keywords: 'follow up follow-up queue steer running turn message tab composer',
+    controls: () => select([['queue', 'Queue'], ['steer', 'Steer']], poly.store.get('follow-up', 'steer') === 'queue' ? 'queue' : 'steer',
+      value => prefer('follow-up', value), 'Follow-up behavior'),
+  };
+  // Boolean toggles render as switches.
+  const output = {
+    id: 'command-output', title: 'Expand command output in chats', keywords: 'command output steps expanded collapsed tool',
+    controls: () => toggle(poly.store.get('commandOutput', 'collapsed') === 'expanded', 'Expand command output in chats',
+      checked => poly.store.set('commandOutput', checked ? 'expanded' : 'collapsed')),
+  };
+  // Rich text composer is enabled by default, with a toggle to switch to plain text mode.
+  const plain = {
+    id: 'plain-text-composer', title: 'Plain text composer', keywords: 'composer message box rich text plain markdown code block',
+    controls: () => toggle(poly.store.get('plain-text-composer', false) === true, 'Plain text composer', checked => prefer('plain-text-composer', checked)),
+  };
+  // "Open files in": a tab in Poly, a detected macOS editor, or any custom app chosen via Other…; preserves any
+  // previously saved editor even if not currently detected.
+  const current = String(poly.store.get('open-files-in', '') || '');
+  const found = (editors || []).map(editor => [editor.app, editor.name]);
+  const kept = current && !found.some(([app]) => app === current) ? [[current, current]] : [];
+  const opener = {
+    id: 'open-files-in', title: 'Open files in', keywords: 'open files editor application app path vs code cursor zed xcode',
+    controls: () => select([['', 'A tab in Poly'], ...found, ...kept, ['\u0000other', 'Other…']], current, async (value, node) => {
+      if (value !== '\u0000other') { poly.store.set('open-files-in', value); return; }
+      const name = await poly.ui.prompt({ title: 'Open files in', placeholder: 'An application\'s name' });
+      if (name) poly.store.set('open-files-in', name);
+      draw('general');
+      if (!name) node.value = current;
+    }, 'Open files in'),
+  };
+  // Per-file-type viewer overrides (`file-viewers` store): compact inside General, right under Open files in.
+  const FORBIDDEN_EXT = new Set(['__proto__', 'constructor', 'prototype']);
+  const readViewers = () => {
+    const raw = poly.store.get('file-viewers', {});
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    const out = {};
+    for (const key of Object.keys(raw)) {
+      if (!FORBIDDEN_EXT.has(key) && typeof raw[key] === 'string') out[key] = raw[key];
+    }
+    return out;
+  };
+  const viewerChoices = readViewers();
+  const activeTypes = Object.keys(viewerChoices).sort();
+  const commonTypes = ['md', 'html', 'json', 'pdf', 'png', 'txt', 'ts', 'js'];
+  const externalApps = (editors || []).filter(app => app.kind !== 'terminal').map(app => [`external:${app.app}`, app.name]);
+  const addViewer = ext => {
+    const clean = String(ext || '').trim().replace(/^\.+/, '').toLowerCase();
+    if (!clean) return;
+    if (FORBIDDEN_EXT.has(clean) || !/^[a-z0-9_-]{1,32}$/.test(clean)) { tell('Enter a valid file extension.'); return; }
+    const existing = readViewers();
+    prefer('file-viewers', { ...existing, [clean]: Object.hasOwn(existing, clean) ? existing[clean] : '' });
+    draw('general');
+    rowOf('file-viewers')?.querySelector(`[data-ext="${CSS.escape(clean)}"] select`)?.focus();
+  };
+  const fileViewers = {
+    id: 'file-viewers', title: 'File viewers by type',
+    keywords: 'file viewers viewer type extension md markdown html json pdf png source preview open external app',
+    controls: () => {
+      const addBtn = el('button', {
+        type: 'button', class: 'btn', title: 'Override how specific file extensions open', 'aria-haspopup': 'menu',
+        onclick: () => {
+          const existing = readViewers();
+          const quick = commonTypes.filter(ext => !Object.hasOwn(existing, ext)).map(ext => ({ label: `.${ext}`, run: () => addViewer(ext) }));
+          poly.ui.menu(addBtn, [
+            ...quick,
+            ...(quick.length ? ['-'] : []),
+            { label: 'Custom extension…', run: async () => {
+              const typed = await poly.ui.prompt({ title: 'File extension', placeholder: 'csv' });
+              if (typed) addViewer(typed);
+            } },
+          ]);
+        },
+      }, icon('plus'), 'Add override');
+      return addBtn;
+    },
+    ...(activeTypes.length ? {
+      body: () => el('div', { class: 'settings-viewers' }, ...activeTypes.map(ext => {
+        const value = Object.hasOwn(viewerChoices, ext) ? String(viewerChoices[ext] || '') : '';
+        const options = [
+          ['', 'Built-in'],
+          ...(/^(?:md|markdown|mdx)$/.test(ext) ? [['preview', 'Preview'], ['source', 'Source']] : []),
+          ['external:', 'Default app'],
+          ...externalApps,
+        ];
+        if (value && !options.some(([key]) => key === value)) options.push([value, value.replace(/^external:/, '') || 'Default app']);
+        options.push(['\u0000other', 'Other…']);
+        const picker = select(options, value, async (next, node) => {
+          if (next === '\u0000other') {
+            const name = await poly.ui.prompt({ title: `Viewer for .${ext}`, placeholder: "An application's name" });
+            if (name) prefer('file-viewers', { ...readViewers(), [ext]: `external:${name}` });
+            draw('general');
+            if (!name) node.value = value;
+            return;
+          }
+          prefer('file-viewers', { ...readViewers(), [ext]: next });
+        }, `Viewer for .${ext}`);
+        const removeBtn = el('button', {
+          type: 'button', class: 'icon-btn settings-viewer-remove', title: 'Remove override', 'aria-label': `Remove .${ext} override`,
+          onclick: () => {
+            const next = { ...readViewers() };
+            delete next[ext];
+            prefer('file-viewers', next);
+            draw('general');
+          },
+        }, icon('close'));
+        return el('div', { class: 'settings-viewer-row', dataset: { ext } },
+          el('span', { class: 'settings-viewer-ext' }, `.${ext}`),
+          el('div', { class: 'settings-viewer-actions' }, picker, removeBtn));
+      })),
+    } : {}),
+  };
+  // Auto save (off by default, matching standard IDE conventions): when off, files save on ⌘S and closing prompts first.
+  const autoSave = {
+    id: 'files-auto-save', title: 'Auto save', tip: 'Save an edited file a second after typing stops',
+    keywords: 'auto save autosave files editor save unsaved dirty',
+    controls: () => toggle(autoSaveOn(poly), 'Auto save', checked => poly.commands.run('files.auto-save', checked)),
+  };
+  // Default placement for side chats unless overridden on open (pane +, ⌥); legacy values map to Right of the chat or
+  // In the chat's pane (`final-conversation/side.js` `sidePlace`).
+  const SIDE_PLACES = [['right', 'Right of the chat'], ['left', 'Left of the chat'], ['down', 'Below the chat'], ['chat', 'In the chat’s pane'], ['other', 'In another pane'], ['last', 'Where the last one went']];
+  const sidePlacement = {
+    id: 'side-chat-open', title: 'Open side chats',
+    keywords: 'side chat split beside below left right pane tab placement open last',
+    controls: () => {
+      const saved = poly.store.get('side-chat-open', 'right');
+      const value = saved === 'split' ? 'right' : saved === 'tab' ? 'chat' : SIDE_PLACES.some(([id]) => id === saved) ? saved : 'right';
+      return select(SIDE_PLACES, value, next => prefer('side-chat-open', next), 'Open side chats');
+    },
+  };
+  const awake = settings ? {
+    id: 'keep-awake', title: 'Keep the Mac awake while an agent works', keywords: 'keep awake sleep caffeinate mac',
+    controls: () => toggle(settings.keepAwake, 'Keep the Mac awake while an agent works', checked => saveEngine(rowOf('keep-awake'), { keepAwake: checked })),
+  } : null;
+  // Chat and window behaviour, then files & storage.
+  return [{ rows: [send, followUp, sidePlacement, plain, output, fullViewRow(), awake].filter(Boolean), note: settings ? null : unreadable('general') },
+    { rows: [opener, fileViewers, autoSave, projectlessFolderRow(), storageRow()] }];
+}
+
+// ---- Agents ----------------------------------------------------------------------------------------------------------
+// Agents eligible for automatic usage-limit failover: installed agents shown in menus, in priority order across both
+// native and ACP agents (`settings.order`, traversed by the engine's `takeover`).
+const canTakeOver = (agent, hidden) => agent.installed && !hidden.includes(agent.id);
+// Native agent model lists (`GET /api/providers/:agent/models`, cached once per engine run), excluding "{agent} default".
+const hasModelCatalog = agent => agent.kind === 'native' || agent.id === 'antigravity';
+const models = new Map();
+function readModels() {
+  const selected = settingsHost;
+  for (const agent of hostAgentsList()) {
+    // A list read, or being read, is not asked again; one that failed is, as the composer asks again (`model-picker.js`).
+    if (!hasModelCatalog(agent) || !agent.installed || (models.has(agent.id) && !models.get(agent.id).error)) continue;
+    models.set(agent.id, { loading: true });
+    poly.get(hostAddress(`/api/providers/${enc(agent.id)}/models`, selected)).then(
+      data => { if (selected === settingsHost) models.set(agent.id, { list: (Array.isArray(data?.models) ? data.models : []).filter(row => row.value !== 'default') }); },
+      () => { if (selected === settingsHost) models.set(agent.id, { error: 'Couldn’t load models' }); },
+    ).then(() => draw('agents'));
+  }
+}
+const idOf = row => row.id || row.model || row.value || '';
+const nameOf = row => row.displayName || row.name || idOf(row);
+// Active provider/account summary beside an agent's heading (`poly.usage.runsOn`), updated in place when refreshed.
+const runsOnNodes = new Map();
+function runsOn(agent) {
+  const node = el('span', { class: 'settings-runs-on' });
+  const words = (agent.kind === 'native' || agent.id === 'antigravity') && !settingsHost ? poly.usage.runsOn(agent.id) : null;
+  node.textContent = words || '';
+  runsOnNodes.set(agent.id, node);
+  return node;
+}
+// Agent name paired with its icon mark.
+const named = agent => el('span', { class: 'settings-agent-name' }, agentMark(agent.id), agent.name);
+
+// "Allow choosing Full access" opt-in (off by default, stored in client prefs `full-access` and broadcast via `prefs`).
+// Enables Full access in the composer permission menu without activating it for any chat. Turning it on confirms first
+// with Cancel focused; turning it off requires no confirmation.
+function connectionColorControl(status) {
+  const input = el('input', { type: 'color', class: 'settings-host-color', value: status.color || '#808080', 'aria-label': `Color for ${status.name}`, title: 'Color' });
+  input.addEventListener('change', () => poly.post(`/api/connections/${enc(status.id)}/color`, { color: input.value })
+    .catch(error => { input.value = status.color || '#808080'; shell.fail(error); }));
+  return input;
+}
+function numberShortcuts() {
+  return { id: 'number-target', title: 'Number shortcuts', keywords: 'keyboard chats tabs command numbers',
+    controls: () => select([['chats', '⌘1–9 for Chats'], ['tabs', '⌘1–9 for Tabs']],
+      poly.store.get('number-target', 'chats'), value => prefer('number-target', value), 'Number shortcuts') };
+}
+
+// Each CLI's own default permission mode, read and written natively in its own config (`~/.claude/settings.json`
+// `permissions.defaultMode`; Codex's `config.toml` via `config/batchWrite`) through `/api/integrations?kind=permissions`.
+// New chats start on "CLI settings" so they inherit the CLI's configured mode. Labels use each CLI's own wording;
+// "Not set" omits the key.
+const START_MODES = {
+  claude: [['', 'Not set'], ['default', 'Default'], ['acceptEdits', 'Accept edits'], ['plan', 'Plan mode'], ['auto', 'Auto mode'],
+    ['dontAsk', 'Don’t ask'], ['bypassPermissions', 'Bypass permissions']],
+  codex: [['', 'Not set'], ['read-only', 'Read only'], ['ask', 'Ask for approval'], ['auto', 'Approve for me'], ['full', 'Full access']],
+  antigravity: [['', 'Not set'], ['ask', 'Ask for approval'], ['auto', 'Auto (sandboxed)'], ['full', 'Full access (Always proceed)']],
+};
+const DANGEROUS = { claude: 'bypassPermissions', codex: 'full', antigravity: 'full' };
+// Per-agent provider setup in Settings › Agents, reading and writing directly to each CLI's native configuration:
+// Claude Code user settings `env` (`kind: 'provider'`, `writeClaudeProvider`, supporting clouds, named providers, and
+// custom gateways with base URL, key, and Bearer/x-api-key auth); Codex `model_provider` and `model_providers` via its
+// configuration API (`/api/native-config`). Poly performs no sign-in flows of its own.
+const CLAUDE_PROVIDERS = [['account', 'Claude account'], ['bedrock', 'Amazon Bedrock'], ['vertex', 'Google Vertex AI'], ['gateway', 'LLM gateway']];
+const SUBAGENT_CLAUDE_MODELS = [['', 'Inherit primary'], ['sonnet', 'Sonnet'], ['haiku', 'Haiku'], ['opus', 'Opus']];
+const SUBAGENT_CLAUDE_EFFORTS = [['', 'Default'], ['low', 'Low'], ['medium', 'Medium'], ['high', 'High'], ['xhigh', 'XHigh'], ['max', 'Max']];
+const SUBAGENT_CODEX_EFFORTS = [['', 'Default'], ['low', 'Low'], ['medium', 'Medium'], ['high', 'High'], ['xhigh', 'XHigh'], ['ultra', 'Ultra']];
+const CONFIG_FALLBACKS = {
+  claude: '~/.claude/settings.json',
+  codex: '~/.codex/config.toml',
+  antigravity: '~/.gemini/antigravity-cli/settings.json',
+};
+const starts = new Map();
+const subagentDefaults = new Map();
+let claudeProvider = null;
+let codexConfig = null;
+// Whether each CLI has the Poly chats MCP server on (`src/final-machines/chats.ts`); null until read.
+let chatsState = null;
+function readStarts() {
+  const selected = settingsHost;
+  for (const agent of ['claude', 'codex', 'antigravity']) {
+    poly.get(hostAddress(`/api/integrations?kind=permissions&agent=${agent}`, selected)).then(
+      answer => {
+        if (selected === settingsHost) {
+          starts.set(agent, {
+            mode: answer?.mode ?? null,
+            label: answer?.label ?? null,
+            file: answer?.file ?? null,
+            defaultModel: answer?.defaultModel ?? null,
+            defaultEffort: answer?.defaultEffort ?? null,
+            modelEfforts: answer?.modelEfforts && typeof answer.modelEfforts === 'object' ? answer.modelEfforts : null,
+          });
+        }
+      },
+      error => { if (selected === settingsHost) starts.set(agent, { error: error.message }); },
+    ).then(() => { if (selected === settingsHost) draw('agents'); });
+  }
+  // Also read provider rows from the selected machine's engine.
+  readClaudeProvider();
+  readCodexConfig();
+  if (!selected) readChats();
+}
+function readSubagentDefaults() {
+  const selected = settingsHost;
+  for (const agent of ['claude', 'codex']) {
+    poly.get(hostAddress(`/api/integrations?kind=subagent-defaults&agent=${agent}`, selected)).then(
+      answer => { if (selected === settingsHost) subagentDefaults.set(agent, { model: answer?.model ?? null, effort: answer?.effort ?? null, file: answer?.file ?? null }); },
+      error => { if (selected === settingsHost) subagentDefaults.set(agent, { error: error.message }); },
+    ).then(() => { if (selected === settingsHost) draw('agents'); });
+  }
+}
+// Each the machine's Settings shows (`settingsHost`, '' for this Mac), or `host`'s for a provider dialog's own read, its
+// answer kept for the page only while that machine is shown, and given back to the caller.
+function readClaudeProvider(host = settingsHost) {
+  return poly.get(hostAddress('/api/integrations?kind=provider&agent=claude', host)).then(answer => answer || { kind: 'account' }, error => ({ error: error.message }))
+    .then(answer => { if (host === settingsHost) { claudeProvider = answer; draw('agents'); } return answer; });
+}
+// Codex's configuration with no project, its user layer the one written.
+function readCodexConfig(host = settingsHost) {
+  return poly.get(hostAddress('/api/native-config', host)).then(view => view, error => ({ error: error.message }))
+    .then(view => { if (host === settingsHost) { codexConfig = view; draw('agents'); } return view; });
+}
+const readChats = () => poly.get('/api/integrations?kind=chats').then(answer => { chatsState = answer || {}; }, error => { chatsState = { error: error.message }; }).then(() => draw('agents'));
+// Chat-to-chat messaging per CLI: adds or removes the Poly chats MCP server in that CLI's own MCP settings when
+// toggled by the user; disabled CLIs receive nothing.
+function chatsRow(agent) {
+  if (settingsHost || !agent.installed || !['claude', 'codex', 'antigravity'].includes(agent.id)) return null;
+  const rowId = `chats:${agent.id}`;
+  const on = chatsState?.[agent.id];
+  return {
+    id: rowId, title: 'Message other chats',
+    hint: chatsState?.error || (chatsState && on == null ? `${agent.name}’s MCP settings could not be read` : ''),
+    keywords: `chat chats message messages a2a agent to agent talk side chat mcp poly-chats ${agent.name}`,
+    controls: () => {
+      const node = toggle(on === true, `${agent.name} can message other chats`, checked => {
+        node.disabled = true;
+        rowOf(rowId)?.showError('');
+        poly.post('/api/integrations', { kind: 'chats', action: 'set', agent: agent.id, enabled: checked })
+          .then(answer => { chatsState = answer || chatsState; draw('agents'); }, error => { draw('agents'); rowOf(rowId)?.showError(error.message); });
+      });
+      node.disabled = on == null;
+      return node;
+    },
+  };
+}
+function startRow(agent) {
+  const name = agentName(agent);
+  const known = starts.get(agent);
+  return { id: `start-mode:${agent}`, title: `${name} permissions`, keywords: `new chat start permissions default mode bypass approve full access ${name}`,
+    hint: known?.error || '',
+    controls: () => {
+      if (!known || known.error) return el('span', { class: 'setting-hint' }, known ? '' : 'Reading…');
+      // A setting the CLI's file holds beyond these (Codex's own mix of keys) is shown in its words, and stays until a mode is chosen.
+      const modes = START_MODES[agent].some(([key]) => key === (known.mode || '')) ? START_MODES[agent] : [...START_MODES[agent], [known.mode, known.label || known.mode]];
+      return select(modes, known.mode || '', async (value, node) => {
+        if (!START_MODES[agent].some(([key]) => key === value)) { node.value = known.mode || ''; return; }
+        if (value === DANGEROUS[agent]) {
+          // Confirmation dialog for enabling Full access; Cancel is focused and leaves the setting unchanged.
+          const ok = await shell.dialog({ title: `Start ${name} chats with ${START_MODES[agent].find(([key]) => key === value)[1]}?`, submit: 'Confirm', focusCancel: true,
+            body: el('p', { class: 'dialog-body' }, 'When selected, the agent can access the internet and read and edit files without asking for approval — including potentially destructive commands.') });
+          if (!ok) { node.value = known.mode || ''; return; }
+        }
+        try {
+          const answer = await poly.post(hostAddress('/api/integrations', settingsHost), { kind: 'permissions', agent, action: 'write', mode: value || null });
+          starts.set(agent, { mode: answer?.mode ?? null, label: answer?.label ?? null, file: answer?.file ?? known.file ?? null });
+          shell.emit('cli-permissions', { agent, mode: answer?.mode ?? null, label: answer?.label ?? null, connection: settingsHost || null });
+          rowOf(`start-mode:${agent}`)?.showError('');
+        } catch (error) { node.value = known.mode || ''; rowOf(`start-mode:${agent}`)?.showError(error.message); }
+      }, `${name} permissions`);
+    } };
+}
+// Native sub-agent model & effort defaults (Claude `CLAUDE_CODE_SUBAGENT_MODEL`/`EFFORT`; Codex `[agents].default_subagent_*`).
+function subagentDefaultsRow(agent) {
+  const rowId = `subagent-default:${agent.id}`;
+  const known = subagentDefaults.get(agent.id);
+  return {
+    id: rowId, title: 'Sub-agent default',
+    hint: known?.error || '',
+    keywords: `subagent sub-agent default model effort routing ${agent.name}`,
+    controls: () => {
+      if (!known) return el('span', { class: 'setting-hint' }, 'Reading…');
+      if (known.error) return button('Retry', readSubagentDefaults);
+      let currentModel = known.model || '';
+      let currentEffort = known.effort || '';
+      const codexList = models.get('codex')?.list || (Array.isArray(agent.models) ? agent.models : []);
+      const modelOptions = agent.id === 'claude'
+        ? [...SUBAGENT_CLAUDE_MODELS]
+        // Codex's own models alone: `[agents]` takes a model and no provider, so a maker's (`provider`) is none it knows.
+        : [['', 'Inherit primary'], ...codexList.filter(row => !row.provider).map(row => [idOf(row), nameOf(row)])];
+      if (currentModel && !modelOptions.some(([id]) => id === currentModel)) modelOptions.push([currentModel, currentModel]);
+      const effortOptions = agent.id === 'claude' ? [...SUBAGENT_CLAUDE_EFFORTS] : [...SUBAGENT_CODEX_EFFORTS];
+      if (currentEffort && !effortOptions.some(([id]) => id === currentEffort)) {
+        effortOptions.push([currentEffort, currentEffort[0].toUpperCase() + currentEffort.slice(1)]);
+      }
+      let modelSelect, effortSelect;
+      const save = async (nextModel, nextEffort) => {
+        rowOf(rowId)?.showError('');
+        modelSelect.disabled = true;
+        effortSelect.disabled = true;
+        try {
+          const answer = await poly.post(hostAddress('/api/integrations', settingsHost), {
+            kind: 'subagent-defaults', agent: agent.id, action: 'write',
+            model: nextModel || null, effort: nextEffort || null,
+          });
+          const savedModel = answer?.model !== undefined ? (answer.model || '') : (nextModel || '');
+          const savedEffort = answer?.effort !== undefined ? (answer.effort || '') : (nextEffort || '');
+          currentModel = savedModel;
+          currentEffort = savedEffort;
+          subagentDefaults.set(agent.id, {
+            model: savedModel || null,
+            effort: savedEffort || null,
+            file: answer?.file ?? known.file ?? null,
+          });
+          modelSelect.value = savedModel;
+          effortSelect.value = savedEffort;
+        } catch (error) {
+          modelSelect.value = currentModel;
+          effortSelect.value = currentEffort;
+          rowOf(rowId)?.showError(error.message);
+        } finally {
+          modelSelect.disabled = false;
+          effortSelect.disabled = false;
+        }
+      };
+      const modelBox = select(modelOptions, currentModel, value => save(value, effortSelect.value), `${agent.name} sub-agent default model`);
+      const effortBox = select(effortOptions, currentEffort, value => save(modelSelect.value, value), `${agent.name} sub-agent default effort`);
+      modelBox.classList.add('subagent-model');
+      effortBox.classList.add('subagent-effort');
+      modelSelect = modelBox.querySelector('select');
+      effortSelect = effortBox.querySelector('select');
+      return el('span', { class: 'settings-subagent-controls' }, modelBox, effortBox);
+    },
+  };
+}
+function configFileFor(agentId) {
+  if (agentId === 'claude') return subagentDefaults.get('claude')?.file || claudeProvider?.file || starts.get('claude')?.file || CONFIG_FALLBACKS.claude;
+  if (agentId === 'codex') return subagentDefaults.get('codex')?.file || (codexConfig?.layers || []).find(layer => layer.kind === 'user')?.file || starts.get('codex')?.file || CONFIG_FALLBACKS.codex;
+  if (agentId === 'antigravity') return starts.get('antigravity')?.file || CONFIG_FALLBACKS.antigravity;
+  return null;
+}
+async function openConfigFile(filePath, rowId) {
+  rowOf(rowId)?.showError('');
+  if (poly.state.project && !poly.state.project.connection && poly.workbench?.openFile) {
+    close();
+    Promise.resolve(poly.workbench.openFile(filePath)).catch(shell.fail);
+    return;
+  }
+  try {
+    const app = String(poly.store.get('open-files-in', '') || '');
+    await poly.post('/api/open?folder=', { target: 'editor', path: filePath, ...(app ? { app } : {}) });
+  } catch (error) { rowOf(rowId)?.showError(error.message); }
+}
+function configRow(agent) {
+  const filePath = configFileFor(agent.id);
+  if (!filePath || settingsHost) return null;
+  const rowId = `config:${agent.id}`;
+  const display = filePath.replace(/^\/Users\/[^/]+/, '~');
+  return {
+    id: rowId, title: 'Configuration',
+    hint: () => cutPath(display),
+    keywords: `config configuration settings json toml edit open file ${agent.name} ${display}`,
+    controls: () => [
+      button('Edit config', () => openConfigFile(filePath, rowId), { title: `Open ${display}` }),
+      shell.isMac ? el('button', { type: 'button', class: 'icon-btn', title: 'Reveal in Finder', 'aria-label': `Reveal ${display} in Finder`,
+        onclick: () => poly.post('/api/open?folder=', { target: 'finder', path: filePath }).catch(error => rowOf(rowId)?.showError(error.message)) }, icon('folder')) : null,
+    ],
+  };
+}
+// A provider an earlier build passed at launch (`Settings.provider`) is passed no more: said beside the row, and let go
+// once a provider is saved here.
+const LEGACY = { account: 'Claude account', bedrock: 'Amazon Bedrock', vertex: 'Google Vertex AI', gateway: 'a gateway' };
+function legacyWords(agentId) {
+  const old = selectedSettings()?.provider?.[agentId];
+  if (!old) return '';
+  const what = agentId === 'claude' ? LEGACY[old.kind] || old.kind : old.modelProvider;
+  return what ? `Poly no longer passes ${what} when it starts ${agentName(agentId)}; set it here.` : '';
+}
+const forgetLegacy = agentId => {
+  const { [agentId]: old, ...others } = selectedSettings()?.provider || {};
+  return old ? saveSettings({ provider: others }).catch(() => {}) : Promise.resolve();
+};
+// What Claude Code runs on, in a few words, and a gateway that would receive the person's sign-in said plainly.
+function claudeProviderWords(own) {
+  const named = own.named ? namedWords('claude', own.named) : CLAUDE_PROVIDERS.find(([key]) => key === own.kind)?.[1] || own.kind;
+  const parts = own.kind === 'bedrock' ? [named, own.region, own.profile && `profile ${own.profile}`]
+    : own.kind === 'vertex' ? [named, own.project, own.region]
+    : own.kind === 'gateway' && !own.named ? [named, own.baseUrl] : [named];
+  const words = parts.filter(Boolean).join(' · ');
+  return own.source === 'environment' ? `${words}, from your shell` : words;
+}
+function providerRow(agent) {
+  if (agent.id === 'claude') {
+    const own = claudeProvider;
+    const warn = own && !own.error && own.kind === 'gateway' && !own.credential;
+    return { id: 'provider:claude', title: 'Provider', keywords: `provider bedrock vertex gateway base url api key token claude account aws google ${makerWords('claude')}`,
+      hint: () => (!own ? 'Reading…' : own.error ? own.error
+        : el('span', null, claudeProviderWords(own), warn ? el('span', { class: 'setting-error' }, ' · No gateway key: Claude Code sends your Claude sign-in to it') : null,
+          legacyWords('claude') ? ` · ${legacyWords('claude')}` : null)),
+      controls: () => button('Change…', () => editClaudeProvider(), { disabled: !own || Boolean(own.error) }) };
+  }
+  const view = codexConfig;
+  const list = view && !view.error ? view.providers || [] : [];
+  const selected = view && !view.error ? view.selectedProvider || '' : '';
+  return { id: 'provider:codex', title: 'Provider', keywords: `provider model_provider gateway codex openai azure base url api key ${makerWords('codex')}`,
+    hint: view?.error || legacyWords('codex') || '',
+    controls: () => {
+      if (!view) return el('span', { class: 'setting-hint' }, 'Reading…');
+      if (view.error) return null;
+      // Codex's own catalogue: its built-in providers and those its configuration defines; "OpenAI" is Codex's own default.
+      const shown = selected === 'openai' ? '' : selected;
+      // One its configuration names and no longer defines still shows, so that the select says what Codex is set to.
+      const gone = shown && !list.some(item => item.id === shown) ? [[shown, `${shown} (not found)`]] : [];
+      // A table saved by its maker's name is left out unless it is the one selected: chosen here, `model_provider` alone
+      // would be written and Default chats would send an OpenAI model to the maker; a maker's models are chosen in the model
+      // menu.
+      const options = [['', 'OpenAI'], ...list.filter(item => item.id !== 'openai' && (!byName(item) || item.id === shown)).map(item => [item.id, codexProviderName(item)]), ...gone];
+      return [select(options, shown, id => writeCodexProvider({ operation: 'select', id }, 'provider:codex'), 'Codex provider'),
+        button('Add…', () => editCodexProvider())];
+    } };
+}
+// A Codex provider saved by its maker's name: at a maker's address, its key in its table and not in a shell variable. One
+// made by hand or by its fields stays what it is, by its own name and fields, also at a maker's address.
+const byName = item => Boolean(item?.named && item.hasToken && !item.envKey);
+const codexProviderName = item => (byName(item) ? namedWords('codex', item.named) : item.name || item.id);
+// Each provider Codex's user configuration defines, its address and where its key is, Edit and Remove.
+function codexProviderRows() {
+  const view = codexConfig;
+  if (!view || view.error) return [];
+  const user = (view.layers || []).find(layer => layer.kind === 'user');
+  // Sort by display name since Codex's `config/read` does not guarantee table order.
+  return (view.providers || []).filter(item => !item.builtIn && user?.providers?.some(row => row.id === item.id))
+    .sort((a, b) => codexProviderName(a).localeCompare(codexProviderName(b), undefined, { sensitivity: 'base' })).map(item => ({
+    id: `codex-provider:${item.id}`, title: codexProviderName(item), keywords: 'codex provider gateway base url environment key',
+    // One line of state: a long address (Cloudflare's, with its account and gateway) cut in the middle as a path is.
+    hint: () => {
+      const key = item.envKey ? `key in ${item.envKey}` : item.hasToken ? 'key saved' : '';
+      return item.baseUrl ? el('span', { class: 'settings-agent-line' }, cutPath(item.baseUrl), key ? el('span', { class: 'settings-runs-on' }, ` · ${key}`) : null)
+        : ['Configured natively', key].filter(Boolean).join(' · ');
+    },
+    controls: () => [button('Edit…', () => editCodexProvider(item)),
+      button('Remove…', async () => {
+        // A maker's models leave the model menu with it: a chat on one shows it as unavailable and goes on with another
+        // model (OpenCode's "{{model}} (unavailable)").
+        const body = item.named?.provider === item.id ? `This removes it from Codex’s configuration. Chats on ${item.named.makerName}’s models will need another model.`
+          : 'This removes it from Codex’s configuration. You can add it again later.';
+        // Confirm and write against the exact machine and configuration snapshot opened with the dialog, naming any
+        // remote machine in the confirmation title.
+        const host = settingsHost;
+        if (await poly.ui.confirm({ title: `Remove ${byName(item) ? item.named.makerName : item.name || item.id}${onHost(host)}?`, body, confirm: 'Remove', danger: true }))
+          await writeCodexProvider({ operation: 'remove', id: item.id }, `codex-provider:${item.id}`, host, view);
+      }, { disabled: item.id === view.selectedProvider, title: item.id === view.selectedProvider ? 'Choose another provider first' : null })],
+  }));
+}
+async function writeCodexProvider(provider, row, host = settingsHost, view = codexConfig) {
+  const user = (view?.layers || []).find(layer => layer.kind === 'user');
+  if (!user) { rowOf(row)?.showError('Codex’s user configuration could not be read.'); return false; }
+  try {
+    const answer = await poly.post(hostAddress('/api/native-config', host), { operation: 'write', layer: user.id, version: user.version, provider });
+    if (host === settingsHost) codexConfig = answer;
+    if (provider.operation === 'select') await forgetLegacy('codex');
+    if (provider.operation === 'remove') { if (host === settingsHost) { models.delete('codex'); readModels(); } providerSaved('codex', host || null); }
+    draw('agents');
+    return true;
+  } catch (error) { if (host === settingsHost) { rowOf(row)?.showError(error.message); readCodexConfig(); } else tell(error.message); return false; }
+}
+// Add or edit a Codex provider, as Codex's configuration defines one: its id, name, base URL and the environment
+// variable its API key is read from (`model_providers.<id>`: `name`, `base_url`, `env_key`, codex-rs
+// `model-provider-info/src/lib.rs`, which keeps the key out of the file); or, by its name, a maker whose page documents
+// Codex (`provider-catalogue.js`), its table saved beside the others as its page writes it, chosen by nothing: its models
+// join the model menu under its name. "Custom" first and chosen, so that adding one by its fields takes no more steps than
+// before; `maker` chosen instead where the limit row asks (`setUpProvider`). Edit changes the provider alone, as Codex's
+// own provider write does ("without selecting a provider"): one saved by name its plan and key, any other its fields.
+// The machine is the one Settings shows as the dialog opens, and its configuration as read then (`host`, `view`), or the
+// machine `setUpProvider` was asked for and its configuration as read for it: every read and write of the dialog goes to
+// that machine's engine, never to the machine Settings shows later (it turns back to this Mac when a machine drops,
+// `chooseHost('')`), and one that has gone refuses in its engine's words, writing nothing.
+async function editCodexProvider(provider = null, maker = '', host = settingsHost, view = codexConfig) {
+  await readCatalogue(host || null).catch(() => {});
+  // The keys that machine's engine keeps (`provider-catalogue.js` `keysField`); one that cannot be read says so where they
+  // would be, and the key field stands as before.
+  const keys = await readKeys(host || null).then(rows => ({ rows, error: null }), error => ({ rows: [], error: error.message }));
+  let finish = null;
+  const field = (label, value, placeholder) => {
+    const input = el('input', { class: 'input', value: value || '', placeholder, 'aria-label': label, autocomplete: 'off', spellcheck: 'false' });
+    return { input, row: el('label', { class: 'field' }, label, input) };
+  };
+  const id = field('Provider id', provider?.id, 'my-gateway'); id.input.disabled = Boolean(provider);
+  const name = field('Name', provider?.name, '');
+  const url = field('Base URL', provider?.baseUrl, 'https://example.com/v1');
+  const env = field('API key environment variable', provider?.envKey, 'MY_GATEWAY_API_KEY');
+  // A maker added already is this dialog's Edit of its table, chosen by Add… as by its row's Edit…: its plan chosen, its key
+  // saved ("Saved · type to replace"), and Save writing that table, as Codex's own provider write does; another plan of the
+  // maker under the same provider id is said to be replaced (`makerFields`).
+  let titleNode = null;
+  const savedTable = () => {
+    if (provider) return provider;
+    const chosen = kind?.value ? named.option() : null;
+    return chosen ? (view?.providers || []).find(item => byName(item) && item.id === chosen.provider) || null : null;
+  };
+  const titled = () => { if (titleNode) titleNode.textContent = `${savedTable() ? `Edit ${codexProviderName(savedTable())}` : 'Add a Codex provider'}${onHost(host)}`; };
+  let kind = null;
+  // Removing the last key Codex uses removes its provider table after confirmation and closes the dialog (Codex's
+  // currently active provider cannot be removed). The key leaves Poly's key store unless Claude Code also uses it
+  // (`keys.ts` `act`).
+  const last = (key, group) => {
+    const table = savedTable();
+    if (!table || table.id === view?.selectedProvider) return null;
+    return async () => {
+      const body = `This removes it from Codex’s configuration. Chats on ${table.named.makerName}’s models will need another model.`;
+      if (!(await poly.ui.confirm({ title: `Remove ${table.named.makerName}${onHost(host)}?`, body, confirm: 'Remove', danger: true }))) return false;
+      if (!(await writeCodexProvider({ operation: 'remove', id: table.id }, `codex-provider:${table.id}`, host, view))) throw new Error(`${table.named.makerName} could not be removed from Codex.`);
+      if (!key.id.startsWith('held:') && !key.inUse.includes('claude')) await poly.post(hostAddress('/api/provider-keys', host), { action: 'remove', group, id: key.id }).catch(error => tell(error.message));
+      finish?.(true);
+      return true;
+    };
+  };
+  const named = makerFields('codex', (provider ? [provider] : view?.providers || []).filter(byName).map(item => ({ id: item.id, named: item.named, saved: true })), titled,
+    { connection: host || null, keys, last });
+  kind = el('select', { 'aria-label': 'Provider' }, el('option', { value: '' }, 'Custom'), ...makersOf('codex').map(item => el('option', { value: item.id }, makerLabel(item, keys.rows))));
+  kind.value = provider ? (byName(provider) ? provider.named.maker : '') : makersOf('codex').some(item => item.id === maker) ? maker : '';
+  const custom = el('div', { class: 'provider-fields' }, id.row, name.row, url.row, env.row);
+  const show = () => { custom.hidden = Boolean(kind.value); named.show(kind.value); titled(); };
+  kind.addEventListener('change', show); show();
+  return shell.dialog({ title: `${provider ? `Edit ${codexProviderName(provider)}` : 'Add a Codex provider'}${onHost(host)}`, submit: 'Save', className: 'settings-dialog',
+    // Adding one opens on its id, as before the Provider select stood above it, and a maker's on its key, not its key page's
+    // link (the dialog focuses its first field, `hand.js`, here a hidden one).
+    onOpen: (node, done) => { finish = done; titleNode = node.querySelector('.dialog-title'); titled(); queueMicrotask(() => (kind.value ? named.focus() : provider ? null : id.input.focus())); },
+    body: [provider ? null : el('label', { class: 'field' }, 'Provider', el('span', { class: 'select-box' }, kind, icon('chevron-down'))), custom, named.node].filter(Boolean), onSubmit: async () => {
+      if (!kind.value && !provider && (view?.providers || []).some(item => item.id === id.input.value.trim())) throw new Error('That provider already exists. Use Edit to change it.');
+      if (kind.value) {
+        const choice = named.choice();
+        await saveCodexNamed({ id: savedTable()?.id || '', ...(savedTable() ? { edit: true } : {}), ...choice }, host, view);
+        return true;
+      }
+      const user = (view?.layers || []).find(layer => layer.kind === 'user');
+      if (!user) throw new Error('Codex’s user configuration could not be read.');
+      const answer = await poly.post(hostAddress('/api/native-config', host), { operation: 'write', layer: user.id, version: user.version,
+        provider: { operation: 'save', id: id.input.value.trim(), name: name.input.value.trim(), baseUrl: url.input.value.trim(), envKey: env.input.value.trim() } });
+      if (host === settingsHost) { codexConfig = answer; draw('agents'); }
+      return true;
+    } });
+}
+// A maker saved by name in `host`'s Codex user configuration (its `view`, as read for the dialog), by Codex's own
+// configuration requests (`importer.ts` `makerEdits`), then its models, read again, in the model menu. The Codex dialog's
+// Save and the offer of the Claude Code dialog's.
+async function saveCodexNamed(provider, host, view) {
+  const user = (view?.layers || []).find(layer => layer.kind === 'user');
+  if (!user) throw new Error('Codex’s user configuration could not be read.');
+  const answer = await poly.post(hostAddress('/api/native-config', host), { operation: 'write', layer: user.id, version: user.version, provider: { operation: 'named', ...provider } });
+  if (host === settingsHost) { codexConfig = answer; models.delete('codex'); readModels(); draw('agents'); }
+  providerSaved('codex', host || null);
+}
+// The provider dialog for Claude Code: the provider, then what it asks. Saved in Claude Code's user settings. The makers
+// whose page documents Claude Code stand by name between the clouds and a gateway by its address (`provider-catalogue.js`);
+// `maker` chosen where the limit row asks (`setUpProvider`).
+// Its machine, and what that machine's settings held, are those Settings shows as it opens, as for Codex's dialog, or
+// those `setUpProvider` read for the machine it was asked for (`host`, `read`).
+async function editClaudeProvider(maker = '', host = settingsHost, read = claudeProvider) {
+  const own = read || { kind: 'account' };
+  await readCatalogue(host || null).catch(() => {});
+  const keys = await readKeys(host || null).then(rows => ({ rows, error: null }), error => ({ rows: [], error: error.message }));
+  const field = (label, value, placeholder, type = 'text') => {
+    const input = el('input', { class: 'input', type, value: value || '', placeholder, 'aria-label': label, autocomplete: 'off', spellcheck: 'false' });
+    return { input, row: el('label', { class: 'field' }, label, input) };
+  };
+  const boxed = node => el('span', { class: 'select-box' }, node, icon('chevron-down'));
+  const kinds = [...CLAUDE_PROVIDERS.slice(0, 3), ...makersOf('claude').map(maker => [`maker:${maker.id}`, makerLabel(maker, keys.rows)]), ...CLAUDE_PROVIDERS.slice(3)];
+  const kind = el('select', { 'aria-label': 'Provider' }, ...kinds.map(([key, label]) => el('option', { value: key }, label)));
+  kind.value = makersOf('claude').some(item => item.id === maker) ? `maker:${maker}` : own.named ? `maker:${own.named.maker}` : own.kind || 'account';
+  // Claude Code runs on one provider at a time: the last key of the one it is on goes only by choosing another (`keysField`).
+  const named = makerFields('claude', own.named ? { named: own.named, saved: own.source === 'settings' && Boolean(own.credential) } : null, () => {},
+    { connection: host || null, keys });
+  const region = field('AWS region', own.kind === 'bedrock' ? own.region : '', 'From your AWS profile');
+  const profile = field('AWS profile', own.kind === 'bedrock' ? own.profile : '', 'default');
+  const project = field('Google Cloud project ID', own.kind === 'vertex' ? own.project : '', 'my-project');
+  const location = field('Region', own.kind === 'vertex' ? own.region : '', 'us-east5');
+  // The person's own gateway, not a maker's address: its address and its saved key, which Save keeps when the field is left
+  // empty (a maker's key never goes to another address, `permissions.ts` `planClaudeProvider`).
+  const gateway = own.kind === 'gateway' && !own.named;
+  const base = field('Base URL', gateway ? own.baseUrl : '', 'https://gateway.example.com');
+  const saved = gateway && (own.credential === 'ANTHROPIC_AUTH_TOKEN' || own.credential === 'ANTHROPIC_API_KEY') && own.source === 'settings';
+  const key = field('API key', '', '', 'password');
+  key.input.id = 'provider-key-gateway';
+  // Gateway keys stored by endpoint URL (`keysField`): editing the address loads keys for that address; typing a new
+  // key uses it, while leaving it empty keeps the active key when that address has none stored yet.
+  const gatewayKeys = keysField('claude', { connection: host || null, input: key.input, keys });
+  const showGateway = () => {
+    gatewayKeys.show(gatewayGroup(base.input.value));
+    key.input.placeholder = saved && !gatewayKeys.listed() ? 'Saved · type to replace' : '';
+  };
+  base.input.addEventListener('input', showGateway);
+  showGateway();
+  const scheme = el('select', { 'aria-label': 'Auth scheme' }, el('option', { value: 'bearer' }, 'Bearer'), el('option', { value: 'x-api-key' }, 'x-api-key'));
+  scheme.value = own.credential === 'ANTHROPIC_API_KEY' ? 'x-api-key' : 'bearer';
+  const groups = {
+    bedrock: el('div', { class: 'provider-fields' }, region.row, profile.row),
+    vertex: el('div', { class: 'provider-fields' }, project.row, location.row),
+    gateway: el('div', { class: 'provider-fields' }, base.row, gatewayKeys.node, el('label', { class: 'field' }, 'Auth scheme', boxed(scheme))),
+  };
+  const show = () => { for (const [name, node] of Object.entries(groups)) node.hidden = kind.value !== name; named.show(kind.value.startsWith('maker:') ? kind.value.slice(6) : null); };
+  kind.addEventListener('change', show); show();
+  const where = el('p', { class: 'setting-hint' }, 'Saved in Claude Code’s settings, ', el('code', null, cutPath(own.file || '~/.claude/settings.json')));
+  return shell.dialog({ title: `Claude Code provider${onHost(host)}`, submit: 'Save', className: 'settings-dialog',
+    onOpen: () => queueMicrotask(() => { if (maker && kind.value === `maker:${maker}`) named.focus(); }),
+    body: [el('label', { class: 'field' }, 'Provider', boxed(kind)), ...Object.values(groups), named.node, where], onSubmit: async () => {
+      const choice = kind.value.startsWith('maker:') ? { kind: 'named', ...named.choice() } : { kind: kind.value };
+      if (kind.value === 'bedrock') Object.assign(choice, { region: region.input.value.trim(), profile: profile.input.value.trim() });
+      if (kind.value === 'vertex') Object.assign(choice, { project: project.input.value.trim(), region: location.input.value.trim() });
+      if (kind.value === 'gateway') Object.assign(choice, { baseUrl: base.input.value.trim(), key: key.input.value, scheme: scheme.value });
+      await saveClaude(choice, host);
+      if (choice.kind === 'named') await offerCodex(choice, host);
+      return true;
+    } });
+}
+// Claude Code's provider saved in `host`'s user settings, the whole path of a Save: that engine's check, the confirm, the
+// write to the same engine, then what the row, the model menu and the starting mode read anew.
+async function saveClaude(choice, host) {
+  // Every value of the person's own this Save replaces or takes out, as the engine reads the file for this choice
+  // (`permissions.ts` `claudeProviderChanges`, names alone, and the outgoing provider's key in words), is named first,
+  // what is replaced and what is taken out apart: Poly keeps no copy, so a Save cannot be undone. One thing alone is
+  // asked by the title and answered by its own word ("Remove your DeepSeek key?", Remove), as a Mac alert is. Cancel
+  // returns to the dialog with what was typed (`hand.js` `dialog`, `stay`), out of sight while the confirm is up.
+  const { replaces = [], removes = [], key: lost = null } = await poly.post(hostAddress('/api/integrations', host), { kind: 'provider', agent: 'claude', action: 'check', choice }) || {};
+  const count = replaces.length + removes.length + (lost ? 1 : 0);
+  if (count) {
+    const said = names => (names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names.at(-1)}` : names[0]);
+    // Include remote machine name in the confirmation title ("… on devbox?") since the parent dialog hides behind it.
+    const where = onHost(host);
+    const one = count > 1 ? null : replaces.length ? `Replace your ${replaces[0]}${where}?` : `Remove ${lost || `your ${removes[0]}`}${where}?`;
+    const line = words => el('p', { class: 'dialog-body' }, words);
+    const sure = await shell.dialog({
+      title: one || `Change your own settings${where}?`, submit: !one ? 'Save' : replaces.length ? 'Replace' : 'Remove', danger: true, focusCancel: true, body: [
+        ...(!one && replaces.length ? [line(`Replaces your ${said(replaces)}.`)] : []),
+        ...(!one && lost ? [line(`Takes out ${lost}${removes.length ? `, and also your ${said(removes)}` : ''}.`)] : []),
+        ...(!one && !lost && removes.length ? [line(`Takes out your ${said(removes)}.`)] : []),
+        line('Poly keeps no copy, so this can’t be undone.')] });
+    if (!sure) throw Object.assign(new Error(''), { stay: true });
+  }
+  const answer = await poly.post(hostAddress('/api/integrations', host), { kind: 'provider', agent: 'claude', action: 'write', choice });
+  if (host === settingsHost) {
+    claudeProvider = answer;
+    await forgetLegacy('claude');
+    models.delete('claude');
+    readModels();
+    readStarts();
+    // A maker's page sets the sub-agent model too: the row says what the file now holds, and its effort keeps it.
+    readSubagentDefaults();
+    draw('agents');
+  }
+  providerSaved('claude', host || null);
+}
+// Offer to reuse a newly saved Claude Code provider key in Codex (one-way only): if Codex is installed on the same
+// machine, does not yet configure that provider, and has a matching plan needing no extra fields, prompt to add it via
+// `saveCodexNamed`. Never offered in the reverse direction (Codex → Claude Code) because Claude Code runs on a single
+// active provider at a time and would overwrite the user's Claude account in their terminal too. Other agents manage
+// keys via their own connect flow (`connectAgent`). Plan matching prefers the unique Codex plan sharing the same key
+// page (handling regional endpoints such as Kimi overseas vs. China), falling back to matching plan ID.
+async function offerCodex(choice, host) {
+  if (!choice.key || !hostAgentsList(host).find(agent => agent.id === 'codex')?.installed) return;
+  // Fetch the saved key directly inside the engine (`keysFrom`, `keys.ts` `keyFor`) rather than passing it through the
+  // page a second time, preferring the newly saved Claude Code key if usable or the first usable stored key.
+  const maker = makersOf('codex').find(item => item.id === choice.maker);
+  const keyPage = makersOf('claude').find(item => item.id === choice.maker)?.options.find(item => item.id === choice.option)?.keyPage;
+  const atPage = keyPage ? maker?.options.filter(item => item.keyPage === keyPage) || [] : [];
+  const option = atPage.length === 1 ? atPage[0] : !atPage.length ? maker?.options.find(item => item.id === choice.option) : null;
+  if (!option || option.ask.some(field => !choice.fields?.[field.id])) return;
+  const view = await readCodexConfig(host);
+  if (!view || view.error || (view.providers || []).some(item => (byName(item) && item.named.maker === maker.id) || item.id === option.provider)) return;
+  const fields = Object.fromEntries(option.ask.map(field => [field.id, choice.fields[field.id]]));
+  const kept = (await readKeys(host || null).catch(() => [])).some(group => group.id === keyGroup(maker.id, option, fields) && group.keys.some(key => !key.id.startsWith('held:')));
+  await shell.dialog({
+    title: `Use ${maker.name} in Codex${onHost(host)} too?`, submit: 'Add to Codex', cancel: 'Not now',
+    body: el('p', { class: 'dialog-body' }, kept ? `Saves ${maker.name} with the keys you keep for it, beside Codex’s other providers.`
+      : `Saves ${maker.name} with the key you just typed, beside Codex’s other providers.`),
+    onSubmit: async () => {
+      await saveCodexNamed({ id: '', maker: maker.id, option: option.id, keysFrom: 'claude', fields }, host, view);
+      return true;
+    } });
+}
+/** The limit row's "Set up <maker>…" (`composer.js` `drawLimit`): `agent`'s provider dialog on the chat's machine
+ *  (`connection`, null for this Mac), the maker chosen, read fresh first, as Settings reads it when it opens; true once
+ *  saved, null where cancelled. */
+export async function setUpProvider(agent, maker, connection = null) {
+  // Pin the requested machine across all async reads instead of re-reading `settingsHost` (which resets to local if a
+  // remote disconnects), so reads and Save fail cleanly against that machine's engine rather than writing locally.
+  const host = connection || '';
+  // Filter Settings to the target machine (or show all local pages for this Mac); bail out if a save is already pending.
+  if (host !== settingsHost) {
+    if (pending) throw new Error('Settings is saving; try again in a moment.');
+    await chooseHost(host);
+  }
+  if (agent === 'claude') {
+    const own = await readClaudeProvider(host);
+    if (own?.error) throw new Error(own.error);
+    return editClaudeProvider(maker, host, own);
+  }
+  if (agent === 'codex') {
+    const view = await readCodexConfig(host);
+    if (view?.error) throw new Error(view.error);
+    return editCodexProvider(null, maker, host, view);
+  }
+  // Agents with a native connect command (`AgentInfo.connect`) open their connect dialog directly.
+  const info = hostAgentsList(host).find(item => item.id === agent);
+  if (!info?.connect || !info.installed) throw new Error(`${info?.name || agent} has no provider setup of its own.`);
+  return connectAgent(info, host);
+}
+// "Delete agent history when a chat is deleted" (`settings.deleteAgentHistory`): off by default; enabling confirms
+// first, and the engine deletes each session through its own CLI.
+function historyRow(settings) {
+  return { id: 'delete-history-with-chat', title: 'Delete agent history when a chat is deleted', keywords: 'delete chat history sessions transcripts disk space claude codex antigravity',
+    tip: 'Its Claude Code, Codex, and Antigravity sessions are deleted with it. They can’t be recovered.',
+    controls: () => toggle(settings.deleteAgentHistory === true, 'Delete agent history when a chat is deleted', async (checked, node) => {
+      if (checked && !await shell.dialog({ title: 'Delete agent history with deleted chats?', submit: 'Turn on', focusCancel: true,
+        body: el('p', { class: 'dialog-body' }, 'Poly will delete the Claude Code, Codex, and Antigravity sessions of each chat you delete, through each CLI. Chats you keep keep theirs. Deleted sessions can’t be recovered.') })) { node.checked = false; return; }
+      await saveEngine(rowOf('delete-history-with-chat'), { deleteAgentHistory: checked });
+    }) };
+}
+function permissions() {
+  const fullAccess = {
+    id: 'full-access', title: 'Allow choosing Full access', keywords: 'permissions full access composer approval sandbox bypass danger',
+    hint: fullAccessLearnMore,
+    controls: () => toggle(poly.store.get('full-access', false) === true, 'Allow choosing Full access', async (checked, node) => {
+      const ok = !checked || await shell.dialog({
+        title: 'Make Full access available?', submit: 'Confirm', focusCancel: true,
+        body: [el('p', { class: 'dialog-body' }, 'When selected, the agent can access the internet and read and edit files without asking for approval — including potentially destructive commands.'),
+          el('p', { class: 'dialog-body' }, 'Turning this on adds Full access to the permissions menu. It does not turn Full access on.')],
+      });
+      if (ok) prefer('full-access', checked);
+      // The page may have been drawn again while the question was open (the models read as Agents shows, `readModels`):
+      // the new switch is then drawn from what is kept.
+      if (node.isConnected) node.checked = checked && Boolean(ok); else draw('agents');
+    }),
+  };
+  return fullAccess;
+}
+
+// Agents page layout: default new-chat agent first, then each detected/configured agent section with logo, status, and
+// per-agent settings, followed by installable agents and "Add an agent".
+function agents() {
+  const settings = selectedSettings();
+  if (!settings) return [{ rows: [], note: unreadable('agents') }];
+  const hidden = settings.hidden || [];
+  const order = [...(settings.order || ['claude', 'codex'])];
+  const all = hostAgentsList();
+  const takers = all.filter(agent => canTakeOver(agent, hidden));
+  // Default agent, model, and effort picker using the shared composer model control (`poly.models.control`).
+  const start = {
+    id: 'start', title: 'Agent, model and effort', keywords: 'new chat start default agent model effort harness',
+    controls: () => {
+      const host = el('span', { class: 'settings-models' });
+      const control = hostModelControl(host, { value: settings.start, heading: 'New chats start with', onChange: value => saveEngine(rowOf('start'), { start: value }) });
+      disposers.get('agents').push(() => control.dispose());
+      return host;
+    },
+  };
+  // Show starting permissions uniformly for every installed first-class agent (local & SSH hosts).
+  const natives = all.filter(agent => hasModelCatalog(agent) && agent.installed).map(agent => startRow(agent.id));
+  // Usage-limit handling and automatic failover priority order.
+  const pair = takers.length === 2 && takers.every(agent => agent.id === 'claude' || agent.id === 'codex');
+  // The agents in the order that can take over, as the person put them, beside the default's.
+  const enrolled = order.filter(id => takers.some(agent => agent.id === id));
+  const usual = ['claude', 'codex'].filter(id => takers.some(agent => agent.id === id));
+  // The order is drawn wherever an agent beyond Claude and Codex could take over, and wherever the order is not the
+  // default's (Codex unticked while a third agent was installed is still Claude alone once that agent is gone); with
+  // Claude and Codex alone and both in the order, the hint says it.
+  const ordering = takers.length >= 3 || takers.some(agent => agent.kind !== 'native') || enrolled.join() !== usual.join();
+  const switchDefaults = {
+    id: 'switch-defaults', title: 'When switching agents',
+    tip: 'Applies each agent’s Default model & effort when switching to it in a chat',
+    keywords: 'switch switching agents model effort default settings cli',
+    controls: () => select([['settings', 'Use Settings defaults'], ['cli', 'Use CLI default']],
+      poly.store.get('switch-defaults', 'settings') === 'cli' ? 'cli' : 'settings',
+      value => prefer('switch-defaults', value), 'When switching agents'),
+  };
+  const limit = {
+    id: 'at-limit', title: 'At a usage limit', tip: pair && !ordering ? 'Claude and Codex take over from each other' : '', keywords: 'limit rate quota switch automatic ask stop takeover',
+    controls: () => select([['ask', 'Offer to switch'], ['switch', 'Switch automatically'], ['stop', 'Stop']], settings.atLimit,
+      value => saveEngine(rowOf('at-limit'), { atLimit: value }), 'At a usage limit'),
+  };
+  const switching = [switchDefaults, limit];
+  if (ordering) {
+    // The agents in the order, as the person put them, each with its place and its arrows; then the others that could take
+    // over, unticked: none joins by being added, and the last one in the order stays (the engine takes no empty order).
+    const others = takers.filter(agent => !order.includes(agent.id));
+    const save = next => saveEngine(rowOf('agent-order'), { order: next });
+    // Moving one agent past another keeps every other entry of the order where it is.
+    const move = (at, delta) => {
+      const next = [...order];
+      const a = next.indexOf(enrolled[at]);
+      const b = next.indexOf(enrolled[at + delta]);
+      [next[a], next[b]] = [next[b], next[a]];
+      save(next);
+    };
+    const item = (id, at) => {
+      const included = at !== null;
+      const last = included && order.length === 1;
+      const box = el('input', { type: 'checkbox', checked: included, disabled: last, title: last ? 'One agent stays in the order' : null,
+        'aria-label': `${agentName(id)} takes over at a limit` });
+      box.addEventListener('change', () => save(box.checked ? [...order, id] : order.filter(other => other !== id)));
+      return el('div', { class: `order-item${included ? '' : ' excluded'}` }, box, el('span', { class: 'order-place' }, included ? `${at + 1}.` : ''),
+        agentMark(id), el('span', { class: 'spacer' }, agentName(id)),
+        included ? el('button', { type: 'button', class: 'icon-btn', title: 'Move up', 'aria-label': `Move ${agentName(id)} up`, disabled: at === 0, onclick: () => move(at, -1) }, icon('chevron-up')) : null,
+        included ? el('button', { type: 'button', class: 'icon-btn', title: 'Move down', 'aria-label': `Move ${agentName(id)} down`, disabled: at === enrolled.length - 1, onclick: () => move(at, 1) }, icon('chevron-down')) : null);
+    };
+    // Agents without direct usage probes report no usage proactively; Poly detects their limits from turn errors.
+    const unreported = takers.some(agent => !hasModelCatalog(agent));
+    switching.push({
+      id: 'agent-order', title: 'Takeover order', keywords: 'order agent priority switch takeover limit acp fallback',
+      tip: unreported ? 'Agents other than Claude, Codex and Antigravity report no usage: Poly switches from one when its error says it hit a limit.' : '',
+      controls: () => el('div', { class: 'order-list' }, ...enrolled.map((id, at) => item(id, at)), ...others.map(agent => item(agent.id, null))),
+    });
+  }
+  // One section per configured agent: Claude and Codex (installed or not), each detected built-in agent, and each
+  // user-added custom agent, headed by its logo, name, and active provider summary.
+  const groups = all.filter(agent => agent.kind === 'native' || agent.installed || agent.custom).map(agent => {
+    // Custom agents display their configured command and arguments verbatim.
+    const added = (settings.agents || []).find(item => item.id === agent.id);
+    const program = agent.custom ? {
+      id: `agent:${agent.id}`, title: 'Command', label: agent.name, hint: [added?.command || agent.command || '', ...(added?.args || agent.args || [])].join(' ').trim(),
+      keywords: `agent acp custom ${agent.name} ${added?.command || ''}`,
+      controls: () => button('Remove', () => saveEngine(rowOf(`agent:${agent.id}`), { agents: (settings.agents || []).filter(item => item.id !== agent.id) })
+        .then(ok => ok && shell.readAgents().catch(shell.fail))),
+    } : {
+      // Resolved executable path or "not found" state with one-click install button.
+      id: `agent:${agent.id}`, title: 'Program', label: agent.name,
+      hint: () => (agent.installed && agent.command ? cutPath(agent.command) : 'Not found on this host'),
+      keywords: `agent program executable path binary install ${agent.name} ${agent.command || ''}`,
+      controls: () => [!agent.installed ? installButton(agent) : null, button('Change…', () => changeProgram(agent))],
+    };
+    const listed = hasModelCatalog(agent) ? models.get(agent.id) : null;
+    const unticked = new Set(settings.hiddenModels?.[agent.id] || []);
+    const shownCount = listed?.list ? listed.list.filter(row => !unticked.has(idOf(row))).length : 0;
+    const menu = {
+      id: `menu:${agent.id}`, title: 'Show in the model menu',
+      hint: !hasModelCatalog(agent) ? '' : listed?.list ? `${shownCount} of ${listed.list.length} models` : listed?.error || '',
+      keywords: `agent model menu picker hidden shown ${agent.name} models`,
+      controls: () => [
+        hasModelCatalog(agent) ? button('Edit models…', () => editModels(agent), { disabled: !listed?.list }) : null,
+        toggle(!hidden.includes(agent.id), `Show ${agent.name} in the model menu`, checked => saveEngine(rowOf(`menu:${agent.id}`),
+          { hidden: checked ? hidden.filter(id => id !== agent.id) : [...hidden, agent.id] })),
+      ],
+    };
+    // Default takeover model and effort for Claude, Codex, and Antigravity (using the shared model picker control,
+    // defaulting to "{agent} default"). Omitted for generic ACP agents whose selectors come from live sessions.
+    const fallback = hasModelCatalog(agent) ? {
+      id: `default-model:${agent.id}`, title: 'Default model & effort',
+      keywords: `agent default model effort takeover limit switch ${agent.name}`,
+      controls: () => {
+        const host = el('span', { class: 'settings-models' });
+        const saved = settings.agentDefaults?.[agent.id];
+        const control = hostModelControl(host, {
+          value: { agent: agent.id, model: saved?.model ?? null, effort: saved?.effort ?? null }, heading: `${agent.name} default model & effort`, agent: agent.id,
+          // The field is both agents' at once: the other agent's entry goes back as the engine holds it.
+          onChange: value => saveEngine(rowOf(`default-model:${agent.id}`),
+            { agentDefaults: { ...(selectedSettings()?.agentDefaults || {}), [agent.id]: { model: value.model, effort: value.effort } } }),
+        });
+        disposers.get('agents').push(() => control.dispose());
+        return host;
+      },
+    } : null;
+    const provider = agent.kind === 'native' && agent.installed ? providerRow(agent) : null;
+    const defined = agent.id === 'codex' && agent.installed ? codexProviderRows() : [];
+    const subagentDefault = (agent.id === 'claude' || agent.id === 'codex') && agent.installed ? subagentDefaultsRow(agent) : null;
+    const config = hasModelCatalog(agent) && !settingsHost ? configRow(agent) : null;
+    const connect = connectRow(agent);
+    return { heading: el('span', { class: 'settings-agent-heading' }, agentMark(agent.id), agent.name, runsOn(agent)), rows: [program, provider, ...defined, connect, menu, fallback, subagentDefault, chatsRow(agent), config].filter(Boolean) };
+  });
+  // Built-in agents not currently detected: each row offers Install (running the agent's installer in a terminal tab)
+  // and Choose program… (entering a custom executable path outside PATH, using its launch recipe from
+  // `src/providers.ts` `HARNESSES`); agents installed on PATH are detected automatically when Settings opens (`ON_SHOW`).
+  const missing = all.filter(agent => agent.kind === 'acp' && !agent.custom && !agent.installed);
+  const offered = missing.length ? [{
+    heading: 'Available to install',
+    rows: missing.map(agent => ({
+      id: `agent:${agent.id}`, title: named(agent), label: agent.name,
+      keywords: `agent acp offered not installed install set up program path ${agent.freeAllowance ? 'free allowance ' : ''}${agent.name}`,
+      controls: () => [installButton(agent), button('Choose program…', () => changeProgram(agent))],
+    })),
+  }] : [];
+  const add = {
+    id: 'add-agent', title: 'Add an agent…', tip: 'Another Agent Client Protocol agent, by its command', keywords: 'agent acp add custom harness command install',
+    controls: () => button('Add…', () => addAgent()),
+  };
+  return [{ heading: 'New chats start with', rows: [start, ...natives] }, { rows: [...switching, permissions(), ...composeAgentRows().rows, ...(settingsHost ? [] : [historyRow(settings)])] },
+    ...groups, ...offered, { rows: [add] }];
+}
+
+// Run an agent's official installer (`AgentInfo.install`) in a visible terminal tab (`poly.workbench.terminal`) after
+// showing the exact command, then turn the button into "Check again" to re-detect agents. Requires an open local project.
+const installing = new Set();
+function installButton(agent) {
+  if (!agent.install || settingsHost) return null;
+  if (installing.has(agent.id)) return button('Check again', () => shell.readAgents().then(() => draw('agents')).catch(shell.fail));
+  const here = poly.state.project && !poly.state.project.connection;
+  return button('Install', () => installAgent(agent), { disabled: !here, title: here ? `Runs ${agent.install}` : 'Open a project on this Mac first' });
+}
+/** Install's click: the line shown, then run in a terminal tab once the person says Install; true once it runs. Also the
+ *  new chat's Install for a person with no agent installed (`poly.settings.install`, `final-conversation/no-agent.js`). */
+export async function installAgent(agent) {
+  const ok = await shell.dialog({ title: `Install ${agent.name}?`, submit: 'Install', className: 'settings-dialog',
+    body: [el('pre', { class: 'settings-command' }, el('code', null, agent.install)), el('p', { class: 'setting-hint' }, 'Runs in a terminal tab, where you can follow it.')] });
+  if (!ok) return false;
+  installing.add(agent.id);
+  draw('agents');
+  close();
+  try { await poly.workbench.terminal({ command: agent.install }); return true; } catch (error) { installing.delete(agent.id); tell(error.message); draw('agents'); return false; }
+}
+
+// Provider setup for agents that manage their own providers via a CLI connect command (`AgentInfo.connect`): previews
+// the command and runs it in a terminal tab (local from Settings, or on the chat's remote machine via `setUpProvider`).
+// Lists documented providers (`agentMakers`) with links to their key pages so the user can paste a key directly into
+// the agent's prompt; Poly writes no config and stores no key for these agents.
+function connectRow(agent) {
+  if (!agent.connect || !agent.installed || agent.custom || settingsHost) return null;
+  const here = poly.state.project && !poly.state.project.connection;
+  return {
+    id: `connect:${agent.id}`, title: 'Provider',
+    keywords: `provider connect key api login ${agent.name} ${agent.connect.line} ${agentMakers(agent.id).map(maker => maker.name).join(' ')}`,
+    controls: () => button('Set up…', () => connectAgent(agent), { disabled: !here, title: here ? `Runs ${agent.connect.line}` : 'Open a project on this Mac first' }),
+  };
+}
+async function connectAgent(agent, host = '') {
+  await readCatalogue().catch(() => {});
+  const { line, then } = agent.connect;
+  const makers = agentMakers(agent.id);
+  const key = makers.length ? `paste your key when ${then ? 'it' : agent.name} asks for it.` : '';
+  const hint = then ? ['Runs in a terminal tab, where you type ', el('code', null, then), ` in ${agent.name}${key ? ` and ${key}` : '.'}`]
+    : [`Runs in a terminal tab, where you ${key || 'can follow it.'}`];
+  const list = makers.length ? el('div', { class: 'field' }, el('span', null, 'Providers'), el('ul', { class: 'connect-makers' },
+    ...makers.map(maker => el('li', null, el('span', null, maker.name), el('a', { class: 'settings-link', href: maker.keyPage }, 'Get a key'))))) : null;
+  const ok = await shell.dialog({ title: `${agent.name} provider${onHost(host)}`, submit: 'Run', className: 'settings-dialog',
+    body: [el('pre', { class: 'settings-command' }, el('code', null, line)), el('p', { class: 'setting-hint' }, ...hint), list].filter(Boolean) });
+  if (!ok) return;
+  close();
+  try { await poly.workbench.terminal({ command: line }); } catch (error) { tell(error.message); }
+}
+
+// "Executable path for {agent}": custom binary override checked before `POLY_<AGENT>_BIN` and PATH lookup.
+function changeProgram(agent) {
+  const programs = selectedSettings()?.programs || {};
+  const input = el('input', { class: 'input', value: programs[agent.id] || '', placeholder: agent.found || 'Full path to its program', autocomplete: 'off', 'aria-label': `Executable path for ${agent.name}` });
+  input.spellcheck = false;
+  const without = () => Object.fromEntries(Object.entries(programs).filter(([id]) => id !== agent.id));
+  const done = () => (settingsHost ? readHostSettings() : shell.readAgents()).then(() => draw('agents')).catch(shell.fail);
+  // "Use the one found" clears the custom binary override and closes the dialog via `finish`.
+  let finish = null;
+  const found = button('Use the one found', async () => {
+    try {
+      await saveSettings({ programs: without() });
+      finish?.(true);
+      done();
+    } catch (error) {
+      // The engine's refusal, where the dialog shows its own (`shell.dialog`'s error line).
+      const line = input.closest('form')?.querySelector('.dialog-error');
+      if (line) { line.textContent = error.message; line.hidden = false; }
+    }
+  });
+  // An ACP agent's arguments, its recipe's (`src/providers.ts` `HARNESSES`), which Poly fills: the program is all asked.
+  const recipe = agent.kind === 'acp' && !agent.custom && agent.args?.length
+    ? el('p', { class: 'setting-hint' }, 'Poly starts it with ', el('code', null, agent.args.join(' '))) : null;
+  return shell.dialog({
+    title: `Executable path for ${agent.name}`, body: recipe ? [input, recipe] : input, submit: 'Save', className: 'settings-dialog', extra: programs[agent.id] ? found : null,
+    onOpen: (node, close) => { finish = close; },
+    onSubmit: async () => {
+      const path = input.value.trim();
+      await saveSettings({ programs: path ? { ...without(), [agent.id]: path } : without() });
+      done();
+      return true;
+    },
+  });
+}
+
+// "Edit models…" dialog: toggle visibility of each CLI-reported model by display name ("{agent} default" is always shown).
+let managedWorktrees = null;
+let readingWorktrees = false;
+async function readReviewWorktrees() {
+  if (readingWorktrees) return;
+  readingWorktrees = true; draw('git');
+  const machines = [{ id: null, name: 'This Mac' }, ...connections().filter(item => item.state === 'connected')];
+  managedWorktrees = await Promise.all(machines.map(async machine => {
+    try { return { machine, rows: await poly.get(`/api/review/worktrees${machine.id ? `?connection=${enc(machine.id)}` : ''}`) }; }
+    catch (error) { return { machine, error: error.message }; }
+  }));
+  readingWorktrees = false; draw('git');
+}
+// Worktree deletion settings: "Ask before deleting" governs manual user deletions (from Managed worktrees or the
+// sidebar), while automatic cleanup silently trims older worktrees beyond the retention limit.
+const askRow = () => ({
+  id: 'ask-delete-worktrees', title: 'Ask before deleting worktrees', tip: 'When you delete one yourself', keywords: 'worktrees delete confirmation ask',
+  controls: () => toggle(poly.store.get('ask-delete-worktrees', true) !== false, 'Ask before deleting worktrees', value => prefer('ask-delete-worktrees', value)),
+});
+function managedWorktreeRows() {
+  return [{
+    id: 'managed-worktrees', title: 'Managed worktrees', keywords: 'worktree repository linked chats refresh delete new chat',
+    // Refresh is an icon, as Configuration's and MCP servers' are.
+    controls: () => el('button', { type: 'button', class: 'icon-btn', title: 'Refresh', 'aria-label': 'Read the worktrees again',
+      'aria-busy': String(readingWorktrees), disabled: readingWorktrees, onclick: readReviewWorktrees }, icon('refresh')),
+    body: () => {
+      const body = el('div');
+      if (!managedWorktrees) { body.append(el('p', null, readingWorktrees ? 'Fetching worktree details…' : 'Refresh to list managed worktrees.')); return body; }
+      for (const group of managedWorktrees) {
+        // Show machine headings when managing worktrees across multiple hosts.
+        if (managedWorktrees.length > 1) body.append(el('h3', null, connectionLabel(group.machine.id, group.machine.name)));
+        if (group.error) { body.append(el('p', { role: 'alert' }, group.error)); continue; }
+        if (!group.rows.length) { body.append(el('p', null, 'No worktrees yet')); continue; }
+        const repositories = [...new Set(group.rows.map(row => row.repository))];
+        for (const repository of repositories) {
+          // Repository heading using its project name (or folder name), with full path on hover.
+          const rows = group.rows.filter(row => row.repository === repository);
+          const named = poly.state.projects.find(project => rows.some(row => row.project === project.id))?.name || repository.split('/').filter(Boolean).pop() || repository;
+          body.append(el('h4', { title: repository }, named));
+          for (const row of rows) {
+            const suffix = group.machine.id ? `?connection=${enc(group.machine.id)}` : '';
+            // Managed worktree row: primary chat title (click opens, extras under "N more chats"), branch and
+            // left-truncated path (full path on hover), plus New chat in this worktree and Delete controls.
+            const title = chat => `${chat.title || 'New chat'}${chat.pinned ? ' · Pinned' : ''}${chat.archived ? ' · Archived' : ''}`;
+            const open = chat => () => { close(); poly.openChat(chat.id); };
+            const [first, ...others] = row.chats;
+            const where = cutPath(row.path);
+            const name = el('span', { class: 'setting-name' }, first ? el('button', { type: 'button', class: 'settings-link', title: 'Open chat', onclick: open(first) }, title(first))
+              : row.path.split('/').filter(Boolean).pop(),
+              others.length ? el('button', { type: 'button', class: 'settings-link settings-more-chats', 'aria-haspopup': 'menu',
+                onclick: event => poly.ui.menu(event.currentTarget, others.map(chat => ({ label: title(chat), run: open(chat) }))) }, `${others.length} more chat${others.length === 1 ? '' : 's'}`) : null);
+            const controls = el('div', { class: 'setting-control' });
+            const node = el('div', { class: 'setting' }, el('div', { class: 'setting-text' }, name,
+              el('span', { class: 'setting-hint settings-agent-line' }, el('span', { class: 'settings-runs-on' }, `${row.branch || 'Detached HEAD'} · `), where)), controls);
+            if (row.error) { node.querySelector('.setting-text').append(el('p', { role: 'alert' }, row.error)); body.append(node); continue; }
+            controls.append(el('button', { type: 'button', class: 'icon-btn', title: 'New chat in this worktree', 'aria-label': 'New chat in this worktree', onclick: async () => {
+              try { const chat = await poly.post(`/api/review/worktrees/chat${suffix}`, { id: row.id }); close(); await poly.openChat(chat.id); }
+              catch (error) { tell(error.message); }
+            } }, icon('plus')));
+            controls.append(button('Delete', async () => {
+              if (poly.store.get('ask-delete-worktrees', true) !== false) {
+                const again = el('input', { type: 'checkbox' });
+                const ok = await shell.dialog({ title: 'Delete this worktree?', submit: 'Delete worktree', danger: true, focusCancel: true,
+                  body: el('div', null, el('p', null, 'This moves the worktree’s folder to the Trash and archives chats using it; their open terminals close. A recovery snapshot of its changes is saved first.'), el('label', null, again, ' Don’t ask again')) });
+                if (!ok) return;
+                if (again.checked) prefer('ask-delete-worktrees', false);
+              }
+              try { await poly.post(`/api/review/worktrees/delete${suffix}`, { id: row.id }); await readReviewWorktrees(); }
+              catch (error) { tell(error.message); }
+            }, { disabled: row.chats.some(chat => chat.pinned), title: row.chats.some(chat => chat.pinned) ? 'Unpin its chats to delete this worktree' : 'Delete worktree' }));
+            body.append(node);
+          }
+        }
+      }
+      return body;
+    },
+  }];
+}
+function diffMarkerPreference() {
+  return {
+    id: 'diff-markers', title: 'Diff markers', keywords: 'diff markers color symbols plus minus',
+    controls: () => select([['color', 'Color'], ['symbols', '+/−']], poly.store.get('diff-markers', 'color'), value => prefer('diff-markers', value), 'Diff markers'),
+  };
+}
+function reviewPreferences() {
+  return [{
+    id: 'review-disabled', title: 'Turn off Git diffs', tip: 'Changes reads no Git in the background',
+    keywords: 'git review diff disable background',
+    controls: () => toggle(poly.store.get('review-disabled', false), 'Turn off Git diffs', value => prefer('review-disabled', value)),
+  }, {
+    id: 'force-push', title: 'Always force push', tip: 'With --force-with-lease', keywords: 'git push force lease',
+    controls: () => toggle(poly.state.settings?.forcePush === true, 'Always force push', value => saveEngine(rowOf('force-push'), { forcePush: value })),
+  }];
+}
+function editModels(agent) {
+  const list = models.get(agent.id)?.list || [];
+  const unticked = new Set(selectedSettings()?.hiddenModels?.[agent.id] || []);
+  const boxes = list.map(row => {
+    // A maker's model added to Codex by its maker's name too, as the model menu says it (`model-picker.js` `wordsOf`).
+    const name = row.providerName ? `${row.providerName} / ${nameOf(row)}` : nameOf(row);
+    const box = el('input', { type: 'checkbox', checked: !unticked.has(idOf(row)), 'aria-label': name });
+    return { id: idOf(row), node: el('label', { class: 'pick-row' }, box, el('span', { class: 'pick-text' }, el('span', { class: 'pick-name' }, name))), box };
+  });
+  return shell.dialog({
+    title: 'Edit models', className: 'dialog-wide settings-dialog', submit: 'Save',
+    body: el('div', { class: 'dialog-scroll' }, ...boxes.map(item => item.node)),
+    onSubmit: async () => {
+      const hiddenModels = { ...(selectedSettings()?.hiddenModels || {}), [agent.id]: boxes.filter(item => !item.box.checked).map(item => item.id) };
+      await saveSettings({ hiddenModels });
+      return true;
+    },
+  });
+}
+
+// "Add an agent" dialog: Name, Command, and shell-split Arguments (preserving quoted segments).
+const splitArgs = text => [...String(text).matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map(match => match[1] ?? match[2] ?? match[3]);
+function addAgent() {
+  const field = (label, placeholder) => {
+    const input = el('input', { class: 'input', placeholder, autocomplete: 'off', 'aria-label': label });
+    input.spellcheck = false;
+    return { input, node: el('label', { class: 'field' }, el('span', null, label), input) };
+  };
+  const name = field('Name', 'OpenCode');
+  const command = field('Command', 'opencode');
+  const args = field('Arguments', 'acp');
+  return shell.dialog({
+    title: 'Add an agent', className: 'dialog-wide settings-dialog', body: [name.node, command.node, args.node], submit: 'Add',
+    onSubmit: async () => {
+      const label = name.input.value.trim();
+      const run = command.input.value.trim();
+      if (!label || !run) throw new Error('An agent needs a name and a command.');
+      const taken = new Set([...hostAgentsList().map(agent => agent.id), ...(selectedSettings()?.agents || []).map(agent => agent.id)]);
+      const base = label.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'agent';
+      let id = base;
+      for (let n = 2; taken.has(id); n += 1) id = `${base}-${n}`;
+      await saveSettings({ agents: [...(selectedSettings()?.agents || []), { id, name: label, command: run, args: splitArgs(args.input.value) }] });
+      await shell.readAgents().catch(shell.fail);
+      return true;
+    },
+  });
+}
+
+// ---- Appearance ------------------------------------------------------------------------------------------------------
+// Per-mode theme picker: each theme displays a round "Aa" preview swatch (accent on background) beside its name in both
+// the trigger button and dropdown menu. Selecting a theme applies immediately via `theme.js` when that mode is active.
+const themeMark = id => el('span', { class: 'theme-card theme-glyph', dataset: { palette: id }, 'aria-hidden': 'true' }, 'Aa');
+function cards(mode) {
+  themeCardSheet();
+  const label = mode === 'light' ? 'Light theme' : 'Dark theme';
+  let current = resolveTheme(mode, poly.store.get(`theme-${mode}`, THEMES[mode][0][0]));
+  const trigger = el('button', { type: 'button', class: 'btn theme-pick', 'aria-haspopup': 'menu', 'aria-label': label });
+  const show = () => trigger.replaceChildren(themeMark(current), el('span', null, THEMES[mode].find(([id]) => id === current)[1]), icon('chevron-down'));
+  trigger.addEventListener('click', () => poly.ui.menu(trigger, THEMES[mode].map(([id, name]) => ({ label: name, mark: themeMark(id), checked: id === current,
+    run: () => { current = id; document.dispatchEvent(new CustomEvent('poly-theme', { detail: { [mode]: id } })); show(); } }))));
+  show();
+  return trigger;
+}
+function appearance() {
+  const choice = document.documentElement.dataset.themeChoice || 'system';
+  const theme = {
+    id: 'theme', title: 'Theme', keywords: 'theme appearance dark light system mode colour color',
+    controls: () => {
+      const group = el('div', { class: 'segmented', role: 'group', 'aria-label': 'Theme' });
+      for (const [value, label] of [['system', 'System'], ['light', 'Light'], ['dark', 'Dark']]) {
+        group.append(el('button', {
+          type: 'button', 'aria-pressed': String(choice === value), dataset: { value },
+          onclick: () => {
+            document.dispatchEvent(new CustomEvent('poly-theme', { detail: value }));
+            for (const node of group.children) node.setAttribute('aria-pressed', String(node.dataset.value === value));
+          },
+        }, label));
+      }
+      return group;
+    },
+  };
+  const themeWords = mode => `theme palette colour color ${mode} ${THEMES[mode].map(([, name]) => name).join(' ')}`;
+  const light = { id: 'theme-light', title: 'Light theme', keywords: themeWords('light'), controls: () => cards('light') };
+  const dark = { id: 'theme-dark', title: 'Dark theme', keywords: themeWords('dark'), controls: () => cards('dark') };
+  // Increase contrast: on as `theme.js` has it in force (the person's choice, else the system's Increase contrast), kept
+  // in step while the page is open; a flip is the person's choice from then on.
+  const contrast = {
+    id: 'increase-contrast', title: 'Increase contrast', keywords: 'contrast accessibility lines borders dividers edges high',
+    controls: () => {
+      const more = () => document.documentElement.dataset.contrast === 'more';
+      const node = toggle(more(), 'Increase contrast', value => appearancePreference('increase-contrast', value));
+      const watch = new MutationObserver(() => { node.checked = more(); });
+      watch.observe(document.documentElement, { attributes: true, attributeFilter: ['data-contrast'] });
+      disposers.get('appearance')?.push(() => watch.disconnect());
+      return node;
+    },
+  };
+  const font = {
+    id: 'code-font', title: 'Code font', keywords: 'code font family monospace mono typeface editor diff',
+    controls: () => {
+      const input = el('input', { class: 'input settings-font', value: poly.store.get('code-font', '') || '', placeholder: 'System', autocomplete: 'off', 'aria-label': 'Code font' });
+      input.spellcheck = false;
+      input.addEventListener('change', () => {
+        document.dispatchEvent(new CustomEvent('poly-theme', { detail: { codeFont: input.value.trim() } }));
+        shell.emit('prefs', { key: 'code-font' });
+      });
+      return input;
+    },
+  };
+  const size = {
+    id: 'code-font-size', title: 'Code font size', keywords: 'code font size px editor diff text',
+    controls: () => pixels(Number(poly.store.get('code-font-size', 13)) || 13, 12, 20, 'Code font size', value => {
+      document.dispatchEvent(new CustomEvent('poly-theme', { detail: { codeFontSize: value } }));
+      shell.emit('prefs', { key: 'code-font-size' });
+    }),
+  };
+  const chatWidth = {
+    id: 'chat-width', title: 'Chat content width', tip: 'Can also be overridden per chat from the chat menu',
+    keywords: 'chat content width standard wide full column layout reading',
+    controls: () => select([['standard', 'Standard'], ['wide', 'Wide'], ['full', 'Full']],
+      ['standard', 'wide', 'full'].includes(poly.store.get('chat-width', 'standard')) ? poly.store.get('chat-width', 'standard') : 'standard',
+      value => prefer('chat-width', value), 'Chat content width'),
+  };
+  const jumpRail = {
+    id: 'show-message-rail', title: 'Show message jump rail', tip: 'Your messages and where you are, along the left edge of a long chat',
+    keywords: 'message jump rail navigation dashes sidebar left edge prompts',
+    controls: () => toggle(poly.store.get('show-message-rail', true) !== false, 'Show message jump rail',
+      checked => prefer('show-message-rail', checked)),
+  };
+  const [colors, ...rest] = appearanceRows();
+  const notifSections = notifications();
+  return [
+    { heading: 'Theme & Display', rows: [theme, light, dark, contrast, colors, chatWidth, jumpRail, diffMarkerPreference(), ...rest.filter(row => row.section !== 'fonts')] },
+    { heading: 'Fonts', rows: rest.filter(row => row.section === 'fonts').concat([font, size]) },
+    ...notifSections.map(part => ({ ...part, heading: 'Notifications', className: 'settings-notifications-section' })),
+    { heading: 'Keyboard shortcuts', className: 'settings-keys-container', rows: [], note: page ? keysSectionBody() : null },
+  ];
+}
+
+// ---- Terminal --------------------------------------------------------------------------------------------------------
+function prMergeMethod() {
+  const saved = poly.store.get('pr-merge-method', 'merge');
+  return select([['merge', 'Merge'], ['squash', 'Squash'], ['rebase', 'Rebase']], ['merge', 'squash', 'rebase'].includes(saved) ? saved : 'merge',
+    value => prefer('pr-merge-method', value), 'Pull request merge method');
+}
+function terminal() {
+  const size = {
+    id: 'terminal-font-size', title: 'Font size', keywords: 'terminal font size px shell',
+    controls: () => pixels(Number(poly.store.get('terminal-font-size', 13)) || 13, 10, 24, 'Terminal font size', value => prefer('terminal-font-size', value)),
+  };
+  const meta = {
+    id: 'terminal-option-meta', title: 'Option as Meta', keywords: 'terminal option alt meta key shell word',
+    controls: () => toggle(poly.store.get('terminal-option-meta', false) === true, 'Option as Meta', checked => prefer('terminal-option-meta', checked)),
+  };
+  const copy = {
+    id: 'terminal-copy-on-select', title: 'Copy on select', keywords: 'terminal copy select selection clipboard',
+    controls: () => toggle(poly.store.get('terminal-copy-on-select', false) === true, 'Copy on select', checked => prefer('terminal-copy-on-select', checked)),
+  };
+  // "Allow TUI clipboard writes (OSC 52)" toggle, enabled by default (`osc52-clipboard-setting-anchor` deep-link id).
+  const osc52 = {
+    id: 'terminal-osc52-clipboard', title: 'Allow TUI clipboard writes (OSC 52)',
+    keywords: 'terminal osc 52 osc52 clipboard copy paste tui zellij tmux neovim nvim fzf grok ssh remote',
+    controls: () => toggle(poly.store.get('terminal-osc52-clipboard', true) !== false, 'Allow TUI clipboard writes (OSC 52)', checked => prefer('terminal-osc52-clipboard', checked)),
+  };
+  // Terminal display preferences (font family, line height, cursor style/blinking, scrollback) applied live by
+  // `terminals.js` to both open and new terminals.
+  const family = {
+    id: 'terminal-font-family', title: 'Font', keywords: 'terminal font family typeface monospace',
+    controls: () => {
+      const input = el('input', { class: 'input settings-font', value: poly.store.get('terminal-font-family', '') || '', placeholder: 'Code font', autocomplete: 'off', 'aria-label': 'Terminal font' });
+      input.spellcheck = false;
+      input.addEventListener('change', () => prefer('terminal-font-family', input.value.trim()));
+      return input;
+    },
+  };
+  const line = {
+    id: 'terminal-line-height', title: 'Line height', keywords: 'terminal line height spacing',
+    controls: () => {
+      const input = el('input', { type: 'number', class: 'input', min: '1', max: '2', step: '0.1', value: String(poly.store.get('terminal-line-height', 1.2)), 'aria-label': 'Terminal line height' });
+      input.addEventListener('change', () => {
+        const value = Math.min(2, Math.max(1, Math.round((Number(input.value) || 1.2) * 10) / 10));
+        input.value = String(value); prefer('terminal-line-height', value);
+      });
+      return el('span', { class: 'settings-number' }, input);
+    },
+  };
+  const cursor = {
+    id: 'terminal-cursor-style', title: 'Cursor', keywords: 'terminal cursor style block bar underline',
+    controls: () => select([['block', 'Block'], ['bar', 'Bar'], ['underline', 'Underline']], poly.store.get('terminal-cursor-style', 'block'),
+      value => prefer('terminal-cursor-style', value), 'Terminal cursor'),
+  };
+  const blink = {
+    id: 'terminal-cursor-blink', title: 'Blinking cursor', keywords: 'terminal cursor blink blinking',
+    controls: () => toggle(poly.store.get('terminal-cursor-blink', true) !== false, 'Blinking cursor', checked => prefer('terminal-cursor-blink', checked)),
+  };
+  const scrollback = {
+    id: 'terminal-scrollback', title: 'Scrollback', keywords: 'terminal scrollback history lines buffer',
+    controls: () => {
+      const input = el('input', { type: 'number', class: 'input', min: '1000', max: '100000', step: '1000', value: String(poly.store.get('terminal-scrollback', 1000)), 'aria-label': 'Terminal scrollback' });
+      input.addEventListener('change', () => {
+        const value = Math.min(100000, Math.max(1000, Math.round(Number(input.value) || 1000)));
+        input.value = String(value); prefer('terminal-scrollback', value);
+      });
+      return el('span', { class: 'settings-number' }, input);
+    },
+  };
+  return [{ rows: [terminalShellRow(), terminalLocationRow(), size, family, line, cursor, blink, scrollback, meta, copy, osc52] }];
+}
+
+// ---- Notifications ---------------------------------------------------------------------------------------------------
+function notifications() {
+  const turns = {
+    id: 'notify-turns', title: 'When a turn ends', keywords: 'notifications notify turn end finished done',
+    controls: () => select([['never', 'Never'], ['background', 'When Poly is not in front'], ['always', 'Always']],
+      poly.store.get('notify-turns', 'background'), value => poly.store.set('notify-turns', value), 'When a turn ends'),
+  };
+  // In the Mac app only: browser notifications do not take a sound.
+  const sound = notificationSoundRow();
+  return [{ rows: [notificationPermissionRow(), turns, ...waitNotificationRows(), sound].filter(Boolean) }];
+}
+
+// ---- Keyboard shortcuts ----------------------------------------------------------------------------------------------
+// Every command with a title and a group, its key in force, a click to change it, and the keys that never change.
+const labels = spec => String(spec || '').split(/,\s+/).map(shell.keyLabel).filter(Boolean).join(', ');
+let keyFilter = '';
+let capturing = null;
+const editable = () => poly.commands.list().filter(command => command.title && !FIXED_COMMANDS.has(command.id));
+// A key pressed, in the notation commands register with (`⌥⇧⌘T`), or null for a modifier alone.
+const CODE_KEYS = { Backquote: '`', BracketLeft: '[', BracketRight: ']', Period: '.', Comma: ',', Slash: '/', Backslash: '\\', Semicolon: ';', Quote: "'", Minus: '-', Equal: '=' };
+const NAMED_KEYS = { Enter: 'Return', Tab: 'Tab', ' ': 'Space', ArrowUp: '↑', ArrowDown: '↓', ArrowLeft: '←', ArrowRight: '→', Backspace: '⌫' };
+function specOf(event) {
+  let key = null;
+  if (/^Key[A-Z]$/.test(event.code)) key = event.code.slice(3);
+  else if (/^Digit[0-9]$/.test(event.code)) key = event.code.slice(5);
+  else if (CODE_KEYS[event.code]) key = CODE_KEYS[event.code];
+  else if (/^F([1-9]|1[0-2])$/.test(event.key)) key = event.key;
+  else if (NAMED_KEYS[event.key]) key = NAMED_KEYS[event.key];
+  if (!key) return null;
+  return `${event.ctrlKey ? '⌃' : ''}${event.altKey ? '⌥' : ''}${event.shiftKey ? '⇧' : ''}${event.metaKey ? '⌘' : ''}${key}`;
+}
+const sameKey = (a, b) => {
+  const [x] = shell.parseKey(a);
+  const [y] = shell.parseKey(b);
+  return Boolean(x && y && x.meta === y.meta && x.ctrl === y.ctrl && x.alt === y.alt && x.shift === y.shift && (x.code || x.key) === (y.code || y.key));
+};
+function terminalLocationRow() {
+  return { id: 'terminal-location', title: 'Where terminals open', keywords: 'terminal bottom right location default',
+    controls: () => select([['', 'Last placement'], ['down', 'Bottom'], ['right', 'Right']], poly.store.get('terminal-location', ''), value => prefer('terminal-location', value), 'Where terminals open') };
+}
+function terminalShellRow() {
+  return { id: 'terminal-shell', title: 'Integrated terminal shell', keywords: 'terminal shell login bash zsh fish',
+    controls: () => {
+      const host = el('span', null, 'Loading shells…');
+      poly.get('/api/terminal-shells').then(paths => host.replaceChildren(select([['', 'Login shell'], ...paths.map(path => [path, path])],
+        poly.store.get('terminal-shell', ''), value => prefer('terminal-shell', value), 'Integrated terminal shell')),
+      error => { host.textContent = error.message; });
+      return host;
+    } };
+}
+// While recording a shortcut, capture keydown on the window before `keys.js` or any other listener: `stopImmediatePropagation`
+// blocks page handlers and `preventDefault` prevents WebKit from forwarding the key to the Mac app menu bar. Plain Tab
+// and ⇧Tab still move focus. Returns a cleanup function.
+function recordKeys(onKey) {
+  const listen = event => {
+    if (event.key === 'Tab' && !event.metaKey && !event.ctrlKey && !event.altKey) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (event.isComposing || ['Meta', 'Control', 'Alt', 'Shift', 'CapsLock', 'Fn'].includes(event.key)) return;
+    onKey(event);
+  };
+  window.addEventListener('keydown', listen, true);
+  return () => window.removeEventListener('keydown', listen, true);
+}
+let stopCapture = null;
+function capture(command, keyButton) {
+  // One recording at a time: a click on another key ends the one under way.
+  stopCapture?.();
+  const line = rowOf(`key:${command.id}`);
+  capturing = command.id;
+  keyButton.textContent = 'Press the new key sequence';
+  keyButton.classList.add('capturing');
+  keyButton.setAttribute('aria-label', `Shortcut capture for ${command.title}`);
+  // WebKit, the Mac app's engine, gives a clicked button no focus (`HTMLFormControlElement::isMouseFocusable`): it is
+  // given here, so that the button says what it waits for and a click elsewhere, its blur, ends the recording.
+  keyButton.focus({ preventScroll: true });
+  const stopRecording = recordKeys(onKey);
+  // The capture ends: its listeners go and the key shows again; `end` also draws the page afresh.
+  const stop = () => {
+    if (stopCapture === stop) stopCapture = null;
+    capturing = null;
+    stopRecording();
+    keyButton.removeEventListener('blur', onBlur);
+    keyButton.classList.remove('capturing');
+    keyButton.textContent = labels(command.key) || 'none';
+    keyButton.setAttribute('aria-label', `Change shortcut for ${command.title}`);
+  };
+  stopCapture = stop;
+  const end = () => { stop(); draw('appearance'); };
+  const onBlur = () => { if (capturing === command.id) end(); };
+  function onKey(event) {
+    if (event.key === 'Escape') { end(); return; }
+    const spec = specOf(event);
+    if (!spec) return;
+    if (!event.metaKey && !event.ctrlKey && !event.altKey && !/^F\d+$/.test(spec.replace(/^[⇧]+/, ''))) {
+      line?.showError('Use a key with ⌘, ⌃ or ⌥, or a function key');
+      return;
+    }
+    if (String(command.key || '').split(/,\s+/).some(own => sameKey(own, spec))) { end(); return; }
+    const fixed = TAKEN.find(([key]) => sameKey(key, spec));
+    if (fixed) { line?.showError(`Already used by ${fixed[1]}`); return; }
+    const holder = poly.commands.holder(spec);
+    if (holder && holder !== command.id) {
+      const other = poly.commands.list().find(item => item.id === holder);
+      const name = other?.title || holder;
+      if (FIXED_COMMANDS.has(holder) || !other?.title) { line?.showError(`Already used by ${name}`); return; }
+      // The question stays on the row, the capture over, until Reassign or Cancel.
+      stop();
+      line?.showError(`Already used by ${name}`,
+        ' ', button('Reassign', () => { poly.commands.setKey(holder, null); poly.commands.setKey(command.id, spec); end(); }),
+        ' ', button('Cancel', () => line?.showError('')));
+      return;
+    }
+    poly.commands.setKey(command.id, spec);
+    end();
+  }
+  keyButton.addEventListener('blur', onBlur);
+  line?.showError('');
+}
+// Fixed shortcuts displayed read-only from the ⌘/ shortcut sheet (`keys.js`), reflecting the active send shortcut.
+function fixedKeys() {
+  const send = { enter: '⏎ · ⇧⏎', 'cmd-multiline': '⏎ or ⌘⏎ · ⇧⏎', cmd: '⌘⏎ · ⏎' }[poly.store.get('send-shortcut', 'enter')] || '⏎ · ⇧⏎';
+  return [['Send · new line', send], ['The last sent message', '↑'], ['Close a menu, deny, or stop', 'Esc'],
+    ['Find · Find Next · Find Previous', '⌘F · ⌘G · ⇧⌘G'], ['Close', '⌘W'], ['Zoom in · out · actual size', '⌘+ · ⌘− · ⌘0'],
+    ['Full screen', '⌃⌘F'], ['Quit · hide', '⌘Q · ⌘H'], ['Allow once · deny', '⏎ · Esc'], ['A question\'s options · answer', '1 … 9 · ⏎']];
+}
+function keys() {
+  const groups = ['App', 'Chat', 'Composer'].map(group => ({
+    heading: group, className: 'settings-keys',
+    rows: editable().filter(command => groupOf(command.id) === group).map(command => ({
+      id: `key:${command.id}`, title: command.title, keywords: `shortcut key keyboard ${labels(command.key)} ${command.id}`,
+      controls: () => {
+        const changed = (command.key || '') !== (command.defaultKey || '');
+        const keyButton = el('button', { type: 'button', class: 'settings-key', 'aria-label': `Change shortcut for ${command.title}`, onclick: () => capture(command, keyButton) },
+          labels(command.key) || 'none');
+        return [changed ? button('Restore defaults', () => poly.commands.resetKey(command.id)) : null, keyButton];
+      },
+    })),
+  }));
+  const fixed = {
+    heading: 'Keys that do not change', className: 'settings-keys',
+    rows: fixedKeys().map(([name, key]) => ({ id: `fixed:${name}`, title: name, keywords: `shortcut key keyboard ${key}`, controls: () => el('kbd', { class: 'settings-key fixed' }, key) })),
+  };
+  return [{ rows: [numberShortcuts()] }, ...groups, fixed];
+}
+// The page's own bar: "Search shortcuts" and "Reset all to defaults", over the groups.
+function keysBar() {
+  const field = el('input', { class: 'input', type: 'search', value: keyFilter, placeholder: 'Search shortcuts', autocomplete: 'off', 'aria-label': 'Search keyboard shortcuts' });
+  field.addEventListener('input', () => { keyFilter = field.value; filterKeys(); });
+  const reset = button('Reset all to defaults', async () => {
+    const ok = await shell.dialog({ title: 'Reset all keyboard shortcuts?', body: el('p', { class: 'dialog-body' }, 'This will discard all custom shortcuts and restore the defaults'), submit: 'Reset all', cancel: 'Cancel', danger: true, focusCancel: true });
+    if (ok) poly.commands.resetKeys();
+  });
+  return el('div', { class: 'settings-keys-bar' }, field, shortcutSearch(field), reset);
+}
+function keysSectionBody() {
+  return el('div', { class: 'settings-keys-wrap' },
+    keysBar(),
+    ...keys().map(sectionNode),
+    el('p', { class: 'settings-empty settings-keys-empty', hidden: true }, 'No matching shortcuts'));
+}
+// The Storage dialog loads lazily on first use from `final-frame/storage.js`.
+const storageDialogs = () => import('../final-frame/storage.js');
+const showStorage = () => storageDialogs().then(module => module.showStorage(), shell.fail);
+const storageRow = () => ({ id: 'storage', title: 'Storage', keywords: 'storage disk bytes chats archive worktrees history folders subagents',
+  controls: () => button('Inspect…', showStorage) });
+const fullViewRow = () => ({ id: 'default-full-view', title: 'Open new chats in full view',
+  keywords: 'workspace layout full view default', controls: () => toggle(poly.store.get('default-full-view', false), 'Open new chats in full view',
+    value => prefer('default-full-view', value)) });
+function filterKeys() {
+  const node = sections.get('appearance')?.querySelector('.settings-keys-wrap');
+  if (!node) return;
+  const words = keyFilter.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  let shown = 0;
+  for (const line of node.querySelectorAll('.setting')) {
+    const text = `${line.textContent} ${line.dataset.keywords || ''}`.toLowerCase();
+    line.classList.toggle('filtered', words.length > 0 && !words.every(word => text.includes(word)));
+    if (!line.classList.contains('filtered')) shown += 1;
+  }
+  for (const part of node.querySelectorAll('.settings-section')) part.classList.toggle('filtered', !part.querySelector('.setting:not(.filtered)'));
+  const emptyNode = node.querySelector('.settings-keys-empty');
+  if (emptyNode) emptyNode.hidden = shown > 0;
+}
+
+// ---- Git -------------------------------------------------------------------------------------------------------------
+// "Review delivery" (`review-delivery`, defaults to Inline, read by `/review`), "Create draft pull requests"
+// (`pr-draft`, on by default, read by the Create pull request dialog), and "Pull request merge method"
+// (`pr-merge-method`, defaults to Merge, read by Checks). Review delivery's tooltip explains its options.
+const gitRows = {
+  review: () => ({
+    id: 'review-delivery', title: 'Review delivery', tip: 'Inline runs /review in this chat; Detached in a chat of its own',
+    keywords: 'review delivery code review /review inline detached separate chat findings git',
+    controls: () => select([['inline', 'Inline'], ['detached', 'Detached']], poly.store.get('review-delivery', 'inline') === 'detached' ? 'detached' : 'inline',
+      value => prefer('review-delivery', value), 'Review delivery'),
+  }),
+  instructions: () => ({ id: 'code-review-instructions', title: 'Review instructions', keywords: 'code review instructions pull request review in chat',
+    controls: () => button('Edit…', async () => {
+      try { await (await import('../checks.js')).editReviewInstructions(poly); }
+      catch (error) { poly.ui.toast(error.message); }
+    }) }),
+  draft: () => ({
+    id: 'pr-draft', title: 'Create draft pull requests',
+    keywords: 'pull request pr draft default create git github',
+    controls: () => toggle(poly.store.get('pr-draft', true) !== false, 'Create draft pull requests', checked => prefer('pr-draft', checked)),
+  }),
+  merge: () => ({
+    id: 'pr-merge-method', title: 'Pull request merge method',
+    keywords: 'pull request pr merge method squash git github',
+    controls: prMergeMethod,
+  }),
+};
+
+// ---- Worktrees -------------------------------------------------------------------------------------------------------
+// Worktree location, branch prefix, and cleanup policy. Branch prefix is stored client-side (`branch-prefix`); the rest
+// live in `settings.json` (worktree root applies locally on this Mac while remote hosts keep `~/.poly/worktrees`, and
+// cleanup settings sync to every machine). Validation errors from the engine show inline on the row.
+function worktreesPage() {
+  const settings = selectedSettings();
+  // Trimmed branch prefix read by the "New branch" field (`review.js`), pre-populated with the caret after it; never
+  // passed to agents.
+  const prefix = {
+    id: 'branch-prefix', title: 'Branch prefix',
+    keywords: 'worktrees branch prefix name new branch create git',
+    controls: () => {
+      const input = el('input', { class: 'input settings-font', value: poly.store.get('branch-prefix', '') || '', placeholder: 'poly/', autocomplete: 'off', 'aria-label': 'Branch prefix' });
+      input.spellcheck = false;
+      input.addEventListener('change', () => {
+        input.value = input.value.trim();
+        prefer('branch-prefix', input.value);
+      });
+      return input;
+    },
+  };
+  if (!settings) return [{ heading: 'Worktrees', rows: [prefix, askRow()], note: unreadable('git') }, { rows: managedWorktreeRows() }];
+  // Worktree root: an absolute path, or empty for "{data folder}/worktrees". Choose… opens the macOS folder panel (or
+  // focuses the text input in the browser backup). Path validation is performed by the engine.
+  const root = {
+    // Placeholder shows the default path; hover tooltip names the folder and shows the full entered path.
+    id: 'worktree-root', title: 'Worktree root', tip: `Default: ${settings.worktreeRootDefault || 'the data folder’s worktrees'}`,
+    keywords: 'worktrees root location folder directory path default where',
+    controls: () => {
+      const input = el('input', { class: 'input settings-font', value: settings.worktreeRoot || '', placeholder: settings.worktreeRootDefault ? 'Default location' : '', title: settings.worktreeRoot || '', autocomplete: 'off', 'aria-label': 'Worktree root' });
+      input.spellcheck = false;
+      const save = path => saveEngine(rowOf('worktree-root'), { worktreeRoot: path });
+      input.addEventListener('change', () => save(input.value.trim()));
+      const choose = button('Choose…', async () => {
+        if (!poly.app.native || settingsHost) { input.focus(); return; }
+        try {
+          const folder = await poly.app.pickFolder();
+          if (folder) { input.value = folder; await save(folder); }
+        } catch (error) { rowOf('worktree-root')?.showError(error.message); }
+      });
+      return [input, choose];
+    },
+  };
+  const auto = {
+    id: 'auto-delete-worktrees', title: 'Automatically delete old worktrees',
+    tip: 'Without asking, beyond Worktrees to keep. A recovery snapshot is saved first: local commits and file changes, staged ones and untracked files Git doesn’t ignore among them, in the original repository so that Restore worktree brings them back. The folder, with the files Git ignores, goes to the Trash.',
+    keywords: 'worktrees automatically delete old cleanup remove recovery snapshot restore',
+    // Turning it off asks first, Cancel focused; Cancel leaves it on. Turning it on asks nothing.
+    controls: () => toggle(settings.autoDeleteWorktrees, 'Automatically delete old worktrees', async (checked, node) => {
+      if (!checked) {
+        const ok = await shell.dialog({ title: 'Turn off automatic worktree deletion?', body: el('p', { class: 'dialog-body' }, 'Old worktrees stay on disk until their chats are archived or deleted.'), submit: 'Turn off', focusCancel: true });
+        if (!ok) { node.checked = true; return; }
+      }
+      await saveEngine(rowOf('auto-delete-worktrees'), { autoDeleteWorktrees: checked });
+    }),
+  };
+  // A whole number of 1 or more, with no upper bound, editable while the switch is off; the engine is the one judge of it.
+  const keep = {
+    id: 'worktrees-to-keep', title: 'Worktrees to keep', tip: 'Older worktrees are deleted automatically. Pinned or active chats keep theirs.',
+    keywords: 'worktrees keep count limit number recent older deleted automatically pinned active',
+    controls: () => {
+      const input = el('input', { type: 'number', class: 'input', min: '1', step: '1', value: String(settings.worktreesToKeep), 'aria-label': 'Worktrees to keep' });
+      input.addEventListener('change', () => saveEngine(rowOf('worktrees-to-keep'), { worktreesToKeep: Number(input.value) }));
+      return el('span', { class: 'settings-number' }, input);
+    },
+  };
+  return [{ heading: 'Worktrees', rows: [root, prefix, upstreamRefreshRow()] }, { heading: 'Worktree cleanup', rows: [askRow(), auto, keep] }, { rows: managedWorktreeRows() }];
+}
+// Consolidated Git & Worktrees page.
+function gitPage() {
+  const wt = worktreesPage();
+  return [
+    { heading: 'Git & Pull Requests', rows: [gitRows.review(), gitRows.instructions(), gitRows.draft(), gitRows.merge(), ...reviewPreferences()] },
+    ...wt,
+  ];
+}
+
+// ---- Connections -----------------------------------------------------------------------------------------------------
+// Each connection's row: its name and its host, its state in words, Connect where it applies, the switch and ⋯.
+let awaitingFolder = null;
+const connections = () => poly.state.connections || [];
+// A row's state in words, and why where it failed: the machine's one table (`final-sidebar/shared.js` `machineState`).
+function stateWords(status) {
+  const { word, why } = machineState(status);
+  return why ? [word, why] : [word];
+}
+// A machine's acts are `machines.js`'s, one set for this page, the sidebar and the status bar; here a failure is said on
+// the host's row, and the page is drawn again after a change.
+const machineOptions = status => ({ fail: message => rowOf(`connection:${status.id}`)?.showError(message), after: () => draw('connections'), tell });
+function themeCardSheet() {
+  if (!document.getElementById('theme-cards-sheet')) document.head.append(el('link', { id: 'theme-cards-sheet', rel: 'stylesheet', href: './final-settings/theme-cards.css' }));
+}
+function fullAccessLearnMore() {
+  return button('Learn more', () => shell.dialog({ title: 'Full access', submit: 'Done', cancel: null,
+    body: el('p', { class: 'dialog-body' }, 'This switch only makes Full access available in the composer. Choose it for a chat to let its agent run commands and read or edit files without approval, including outside the workspace. Codex uses its danger-full-access sandbox and never-ask approval policy; Claude uses bypassPermissions; Antigravity uses --dangerously-skip-permissions. New chats still start with CLI settings. Turn the switch off to hide the option.'),
+  }), { class: 'settings-link' });
+}
+function shortcutSearch(field) {
+  let recording = false;
+  let stopRecording = null;
+  // The keys pressed while searching by keys are heard first and run nothing, as a recorded key is (`recordKeys`).
+  const heard = event => {
+    if (event.key === 'Escape') { setRecording(false); return; }
+    const key = specOf(event);
+    if (key) { keyFilter = labels(key); field.value = keyFilter; filterKeys(); }
+  };
+  const setRecording = value => {
+    recording = value; capturing = value ? 'search' : null;
+    stopRecording?.();
+    stopRecording = value ? recordKeys(heard) : null;
+    capture.setAttribute('aria-pressed', String(recording));
+    field.placeholder = recording ? 'Press shortcut to search' : 'Search shortcuts';
+    field.readOnly = recording;
+  };
+  const capture = button('Search by keys', () => {
+    setRecording(!recording); field.focus();
+  }, { 'aria-pressed': 'false' });
+  // The field keeps the focus through a click on the button, so that the click ends the search by keys, never ends it
+  // by the field's blur and starts it again.
+  capture.addEventListener('mousedown', event => event.preventDefault());
+  field.addEventListener('blur', () => { if (recording) setRecording(false); });
+  return capture;
+}
+// Status bar item visibility synced with `status-bar.js`'s right-click menu via `status-bar.items` (`readStatusBarItems`
+// handles migrating older saved configurations).
+const STATUS_BAR_DEFAULTS = { machine: true, git: true, attention: true, ports: true, terminals: true, agents: true, model: true, context: true, usage: true };
+const STATUS_BAR_MINIMAL = { machine: true, git: false, attention: false, ports: false, terminals: false, agents: false, model: false, context: false, usage: true };
+const STATUS_BAR_ITEMS = [
+  ['machine', 'Machine'],
+  ['git', 'Git branch & changes'],
+  ['attention', 'Activity'],
+  ['ports', 'Ports'],
+  ['terminals', 'Terminals'],
+  ['agents', 'Sub-agents'],
+  ['model', 'Model & permissions'],
+  ['context', 'Context'],
+  ['usage', 'Usage'],
+];
+let syncingStatusBar = false;
+function statusBarPresetOf(items) {
+  if (STATUS_BAR_ITEMS.every(([key]) => items[key] === STATUS_BAR_DEFAULTS[key])) return 'full';
+  if (STATUS_BAR_ITEMS.every(([key]) => items[key] === STATUS_BAR_MINIMAL[key])) return 'minimal';
+  return 'custom';
+}
+function writeStatusBarItems(next) {
+  syncingStatusBar = true;
+  try {
+    poly.store.set('status-bar.items', next);
+    shell.emit('prefs', { key: 'status-bar.items' });
+  } finally { syncingStatusBar = false; }
+}
+// Codex desktop's 75-theme catalog; keep the existing palettes and choices intact.
+function appearanceRows() {
+  // Keep per-theme colour overrides tucked behind the "Customize…" dialog rather than expanded inline.
+  return [{ id: 'theme-colors', title: 'Colors', keywords: 'appearance accent background surface foreground ink contrast preset customize colors',
+    hint: ['light', 'dark'].some(mode => Object.keys(poly.store.get(`colors-${mode}`, {}) || {}).length) ? 'Customized' : '',
+    controls: () => button('Customize…', () => customizeColors()),
+  }, { id: 'translucent-sidebar', title: 'Translucent sidebar', keywords: 'appearance transparency sidebar backdrop',
+    controls: () => toggle(poly.store.get('translucent-sidebar', false), 'Translucent sidebar', value => appearancePreference('translucent-sidebar', value)),
+  }, { id: 'status-bar', title: 'Status bar',
+    keywords: 'appearance status bar footer bottom machine git branch activity needs you working ports terminals sub-agents model effort context usage show hide minimal full',
+    // Status bar visibility toggle, synced with `status-bar.js`.
+    controls: () => {
+      const on = poly.store.get('status-bar', true) !== false;
+      const items = readStatusBarItems();
+      const preset = statusBarPresetOf(items);
+      const options = [['full', 'Full'], ['minimal', 'Minimal'], ...(preset === 'custom' ? [['custom', 'Custom']] : [])];
+      const presetControl = on ? select(options, preset, value => {
+        if (value === 'full') { writeStatusBarItems({ ...STATUS_BAR_DEFAULTS }); draw('appearance'); }
+        else if (value === 'minimal') { writeStatusBarItems({ ...STATUS_BAR_MINIMAL }); draw('appearance'); }
+      }, 'Status bar preset') : null;
+      if (presetControl) presetControl.classList.add('settings-status-preset');
+      const mainToggle = toggle(on, 'Status bar', value => {
+        syncingStatusBar = true;
+        try { poly.store.set('status-bar', value); shell.emit('prefs', { key: 'status-bar' }); }
+        finally { syncingStatusBar = false; }
+        draw('appearance');
+      });
+      return [presetControl, mainToggle];
+    },
+    body: () => {
+      if (poly.store.get('status-bar', true) === false) return null;
+      const current = readStatusBarItems();
+      const syncPreset = next => {
+        const sel = rowOf('status-bar')?.querySelector('.settings-status-preset select');
+        if (!sel) return;
+        const nextPreset = statusBarPresetOf(next);
+        let customOpt = sel.querySelector('option[value="custom"]');
+        if (nextPreset === 'custom' && !customOpt) { customOpt = el('option', { value: 'custom' }, 'Custom'); sel.append(customOpt); }
+        else if (nextPreset !== 'custom' && customOpt) customOpt.remove();
+        sel.value = nextPreset;
+      };
+      return el('div', { class: 'settings-status-items', role: 'group', 'aria-label': 'Status bar items' },
+        ...STATUS_BAR_ITEMS.map(([key, label]) => {
+          const box = el('input', { type: 'checkbox', checked: current[key], 'aria-label': label });
+          box.addEventListener('change', () => {
+            const next = { ...readStatusBarItems(), [key]: box.checked };
+            writeStatusBarItems(next);
+            syncPreset(next);
+          });
+          return el('label', { class: 'settings-status-item' }, box, label);
+        }));
+    },
+  }, { id: 'reduce-motion', title: 'Reduce motion', keywords: 'appearance animation accessibility system',
+    controls: () => select([['system', 'System'], ['on', 'On'], ['off', 'Off']], poly.store.get('reduce-motion', 'system'),
+      value => appearancePreference('reduce-motion', value), 'Reduce motion'),
+  }, { id: 'reset-appearance', title: 'Reset appearance', keywords: 'appearance reset default',
+    controls: () => button('Reset…', async () => {
+      if (!await poly.ui.confirm({ title: 'Reset appearance?', body: 'Restore the default themes, fonts and appearance preferences.', confirm: 'Reset' })) return;
+      for (const key of [...SHARED_FONTS, 'theme-light', 'theme-dark', 'colors-light', 'colors-dark', 'reduce-motion', 'translucent-sidebar', 'increase-contrast']) prefer(key, undefined);
+      document.dispatchEvent(new CustomEvent('poly-theme', { detail: 'system' }));
+      shell.emit('prefs', { key: 'code-font' }); draw('appearance'); tell('Appearance reset');
+    }),
+  }, { id: 'ui-font-size', title: 'UI font size', section: 'fonts', keywords: 'appearance font size text',
+    controls: () => pixels(Math.max(12, Number(poly.store.get('ui-font-size', 14)) || 14), 12, 24, 'UI font size', value => appearancePreference('ui-font-size', value)),
+  }, ...['ui', 'content'].map(kind => {
+    const title = kind === 'ui' ? 'UI font' : 'Content font';
+    return {
+      id: `${kind}-font`, title, section: 'fonts', keywords: 'appearance font family typeface',
+      controls: () => {
+        const input = el('input', { class: 'input settings-font', value: poly.store.get(`${kind}-font`, ''), placeholder: 'System', 'aria-label': title });
+        input.addEventListener('change', () => appearancePreference(`${kind}-font`, input.value.trim()));
+        return input;
+      },
+    };
+  })];
+}
+function appearancePreference(key, value) {
+  prefer(key, value);
+  document.dispatchEvent(new CustomEvent('poly-theme', { detail: {} }));
+}
+const SHARED_FONTS = ['ui-font', 'content-font', 'code-font', 'code-font-size', 'ui-font-size'];
+function checkColors(colors) {
+  if (!colors || typeof colors !== 'object' || Array.isArray(colors)) throw new Error('Invalid theme colors');
+  for (const [key, value] of Object.entries(colors)) {
+    if (key === 'contrast' ? typeof value !== 'number' || value < 0 || value > 100
+      : !['accent', 'surface', 'ink'].includes(key) || typeof value !== 'string' || !/^#[0-9a-f]{6}$/i.test(value)) throw new Error(`Invalid theme color: ${key}`);
+  }
+  return colors;
+}
+// Mode colour customization dialog: native colour swatches for accent, background, and text, accent presets, contrast
+// readout, and reset to theme defaults. Each swatch previews the active theme colour until overridden.
+function customizeColors() {
+  let mode = document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
+  const body = el('div', { class: 'settings-colors' });
+  const NAMES = { accent: 'Accent', surface: 'Background', ink: 'Text' };
+  const TOKENS = { accent: '--accent', surface: '--bg', ink: '--text' };
+  const presets = [['#0066cc', 'Blue'], ['#22863a', 'Green'], ['#b08800', 'Yellow'], ['#d15796', 'Pink'], ['#d56a16', 'Orange'],
+    ['#8250df', 'Purple'], ['#000000', 'Black'], ['#ffffff', 'White']];
+  const asHex = value => {
+    const probe = el('span', { hidden: true });
+    document.body.append(probe); probe.style.color = value; const rgb = getComputedStyle(probe).color; probe.remove();
+    // `rgb(…)`, or `color(srgb …)` in 0 to 1 for a mixed colour.
+    const scale = rgb.startsWith('color(') ? 255 : 1;
+    const parts = rgb.match(/\d*\.?\d+/g)?.slice(0, 3).map(Number) || [0, 0, 0];
+    return `#${parts.map(part => Math.min(255, Math.round(part * scale)).toString(16).padStart(2, '0')).join('')}`;
+  };
+  const save = (key, value) => {
+    const next = { ...(poly.store.get(`colors-${mode}`, {}) || {}) };
+    if (value === '' || value === undefined) delete next[key]; else next[key] = value;
+    appearancePreference(`colors-${mode}`, checkColors(next));
+    paint();
+  };
+  const segmented = el('div', { class: 'segmented', role: 'group', 'aria-label': 'Mode' });
+  for (const [value, label] of [['light', 'Light'], ['dark', 'Dark']]) segmented.append(el('button', { type: 'button', 'aria-pressed': String(mode === value), dataset: { value },
+    onclick: () => { mode = value; for (const node of segmented.children) node.setAttribute('aria-pressed', String(node.dataset.value === mode)); paint(); } }, label));
+  function paint() {
+    const colors = poly.store.get(`colors-${mode}`, {}) || {};
+    // A mode not on screen shows its own values only where the person set them.
+    const live = (document.documentElement.dataset.theme || 'dark') === mode;
+    const rows = ['accent', 'surface', 'ink'].map(key => {
+      const swatch = el('input', { type: 'color', value: colors[key] || (live ? asHex(getComputedStyle(document.documentElement).getPropertyValue(TOKENS[key]).trim()) : '#808080'), 'aria-label': `${NAMES[key]} color` });
+      swatch.addEventListener('change', () => save(key, swatch.value));
+      const extra = key === 'accent' ? el('button', { type: 'button', class: 'btn', 'aria-haspopup': 'menu', onclick: event => poly.ui.menu(event.currentTarget,
+        presets.map(([value, name]) => ({ label: name, checked: colors.accent === value, run: () => save('accent', value) }))) }, 'Presets', icon('chevron-down')) : null;
+      return el('div', { class: 'setting' }, el('div', { class: 'setting-text' }, el('span', { class: 'setting-name' }, NAMES[key]),
+        colors[key] ? null : el('span', { class: 'setting-hint' }, 'The theme’s')),
+        el('div', { class: 'setting-control' }, extra, swatch, colors[key] ? button('Reset', () => save(key, '')) : null));
+    });
+    const contrast = el('input', { type: 'range', min: '0', max: '100', value: String(colors.contrast ?? 50), 'aria-label': 'Contrast' });
+    contrast.addEventListener('change', () => save('contrast', Number(contrast.value)));
+    rows.push(el('div', { class: 'setting' }, el('div', { class: 'setting-text' }, el('span', { class: 'setting-name' }, 'Contrast')), el('div', { class: 'setting-control' }, contrast)));
+    body.replaceChildren(el('div', { class: 'settings-colors-mode' }, segmented), el('div', { class: 'settings-rows' }, ...rows));
+  }
+  paint();
+  return shell.dialog({ title: 'Colors', className: 'dialog-wide settings-dialog', submit: 'Done', cancel: null, body,
+    extra: button('Use theme colors', () => { appearancePreference(`colors-${mode}`, undefined); paint(); }) }).then(() => draw('appearance'));
+}
+function settingsNavigation() {
+  const list = el('div', { class: 'settings-page-list' });
+  for (const heading of [...new Set(PAGES.map(([, , group]) => group))]) {
+    const entries = navButtons.filter(node => PAGES.find(([key]) => key === node.dataset.page)?.[2] === heading);
+    if (entries.length) list.append(el('section', null, el('h2', { class: 'settings-nav-heading' }, heading), ...entries));
+  }
+  // When a remote machine is selected, filter the navigation list to pages that apply to that host.
+  clearHost = el('p', { class: 'settings-host-clear' },
+    el('button', { type: 'button', onclick: () => chooseHost('') }, 'Clear filter'), ' to view all settings');
+  list.append(clearHost);
+  filterHostPages();
+  return el('div', { class: 'settings-navigation' }, list);
+}
+async function updateConnection(status, patch) {
+  rowOf(`connection:${status.id}`)?.showError('');
+  return updateMachine(status, patch, machineOptions(status));
+}
+const turnOff = status => disconnectMachine(status, machineOptions(status));
+import { readSettingsForHost, rememberHostSettings } from '../core.js';
+// Three-harness MCP servers & Plugins panels (`Claude | Codex | Antigravity`) built directly in Settings.
+const HARNESS_TABS = [['claude', 'Claude', 'Claude Code'], ['codex', 'Codex', 'Codex'], ['antigravity', 'Antigravity', 'Antigravity']];
+const harnessCliName = id => HARNESS_TABS.find(([key]) => key === id)?.[2] || agentName(id);
+const capitalize = value => (value ? value[0].toUpperCase() + value.slice(1) : '');
+const defaultHarness = () => HARNESS_TABS.find(([id]) => hostAgentsList().some(agent => agent.id === id && agent.installed))?.[0] || 'claude';
+const PLUGIN_PAGE = 50;
+const integrationHosts = new Map();
+const integrationSelectedAgent = { mcp: null, plugins: null };
+
+function agentSwitcher(current, onSelect) {
+  const group = el('div', { class: 'segmented settings-agent-tabs', role: 'group', 'aria-label': 'Agent' });
+  for (const [id, label, full] of HARNESS_TABS) {
+    group.append(el('button', {
+      type: 'button', 'aria-pressed': String(current === id), dataset: { value: id }, title: full,
+      onclick: () => {
+        if (current === id) return;
+        current = id;
+        for (const node of group.children) node.setAttribute('aria-pressed', String(node.dataset.value === id));
+        onSelect(id);
+      },
+    }, agentMark(id, full), label));
+  }
+  return group;
+}
+
+function editMcpDialog(agentId, server, { projectSelected = false, save }) {
+  const fields = new Map();
+  const field = (key, label, value = '', { multiline = false, placeholder = '' } = {}) => {
+    const input = el(multiline ? 'textarea' : 'input', {
+      class: 'input', 'aria-label': label, value: value || '', placeholder, autocomplete: 'off',
+      ...(multiline ? { rows: '3' } : {}),
+    });
+    input.spellcheck = false;
+    fields.set(key, input);
+    return el('label', { class: 'field' }, label, input);
+  };
+  const boxed = node => el('span', { class: 'select-box' }, node, icon('chevron-down'));
+  const original = server?.config || {};
+  const isCodex = agentId === 'codex';
+  const pairs = value => Object.entries(value || {}).map(([k, v]) => `${k}=${v}`).join('\n');
+  const existingHeaders = original.headers || original.http_headers || {};
+  const type = el('select', { 'aria-label': 'Transport' }, el('option', { value: 'stdio' }, 'STDIO'), el('option', { value: 'http' }, 'HTTP'));
+  type.value = original.url ? 'http' : 'stdio';
+  const showScope = !server && agentId === 'claude' && projectSelected;
+  const scopeSelect = showScope ? el('select', { 'aria-label': 'Scope' },
+    el('option', { value: 'user' }, 'User (~/.claude.json)'), el('option', { value: 'project' }, 'Project (.mcp.json)')) : null;
+  const stdio = el('div', { class: 'mcp-section' },
+    field('command', 'Command', original.command, { placeholder: 'npx' }),
+    field('args', 'Arguments (one per line)', (original.args || []).join('\n'), { multiline: true }),
+    field('env', 'Environment (NAME=value, one per line)', pairs(original.env), { multiline: true }),
+    ...(isCodex || original.cwd ? [field('cwd', 'Working directory', original.cwd)] : []),
+    ...(isCodex || original.env_vars?.length ? [field('env_vars', 'Environment passthrough (one name per line)',
+      (original.env_vars || []).map(value => (typeof value === 'string' ? value : value.name)).join('\n'), { multiline: true })] : []));
+  const http = el('div', { class: 'mcp-section' },
+    field('url', 'URL', original.url, { placeholder: 'https://example.com/mcp' }),
+    field('headers', 'Headers (Name=value, one per line)', pairs(existingHeaders), { multiline: true }),
+    ...(isCodex || original.env_http_headers ? [field('env_http_headers', 'Headers from environment (Header=ENV_NAME)', pairs(original.env_http_headers), { multiline: true })] : []),
+    ...(isCodex || original.bearer_token_env_var ? [field('bearer_token_env_var', 'Bearer token environment variable', original.bearer_token_env_var)] : []));
+  const syncTransport = () => { stdio.hidden = type.value !== 'stdio'; http.hidden = type.value !== 'http'; };
+  type.addEventListener('change', syncTransport);
+  syncTransport();
+  const nameRow = field('name', 'Name', server?.name || '', { placeholder: 'my-server' });
+  fields.get('name').disabled = Boolean(server);
+  const rawLines = key => (fields.get(key)?.value || '').split('\n').filter(line => line.trim().length);
+  const lines = key => rawLines(key).map(line => line.trim());
+  const mapping = key => {
+    const keys = new Set();
+    return Object.fromEntries(rawLines(key).map(line => {
+      const at = line.indexOf('=');
+      if (at < 1) throw new Error('Use NAME=value, one entry per line.');
+      const k = line.slice(0, at).trim();
+      if (!k || keys.has(k)) throw new Error(`Rename or remove the duplicate or empty key “${k}”.`);
+      keys.add(k);
+      return [k, line.slice(at + 1)];
+    }));
+  };
+  return shell.dialog({
+    title: server ? `Edit ${server.name}` : `Add ${harnessCliName(agentId)} MCP server`,
+    submit: 'Save', className: 'dialog-wide settings-dialog',
+    body: el('div', { class: 'mcp-fields' }, nameRow,
+      scopeSelect ? el('label', { class: 'field' }, 'Scope', boxed(scopeSelect)) : null,
+      el('label', { class: 'field' }, 'Transport', boxed(type)), stdio, http),
+    onSubmit: async () => {
+      const name = fields.get('name').value.trim();
+      if (!name) throw new Error('Name the MCP server.');
+      const value = { ...original };
+      for (const key of ['command', 'args', 'env', 'env_vars', 'cwd', 'url', 'headers', 'http_headers', 'env_http_headers', 'bearer_token_env_var']) delete value[key];
+      if (type.value === 'stdio') {
+        const command = fields.get('command').value.trim();
+        if (!command) throw new Error('Give the STDIO command.');
+        const args = lines('args');
+        const env = mapping('env');
+        Object.assign(value, { command, args, ...(isCodex || Object.keys(env).length ? { env } : {}) });
+        const cwd = fields.get('cwd')?.value.trim();
+        if (cwd) value.cwd = cwd;
+        if (fields.has('env_vars')) {
+          const envVars = lines('env_vars').map(k => (original.env_vars || []).find(entry => typeof entry === 'object' && entry.name === k) || k);
+          if (isCodex || envVars.length) value.env_vars = envVars;
+        }
+      } else {
+        const url = fields.get('url').value.trim();
+        if (!url) throw new Error('Give an HTTP URL.');
+        const headers = mapping('headers');
+        if (isCodex) {
+          Object.assign(value, { url, http_headers: headers, env_http_headers: mapping('env_http_headers') });
+          const bearer = fields.get('bearer_token_env_var')?.value.trim();
+          if (bearer) value.bearer_token_env_var = bearer;
+        } else {
+          Object.assign(value, { url, ...(Object.keys(headers).length ? { headers } : {}) });
+        }
+      }
+      await save(name, value, scopeSelect ? scopeSelect.value : server?.scope || null);
+      return true;
+    },
+  });
+}
+
+function buildIntegrationPanel(kind, connection) {
+  const projects = poly.state.projects.filter(project => (project.connection || '') === (connection || ''));
+  const project = el('select', { 'aria-label': 'Project scope' }, el('option', { value: '' }, 'No project'),
+    ...projects.map(item => el('option', { value: item.id }, item.name)));
+  if (poly.state.project && projects.some(item => item.id === poly.state.project.id)) project.value = poly.state.project.id;
+  let selectedAgent = integrationSelectedAgent[kind] || defaultHarness();
+  integrationSelectedAgent[kind] = selectedAgent;
+  const searchField = kind === 'plugins' ? el('input', { class: 'input', type: 'search', placeholder: 'Search plugins', autocomplete: 'off', 'aria-label': 'Search plugins' }) : null;
+  const warningsBox = el('div', { class: 'settings-warnings', role: 'status', hidden: true });
+  const errorBox = el('div', { class: 'setting-error', role: 'alert', hidden: true });
+  const result = el('div', { 'aria-live': 'polite' });
+  const shownPlugins = new Map();
+  let data = null, generation = 0, busy = false, loading = false;
+
+  const boxed = node => el('span', { class: 'select-box' }, node, icon('chevron-down'));
+  const moreMenu = (label, items) => (items.length ? el('button', {
+    type: 'button', class: 'icon-btn', title: 'More actions', 'aria-label': `${label} actions`, 'aria-haspopup': 'menu',
+    onclick: event => poly.ui.menu(event.currentTarget, items),
+  }, icon('more')) : null);
+  const address = ({ fresh = false } = {}) => `/api/integrations?${new URLSearchParams({
+    kind, agent: selectedAgent,
+    ...(connection ? { connection } : {}),
+    ...(project.value ? { projectId: project.value } : {}),
+    ...(fresh ? { fresh: '1' } : {}),
+  })}`;
+  const setWarnings = list => {
+    const lines = (Array.isArray(list) ? list : []).filter(Boolean);
+    warningsBox.hidden = !lines.length;
+    warningsBox.replaceChildren(...lines.map(text => el('p', null, text)));
+  };
+  const setError = (text, retry = false) => {
+    errorBox.hidden = !text;
+    errorBox.replaceChildren(...[text || null, retry ? ' ' : null, retry ? button('Retry', () => read({ fresh: true })) : null].filter(Boolean));
+  };
+  const act = async (action, payload = {}) => {
+    if (busy) throw new Error('An integration change is still in progress.');
+    const actAgent = selectedAgent;
+    const actGen = generation;
+    busy = true;
+    setError('');
+    try { return await poly.post(address(), { kind, agent: actAgent, action, ...payload }); }
+    catch (error) { if (actAgent === selectedAgent && actGen === generation) setError(error.message); throw error; }
+    finally { busy = false; }
+  };
+  const stillCurrent = (actAgent, actGen) => actAgent === selectedAgent && actGen === generation;
+  const applyMcpAnswer = (answer, actAgent, actGen) => {
+    if (!stillCurrent(actAgent, actGen)) return true;
+    if (answer && Array.isArray(answer.servers)) {
+      data = answer;
+      setWarnings(data.warnings);
+      drawList();
+      return true;
+    }
+    return false;
+  };
+  const mcpSummary = config => {
+    if (config?.url) return String(config.url);
+    if (config?.command) return [config.command, ...(Array.isArray(config.args) ? config.args : [])].join(' ');
+    return '';
+  };
+  const entryRow = (headNodes, details, controls) => el('div', { class: 'settings-entry' },
+    el('div', { class: 'setting-text' },
+      el('div', { class: 'settings-entry-head' }, ...headNodes.filter(Boolean)),
+      ...details.filter(Boolean)),
+    el('div', { class: 'setting-control' }, ...controls.filter(Boolean)));
+
+  const refreshBtn = el('button', { type: 'button', class: 'icon-btn', title: 'Refresh', 'aria-label': 'Refresh', onclick: () => read({ fresh: true }) }, icon('refresh'));
+  const primaryBtn = el('button', { type: 'button', class: 'btn btn-primary' });
+  const updatePrimary = () => {
+    if (kind === 'mcp') {
+      primaryBtn.replaceChildren(icon('plus'), 'Add server');
+      primaryBtn.onclick = () => editMcpDialog(selectedAgent, null, {
+        projectSelected: Boolean(project.value),
+        save: async (name, value, scopeVal) => {
+          const actAgent = selectedAgent, actGen = generation;
+          const answer = await act('save', { name, value, ...(scopeVal ? { scope: scopeVal } : {}), ...(data?.version !== undefined ? { version: data.version } : {}) });
+          if (!applyMcpAnswer(answer, actAgent, actGen)) await read();
+        },
+      });
+      return;
+    }
+    if (selectedAgent === 'antigravity') {
+      primaryBtn.replaceChildren(icon('plus'), 'Install plugin');
+      primaryBtn.onclick = async () => {
+        const target = await poly.ui.prompt({ title: 'Install an Antigravity plugin', value: '', placeholder: 'plugin[@marketplace], a URL or a folder' });
+        if (target?.trim()) await act('install', { name: target.trim() }).then(read).catch(() => {});
+      };
+      return;
+    }
+    primaryBtn.replaceChildren(icon('plus'), 'Add marketplace');
+    primaryBtn.onclick = async () => {
+      const source = await poly.ui.prompt({ title: `Add a ${harnessCliName(selectedAgent)} marketplace`, value: '', placeholder: 'owner/repo, a URL or a folder' });
+      if (source?.trim()) await act('marketplace-add', { name: source.trim() }).then(read).catch(() => {});
+    };
+  };
+
+  function drawList() {
+    result.replaceChildren();
+    if (!data) return;
+    const cli = harnessCliName(selectedAgent);
+    if (kind === 'mcp') {
+      const servers = Array.isArray(data.servers) ? data.servers : [];
+      if (!servers.length) { result.append(el('p', { class: 'settings-empty' }, `No configured ${cli} MCP servers.`)); return; }
+      const rows = servers.map(server => {
+        const config = server.config || {};
+        const transport = config.url ? 'HTTP' : 'STDIO';
+        const summary = mcpSummary(config);
+        const canToggle = server.enabled !== null && server.toggleable !== false && selectedAgent !== 'claude';
+        const isEnabled = typeof server.enabled === 'boolean' ? server.enabled : config.enabled !== false;
+        const sw = canToggle ? toggle(isEnabled, server.name, async (checked, node) => {
+          const actAgent = selectedAgent, actGen = generation;
+          node.disabled = true;
+          try {
+            const answer = await act('toggle', {
+              name: server.name, enabled: checked,
+              ...(server.scope ? { scope: server.scope } : {}),
+              ...(data.version !== undefined ? { version: data.version } : {}),
+            });
+            if (!applyMcpAnswer(answer, actAgent, actGen)) await read();
+          } catch { node.checked = !checked; }
+          finally { node.disabled = false; }
+        }) : null;
+        const menuItems = server.editable ? [
+          { label: 'Edit…', run: () => editMcpDialog(selectedAgent, server, {
+            projectSelected: Boolean(project.value),
+            save: async (name, value, scopeVal) => {
+              const actAgent = selectedAgent, actGen = generation;
+              const answer = await act('save', { name, value, ...(scopeVal ? { scope: scopeVal } : {}), ...(data.version !== undefined ? { version: data.version } : {}) });
+              if (!applyMcpAnswer(answer, actAgent, actGen)) await read();
+            },
+          }) },
+          { label: 'Remove…', danger: true, run: async () => {
+            if (!await poly.ui.confirm({ title: `Remove ${server.name}?`, body: `Remove this server from ${cli}’s configuration.`, confirm: 'Remove', danger: true })) return;
+            const actAgent = selectedAgent, actGen = generation;
+            try {
+              const answer = await act('remove', {
+                name: server.name,
+                ...(server.scope ? { scope: server.scope } : {}),
+                ...(data.version !== undefined ? { version: data.version } : {}),
+              });
+              if (!applyMcpAnswer(answer, actAgent, actGen)) await read();
+            } catch { /* Error shown in panel. */ }
+          } },
+        ] : [];
+        return entryRow(
+          [el('span', { class: 'setting-name' }, server.name),
+            el('span', { class: 'badge' }, transport),
+            server.scope ? el('span', { class: 'badge' }, capitalize(server.scope)) : null,
+            !canToggle && !isEnabled ? el('span', { class: 'badge' }, 'Disabled') : null,
+            !server.editable ? el('span', { class: 'badge' }, 'Inherited') : null],
+          [summary ? el('span', { class: 'setting-hint one-line', title: summary }, summary) : null],
+          [sw, moreMenu(server.name, menuItems)],
+        );
+      });
+      result.append(el('div', { class: 'settings-rows' }, ...rows));
+      return;
+    }
+
+    // Plugins panel (Claude, Codex, Antigravity)
+    const query = (searchField?.value || '').trim().toLowerCase();
+    if (selectedAgent === 'codex') {
+      const feature = select([['', 'CLI default'], ['true', 'Enabled'], ['false', 'Disabled']],
+        typeof data.feature === 'boolean' ? String(data.feature) : '',
+        value => act('feature', { value: value === '' ? null : value === 'true', version: data.version }).then(read).catch(() => {}),
+        'Plugins in Codex');
+      result.append(el('div', { class: 'settings-rows' }, entryRow([el('span', { class: 'setting-name' }, 'Plugins in Codex')], [], [feature])));
+    }
+    if (data.marketplaces === null) { result.append(el('p', { class: 'settings-empty' }, 'The CLI could not load the plugin catalog.')); return; }
+    const marketplaces = Array.isArray(data.marketplaces) ? data.marketplaces : [];
+    if (!marketplaces.length) {
+      result.append(el('p', { class: 'settings-empty' }, selectedAgent === 'antigravity' ? 'No installed Antigravity plugins.' : 'No marketplaces reported by the CLI.'));
+      return;
+    }
+    for (const market of marketplaces) {
+      const managed = selectedAgent === 'codex' ? Boolean(market.path) : Boolean(market.configured || market.path);
+      const marketActions = managed ? [
+        { label: 'Update', run: () => act('marketplace-upgrade', { name: market.name }).then(read).catch(() => {}) },
+        { label: 'Remove marketplace…', danger: true, run: async () => {
+          const installed = (market.plugins || []).filter(plugin => plugin.installed).map(plugin => plugin.name);
+          if (await poly.ui.confirm({
+            title: `Remove ${market.name}?`,
+            body: `Remove this marketplace from ${cli}.${installed.length ? ` Its installed plugins will be removed: ${installed.join(', ')}.` : ''}`,
+            confirm: 'Remove', danger: true,
+          })) await act('marketplace-remove', { name: market.name }).then(read).catch(() => {});
+        } },
+      ] : [];
+      result.append(el('div', { class: 'settings-market-head' }, el('h3', null, market.name), moreMenu(market.name, marketActions)));
+      const matching = (market.plugins || []).filter(plugin => `${plugin.name} ${plugin.interface?.displayName || ''} ${plugin.interface?.shortDescription || ''}`.toLowerCase().includes(query));
+      const count = shownPlugins.get(market.name) || PLUGIN_PAGE;
+      if (!matching.length) {
+        result.append(el('p', { class: 'settings-empty' }, query ? 'No matching plugins.' : 'No plugins in this marketplace.'));
+        continue;
+      }
+      const rows = matching.slice(0, count).map(plugin => {
+        const displayName = plugin.interface?.displayName || plugin.name;
+        const usable = plugin.availability !== 'DISABLED_BY_ADMIN';
+        const scopeLabel = plugin.scope ? capitalize(plugin.scope) : null;
+        const change = (action, nextEnabled = !plugin.enabled) => {
+          const actAgent = selectedAgent, actGen = generation;
+          return act(action, {
+            name: plugin.id, enabled: nextEnabled,
+            ...(data.version !== undefined ? { version: data.version } : {}),
+            ...(plugin.scope ? { scope: plugin.scope } : {}),
+          }).then(async answer => {
+            if (!stillCurrent(actAgent, actGen)) return;
+            if (answer?.shownCommand?.sha256) {
+              const ok = await shell.dialog({
+                title: `Install ${displayName}?`, submit: 'Run and install', className: 'settings-dialog',
+                body: [el('p', null, 'Its marketplace installs it by running:'), el('pre', { class: 'settings-command' }, el('code', null, answer.shownCommand.command))],
+              });
+              if (ok) answer = await act('install', { name: plugin.id, accept: answer.shownCommand.sha256 });
+              else return;
+            }
+            if (!stillCurrent(actAgent, actGen)) return;
+            await read();
+            if (answer?.appsNeedingAuth?.length) setWarnings([...(data?.warnings || []), 'Installed. Some services require sign-in in the native CLI; Poly does not sign in.']);
+          });
+        };
+        const actions = [];
+        if (plugin.shareContext?.shareUrl || (plugin.installed && plugin.source?.type === 'local')) {
+          actions.push({ label: 'Share…', run: async () => {
+            if (!plugin.shareContext?.shareUrl && !await poly.ui.confirm({ title: `Share ${displayName}?`, body: 'Upload this plugin through Codex and create an unlisted share link.', confirm: 'Share' })) return;
+            try {
+              const shared = await act('share', { name: plugin.id });
+              if (shared?.shareUrl) await shell.dialog({
+                title: `Share ${displayName}`, submit: 'Done', className: 'settings-dialog',
+                body: el('div', { class: 'mcp-fields' },
+                  el('input', { class: 'input', readonly: true, value: shared.shareUrl, 'aria-label': 'Share link' }),
+                  button('Copy link', () => navigator.clipboard.writeText(shared.shareUrl).then(() => tell('Link copied'), error => setError(error.message)))),
+              });
+            } catch { /* Error shown in panel. */ }
+          } });
+        }
+        if (usable && plugin.installed) {
+          actions.push({ label: 'Uninstall…', danger: true, run: async () => {
+            if (await poly.ui.confirm({ title: `Uninstall ${displayName}?`, body: `Remove this plugin through ${cli}.`, confirm: 'Uninstall', danger: true })) {
+              await change('remove').catch(() => {});
+            }
+          } });
+        }
+        const sw = usable && plugin.installed ? toggle(plugin.enabled, displayName, async (checked, node) => {
+          node.disabled = true;
+          try { await change('toggle', checked); }
+          catch { node.checked = !checked; }
+          finally { node.disabled = false; }
+        }) : null;
+        const installBtn = usable && !plugin.installed && plugin.installPolicy !== 'NOT_AVAILABLE'
+          ? button('Install', () => change('install').catch(() => {})) : null;
+        return entryRow(
+          [el('span', { class: 'setting-name' }, displayName),
+            !usable ? el('span', { class: 'badge' }, 'Disabled by administrator')
+              : plugin.installed ? (scopeLabel ? el('span', { class: 'badge' }, scopeLabel) : null)
+              : el('span', { class: 'badge' }, 'Not installed')],
+          [plugin.interface?.shortDescription ? el('span', { class: 'setting-hint one-line', title: plugin.interface.shortDescription }, plugin.interface.shortDescription) : null],
+          [sw, installBtn, moreMenu(displayName, actions)],
+        );
+      });
+      if (matching.length > count) {
+        rows.push(entryRow(
+          [el('span', { class: 'setting-hint' }, `${(matching.length - count).toLocaleString()} more`)],
+          [],
+          [button('Show more', () => { shownPlugins.set(market.name, count + PLUGIN_PAGE); drawList(); })],
+        ));
+      }
+      result.append(el('div', { class: 'settings-rows' }, ...rows));
+    }
+  }
+
+  async function read({ fresh = false } = {}) {
+    const current = ++generation;
+    loading = true;
+    refreshBtn.setAttribute('aria-busy', 'true');
+    data = null;
+    setError('');
+    setWarnings([]);
+    result.replaceChildren(el('p', { class: 'settings-empty' }, 'Loading…'));
+    try {
+      const answer = await poly.get(address({ fresh }));
+      if (current !== generation) return;
+      data = answer || {};
+      setWarnings(data.warnings);
+      drawList();
+    } catch (error) {
+      if (current !== generation) return;
+      result.replaceChildren();
+      setError(error.message, true);
+    } finally {
+      if (current === generation) {
+        loading = false;
+        refreshBtn.setAttribute('aria-busy', 'false');
+      }
+    }
+  }
+
+  project.addEventListener('change', () => read());
+  searchField?.addEventListener('input', () => { shownPlugins.clear(); drawList(); });
+  updatePrimary();
+  const switcher = agentSwitcher(selectedAgent, next => {
+    selectedAgent = next;
+    integrationSelectedAgent[kind] = next;
+    shownPlugins.clear();
+    updatePrimary();
+    read();
+  });
+  const projectFilter = projects.length ? el('label', { class: 'settings-filter' }, 'Project', boxed(project)) : null;
+  const actions = el('div', { class: 'settings-bar-actions' }, refreshBtn, primaryBtn);
+  const bar = searchField
+    ? el('div', { class: 'settings-integration-toolbar' },
+      el('div', { class: 'settings-keys-bar' }, switcher, projectFilter),
+      el('div', { class: 'settings-keys-bar' }, searchField, actions))
+    : el('div', { class: 'settings-keys-bar' }, switcher, projectFilter, actions);
+  const node = el('div', { class: 'settings-integration-panel' }, bar, warningsBox, errorBox, result);
+  return { node, read };
+}
+
+function integrationPanel(kind, connection) {
+  const built = buildIntegrationPanel(kind, connection);
+  integrationHosts.set(kind, built);
+  return built.node;
+}
+let customizeHost = null;
+function customizePanel() {
+  customizeHost = buildCustomizePanel({ initialTab: customizeSubTab, onClose: close });
+  return customizeHost.node;
+}
+function refreshIntegrations(kind) {
+  const host = integrationHosts.get(kind);
+  if (host?.node.isConnected) return host.read();
+}
+function loadExtensionsTab() {
+  if (extensionsTab === 'mcp') return refreshIntegrations('mcp');
+  if (extensionsTab === 'plugins') return refreshIntegrations('plugins');
+  if (extensionsTab === 'customize') return customizeHost?.node.isConnected ? customizeHost.read() : undefined;
+  if (extensionsTab === 'prompts') return readPrompts();
+}
+function extensionsPage() {
+  const tabs = settingsHost ? EXTENSION_TABS.filter(([id]) => id === 'mcp' || id === 'plugins') : EXTENSION_TABS;
+  if (!tabs.some(([id]) => id === extensionsTab)) extensionsTab = tabs[0][0];
+  const bar = el('div', { class: 'segmented settings-ext-tabs', role: 'tablist', 'aria-label': 'Extensions' },
+    ...tabs.map(([id, label]) => el('button', {
+      type: 'button', role: 'tab', 'aria-selected': String(extensionsTab === id), 'aria-pressed': String(extensionsTab === id), dataset: { tab: id },
+      onclick: () => {
+        if (extensionsTab === id) return;
+        extensionsTab = id;
+        draw('extensions');
+        loadExtensionsTab();
+      },
+    }, label)));
+  const tabParts = extensionsTab === 'mcp'
+    ? [{ className: 'settings-integration-section', rows: [{ id: 'mcp-servers', title: 'MCP servers', untitled: true, keywords: 'mcp servers integrations tools claude codex antigravity stdio http', body: () => integrationPanel('mcp', settingsHost) }] }]
+    : extensionsTab === 'plugins'
+      ? [{ className: 'settings-integration-section', rows: [{ id: 'plugins', title: 'Plugins and marketplaces', untitled: true, keywords: 'plugins marketplaces install enable disable share claude codex antigravity', body: () => integrationPanel('plugins', settingsHost) }] }]
+      : extensionsTab === 'customize'
+        ? [{ className: 'settings-integration-section', rows: [{ id: 'customize', title: 'Customize', untitled: true, keywords: 'customize skills commands sub-agents hooks instructions claude codex antigravity', body: () => customizePanel() }] }]
+        : promptsPage();
+  return [{ className: 'settings-ext-header', rows: [], note: page ? bar : null }, ...tabParts];
+}
+let settingsHost = '';
+const hostSettings = new Map(), hostAgents = new Map();
+const hostAddress = (address, host = settingsHost) => host ? `${address}${address.includes('?') ? '&' : '?'}connection=${enc(host)}` : address;
+const selectedSettings = () => settingsHost ? hostSettings.get(settingsHost) : poly.state.settings;
+const hostAgentsList = (host = settingsHost) => host ? hostAgents.get(host) || [] : poly.state.agents;
+// A provider dialog's machine in its title, " on devbox", as Poly's "Add a folder on {machine}" and Orca's "Project on
+// {{hostName}}" name a remote; nothing for this Mac.
+const onHost = host => (host ? ` on ${connections().find(item => item.id === host)?.name || host}` : '');
+async function readHostSettings() {
+  const selected = settingsHost;
+  if (!selected) return shell.readSettings();
+  const [settings, agents] = await Promise.all([readSettingsForHost(selected, true), poly.get(hostAddress('/api/agents', selected))]);
+  hostSettings.set(selected, settings); hostAgents.set(selected, agents);
+}
+const HOST_PAGES = new Set(['general', 'agents', 'git', 'extensions']);
+let hostFilter = null, clearHost = null;
+const connectedHosts = () => connections().filter(item => item.state === 'connected');
+function hostPicker() {
+  hostFilter = el('button', { type: 'button', class: 'icon-btn settings-host-filter', title: 'Filter settings by host', 'aria-label': 'Filter settings by host',
+    'aria-haspopup': 'menu', onclick: () => poly.ui.menu(hostFilter, [{ heading: 'Host' },
+      { label: 'All settings', checked: !settingsHost, run: () => chooseHost('') },
+      ...connectedHosts().map(item => ({ label: item.name, checked: item.id === settingsHost, run: () => chooseHost(item.id) }))]) }, icon('filter'));
+  hostFilter.hidden = !connectedHosts().length;
+  return hostFilter;
+}
+function filterHostPages() {
+  for (const nav of navButtons) nav.hidden = Boolean(settingsHost) && !HOST_PAGES.has(nav.dataset.page);
+  for (const group of clearHost?.parentElement?.querySelectorAll('section') || []) group.hidden = ![...group.querySelectorAll('.side-row')].some(nav => !nav.hidden);
+  if (clearHost) clearHost.hidden = !settingsHost;
+  hostFilter?.classList.toggle('active', Boolean(settingsHost));
+}
+async function chooseHost(value) {
+  if (pending || value === settingsHost) return;
+  settingsHost = value; models.clear(); starts.clear(); subagentDefaults.clear(); hostSettings.delete(value); hostAgents.delete(value);
+  claudeProvider = null; codexConfig = null;
+  filterHostPages();
+  if (page && settingsHost && !HOST_PAGES.has(pageName)) show('general');
+  for (const [key] of PAGES) draw(key);
+  try { await readHostSettings(); readModels(); } catch (error) { tell(error.message); }
+  for (const [key] of PAGES) draw(key);
+  ON_SHOW[pageName]?.();
+}
+poly.on('connection', () => {
+  if (settingsHost && !connectedHosts().some(item => item.id === settingsHost)) chooseHost('');
+  if (hostFilter) hostFilter.hidden = !connectedHosts().length;
+});
+function hostSections(name, parts) {
+  if (!settingsHost || name === 'extensions') return parts;
+  const ids = new Set(['keep-awake', 'worktree-root', 'auto-delete-worktrees', 'worktrees-to-keep']);
+  const kept = name === 'agents' ? row => row.id !== 'full-access' : name === 'general' || name === 'git' ? row => ids.has(row.id) : () => false;
+  return parts.map(part => ({ ...part, rows: part.rows.filter(kept) })).filter(part => part.rows.length);
+}
+function hostModelControl(host, options) {
+  if (!settingsHost) return poly.models.control(host, { ...options, cliDefaults: id => starts.get(id) || null });
+  const value = { ...options.value };
+  const render = () => {
+    const listed = models.get(value.agent)?.list || [];
+    const choices = [['', 'CLI default'], ...listed.map(model => [idOf(model), nameOf(model)])];
+    if (value.model && !choices.some(([id]) => id === value.model)) choices.push([value.model, value.model]);
+    const current = listed.find(model => idOf(model) === value.model);
+    const efforts = current?.supportedEffortLevels || current?.supportedReasoningEfforts || [];
+    const effortChoices = [['', 'CLI default'], ...efforts.map(item => [item.reasoningEffort || item.reasoning_effort || item, item.reasoningEffort || item.reasoning_effort || item])];
+    if (value.effort && !effortChoices.some(([id]) => id === value.effort)) effortChoices.push([value.effort, value.effort]);
+    host.replaceChildren(
+      ...(!options.agent ? [select(hostAgentsList().filter(agent => agent.installed && !(selectedSettings()?.hidden || []).includes(agent.id)).map(agent => [agent.id, agent.name]), value.agent,
+        agent => { Object.assign(value, { agent, model: null, effort: null }); render(); options.onChange({ ...value }); }, 'Agent')] : []),
+      select(choices, value.model || '', model => { Object.assign(value, { model: model || null, effort: null }); render(); options.onChange({ ...value }); }, 'Model'),
+      select(effortChoices, value.effort || '', effort => { value.effort = effort || null; options.onChange({ ...value }); }, 'Effort'));
+  };
+  render();
+  return { dispose() { host.replaceChildren(); } };
+}
+async function connectionDialog(saved, initialHost = '', existing = null) { return (await import('../machines.js')).connectionDialog(saved, initialHost, existing); }
+async function discoverConnections(saved) { return (await import('../machines.js')).discoverConnections(saved); }
+async function connectNow(status) {
+  rowOf(`connection:${status.id}`)?.showError('');
+  return retryMachine(status, machineOptions(status));
+}
+const copySignIn = status => copyMachineSignIn(status, { tell });
+const connectionMenu = (status, anchor) => poly.ui.menu(anchor, machineItems(status, { place: 'settings', ...machineOptions(status) }));
+// "Add SSH connection": single host input passed directly to `ssh` without reading `~/.ssh`. Once connected, opens the
+// remote folder picker for its first project folder.
+function addConnection() {
+  return connectionDialog(status => {
+    awaitingFolder = status.id;
+    draw('connections');
+    afterConnect(connections().find(item => item.id === status.id));
+  });
+}
+function macRows() {
+  if (!macNative) return [];
+  // One reading of the app's settings for all these rows; where it fails, the first row says why, once.
+  const read = mac('preferences');
+  const choice = (key, options, states) => () => nativeChoice(read, key, options, states, key === 'confirmClose');
+  // Boolean macOS app preferences render as switches while persisting string `'on'`/`'off'` values.
+  const onOff = (key, label) => () => nativeChoice(read, key, [['off', 'Off'], ['on', 'On']], {}, false, label);
+  return [{ id: 'mac-close', title: 'Confirm before closing a window', keywords: 'window close confirmation shortcut',
+    controls: choice('confirmClose', [['always', 'Always'], ['shortcut', 'Close shortcut only'], ['never', 'Never']]) },
+  { id: 'mac-menu-bar', title: 'Show in menu bar', keywords: 'mac menu bar tray',
+    controls: onOff('menuBar', 'Show in menu bar') },
+  { id: 'mac-dock', title: 'Dock icon', keywords: 'mac appearance dock icon',
+    controls: choice('dockIcon', [['default', 'Poly'], ['light', 'Light'], ['dark', 'Dark']]) },
+  // Global ⌥K quick search shortcut (off by default); only registers the global hotkey once enabled (`setSearchKey`),
+  // showing any registration error inline.
+  { id: 'mac-search-key', title: 'Search from anywhere with ⌥K', keywords: 'global shortcut search option K', controls: onOff('searchKey', 'Search from anywhere with ⌥K') },
+  // Sparkle's: on, updates download and install when Poly quits; off, Sparkle asks first. Only a release build has it.
+  { id: 'mac-auto-update', title: 'Update automatically', keywords: 'updates software update automatic install version',
+    controls: onOff('autoUpdate', 'Update automatically') }];
+}
+// `states`: a value the app reports that is no choice, as the choice it shows (none: no control) and the words for it.
+function nativeChoice(read, key, options, states = {}, saysFailure = false, switchLabel = '') {
+  const host = el('span');
+  read.then(values => {
+    const row = () => host.closest('.setting');
+    // A choice this build of the app does not have (the updater, in a build with none): its row is not drawn.
+    if (!(key in values)) return queueMicrotask(() => { const node = row(); if (node) node.hidden = true; });
+    const [shown, words] = states[values[key]] || [values[key]];
+    // Explain why an enabled global shortcut could not be registered on startup (e.g., held by another app).
+    const why = words || values[`${key}Error`];
+    if (why) queueMicrotask(() => row()?.showError(why));
+    if (shown === null) return;
+    let current = shown;
+    const change = async (value, set) => {
+      try {
+        values = await mac('preference', { key, value });
+        const [now, said] = states[values[key]] || [values[key]];
+        set(current = now ?? value);
+        row()?.showError(said || values[`${key}Error`] || '');
+      } catch (error) { set(current); row()?.showError(error.message); }
+    };
+    if (switchLabel) {
+      host.replaceChildren(toggle(shown === 'on', switchLabel, async (checked, node) => {
+        node.disabled = true;
+        await change(checked ? 'on' : 'off', value => { node.checked = value === 'on'; });
+        node.disabled = false;
+      }));
+      return;
+    }
+    host.replaceChildren(select(options, shown, async (value, node) => {
+      node.disabled = true;
+      await change(value, now => { node.value = now; });
+      node.disabled = false;
+    }, key));
+  }, error => {
+    // Where the app gave no reading, its first row says why and the rest, with nothing to act on, are not drawn.
+    if (saysFailure) queueMicrotask(() => {
+      const row = host.closest('.setting');
+      row?.showError(error.message);
+      for (const other of row?.parentElement?.querySelectorAll('.setting[data-row^="mac-"]') || []) if (other !== row) other.hidden = true;
+    });
+  });
+  return host;
+}
+function afterConnect(status) {
+  if (status?.id !== awaitingFolder || status.state !== 'connected') return;
+  awaitingFolder = null;
+  poly.commands.run(`connection.add-folder:${status.id}`);
+}
+// SSH hosts management panel: summary toolbar with host count, Add host, and SSH config import behind ⋯; each host row
+// displays its colour dot, name, address, live connection status dot/label, primary action (Connect, Disconnect, Retry),
+// overflow menu (Edit… first), and inline error recovery hints. Uses `machines.js` `connectionDialog` for add/edit.
+function hostRow(status) {
+  const [word, ...lines] = stateWords(status);
+  const { tone, problem, busy } = machineState(status);
+  const address = [status.host, status.port ? `:${status.port}` : '', status.identityFile ? ` · ${status.identityFile.split('/').pop()}` : ''].join('');
+  return {
+    id: `connection:${status.id}`, label: status.name,
+    title: el('span', { class: 'settings-host-name' }, connectionColorControl(status), status.name, el('span', { class: 'settings-host' }, address)),
+    hint: problem ? lines.filter(Boolean).join(' ') || null : null,
+    keywords: `connection ssh remote machine host server ${status.name} ${status.host} ${word}`,
+    body: problem && status.details ? () => el('details', { class: 'settings-details' }, el('summary', null, 'Details'), el('pre', null, status.details)) : null,
+    controls: () => {
+      const more = el('button', { type: 'button', class: 'icon-btn', title: 'More', 'aria-label': `More for ${status.name}`, 'aria-haspopup': 'menu', onclick: () => connectionMenu(status, more) }, icon('more'));
+      const state = status.state === 'off' ? null : el('span', { class: `settings-host-state ${tone === 'off' ? '' : tone}` }, busy ? el('span', { class: 'spinner' }) : el('i'), word);
+      const act = status.state === 'connected' ? button('Disconnect', event => turnOff(status, event.currentTarget))
+        : busy ? button('Connecting', null, { disabled: true })
+        : status.state === 'off' ? button('Connect', () => updateConnection(status, { on: true }))
+        : [status.state === 'sign-in' ? button('Copy sign-in command', () => copySignIn(status)) : null, button('Retry', () => connectNow(status))];
+      return [state, act, more].flat();
+    },
+  };
+}
+function connectionsPage() {
+  const list = connections();
+  const bar = el('div', { class: 'settings-keys-bar settings-hosts-bar' },
+    list.length ? el('span', { class: 'settings-count' }, list.length === 1 ? '1 host' : `${list.length} hosts`) : null,
+    el('span', { class: 'spacer' }),
+    el('button', { type: 'button', class: 'btn btn-primary', onclick: () => addConnection() }, icon('plus'), 'Add host'),
+    (() => {
+      const more = el('button', { type: 'button', class: 'icon-btn', title: 'More', 'aria-label': 'More SSH host actions', 'aria-haspopup': 'menu',
+        onclick: () => poly.ui.menu(more, [{ label: 'Add from SSH configuration…', run: () => discoverConnections(status => {
+          awaitingFolder = status.id; draw('connections'); afterConnect(connections().find(item => item.id === status.id));
+        }).catch(error => tell(error.message)) }]) }, icon('more'));
+      return more;
+    })());
+  if (!list.length) return [{ rows: [], note: el('div', null, bar, el('p', { class: 'settings-empty settings-hosts-empty' }, 'No SSH hosts yet')) }];
+  return [{ rows: [], note: bar }, { rows: list.map(hostRow) }];
+}
+
+// ---- SITREP -------------------------------------------------------------------------------------------------------------
+// Optional SITREP trace integration: session and sub-agent links open in the user's browser with their own sign-in;
+// inline traces render only when SITREP permits unauthenticated reads (`viewGate`). Queried via the engine
+// (`GET /api/sitrep`); Poly stores no SITREP credentials.
+let sitrep = null;
+function readSitrep() {
+  if (settingsHost) return;
+  poly.get('/api/sitrep').then(answer => { sitrep = answer || { state: 'off' }; }, error => { sitrep = { state: 'unreachable', error: error.message }; })
+    .then(() => draw('general'));
+}
+// Local-only General section for SITREP: address/toggle rows plus the dashboard link once reachable.
+function sitrepRows() {
+  const settings = selectedSettings();
+  const kept = settings?.sitrep || {};
+  const state = sitrep?.state || 'off';
+  const words = { off: 'Off', connected: 'Connected', unreachable: 'Can’t reach SITREP' }[state] || state;
+  const on = {
+    id: 'sitrep-on', title: 'Use SITREP', keywords: 'sitrep traces fleet dashboard sessions integration',
+    hint: !kept.on ? '' : [words, sitrep?.error].filter(Boolean).join(' · '),
+    controls: () => [kept.on && state === 'unreachable' ? button('Retry', readSitrep) : null,
+      toggle(kept.on === true, 'Use SITREP', checked => saveEngine(rowOf('sitrep-on'), { sitrep: { ...kept, on: checked } }).then(readSitrep))],
+  };
+  const address = {
+    id: 'sitrep-url', title: 'Address', keywords: 'sitrep server url address port',
+    controls: () => {
+      const input = el('input', { class: 'input settings-font', value: kept.url || '', placeholder: 'http://127.0.0.1:7487', autocomplete: 'off', 'aria-label': 'SITREP address' });
+      input.spellcheck = false;
+      input.addEventListener('change', () => saveEngine(rowOf('sitrep-url'), { sitrep: { ...kept, url: input.value.trim() } }).then(readSitrep));
+      return input;
+    },
+  };
+  const dashboard = sitrep?.dashboard ? {
+    id: 'sitrep-dashboard', title: 'Dashboard', keywords: 'sitrep dashboard open browser',
+    controls: () => el('button', { type: 'button', class: 'link', onclick: () => Promise.resolve(poly.open('browser', { url: sitrep.dashboard })).catch(error => tell(error.message)) }, 'Open in browser'),
+  } : null;
+  return [on, address, dashboard].filter(Boolean);
+}
+
+// ---- Computer & Browser Use (TCC permissions & poly-cua preset) -------------------------------------------------------
+const CUA_DEFAULTS = [
+  { id: 'poly-cua', name: 'Poly Native macOS CUA', kind: 'mcp', description: 'Desktop apps in the background, through Poly’s helper PolyCUA; Esc stops it', keywords: 'cua computer use macos desktop poly-cua native swift background accessibility screen recording' },
+  { id: 'agent-browser', name: 'agent-browser', kind: 'cli', description: 'Fast Chromium automation over Unix socket', installCommand: 'npm install -g agent-browser', keywords: 'cua browser agent-browser vercel chromium cli computer use' },
+  { id: 'chrome-devtools', name: 'Chrome DevTools (Live Chrome)', kind: 'mcp', description: 'Live authenticated Chrome via --autoConnect', keywords: 'cua browser chrome devtools mcp autoconnect live computer use' },
+  { id: 'playwright-cli', name: 'Playwright CLI', kind: 'cli', description: 'Cross-browser Chromium, WebKit and Firefox', installCommand: 'npm install -g @playwright/cli', keywords: 'cua browser playwright cli webkit firefox computer use' },
+  { id: 'peekaboo', name: 'Peekaboo MCP', kind: 'mcp', description: 'macOS desktop capture and background input', keywords: 'cua computer use macos desktop peekaboo mcp' },
+];
+let cuaState = null;
+let cuaLiveStatus = null;
+let cuaError = null;
+let cuaLoading = false;
+let cuaTicket = 0;
+const installingCua = new Set();
+const cuaAddress = ({ fresh = false } = {}) => {
+  const projectId = poly.state.project && !poly.state.project.connection ? poly.state.project.id : '';
+  return `/api/integrations?${new URLSearchParams({
+    kind: 'cua',
+    ...(projectId ? { projectId } : {}),
+    ...(fresh ? { fresh: '1' } : {}),
+  })}`;
+};
+function readCua({ fresh = false } = {}) {
+  if (settingsHost) return;
+  const ticket = ++cuaTicket;
+  cuaLoading = true;
+  cuaError = null;
+  draw('general');
+  Promise.allSettled([
+    poly.get(cuaAddress({ fresh })),
+    poly.get('/api/cua/status'),
+  ]).then(([integrationsRes, statusRes]) => {
+    if (ticket !== cuaTicket) return;
+    if (integrationsRes.status === 'fulfilled') {
+      cuaState = integrationsRes.value || null;
+      cuaError = null;
+    } else {
+      cuaError = integrationsRes.reason?.message || String(integrationsRes.reason);
+    }
+    if (statusRes.status === 'fulfilled' && statusRes.value) {
+      cuaLiveStatus = statusRes.value;
+    }
+  }).finally(() => { if (ticket === cuaTicket) { cuaLoading = false; draw('general'); } });
+}
+// Computer use's helper, PolyCUA, holds both, so they are known only while it runs, as computer use is on.
+function cuaPermissions() {
+  const off = cuaLiveStatus?.available === false;
+  const live = cuaLiveStatus?.permissions;
+  const cached = cuaState?.permissions;
+  const pick = key => (off ? null : typeof live?.[key] === 'boolean' ? live[key] : typeof cached?.[key] === 'boolean' ? cached[key] : null);
+  return {
+    accessibility: pick('accessibility'),
+    screenRecording: pick('screenRecording'),
+  };
+}
+async function openMacPermission(kind) {
+  rowOf('cua-permissions')?.showError('');
+  try {
+    await poly.post('/api/cua/control', { action: 'open-permissions', kind });
+  } catch (error) {
+    rowOf('cua-permissions')?.showError(error.message || String(error));
+  }
+}
+function presetAgentState(preset, agentId) {
+  const map = preset?.agents ?? preset?.harnesses;
+  if (map && Object.hasOwn(map, agentId)) {
+    const entry = map[agentId];
+    if (entry === null) return null;
+    if (typeof entry === 'boolean') return entry;
+    if (entry && typeof entry === 'object') return Boolean(entry.enabled ?? entry.configured ?? entry.installed);
+  }
+  if (Array.isArray(preset?.enabledAgents)) return preset.enabledAgents.includes(agentId);
+  if (preset?.enabled && typeof preset.enabled === 'object') return Boolean(preset.enabled[agentId]);
+  return false;
+}
+function cuaPresetList() {
+  const byId = new Map(CUA_DEFAULTS.map(item => [item.id, item]));
+  const backend = Array.isArray(cuaState?.presets) ? cuaState.presets : [];
+  if (!backend.length) return CUA_DEFAULTS;
+  const merged = backend.map(item => {
+    const fallback = byId.get(item.id) || {};
+    const kind = item.kind || item.type || fallback.kind || (item.id === 'chrome-devtools' || item.id === 'peekaboo' || item.id === 'poly-cua' ? 'mcp' : 'cli');
+    return {
+      ...fallback, ...item, kind,
+      name: item.name || item.title || fallback.name || item.id,
+      description: item.description || item.summary || fallback.description || '',
+      installCommand: item.installCommand || item.install || fallback.installCommand || '',
+      keywords: `${fallback.keywords || ''} cua browser computer use ${item.id || ''} ${item.name || ''}`,
+    };
+  });
+  for (const fallback of CUA_DEFAULTS) {
+    if (!merged.some(item => item.id === fallback.id)) merged.push(fallback);
+  }
+  return merged;
+}
+function cuaRows() {
+  const settings = selectedSettings();
+  const prereqs = cuaState?.prerequisites || null;
+  const installedHarnesses = HARNESS_TABS.filter(([id]) => hostAgentsList().some(agent => agent.id === id && agent.installed));
+  const here = Boolean(poly.state.project && !poly.state.project.connection);
+
+  const perms = cuaPermissions();
+  const permCard = (kind, label, granted) => el('div', { class: 'cua-perm-card' },
+    el('div', { class: 'cua-perm-info' },
+      el('span', { class: `cua-perm-name${granted === true ? ' ok' : granted === false ? ' warn' : ''}` }, el('i'), label),
+      el('span', { class: `cua-perm-status${granted === true ? ' ok' : granted === false ? ' warn' : ''}` },
+        granted === true ? 'Granted' : granted === false ? 'Required' : 'Not checked')),
+    granted === true ? null : button('Open Settings', () => openMacPermission(kind)));
+
+  const permissionsRow = {
+    id: 'cua-permissions', title: 'macOS permissions & live viewer',
+    tip: 'Accessibility and Screen Recording, held by Poly’s computer-use helper, PolyCUA, while computer use is on',
+    hint: perms.accessibility === false || perms.screenRecording === false ? 'Allow PolyCUA in Privacy & Security, once.' : '',
+    keywords: 'cua permissions tcc accessibility screen recording macos live viewer computer use',
+    controls: () => [
+      button('Open Live Viewer', () => { close(); poly.commands.run('cua.viewer'); }),
+      el('button', { type: 'button', class: 'icon-btn', title: 'Check permissions', 'aria-label': 'Check macOS permissions again',
+        'aria-busy': String(cuaLoading), disabled: cuaLoading, onclick: () => readCua({ fresh: true }) }, icon('refresh')),
+    ],
+    body: perms.accessibility === null && perms.screenRecording === null ? null : () => el('div', { class: 'cua-perm-cards' },
+      permCard('accessibility', 'Accessibility', perms.accessibility),
+      permCard('screenRecording', 'Screen Recording', perms.screenRecording)),
+  };
+
+  const prereqRow = {
+    id: 'cua-prerequisites', title: 'Prerequisites',
+    hint: cuaError || (!prereqs && cuaLoading ? 'Checking installed tools…' : ''),
+    keywords: 'cua browser chrome autoconnect agent-browser playwright npx prerequisites computer use',
+    controls: () => [
+      cuaError ? button('Retry', () => readCua({ fresh: true })) : null,
+      el('button', { type: 'button', class: 'icon-btn', title: 'Refresh', 'aria-label': 'Check prerequisites again',
+        'aria-busy': String(cuaLoading), disabled: cuaLoading, onclick: () => readCua({ fresh: true }) }, icon('refresh')),
+    ],
+    body: () => {
+      if (!prereqs) return null;
+      const chrome = prereqs.chrome || { installed: false, version: null, autoConnect: false };
+      const chromeTone = chrome.installed ? (chrome.autoConnect ? 'ok' : 'warn') : '';
+      const chromeLabel = chrome.installed ? `Chrome${chrome.version ? ` ${chrome.version}` : ''}` : 'Chrome not found';
+      return el('div', { class: 'cua-prereqs' },
+        el('span', { class: `cua-prereq${chromeTone ? ` ${chromeTone}` : ''}` }, el('i'), chromeLabel,
+          chrome.installed ? el('span', { class: `badge ${chrome.autoConnect ? 'cua-badge-ok' : 'cua-badge-warn'}` },
+            chrome.autoConnect ? '--autoConnect ready' : 'Chrome 144+ needed') : null),
+        el('span', { class: `cua-prereq${prereqs.agentBrowser ? ' ok' : ''}` }, el('i'),
+          prereqs.agentBrowser ? 'agent-browser' : 'agent-browser · Not installed'),
+        el('span', { class: `cua-prereq${prereqs.playwrightCli ? ' ok' : ''}` }, el('i'),
+          prereqs.playwrightCli ? 'playwright-cli' : 'playwright-cli · Not installed'),
+        el('span', { class: `cua-prereq${prereqs.npx ? ' ok' : ' warn'}` }, el('i'),
+          prereqs.npx ? 'npx' : 'npx · Missing'));
+    },
+  };
+
+  const claudeChromeRow = settings ? {
+    // Claude Code's "Enabled by default" setting (`claudeInChromeDefaultEnabled`, written the same way `/chrome` does).
+    id: 'cua-claude-chrome', title: 'Claude in Chrome', tip: 'Claude Code’s own setting, as /chrome sets it',
+    keywords: 'cua browser chrome claude native computer use --chrome',
+    controls: () => toggle(settings.claudeChrome === true, 'Claude in Chrome',
+      checked => saveEngine(rowOf('cua-claude-chrome'), { claudeChrome: checked })),
+  } : null;
+
+  const codexPolicyRows = cuaState?.codexPolicy?.available ? [
+    ['browser_use', 'browserUse', 'Codex Browser Use', 'cua browser codex policy computer use'],
+    ['computer_use', 'computerUse', 'Codex Computer Use', 'cua computer use desktop codex policy'],
+  ].map(([key, prop, label, keywords]) => ({
+    id: `cua-codex-${key}`, title: label, keywords,
+    controls: () => toggle(cuaState.codexPolicy[prop] === true, label, async (checked, node) => {
+      const rowId = `cua-codex-${key}`;
+      rowOf(rowId)?.showError('');
+      node.disabled = true;
+      try {
+        const answer = await poly.post(cuaAddress(), { kind: 'cua', action: 'codex-policy', key, enabled: checked });
+        if (answer?.prerequisites) { cuaState = answer; draw('general'); }
+        else readCua({ fresh: true });
+      } catch (error) {
+        node.checked = !checked;
+        rowOf(rowId)?.showError(error.message);
+      } finally { node.disabled = false; }
+    }),
+  })) : [];
+
+  const presetRows = cuaPresetList().map(preset => {
+    const rowId = `cua-preset:${preset.id}`;
+    const isMcp = preset.kind === 'mcp';
+    return {
+      id: rowId, title: preset.name, tip: preset.description || '',
+      // Why computer use's helper could not start, while it could not (`cua-stream.ts` `withStartFailure`).
+      hint: preset.helperError || '',
+      keywords: preset.keywords,
+      controls: () => {
+        if (isMcp) {
+          if (!installedHarnesses.length) return el('span', { class: 'setting-hint' }, 'No compatible agent installed');
+          return el('div', { class: 'cua-pills', role: 'group', 'aria-label': `${preset.name} agents` },
+            ...installedHarnesses.map(([agentId, label, full]) => {
+              const state = presetAgentState(preset, agentId);
+              const unavailable = state === null;
+              const enabled = state === true;
+              const check = enabled ? icon('check') : null;
+              if (check) check.classList.add('cua-pill-check');
+              const pill = el('button', {
+                type: 'button', class: 'btn cua-pill', 'aria-pressed': String(enabled),
+                title: unavailable ? `${full} configuration unavailable` : `${enabled ? 'Disable' : 'Enable'} ${preset.name} for ${full}`,
+                disabled: !cuaState || unavailable,
+                onclick: async () => {
+                  rowOf(rowId)?.showError('');
+                  pill.disabled = true;
+                  try {
+                    const answer = await poly.post(cuaAddress(), {
+                      kind: 'cua', action: 'toggle-preset', preset: preset.id, agent: agentId, enabled: !enabled,
+                    });
+                    if (answer?.prerequisites) { cuaState = answer; draw('general'); }
+                    else readCua({ fresh: true });
+                  } catch (error) {
+                    pill.disabled = false;
+                    rowOf(rowId)?.showError(error.message);
+                  }
+                },
+              }, agentMark(agentId, full), label, check);
+              return pill;
+            }));
+        }
+        const installed = preset.installed === true
+          || preset.ready === true
+          || (preset.id === 'agent-browser' && prereqs?.agentBrowser === true)
+          || (preset.id === 'playwright-cli' && prereqs?.playwrightCli === true);
+        if (installed) return el('span', { class: 'badge cua-badge-ok' }, icon('check'), 'Installed');
+        if (installingCua.has(preset.id)) return button('Check again', () => readCua({ fresh: true }));
+        const cmd = preset.installCommand;
+        if (!cmd) return el('span', { class: 'setting-hint' }, 'Not installed');
+        return button('Install', async () => {
+          const ok = await shell.dialog({
+            title: `Install ${preset.name}?`, submit: 'Install', className: 'settings-dialog',
+            body: [el('pre', { class: 'settings-command' }, el('code', null, cmd)),
+              el('p', { class: 'setting-hint' }, 'Runs in a terminal tab, where you can follow it.')],
+          });
+          if (!ok) return;
+          installingCua.add(preset.id);
+          draw('general');
+          close();
+          try { await poly.workbench.terminal({ command: cmd }); }
+          catch (error) { installingCua.delete(preset.id); tell(error.message); draw('general'); }
+        }, { disabled: !here, title: here ? `Runs ${cmd}` : 'Open a project on this Mac first' });
+      },
+    };
+  });
+
+  return [permissionsRow, prereqRow, claudeChromeRow, ...codexPolicyRows, ...presetRows].filter(Boolean);
+}
+
+// ---- Prompts ---------------------------------------------------------------------------------------------------------
+let promptsError = null;
+function readPrompts() {
+  if (settingsHost) return;
+  readPromptSkills().then(() => draw('extensions'));
+}
+const readPromptSkills = () => poly.get('/api/integrations?kind=prompts')
+  .then(list => { poly.prompts.take(list); promptsError = null; }, error => { promptsError = `Couldn't read the prompts' skills. ${error.message}`; });
+const writePrompt = async (id, text) => {
+  const refused = [];
+  for (const agent of ['claude', 'codex']) {
+    const item = { kind: 'skill', agent, level: 'user', name: `poly-${id}` };
+    await poly.post('/api/integrations', text !== null ? { kind: 'customize', action: 'write', item, text }
+      : { kind: 'customize', action: 'remove', item }).catch(error => refused.push(error.message));
+  }
+  await readPromptSkills();
+  if (refused.length) throw new Error(refused.join(' '));
+};
+async function switchPrompt(id, on) {
+  poly.prompts.set(id, { off: !on });
+  let failure = null;
+  try { await writePrompt(id, on ? poly.prompts.get(id).text : null); }
+  catch (error) {
+    failure = error.message;
+    if (on && !poly.prompts.get(id).on) poly.prompts.set(id, { off: true });
+  }
+  draw('extensions');
+  if (failure) rowOf(`prompt:${id}`)?.showError(failure);
+}
+function promptsPage() {
+  const rows = poly.prompts.list().map(prompt => ({
+    id: `prompt:${prompt.id}`, title: prompt.title, keywords: `prompts prompt skill command ${prompt.title} ${prompt.text}`,
+    hint: () => el('span', { class: 'settings-prompt' }, prompt.on ? el('code', { title: `Claude Code: /poly-${prompt.id} · Codex: $poly-${prompt.id}` }, `/poly-${prompt.id}`) : null,
+      prompt.on ? ' ' : null, prompt.text.split('\n')[0]),
+    controls: () => [
+      el('button', { type: 'button', class: 'icon-btn', title: `Edit ${prompt.title}`, 'aria-label': `Edit ${prompt.title}`, onclick: () => editPrompt(prompt.id) }, icon('pencil')),
+      toggle(prompt.enabled, prompt.title, (checked, node) => { node.disabled = true; void switchPrompt(prompt.id, checked); }),
+    ],
+  }));
+  return [{ rows, note: promptsError ? el('p', { class: 'setting-error', role: 'alert' }, promptsError) : null }];
+}
+async function editPrompt(id) {
+  const prompt = poly.prompts.get(id);
+  const text = el('textarea', { class: 'input', rows: '10', 'aria-label': prompt.title, value: prompt.text });
+  let finish = null;
+  const reset = prompt.edited ? button('Restore default', async () => {
+    try {
+      poly.prompts.set(id, { text: '' });
+      if (poly.prompts.get(id).on) await writePrompt(id, prompt.defaultText);
+      finish?.(true);
+      draw('extensions');
+    } catch (error) {
+      const line = text.closest('form')?.querySelector('.dialog-error');
+      if (line) { line.textContent = error.message; line.hidden = false; }
+    }
+  }) : null;
+  return shell.dialog({ title: prompt.title, className: 'dialog-wide settings-dialog', submit: 'Save', body: text, extra: reset,
+    onOpen: (node, close) => { finish = close; },
+    onSubmit: async () => {
+      const value = text.value.trim();
+      if (!value) throw new Error('A prompt needs words.');
+      poly.prompts.set(id, { text: value === prompt.defaultText ? '' : value });
+      if (poly.prompts.get(id).enabled) await writePrompt(id, value);
+      draw('extensions');
+      return true;
+    } });
+}
+
+// ---- The 7 Consolidated Pages ----------------------------------------------------------------------------------------
+const DRAW = { general, agents, appearance, git: gitPage, terminal, extensions: extensionsPage, connections: connectionsPage };
+const ON_SHOW = {
+  general: () => { readEditors(); readSitrep(); readCua(); },
+  agents: () => { readStarts(); readSubagentDefaults(); if (settingsHost) readModels(); else shell.readAgents().catch(shell.fail); },
+  git: readReviewWorktrees,
+  extensions: loadExtensionsTab,
+};
+function sectionNode(part) {
+  return el('section', { id: part.id || null, class: `settings-section${part.className ? ` ${part.className}` : ''}` },
+    part.heading ? el('h2', { class: 'group-title' }, part.heading) : null,
+    part.rows.length ? el('div', { class: 'settings-rows' }, ...part.rows.map(rowNode)) : null,
+    part.note || null);
+}
+// A page drawn again keeps the focus on the same row's control.
+function draw(name) {
+  if (!page || !DRAW[name]) return;
+  const old = sections.get(name);
+  const focused = old?.contains(document.activeElement) ? document.activeElement.closest('.setting')?.dataset.row : null;
+  for (const dispose of disposers.get(name) || []) dispose();
+  disposers.set(name, []);
+  if (name === 'agents') runsOnNodes.clear();
+  const label = pageTitle(name);
+  const node = el('div', { class: 'settings-group', dataset: { page: name, label } },
+    el('h2', { class: 'settings-title settings-page-heading', hidden: true }, label),
+    ...hostSections(name, [...DRAW[name](), ...(name === 'general' ? [{ rows: macRows() }] : [])]).map(sectionNode));
+  if (old) old.replaceWith(node); else content.insertBefore(node, empty);
+  sections.set(name, node);
+  if (name === 'appearance') filterKeys();
+  filter();
+  if (focused) node.querySelector(`.setting[data-row="${CSS.escape(focused)}"]`)?.querySelector('select, input, button')?.focus({ preventScroll: true });
+}
+// Settings search: matches every row across all pages whose indexed text contains all typed terms.
+let switchingExtensionSearch = false;
+function filter() {
+  if (!page) return;
+  const words = search.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (words.length > 0 && !switchingExtensionSearch) {
+    const extNode = sections.get('extensions');
+    const extLabelMatch = extNode && words.every(word => extNode.dataset.label.toLowerCase().includes(word));
+    const extRowMatch = extNode && [...extNode.querySelectorAll('.setting')].some(line => {
+      const text = `${line.textContent} ${line.dataset.keywords || ''}`.toLowerCase();
+      return words.every(word => text.includes(word));
+    });
+    if (extNode && !extLabelMatch && !extRowMatch) {
+      const tabs = settingsHost ? EXTENSION_TABS.filter(([id]) => id === 'mcp' || id === 'plugins') : EXTENSION_TABS;
+      const matched = tabs.find(([id, label, kw]) => id !== extensionsTab && words.every(word => `${id} ${label} ${kw}`.toLowerCase().includes(word)));
+      if (matched) {
+        switchingExtensionSearch = true;
+        try {
+          extensionsTab = matched[0];
+          draw('extensions');
+          loadExtensionsTab();
+        } finally {
+          switchingExtensionSearch = false;
+        }
+        return;
+      }
+    }
+  }
+  title.textContent = pageTitle(pageName);
+  title.hidden = words.length > 0;
+  for (const nav of navButtons) nav.classList.toggle('selected', !words.length && nav.dataset.page === pageName);
+  let found = 0;
+  for (const [name, node] of sections) {
+    const heading = node.querySelector(':scope > .settings-page-heading');
+    if (heading) heading.hidden = !words.length;
+    const bar = node.querySelector('.settings-keys-bar');
+    if (bar && name === 'appearance') bar.hidden = words.length > 0;
+    if (!words.length) {
+      node.hidden = name !== pageName;
+      for (const part of node.querySelectorAll('.setting, .settings-section')) part.hidden = false;
+      continue;
+    }
+    const pageMatch = words.every(word => node.dataset.label.toLowerCase().includes(word));
+    let matches = 0;
+    for (const line of node.querySelectorAll('.setting')) {
+      const text = `${line.textContent} ${line.dataset.keywords || ''}`.toLowerCase();
+      line.hidden = !pageMatch && !words.every(word => text.includes(word));
+      if (!line.hidden) matches += 1;
+    }
+    for (const part of node.querySelectorAll('.settings-section')) part.hidden = !pageMatch && !part.querySelector('.setting:not([hidden])');
+    node.hidden = !pageMatch && matches === 0;
+    found += pageMatch ? 1 : matches;
+  }
+  empty.hidden = !words.length || found > 0;
+}
+function unmark() { for (const node of page?.querySelectorAll('.setting.marked') || []) node.classList.remove('marked'); }
+function show(rawName, row = null) {
+  const requested = typeof rawName === 'string' ? rawName : '';
+  if (['mcp', 'plugins', 'customize', 'prompts'].includes(requested)) {
+    extensionsTab = requested;
+    if (requested === 'customize' && typeof row === 'string' && row.startsWith('customize:')) {
+      customizeSubTab = row.slice('customize:'.length) || 'skills';
+      row = null;
+    }
+  } else if (requested === 'skills') {
+    extensionsTab = 'customize';
+    customizeSubTab = 'skills';
+  }
+  let name = ALIASES[requested] || requested;
+  const holder = row ? [...sections.values()].find(node => node.querySelector(`.setting[data-row="${CSS.escape(String(row))}"]`))?.dataset.page : null;
+  if (holder && holder !== name && name !== 'connections') name = holder;
+  pageName = PAGES.some(([key]) => key === name) && (!settingsHost || HOST_PAGES.has(name)) ? name : (name ? 'general' : PAGES[0][0]);
+  if (pageName === 'extensions') draw('extensions');
+  search.value = '';
+  unmark();
+  ON_SHOW[pageName]?.();
+  filter();
+  content.parentElement.scrollTop = 0;
+  const id = row && pageName === 'connections' && !String(row).startsWith('connection:') && !['add-connection'].includes(row) ? `connection:${row}` : row;
+  const line = id ? rowOf(String(id)) : null;
+  if (line && !line.hidden) {
+    line.classList.add('marked');
+    line.scrollIntoView({ block: 'center' });
+  } else if (!row) {
+    // Scroll cleanly to merged sub-section when navigated via legacy alias.
+    const anchorSelector = requested === 'notifications' ? '.settings-notifications-section'
+      : requested === 'keys' ? '.settings-keys-container'
+      : requested === 'worktrees' ? '.setting[data-row="worktree-root"]'
+      : requested === 'sitrep' ? '.setting[data-row="sitrep-on"]'
+      : requested === 'scheduled' ? '#settings-scheduled'
+      : null;
+    const anchor = anchorSelector ? sections.get(pageName)?.querySelector(anchorSelector) : null;
+    if (anchor) anchor.scrollIntoView({ block: 'start' });
+  }
+}
+function onEscape(event) {
+  if (event.key !== 'Escape' || event.defaultPrevented || !page || capturing || document.querySelector('dialog[open], :popover-open')) return;
+  event.preventDefault();
+  const field = document.activeElement;
+  if (field?.matches?.('.settings-keys-bar input') && field.value) { field.value = ''; field.dispatchEvent(new Event('input')); return; }
+  if (search.value) { search.value = ''; filter(); } else close();
+}
+function close() {
+  if (!page || pending > 0) return;
+  document.removeEventListener('keydown', onEscape, true);
+  for (const list of disposers.values()) for (const dispose of list) dispose();
+  disposers.clear();
+  page.remove();
+  page = null;
+  notice = null;
+  capturing = null;
+  sections.clear();
+  runsOnNodes.clear();
+  (returnFocus?.isConnected ? returnFocus : null)?.focus({ preventScroll: true });
+}
+function open(name = '', row = null) {
+  const target = typeof name === 'string' ? name : '';
+  if (page) { show(target, row); if (!row) search.focus(); return true; }
+  returnFocus = document.activeElement;
+  search = el('input', { class: 'input settings-search', type: 'search', placeholder: 'Search settings', autocomplete: 'off', 'aria-label': 'Search settings' });
+  navButtons = PAGES.map(([key, label]) => el('button', { type: 'button', class: 'side-row', dataset: { page: key }, onclick: () => show(key) }, el('span', { class: 'side-label' }, label)));
+  title = el('h1', { class: 'settings-title' });
+  empty = el('p', { class: 'settings-empty', hidden: true }, 'No settings match');
+  notice = el('div', { class: 'settings-notice', 'aria-live': 'polite' });
+  content = el('div', { class: 'settings-inner' }, title, empty);
+  page = el('div', { class: `settings-page${poly.app.native ? ' native' : ''}`, role: 'region', 'aria-label': 'Settings' },
+    el('nav', { class: 'settings-nav', 'aria-label': 'Settings pages' },
+      el('div', { class: 'sidebar-top settings-top', 'data-drag': '' },
+        el('button', { type: 'button', class: 'side-row back-row', onclick: close }, icon('chevron-left'), el('span', { class: 'side-label' }, 'Back to app'))),
+      el('div', { class: 'settings-search-row' }, search, hostPicker()), settingsNavigation()),
+    el('div', { class: 'settings-main' }, el('div', { class: 'settings-main-top', 'data-drag': '' }), notice, el('div', { class: 'settings-content' }, content)));
+  search.addEventListener('input', () => { unmark(); filter(); });
+  page.addEventListener('pointerdown', unmark);
+  document.addEventListener('keydown', onEscape, true);
+  document.body.append(page);
+  for (const [key] of PAGES) draw(key);
+  show(target, row);
+  if (!row) search.focus();
+  return true;
+}
+
+// Expose every row across all pages for ⌘K quick search under Actions & Settings.
+function rows() {
+  const out = [];
+  for (const [name, label] of PAGES) {
+    for (const part of DRAW[name]()) {
+      for (const spec of part.rows) out.push({ page: name, pageTitle: label, row: spec.id, title: spec.label || spec.title, keywords: spec.keywords || '' });
+    }
+  }
+  // Include Keyboard shortcuts (rendered inside Appearance & Keys) and Extensions sub-tabs for ⌘K search.
+  for (const part of keys()) {
+    for (const spec of part.rows) out.push({ page: 'appearance', pageTitle: 'Appearance & Keys', row: spec.id, title: spec.label || spec.title, keywords: spec.keywords || '' });
+  }
+  for (const [tabId, tabTitle, kw] of [
+    ['mcp', 'MCP servers', 'mcp servers integrations tools claude codex antigravity'],
+    ['plugins', 'Plugins', 'plugins marketplaces install enable disable claude codex antigravity'],
+    ['customize', 'Customize', 'customize skills commands sub-agents hooks instructions'],
+    ['prompts', 'Prompts', 'prompts skill command templates'],
+  ]) {
+    if (!out.some(entry => entry.page === 'extensions' && entry.title === tabTitle)) {
+      out.push({ page: tabId, pageTitle: 'Extensions', row: null, title: tabTitle, keywords: kw });
+    }
+  }
+  return out;
+}
+
+const mediaGeneral = DRAW.general;
+DRAW.general = () => {
+  const capabilities = mediaCapabilities();
+  const mediaRows = [];
+  if (capabilities.audio) mediaRows.push({ id: 'media-microphone', title: 'Microphone', keywords: 'microphone recording dictation audio input',
+    controls: () => button('Choose…', () => chooseMicrophone().catch(error => rowOf('media-microphone')?.showError(error.message))) });
+  if (capabilities.dictation) mediaRows.push(
+    { id: 'dictation-mode', title: 'Hold the shortcut to dictate', tip: 'Off: press it to start and again to finish', keywords: 'hold toggle recording dictation shortcut',
+      controls: () => toggle(poly.store.get('media-dictation-mode', 'toggle') === 'hold', 'Hold the shortcut to dictate',
+        checked => prefer('media-dictation-mode', checked ? 'hold' : 'toggle')) });
+  return [...mediaGeneral(), ...(mediaRows.length ? [{ heading: 'Dictation', rows: mediaRows }] : []),
+    ...(settingsHost ? [] : [
+      {
+        id: 'settings-scheduled',
+        heading: 'Scheduled tasks',
+        className: 'settings-integration-section settings-scheduled-section',
+        rows: [{
+          id: 'scheduled-tasks',
+          title: 'Scheduled tasks',
+          untitled: true,
+          keywords: 'scheduled tasks automations cron recurring timer schedule',
+          body: () => {
+            const host = el('div', { class: 'settings-scheduled-host' });
+            const dispose = mountSchedules(host, close);
+            disposers.get('general')?.push(dispose);
+            return host;
+          },
+        }],
+      },
+      { heading: 'Computer & Browser Use', rows: cuaRows() },
+      { heading: 'SITREP', rows: sitrepRows() },
+    ])];
+};
+poly.on('media-ready', () => draw('general'));
+poly.on('settings', () => { draw('general'); draw('agents'); draw('git'); });
+poly.on('agents', () => { if (page && pageName === 'agents') readModels(); draw('agents'); if (page && pageName === 'general') draw('general'); });
+poly.on('usage', event => {
+  const node = runsOnNodes.get(event?.agent);
+  if (!node || event?.connection) return;
+  node.textContent = poly.usage.runsOn(event.agent) || '';
+});
+poly.on('cua', event => {
+  const status = event?.status || event;
+  if (status && typeof status === 'object') {
+    cuaLiveStatus = { ...(cuaLiveStatus || {}), ...status };
+    if (page && pageName === 'general') draw('general');
+  }
+});
+poly.on('keys', () => { if (!capturing) draw('appearance'); });
+poly.on('notification-outcome', () => draw('appearance'));
+poly.on('prefs', ({ key } = {}) => {
+  if (key === 'send-shortcut') draw('appearance');
+  if (!syncingStatusBar && (key === 'status-bar' || key === 'status-bar.items')) draw('appearance');
+});
+poly.on('connection', data => { draw('connections'); afterConnect(data?.status); });
+window.addEventListener('focus', () => {
+  if (page && pageName === 'general' && !settingsHost) readCua({ fresh: false });
+});
+poly.on('route', close);
+export { open, rows, draw, tell };

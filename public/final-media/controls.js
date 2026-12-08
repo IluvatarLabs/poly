@@ -1,0 +1,105 @@
+// Only controls that the first screen draws, command registration and native capability metadata live here.
+// Dialog/capture implementation is imported at the user's action, as files.js defers its renderer.
+import { poly, shell } from '../core.js';
+const { el, toast } = poly.ui;
+const native = () => window.webkit?.messageHandlers?.media;
+const available = () => Boolean(poly.state.project && document.querySelector('.tab-chat:not(.chat-away) .composer-input:not(:disabled)') && poly.tabs.isShown('chat'));
+let capabilities = { audio: false, dictation: false };
+let busy = false, mounted = false, feature;
+// Current dictation state rendered on the button: 'idle', 'starting', 'recording', or 'transcribing' (`media.js`).
+let dictation = 'idle';
+let ready = Promise.resolve();
+let stylesheet;
+
+function mediaStyles() {
+  stylesheet ||= new Promise((resolve, reject) => {
+    const link = el('link', { rel: 'stylesheet', href: poly.url('/media.css') });
+    link.onload = resolve;
+    link.onerror = () => { link.remove(); stylesheet = null; reject(new Error('Media styles could not load. Try again.')); };
+    document.head.append(link);
+  });
+  return stylesheet;
+}
+
+export const mediaCapabilities = () => ({ ...capabilities });
+export function setMediaBusy(value) { busy = value; sync(); }
+export function setDictationState(value) { dictation = value; sync(); }
+async function implementation() {
+  await Promise.all([ready, mediaStyles()]);
+  feature ||= import('../media.js').then(module => { module.mount(); return module; }).catch(error => { feature = null; throw error; });
+  return feature;
+}
+const execute = (action, ...args) => implementation().then(module => module.perform(action, ...args)).catch(error => toast(error.message, { error: true }));
+export const chooseMicrophone = () => implementation().then(module => module.chooseMicrophone());
+
+function registerDictation() {
+  // Without on-device dictation the dictation key still says why it cannot start, in the app's words
+  // (`Transcription.swift`); with no title, no menu, palette or shortcut lists it.
+  if (!capabilities.dictation) {
+    poly.commands.register('media.dictation', { run: () => toast('On-device dictation is not available in this build or language.', { error: true }) });
+    return;
+  }
+  poly.commands.register('media.dictation', { title: 'Dictation', key: null, run: () => execute('dictation') });
+}
+
+// Icon-only dictation button left of Send (microphone icon, switching to a filled square while recording), with its
+// action name and shortcut in the tooltip. Drawn on the page's 24-unit stroke grid.
+const MIC = 'M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3zM19 11a7 7 0 0 1-14 0M12 18v3';
+function micIcon() {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('class', 'icon icon-mic');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  path.setAttribute('d', MIC);
+  svg.append(path);
+  return svg;
+}
+function sync() {
+  const actions = document.querySelector('.tab-chat:not(.chat-away) .composer-actions');
+  if (actions && capabilities.dictation && !actions.querySelector('.media-dictate')) {
+    actions.insertBefore(el('button', { type: 'button', class: 'icon-btn media-dictate', onclick: () => execute('toggle') }), actions.querySelector('.round-btn'));
+  }
+  const key = poly.commands.keyLabel?.('media.dictation') || '';
+  for (const control of actions?.querySelectorAll('.media-dictate') || []) {
+    const recording = dictation === 'recording';
+    const words = recording ? 'Stop dictation' : dictation === 'transcribing' ? 'Transcribing…' : 'Dictate';
+    if (control.dataset.state !== dictation || !control.firstChild) {
+      control.dataset.state = dictation;
+      control.replaceChildren(recording ? poly.ui.icon('stop') : micIcon());
+    }
+    control.title = `${words}${key && dictation === 'idle' ? ` ${key}` : ''}`;
+    control.setAttribute('aria-label', words);
+    control.setAttribute('aria-pressed', String(recording));
+    control.setAttribute('aria-busy', String(dictation === 'starting' || dictation === 'transcribing'));
+    // While it records it stays a button: a click finishes it.
+    control.disabled = !recording && (busy || !available());
+  }
+}
+
+export function mount() {
+  if (mounted) return;
+  mounted = true;
+  // The app declares microphone/speech usage in Info.plist. This metadata read requests no permissions; capture and
+  // recording start only on user action in the lazy-loaded implementation.
+  if (native()) ready = native().postMessage({ action: 'capabilities' }).then(value => { capabilities = value; registerDictation(); sync(); shell.emit('media-ready'); }).catch(error => { toast(error.message, { error: true }); throw error; });
+  else {
+    const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
+    const speech = Speech ? new Speech() : null;
+    capabilities = { audio: Boolean(navigator.mediaDevices?.getUserMedia && window.MediaRecorder), dictation: Boolean(speech && 'processLocally' in speech && navigator.mediaDevices?.getUserMedia) };
+    registerDictation();
+  }
+  ready.catch(() => {});
+  // The page's own shortcut, held: its release is heard here, so that it follows the press however soon the dictation
+  // module has loaded (both go through `execute`, in order).
+  document.addEventListener('keyup', event => {
+    if (!capabilities.dictation || poly.store.get('media-dictation-mode', 'toggle') !== 'hold') return;
+    const command = poly.commands.list().find(item => item.id === 'media.dictation');
+    if (shell.parseKey(command?.key).some(key => key.code ? key.code === event.code : key.key === event.key)) execute('finish');
+  });
+  for (const event of ['route', 'chat', 'tabs', 'connection']) poly.on(event, () => queueMicrotask(sync));
+  document.addEventListener('click', event => {
+    const image = event.target.closest?.('.composer-attachments img');
+    if (image) execute('preview', image);
+  });
+}

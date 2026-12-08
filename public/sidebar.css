@@ -1,0 +1,621 @@
+/*
+ * Sidebar styles: rows, drag and drop, filter field, By worktree, History and its full view, lower "This chat"
+ * panel and divider, tag dots and Tags dialog, second line, filter state, Edit project, Local environment, and
+ * remote folder browsing. Loaded after `styles.css` and scoped to `#sidebar` or sidebar dialogs (except tag dots,
+ * which also appear as marks in context menus). Sizes use the shared scale (`--text-*`, `--radius-*`, `--space-*`);
+ * primary text uses `--fg`, metadata uses `--fg-muted`. No colour token is defined here.
+ */
+
+/* ---- Section dividers -----------------------------------------------------------------------------------------------
+   A full-width line in the theme's strong border colour between the top rows and the list, under the Pinned section,
+   between machines, over the lower part and over the foot. `--border` sits at ~1.1:1 on Poly Light's sidebar and is
+   nearly invisible there; `--border-strong` keeps section boundaries clearly legible in both dark and light themes. */
+#sidebar { --side-rule: var(--border-strong); --mark-ground: var(--bg-sunken); border-right-color: var(--side-rule); }
+#sidebar .side-head { padding-bottom: var(--space-2); border-bottom: 1px solid var(--side-rule); }
+/* Pinned is the list's first section and ends with a full-width line in the sidebar's rule colour, 8 px under its last
+   row and 8 px over the projects (16 px between). Because the list head stands above Pinned, this divider cleanly
+   closes the Pinned section before the regular project list starts. */
+#sidebar .pinned-group { position: relative; margin: 0 0 var(--space-2); padding: 0 0 var(--space-2); }
+#sidebar .pinned-group::after { content: ""; position: absolute; right: calc(-1 * var(--space-2)); bottom: 0; left: calc(-1 * var(--space-2)); border-bottom: 1px solid var(--side-rule); }
+
+/* ---- The list's place ------------------------------------------------------------------------------------------ */
+#sidebar .side-body { display: flex; flex-direction: column; flex: 1 1 0; min-height: calc(120px + var(--row) + var(--space-3)); }
+/* Gives History the sidebar's full height while shown. */
+#sidebar .history-away { display: none !important; }
+
+/* ---- This chat, under the list --------------------------------------------------------------------------------------
+   As tall as its lines up to 40 % of the sidebar until dragged, then up to the user's dragged height; gives way first
+   when the window is short so the list above keeps its 120 px minimum (`.side-body`). */
+#sidebar .lower-part { position: relative; display: flex; flex-direction: column; flex: 0 1 auto; min-height: 30px; max-height: 40%; }
+/* Full-width divider above inset rows, matching VS Code's pane border. */
+#sidebar .lower-part::before { content: ""; position: absolute; top: 0; right: 0; left: 0; border-top: 1px solid var(--side-rule); }
+#sidebar .lower-marks { display: inline-flex; align-items: center; gap: 2px; }
+/* With no chat open the part holds nothing, so neither it nor its divider line is drawn. */
+#sidebar .lower-part:not(:has(.lower-section:not([hidden]))) { display: none; }
+#sidebar .lower-scroll { flex: 0 1 auto; min-height: 0; overflow-x: hidden; overflow-y: auto; padding: var(--space-1) var(--space-2); }
+/* Its right-click opens the lines' menu, so it is chrome, never selected text (as Pinned's heading, `.pinned-heading`). */
+#sidebar .lower-heading { display: flex; align-items: center; height: var(--row); user-select: none; -webkit-user-select: none; }
+/* A section's heading, VS Code's pane header (`.monaco-pane-view .pane > .pane-header`: the twisty first, then the title in
+   the heavier weight) in Poly's sizes: the chevron, then its title in the text colour, never the grey of metadata. */
+#sidebar .lower-toggle {
+  display: flex; align-items: center; gap: var(--space-2); flex: 1; min-width: 0; height: var(--row); padding: 0 var(--space-2);
+  border: 0; border-radius: var(--radius-lg); background: transparent; color: var(--fg); font-size: var(--text-sm); font-weight: var(--weight-bold); line-height: 18px; text-align: left;
+}
+#sidebar .lower-toggle:hover { background: var(--hover); }
+#sidebar .lower-toggle .icon { flex: none; width: 14px; height: 14px; color: var(--fg-muted); transition: transform var(--basic) ease; }
+#sidebar .lower-toggle[aria-expanded="false"] .icon { transform: rotate(-90deg); }
+#sidebar .lower-tools { display: flex; align-items: center; gap: var(--space-1); flex: none; color: var(--fg-muted); font-size: var(--text-sm); line-height: 18px; }
+#sidebar .lower-checked { white-space: nowrap; font-variant-numeric: tabular-nums; }
+#sidebar .lower-line {
+  position: relative; display: flex; align-items: center; gap: var(--space-2); width: 100%; height: var(--row); min-width: 0; padding: 0 var(--space-2);
+  border: 0; border-radius: var(--radius-lg); background: transparent; color: var(--fg); font-size: var(--text-sm); line-height: 20px; text-align: left;
+}
+#sidebar button.lower-line:hover { background: var(--hover); }
+#sidebar .lower-line > .icon { color: var(--fg-muted); }
+#sidebar .lower-label { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#sidebar .lower-end { display: flex; align-items: center; gap: 6px; flex: none; margin-left: auto; color: var(--fg-muted); font-size: var(--text-sm); line-height: 18px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+/* A count at a line's end at the caption size, as an age is; a word there (a machine, "Attached", what a file had done to
+   it, a server's state) at the secondary size. */
+#sidebar .lower-count { color: var(--fg-muted); font-size: var(--text-xs); white-space: nowrap; }
+#sidebar .lower-word { color: var(--fg-muted); font-size: var(--text-sm); white-space: nowrap; }
+#sidebar .lower-small { height: 22px; padding: 0 var(--space-2); border-radius: var(--radius-md); font-size: var(--text-sm); }
+#sidebar .lower-tools .icon-btn { width: 24px; height: 24px; }
+/* The card's labelled rows: label at the left in secondary colour, value at the right in primary ink,
+   both 13 px, truncating the value first when the sidebar is narrow (full text in tooltip). */
+#sidebar .card-line > .lower-label { flex: none; color: var(--fg-muted); }
+#sidebar .lower-value { display: flex; align-items: center; justify-content: flex-end; gap: 6px; flex: 1 1 auto; min-width: 0; margin-left: auto; color: var(--fg); font-size: var(--text-sm); line-height: 18px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+#sidebar .lower-words { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+#sidebar .lower-machine { display: inline-flex; align-items: center; flex: 0 1 auto; min-width: 0; color: var(--fg-muted); }
+#sidebar .lower-machine .connection-mark { margin-inline-end: 5px; }
+/* MCP: one line, as every line of the card: three or fewer servers by name after each one's state's dot, the last name
+   cut first; more, or names that do not fit, a count for each state, whole, a count with no room given up whole, never
+   a number without its word (`lower.js` `mcpLine`, `fitServers`); a last count wider than the line cut at its end (`tight`).
+   One Reconnect at the line's end, over its right padding, as a row's tools stand. */
+#sidebar .lower-servers { display: flex; justify-content: flex-end; min-width: 0; overflow: hidden; white-space: nowrap; }
+#sidebar :is(.lower-named, .lower-counted) { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-2); min-width: 0; }
+#sidebar :is(.lower-named, .lower-counted, .lower-server)[hidden] { display: none; }
+#sidebar .lower-counted { flex: none; }
+#sidebar .lower-server { display: inline-flex; align-items: center; gap: 5px; flex: 0 1 auto; min-width: 0; }
+#sidebar .lower-counted > .lower-server { flex: none; }
+#sidebar .lower-counted.tight { flex: 0 1 auto; }
+#sidebar .lower-counted.tight > .lower-server { flex: 0 1 auto; }
+#sidebar .lower-more { flex: none; color: var(--fg-muted); font-variant-numeric: tabular-nums; }
+#sidebar .lower-more[hidden] { display: none; }
+#sidebar .lower-server > .lower-dot + .lower-words { flex: 0 1 auto; }
+#sidebar .lower-server[data-tone="bad"] { color: var(--danger); }
+#sidebar .lower-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--fg-muted); }
+#sidebar .lower-dot[data-tone="ok"] { background: var(--success); }
+#sidebar .lower-dot[data-tone="warn"] { background: var(--warning); }
+#sidebar .lower-dot[data-tone="bad"] { background: var(--danger); }
+#sidebar .lower-mcp { position: relative; }
+#sidebar .lower-mcp > .card-line { padding-right: calc(var(--space-1) + 24px + var(--space-1)); }
+#sidebar .lower-mcp > .lower-reconnect { position: absolute; top: 50%; right: var(--space-1); width: 24px; height: 24px; transform: translateY(-50%); }
+/* The dropdown list over Sources, drawn as the page's menus are. */
+#sidebar .lower-pop {
+  position: fixed; inset: auto; margin: 0; max-height: 360px; overflow-y: auto; padding: var(--space-1);
+  border: 1px solid var(--border-strong); border-radius: var(--radius-2xl); background: var(--overlay-bg); color: var(--fg); box-shadow: var(--shadow-lg);
+}
+#sidebar .lower-pop:popover-open { display: flex; flex-direction: column; }
+#sidebar .lower-pop .group-title { margin: var(--space-1) var(--space-2); }
+#sidebar .lower-query { margin: 0; padding: 0 var(--space-2) var(--space-1) calc(var(--space-2) + 16px + var(--space-2)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-muted); font-size: var(--text-sm); line-height: 18px; }
+
+/* ---- The list's head: view switch, sort and tools, tags, and filter field when active; active controls filled. ---- */
+#sidebar .icon-btn.filled { background: var(--active); color: var(--fg-strong); }
+/* Keep the list head flush with the rows below without an extra divider line. */
+#sidebar .list-head { display: flex; flex-direction: column; flex: none; }
+#sidebar .tag-bar[hidden] { display: none; }
+/* The view switcher spans the sidebar width, sizing each option to its label and sharing remaining space (like
+   AppKit's segmented control) so four options ("Projects", "List", "Worktrees", "Machines") stay legible without
+   truncating longer labels. */
+#sidebar .view-switch { display: flex; gap: 2px; flex: none; margin: var(--space-2) var(--space-3) 0; padding: 2px; border-radius: var(--radius-md); background: var(--hover); }
+#sidebar .view-choice {
+  flex: 1 1 auto; min-width: 0; height: 24px; padding: 0 2px; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--fg-muted);
+  font-size: var(--text-sm); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+#sidebar .view-choice:hover { color: var(--fg); }
+#sidebar .view-choice[aria-checked="true"] { background: var(--bg-raised); color: var(--fg-strong); font-weight: var(--weight-medium); box-shadow: var(--shadow-sm); }
+/* Keep the sort label untruncated beside the five header tools (Activity, Filter by name, Filter, Import, Add) at the
+   275 px default sidebar width using 8 px horizontal padding and 2 px tool gaps. */
+#sidebar .list-head > .projects-heading { margin-top: var(--space-1); padding: 0 var(--space-2); font-size: var(--text-sm); font-weight: var(--weight-medium); }
+#sidebar .projects-heading > .heading-tools { gap: 2px; }
+#sidebar .projects-heading > .heading-tools > .icon-btn { opacity: 1; }
+/* The sort, its value in words where "Projects" stood (Orca's Sort by row shows its value, `OptionChoiceSubmenu.tsx`). */
+#sidebar .view-sort {
+  display: inline-flex; align-items: center; gap: var(--space-1); min-width: 0; height: 26px; padding: 0 var(--space-2); margin-left: calc(-1 * var(--space-1)); border: 0; border-radius: var(--radius-sm);
+  background: transparent; color: var(--fg-strong); font-size: var(--text-sm); font-weight: var(--weight-medium); white-space: nowrap;
+}
+#sidebar .view-sort:hover, #sidebar .view-sort[aria-expanded="true"] { background: var(--hover); }
+#sidebar .view-sort .icon { flex: none; width: 12px; height: 12px; color: var(--fg-muted); }
+#sidebar .view-sort-words { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* Activity: the count of active chats at its corner, matching Filter's badge, in the link colour while chats are
+   working or unread and the warning colour while one needs user input. */
+#sidebar .activity-button { position: relative; }
+#sidebar .activity-count {
+  position: absolute; top: -3px; right: -3px; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px; background: var(--link); color: var(--on-primary);
+  font-size: var(--text-xs); font-weight: var(--weight-medium); line-height: 16px; text-align: center; font-variant-numeric: tabular-nums; pointer-events: none;
+}
+#sidebar .activity-count[data-tone="warn"] { background: var(--warn); }
+#sidebar .tag-chip-clear .icon-activity { width: 14px; height: 14px; }
+/* Filter, with the count of filters on at its corner (Orca's `SidebarFilter.tsx`). */
+#sidebar .filter-button { position: relative; }
+#sidebar .filter-count {
+  position: absolute; top: -3px; right: -3px; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px; background: var(--primary); color: var(--on-primary);
+  font-size: var(--text-xs); font-weight: var(--weight-medium); line-height: 16px; text-align: center; font-variant-numeric: tabular-nums;
+}
+/* Self-explanatory Tags bar — tonal chips (never outline-only), live counts, instant Clear & + Tag. A chip's name
+   uses `--text-sm` and its count uses `--text-xs` (12 px is reserved for ages, counts and badges). */
+#sidebar .tag-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); flex: none; padding: var(--space-1) var(--space-3) var(--space-1); }
+#sidebar .tag-bar-label { flex: none; margin-right: 2px; color: var(--fg-muted); font-size: var(--text-sm); font-weight: var(--weight-bold); line-height: 20px; }
+#sidebar .tag-chip {
+  display: inline-flex; align-items: center; gap: 5px; max-width: 100%; height: 24px; padding: 0 var(--space-2); border: 1px solid transparent; border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--fg) 6%, transparent); color: var(--fg); font-size: var(--text-sm); font-weight: var(--weight-medium); white-space: nowrap;
+  transition: background var(--basic) ease, color var(--basic) ease, border-color var(--basic) ease;
+}
+#sidebar .tag-chip:hover { background: color-mix(in srgb, var(--fg) 12%, transparent); color: var(--fg-strong); }
+#sidebar .tag-chip[aria-pressed="true"] { border-color: color-mix(in srgb, var(--accent) 45%, transparent); background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--fg-strong); }
+#sidebar .tag-chip-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+#sidebar .tag-chip-count { flex: none; color: var(--fg-muted); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+#sidebar .tag-chip[aria-pressed="true"] .tag-chip-count { color: var(--fg); }
+#sidebar .tag-chip-clear { background: color-mix(in srgb, var(--fg) 10%, transparent); color: var(--fg-strong); }
+#sidebar .tag-chip-clear .icon { width: 12px; height: 12px; }
+#sidebar .tag-chip-add { width: 24px; height: 24px; }
+#sidebar .tag-chip-add .icon { width: 14px; height: 14px; }
+#sidebar .filter-row { display: flex; align-items: center; gap: var(--space-1); flex: none; padding: var(--space-1) var(--space-3); }
+#sidebar .filter-row[hidden] { display: none; }
+#sidebar .filter-field { flex: 1; min-width: 0; font-size: var(--text-sm); }
+#sidebar .filter-row .icon-btn { width: 24px; height: 24px; }
+
+/* ---- A chat's row: agent logo, title, marks, and state or age at its end ------------------------------------------- */
+/* The mark slot holds the agent's logo with the unread dot at its corner. */
+#sidebar .chat-mark .icon-terminal { width: 14px; height: 14px; color: var(--fg-muted); }
+#sidebar .chat-mark.unread .unread-dot { position: absolute; top: -1px; right: -2px; width: 7px; height: 7px; box-shadow: 0 0 0 2px var(--bg-sunken); }
+#sidebar .chat-mark.unread:not(:has(.agent-mark, .icon)) .unread-dot { position: static; box-shadow: none; }
+#sidebar .chat-row.unread .chat-title { color: var(--fg-strong); font-weight: var(--weight-medium); }
+#sidebar .chat-pin { display: inline-grid; place-items: center; flex: none; width: 14px; height: 14px; color: var(--fg-muted); }
+#sidebar .chat-pin .icon { width: 12px; height: 12px; }
+#sidebar .chat-row.selected .chat-pin { color: var(--fg); }
+#sidebar .pinned-group .chat-pin { display: none; }
+/* Remote Control on: a phone icon after the title (like a pin), in the link colour while the bridge is live. */
+#sidebar .chat-remote { display: grid; place-items: center; flex: none; color: var(--link); }
+#sidebar .chat-remote .icon { width: 12px; height: 12px; }
+/* A chat whose log could not be read, shown above the projects with a warning-coloured mark. */
+#sidebar .unreadable-chats { margin-bottom: var(--space-2); }
+#sidebar .unreadable-row .chat-mark { color: var(--warn); }
+#sidebar .fork-mark { color: var(--fg-muted); }
+/* What stands between the title and the end takes the remaining space so the end stays stable on hover and row tools
+   never cover the age. */
+/* A chat row's line 1 is one box (`.chat-main`) that never wraps: its title gives way first, never its end. */
+#sidebar .chat-main { display: flex; align-items: center; gap: var(--space-2); flex: 1 1 auto; min-width: 0; }
+#sidebar :is(.chat-row, .chat-main, .hist-row, .row-main, .machine-line) > .row-gap { flex: 1 1 0; min-width: 0; }
+#sidebar :is(.chat-row, .chat-main, .hist-row) > :is(.chat-pr, .row-tools, .row-end) { margin-left: 0; }
+#sidebar .side-row:is(:hover, :focus-visible, :has(:focus-visible), :has([aria-expanded="true"])) > .row-end,
+#sidebar .chat-row:is(:hover, :focus-visible, :has(:focus-visible), :has([aria-expanded="true"])) > .chat-main > .row-end { display: flex; }
+#sidebar :is(.side-row, .chat-main, .row-main) > :is(.row-tools, .row-end) { margin: 0; }
+#sidebar .row-tools .icon-btn { width: 24px; height: 24px; }
+/* The row's hover tools stand at its right edge after its end: on hover a state's words give way to its icon, so the
+   title keeps its room and the age stays whole. */
+#sidebar .side-row:is(:hover, :focus-visible, :has(:focus-visible), :has([aria-expanded="true"])) .chat-state > :not(.icon, .spinner) { display: none; }
+/* State at the row's end in its semantic colour (icon + text, never a pill): working with elapsed time in link colour,
+   waiting on the user in warning colour, failure in danger colour. */
+:is(#sidebar, .palette, .history-full) .chat-state { display: inline-flex; align-items: center; gap: var(--space-1); flex: none; color: var(--fg-muted); font-size: var(--text-xs); font-weight: var(--weight-medium); line-height: 16px; white-space: nowrap; }
+:is(#sidebar, .palette, .history-full) .chat-state .icon { width: 12px; height: 12px; }
+:is(#sidebar, .palette, .history-full) .chat-state .spinner { width: 10px; height: 10px; }
+:is(#sidebar, .palette, .history-full) .chat-state[data-tone="work"] { color: var(--link); }
+:is(#sidebar, .palette, .history-full) .chat-state[data-tone="warn"] { color: var(--warn); }
+:is(#sidebar, .palette, .history-full) .chat-state[data-tone="danger"] { color: var(--danger); }
+/* A state said in words (a wait, a failure) at the secondary size, as the Codex app's "Needs input" (13 px); a running
+   time and a count stay at the caption size, as an age does, so the column of figures is one size. */
+:is(#sidebar, .palette, .history-full) .chat-state:is([data-tone="warn"], [data-tone="danger"]) { font-size: var(--text-sm); }
+:is(#sidebar, .palette, .history-full) .state-time { font-variant-numeric: tabular-nums; font-weight: var(--weight); }
+/* Ages use `--fg-muted`, meeting 4.5:1 contrast on default, hovered, and selected rows. */
+:is(#sidebar, .history-full) .age { color: var(--fg-muted); }
+
+/* ---- Rows: tags, second line, and remote machine indicators ------------------------------------------------------- */
+:is(#sidebar, .menu, .tags-dialog, .history-full) .tag-dot { display: inline-block; flex: none; width: 8px; height: 8px; border-radius: 9999px; background: var(--muted); }
+:is(#sidebar, .menu, .tags-dialog, .history-full) .tag-dot[data-color="blue"] { background: var(--gemini); }
+:is(#sidebar, .menu, .tags-dialog, .history-full) .tag-dot[data-color="amber"] { background: var(--warning); }
+:is(#sidebar, .menu, .tags-dialog, .history-full) .tag-dot[data-color="green"] { background: var(--success); }
+:is(#sidebar, .menu, .tags-dialog, .history-full) .tag-dot[data-color="red"] { background: var(--danger); }
+/* A row's tags by name (`projects.js` `tagChips`): SITREP's tag chip (`chips.css` `.chip`: a thin outline, 0 6px, the
+   small size in the second ink) with the tag's dot before its name; the name in the text colour, never the grey. */
+/* Where the line is short, a chip that does not fit wraps onto a row that is not shown, so a tag is shown whole or not at
+   all, never cut to a few letters (the row's tooltip and its menu's Tag › name them all). */
+:is(#sidebar, .history-full) .tag-chips { display: inline-flex; flex-wrap: wrap; align-items: center; align-content: flex-start; gap: 0 var(--space-1); flex: 0 1 auto; min-width: 0; max-height: 18px; overflow: hidden; }
+:is(#sidebar, .history-full) .tag-label {
+  display: inline-flex; align-items: center; gap: 5px; flex: 0 0 auto; max-width: 128px; height: 18px; padding: 0 6px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm);
+  /* Outlined rather than filled: a tag on a row is metadata, not a button. Its label uses `--text-sm` (12 px is reserved
+   for ages, counts and badges). */
+  color: var(--fg); font-size: var(--text-sm); font-weight: var(--weight-medium); line-height: 16px;
+}
+:is(#sidebar, .history-full) .tag-label .tag-dot { width: 6px; height: 6px; }
+:is(#sidebar, .history-full) .tag-label-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#sidebar .chat-row.has-line { flex-wrap: wrap; height: auto; min-height: 50px; padding-top: 5px; padding-bottom: 5px; row-gap: 0; }
+#sidebar .chat-row.has-line > .chat-main { flex-basis: 100%; }
+/* Prevent row height jitter on hover: rows with a second line have 21 px first-line height while tools are 24 px tall,
+   so tools overhang 2 px vertically into row padding to keep resting and hover heights identical. */
+#sidebar .chat-row.has-line > .chat-main > .row-tools { margin-block: -2px; }
+#sidebar .chat-row.has-line .chat-mark { top: 15px; }
+/* Second line at secondary size (`--text-sm`, matching `.hist-line`) for readability. */
+#sidebar .chat-line { display: flex; align-items: center; gap: var(--space-3); flex-basis: 100%; order: 10; min-width: 0; color: var(--fg-muted); font-size: var(--text-sm); line-height: 18px; }
+#sidebar .chat-line-part { display: inline-flex; align-items: center; gap: var(--space-1); min-width: 0; }
+#sidebar .chat-line .icon { flex: none; width: 12px; height: 12px; }
+#sidebar .chat-line-words { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* ---- Chats nested inside a project ----------------------------------------------------------------------------------
+   Indent a project's chats one level in from the project heading so folders and sessions are clearly distinct at a
+   glance: the chat's agent logo aligns under the project's name and the title sits past it, like a Finder outline.
+   Rows outside a project (Pinned, flat list, section, History) remain flush at the left edge. */
+#sidebar .project:has(> .project-row) .chat-row { padding-left: calc(var(--space-6) * 2 + var(--space-2)); }
+#sidebar .project:has(> .project-row) .chat-row .chat-mark { left: calc(var(--space-6) + var(--space-2)); }
+#sidebar .project:has(> .project-row) .show-more { padding-left: calc(var(--space-6) * 2 + var(--space-2)); }
+/* The project is the heading: its name in the medium weight (T3's folder header `font-medium`,
+   `SidebarProjectFolderHeader.tsx` 92; Orca's project header `font-semibold`, `SectionHeader.tsx` 332), a chat's title in
+   the regular one; the chat in use is marked by its row's colour, as T3's and the Codex app's are, not by weight, which
+   an unread title keeps. */
+/* Keep a project's name in regular `--fg` ink and medium weight for balanced hierarchy in the sidebar list. */
+#sidebar .project-row .project-label { font-weight: var(--weight-medium); }
+/* General's folder after its name (`projectRow`), as 0.2.0 drew it, at the secondary size: 12 px was under the floor. */
+#sidebar .project-home-hint { flex: none; padding: 0 6px; border-radius: var(--radius-sm); background: color-mix(in srgb, var(--fg) 7%, transparent); color: var(--fg-muted); font-family: var(--mono); font-size: var(--text-sm); line-height: 18px; }
+#sidebar .chat-row.selected { font-weight: var(--weight); }
+/* An open project's group ends with room before the next project (T3: each folder group `mt-2`,
+   `SidebarProjectFolderHeader.tsx` 74); closed projects stay one under another, as the Codex app lists them. */
+#sidebar .project:has(> .project-row):has(.chat-row) + .project { margin-top: var(--space-2); }
+/* By worktree: a tree is a row of its own, one level in under its project's name, its branch mark in the link colour
+   while the open chat works in it, its name in the text colour and "Primary" after the main checkout's; its chats sit
+   one level further in, their logos under its name. */
+#sidebar .tree-row { padding-left: calc(var(--space-6) + var(--space-2)); }
+#sidebar .tree-icon { display: grid; place-items: center; flex: none; width: 16px; height: 16px; color: var(--fg-muted); }
+#sidebar .tree-icon .icon { width: 16px; height: 16px; }
+#sidebar .tree-row.current .tree-icon { color: var(--link); }
+#sidebar .worktree-words { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg); font-weight: var(--weight-medium); }
+#sidebar .worktree-primary { flex: none; color: var(--fg-muted); font-size: var(--text-sm); }
+#sidebar .tree-row > .row-gap { flex: 1 1 0; min-width: 0; }
+#sidebar .project .worktree-group .chat-row { padding-left: calc(var(--space-6) * 3 + var(--space-2)); }
+#sidebar .project .worktree-group .chat-row .chat-mark { left: calc(var(--space-6) * 2 + var(--space-2)); }
+#sidebar .project .worktree-group .show-more { padding-left: calc(var(--space-6) * 3 + var(--space-2)); }
+/* A chat's pull request number at the row's end before its state or age, coloured by check status while open (matching
+   `workbench.css`), or in metadata colour when draft, merged or closed. */
+#sidebar .chat-pr { flex: none; color: var(--fg-muted); font-size: var(--text-xs); line-height: 16px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+#sidebar .chat-pr[data-checks="passing"] { color: var(--success); }
+#sidebar .chat-pr[data-checks="pending"] { color: var(--warning); }
+#sidebar .chat-pr:is([data-checks="failing"], [data-checks="conflicts"]) { color: var(--danger); }
+/* A project's remote machine label: the machine's mark, its status dot at the corner, and its name as a button that
+   opens the machine's menu; while disconnected, the line under the project shows its state, reason and recovery action.
+   Pinned to the right edge of both project rows and Pinned project headings via one shared rule: the folder name fills
+   the space between (`.side-label`, `.pinned-project-name`), and hover actions sit to the left of the machine button
+   (after it in DOM order so keyboard focus reaches the machine first) so the machine label stays anchored and aligns
+   with row ages below. The project's name truncates before the machine's, which is capped at half the line. */
+#sidebar :is(.project-row, .project-row > .row-main, .pinned-project-label) > .row-tools { order: 1; }
+#sidebar :is(.project-row, .project-row > .row-main, .pinned-project-label) > .project-machine { order: 2; margin-inline-end: calc(-1 * var(--space-1)); }
+#sidebar .project-machine {
+  display: inline-flex; align-items: center; gap: 5px; flex: none; max-width: 50%; height: 22px; padding: 0 var(--space-1); border: 0; border-radius: var(--radius-md);
+  background: transparent; color: var(--fg-muted); font-size: var(--text-sm); line-height: 18px; white-space: nowrap;
+}
+#sidebar .project-machine:hover, #sidebar .project-machine[aria-expanded="true"] { background: var(--hover); color: var(--fg); }
+#sidebar .project-machine .connection-mark { margin: 0; }
+#sidebar .project-machine-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+#sidebar :is(.machine-row, .project-row).has-line { flex-wrap: wrap; align-content: center; height: auto; min-height: 52px; padding-top: 4px; padding-bottom: 4px; row-gap: 2px; }
+/* The state's line: where the name starts on the line above (a project's past its folder; a machine's past its chevron
+   and its mark), its word in its colour and why in the secondary one, cut short with the whole in its tooltip. */
+#sidebar .machine-line { display: flex; align-items: center; gap: var(--space-2); flex-basis: 100%; order: 10; min-width: 0; min-height: 22px; padding-left: calc(16px + var(--space-2)); font-size: var(--text-sm); line-height: 18px; }
+#sidebar .machine-row .machine-line { padding-left: calc(16px + 14px + 2 * var(--space-2)); }
+#sidebar .machine-state { flex: none; color: var(--fg-muted); font-size: var(--text-sm); font-weight: var(--weight-medium); white-space: nowrap; }
+#sidebar .machine-state[data-tone="warn"], #sidebar .machine-line[data-tone="warn"] .machine-state { color: var(--warn); }
+#sidebar .machine-state[data-tone="bad"], #sidebar .machine-line[data-tone="bad"] .machine-state { color: var(--danger); }
+#sidebar .machine-why { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-muted); }
+/* The act in place, a small bordered button as Settings' host row has its own (`hostRow`). */
+#sidebar .machine-act {
+  flex: none; height: 22px; padding: 0 var(--space-2); border: 1px solid var(--border-strong); border-radius: var(--radius-md);
+  background: var(--bg-raised); color: var(--fg-strong); font-size: var(--text-sm); font-weight: var(--weight-medium); line-height: 18px; white-space: nowrap;
+}
+#sidebar .machine-act:hover { background: var(--hover); }
+/* Line 1 of a row with a line under it, one box that never wraps (`.chat-main`'s rule). */
+#sidebar .row-main { display: flex; align-items: center; gap: var(--space-2); flex: 1 1 100%; min-width: 0; height: 22px; }
+/* By machine: each machine has its own heading row with chevron, mark, bold name in strong text, optional status text,
+   and a full-width divider above each machine after the first. */
+#sidebar .connection-group { margin: 0 calc(-1 * var(--space-2)); padding: 0 var(--space-2); }
+#sidebar .connection-group + .connection-group { margin-top: var(--space-2); padding-top: var(--space-2); border-top: 1px solid var(--side-rule); }
+#sidebar .machine-row { margin-top: var(--space-1); }
+#sidebar .machine-fold { display: grid; place-items: center; flex: none; width: 16px; height: 16px; color: var(--fg-muted); }
+#sidebar .machine-fold .icon { width: 14px; height: 14px; transition: transform var(--basic) ease; }
+#sidebar .machine-row[aria-expanded="false"] .machine-fold .icon { transform: rotate(-90deg); }
+#sidebar .machine-row .connection-mark { margin: 0; }
+#sidebar .machine-name { flex: 0 1 auto; min-width: 2em; color: var(--fg-strong); font-size: var(--text-md); font-weight: var(--weight-bold); }
+#sidebar .machine-row .row-main > .machine-state { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* A machine's projects one step in, their folders under the machine's mark, and their chats with them, as SITREP sets a
+   machine's projects under its logo (`shell.css` `.shell-mach.shell-proj`, `.shell-sess.is-nested`). */
+#sidebar .connection-group .project-row { padding-left: calc(var(--space-2) + 16px + var(--space-2)); }
+#sidebar .connection-group .project:has(> .project-row) .chat-row { padding-left: calc(var(--space-6) * 3 + var(--space-2)); }
+#sidebar .connection-group .project:has(> .project-row) .chat-row .chat-mark { left: calc(var(--space-6) * 2 + var(--space-2)); }
+#sidebar .connection-group .project:has(> .project-row) .show-more { padding-left: calc(var(--space-6) * 3 + var(--space-2)); }
+#sidebar .project.away .chat-row { opacity: .5; }
+
+/* ---- Optional nested side chats under a parent chat -----------------------------------------------------------------
+   Indented one step further than the parent chat row wherever it appears, so side chats read as children of their
+   parent rather than sibling project chats. `.chat-row.side-chat-row` outranks each placement's chat-row rule. */
+#sidebar .chat-row.side-chat-row { padding-left: calc(var(--space-6) * 2 + var(--space-2)); }
+#sidebar .chat-row.side-chat-row .chat-mark { left: calc(var(--space-6) + var(--space-2)); }
+#sidebar .project:has(> .project-row) .chat-row.side-chat-row,
+#sidebar .pinned-project-group .chat-row.side-chat-row { padding-left: calc(var(--space-6) * 3 + var(--space-2)); }
+#sidebar .project:has(> .project-row) .chat-row.side-chat-row .chat-mark,
+#sidebar .pinned-project-group .chat-row.side-chat-row .chat-mark { left: calc(var(--space-6) * 2 + var(--space-2)); }
+#sidebar .project .worktree-group .chat-row.side-chat-row,
+#sidebar .connection-group .project:has(> .project-row) .chat-row.side-chat-row { padding-left: calc(var(--space-6) * 4 + var(--space-2)); }
+#sidebar .project .worktree-group .chat-row.side-chat-row .chat-mark,
+#sidebar .connection-group .project:has(> .project-row) .chat-row.side-chat-row .chat-mark { left: calc(var(--space-6) * 3 + var(--space-2)); }
+
+/* ---- Drag and drop: the row dims in its place, showing the landing line or target project/section ------------------ */
+#sidebar .side-row.dragging { opacity: .4; }
+#sidebar .project-row.drop-into, #sidebar .tree-row.drop-into { background: var(--active); box-shadow: inset 0 0 0 1px var(--focus); border-radius: var(--radius-lg); }
+
+/* ---- History ------------------------------------------------------------------------------------------------------- */
+#sidebar .history { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+#sidebar .history-head { display: flex; align-items: center; gap: var(--space-1); flex: none; height: var(--row); margin-top: var(--space-3); padding: 0 var(--space-2); }
+#sidebar .history-head .icon-btn { width: 24px; height: 24px; }
+#sidebar .history-field { flex: 1; min-width: 0; }
+/* The scope and the In Poly switch, each the sidebar's width in the quick view (Orca's `VaultScopeSwitch`, `w-full`,
+   each choice `flex-1 basis-0`), side by side in the full view's bar. */
+#sidebar .history-bar { display: flex; flex: none; padding: var(--space-2) var(--space-2) 0; }
+#sidebar .history-bar .history-scopes { display: flex; width: 100%; }
+#sidebar .history-bar .history-scope { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+:is(#sidebar, .history-full) .history-scopes { display: inline-flex; align-items: center; gap: 2px; flex: none; padding: 2px; border-radius: var(--radius-md); background: var(--hover); }
+:is(#sidebar, .history-full) .history-scope {
+  height: 24px; padding: 0 var(--space-2); border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--fg-muted);
+  font-size: var(--text-sm); white-space: nowrap;
+}
+:is(#sidebar, .history-full) .history-scope:hover:enabled { color: var(--fg); }
+:is(#sidebar, .history-full) .history-scope[aria-checked="true"] { background: var(--bg-raised); color: var(--fg-strong); font-weight: var(--weight-medium); box-shadow: var(--shadow-sm); }
+:is(#sidebar, .history-full) .history-scope:disabled { opacity: .5; }
+:is(#sidebar, .history-full) .history-count { color: var(--fg-muted); font-size: var(--text-sm); white-space: nowrap; font-variant-numeric: tabular-nums; }
+/* Orca's list bar (`AiVaultSessionListBar.tsx`): the count at its left, the sort at its right, its value in words. */
+#sidebar .history-list-bar { display: flex; align-items: center; gap: var(--space-2); flex: none; height: 28px; padding: var(--space-1) var(--space-2) 0 var(--space-4); }
+#sidebar .history-list-bar .history-count { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+:is(#sidebar, .history-full) .history-sort {
+  display: inline-flex; align-items: center; gap: 2px; flex: none; height: 24px; padding: 0 var(--space-1) 0 var(--space-2); border: 0; border-radius: var(--radius-sm);
+  background: transparent; color: var(--fg); font-size: var(--text-sm); font-weight: var(--weight-medium); white-space: nowrap;
+}
+:is(#sidebar, .history-full) .history-sort:hover, :is(#sidebar, .history-full) .history-sort[aria-expanded="true"] { background: var(--hover); color: var(--fg); }
+:is(#sidebar, .history-full) .history-sort .icon { width: 12px; height: 12px; }
+:is(#sidebar, .history-full) .history-notes { flex: none; padding: 0 var(--space-2); }
+:is(#sidebar, .history-full) .history-notes:empty { display: none; }
+:is(#sidebar, .history-full) .hist-cli-words { display: block; color: var(--fg-muted); font-size: var(--text-sm); line-height: 18px; overflow-wrap: anywhere; }
+#sidebar .history-list { position: relative; flex: 1; min-height: 0; overflow-x: hidden; overflow-y: auto; padding: 0 var(--space-2) var(--space-2); }
+:is(#sidebar, .history-full) .hist-group { display: flex; align-items: center; gap: var(--space-2); margin: var(--space-3) var(--space-2) var(--space-1); color: var(--fg-strong); font-size: var(--text-base); font-weight: var(--weight-bold); line-height: 20px; }
+:is(#sidebar, .history-full) .hist-group-count { color: var(--fg-muted); font-weight: var(--weight); font-variant-numeric: tabular-nums; }
+/* Poly's own mark on a chat of Poly's, the CLI's logo on a session: one mark for each kind, wherever History draws it. */
+:is(#sidebar, .history-full) .poly-mark img { display: block; width: 14px; height: 14px; border-radius: 3px; }
+/* Session row layout (`minmax(0,1fr) auto auto`): title and age on line 1 (truncating title first, never age), details
+   on line 2, with uniform row height and line 1 sized to match hover tools so rows never jump on hover. Nested child
+   sessions (CLI sessions, sub-agents) use the same grid indented one level. */
+#sidebar :is(.hist-row, .hist-sub), .history-full .hist-sub {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto auto; grid-template-rows: 24px 18px; align-items: center; column-gap: 0;
+  height: auto; padding: 3px var(--space-2) 3px calc(var(--space-6) + var(--space-2));
+}
+#sidebar :is(.hist-row, .hist-sub) .chat-mark, .history-full .hist-sub .chat-mark { top: 15px; }
+#sidebar :is(.hist-row, .hist-sub) > .row-gap, .history-full .hist-sub > .row-gap { display: none; }
+#sidebar :is(.hist-row, .hist-sub) > :is(.chat-title, .hist-title), .history-full .hist-sub > .chat-title { grid-area: 1 / 1; }
+/* A chat's title with its tag dots after it, truncating the title first. */
+#sidebar .hist-title { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
+#sidebar :is(.hist-row, .hist-sub) > .row-end, .history-full .hist-sub > .row-end { grid-area: 1 / 2; margin-left: var(--space-2); }
+#sidebar :is(.hist-row, .hist-sub) > .row-tools, .history-full .hist-sub > .row-tools { grid-area: 1 / 3; margin-left: var(--space-1); }
+#sidebar :is(.hist-row, .hist-sub) > .hist-line, .history-full .hist-sub > .hist-line { grid-area: 2 / 1 / 3 / -1; }
+:is(#sidebar, .history-full) .hist-sub { font-size: var(--text-sm); }
+:is(#sidebar, .history-full) .hist-sub .icon-btn { width: 24px; height: 24px; }
+/* The age stays visible on hover, beside the row's ⋯ button. */
+:is(#sidebar, .history-full) .hist-sub:is(:hover, :focus-visible, :has(:focus-visible), :has([aria-expanded="true"])) > .row-end { display: flex; }
+/* Secondary line at `--text-sm` for quick scanning: chat agent logos and project, CLI name and location, worktree, and size. */
+:is(#sidebar, .history-full) .hist-line { display: flex; align-items: center; gap: var(--space-2); flex-basis: 100%; order: 10; min-width: 0; overflow: hidden; color: var(--fg-muted); font-size: var(--text-sm); line-height: 18px; white-space: nowrap; }
+:is(#sidebar, .history-full) .hist-kind { flex: none; }
+:is(#sidebar, .history-full) .hist-side-badge {
+  display: inline-flex; align-items: center; height: 18px; padding: 0 6px; border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--fg-strong); font-size: var(--text-xs); font-weight: var(--weight-medium); line-height: 16px;
+}
+:is(#sidebar, .history-full) .hist-logos { display: inline-flex; align-items: center; gap: 2px; flex: none; }
+:is(#sidebar, .history-full) .hist-logos .agent-mark { width: 14px; height: 14px; }
+:is(#sidebar, .history-full) .hist-place { flex: 0 1 auto; min-width: 2em; overflow: hidden; text-overflow: ellipsis; }
+:is(#sidebar, .history-full) .hist-place.gone { color: var(--warn); }
+:is(#sidebar, .history-full) .hist-tree { display: inline-flex; align-items: center; gap: 2px; flex: 0 2 auto; min-width: 3em; overflow: hidden; }
+:is(#sidebar, .history-full) .hist-tree-words { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+:is(#sidebar, .history-full) .hist-tree .icon { flex: none; width: 12px; height: 12px; }
+:is(#sidebar, .history-full) .hist-size { flex: none; font-variant-numeric: tabular-nums; }
+:is(#sidebar, .history-full) .hist-id-words { flex: none; font-family: var(--mono); font-size: var(--text-xs); }
+:is(#sidebar, .history-full) .hist-sub .hist-id-words { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* A row's details in place, under it: its actions first (Orca's `AiVaultSessionDetails`), then its facts, its last turn,
+   its nested sessions. */
+:is(#sidebar, .history-full) .hist-open { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-1) var(--space-2) var(--space-3) calc(var(--space-6) + var(--space-2)); }
+:is(#sidebar, .history-full) .hist-open .row { flex-wrap: wrap; }
+:is(#sidebar, .history-full) .hist-item.nested > .hist-open { padding-left: var(--space-6); }
+:is(#sidebar, .history-full) .hist-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 2px var(--space-3); margin: 0; font-size: var(--text-sm); line-height: 18px; }
+:is(#sidebar, .history-full) .hist-facts dt { color: var(--fg-muted); }
+:is(#sidebar, .history-full) .hist-facts dd { margin: 0; min-width: 0; color: var(--fg); user-select: text; -webkit-user-select: text; }
+#sidebar .hist-facts dd { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+:is(#sidebar, .history-full) .hist-open .preview { margin: 0; max-height: 160px; overflow: auto; color: var(--fg); font-family: inherit; font-size: var(--text-sm); line-height: 18px; white-space: pre-wrap; }
+:is(#sidebar, .history-full) .hist-subs { display: flex; flex-direction: column; margin: 0 calc(-1 * var(--space-2)) 0 calc(-1 * (var(--space-6) + var(--space-2))); }
+:is(#sidebar, .history-full) .hist-subs .group-title { margin: var(--space-1) var(--space-2) 2px calc(var(--space-6) + var(--space-2)); }
+:is(#sidebar, .history-full) .hist-subs .hist-sub { padding-left: calc(var(--space-6) * 2 + var(--space-2)); }
+:is(#sidebar, .history-full) .hist-subs .hist-sub .chat-mark { left: calc(var(--space-6) + var(--space-2)); }
+
+/* ---- History's full view: the same list in a dialog over the page, each field a column ----------------------------- */
+.history-full { display: flex; flex-direction: column; width: 1100px; max-width: 94vw; height: min(80vh, 860px); padding: 0; overflow: hidden; }
+.history-full:not([open]) { display: none; }
+.history-full .history-full-head { display: flex; align-items: center; gap: var(--space-2); flex: none; padding: var(--space-4) var(--space-4) var(--space-2); }
+.history-full .history-full-head .dialog-title { margin: 0 var(--space-2) 0 0; }
+.history-full .history-full-head .history-field { flex: 1; min-width: 160px; }
+.history-full .history-full-bar { display: flex; align-items: center; gap: var(--space-3); flex: none; padding: 0 var(--space-4) var(--space-3); }
+.history-full .history-full-bar .history-count { margin-left: auto; }
+.history-full .history-table { flex: 1; min-height: 0; overflow: auto; padding: 0 0 var(--space-3); container-type: inline-size; }
+/* Scrolled sideways, the rows' box keeps the columns' width and each group's heading stays at the left, as a Finder list's;
+   the inset is the rows' own, so that what stays at the left stays at the window's edge, with nothing scrolling beside it. */
+.history-full .history-list { min-width: min-content; padding: 0 var(--space-3); }
+.history-full .hist-group { position: sticky; left: var(--space-2); width: max-content; }
+.history-full .hist-cells {
+  display: grid; grid-template-columns: minmax(200px, 2.4fr) minmax(170px, 1.2fr) minmax(160px, 1.8fr) minmax(90px, 1fr) 96px 72px 84px 32px;
+  align-items: center; gap: var(--space-3); min-width: min-content; min-height: 36px; padding: 0 var(--space-2); border-radius: var(--radius-lg); color: var(--fg); font-size: var(--text-sm);
+}
+.history-full .hist-cells:not(.hist-columns):hover { background: var(--hover); }
+.history-full .hist-cells.selected { background: var(--active); }
+/* The Title column stays in sight while the others scroll sideways (round 11d), as a table's first column does: it wears
+   its row's own background over the window's, from the row's edge. */
+.history-full .hist-cells > .hist-cell:first-child {
+  position: sticky; left: 0; z-index: 1; margin-left: calc(-1 * var(--space-2)); padding-left: var(--space-2); border-radius: var(--radius-lg) 0 0 var(--radius-lg);
+  background: var(--overlay-bg);
+}
+.history-full .hist-cells:not(.hist-columns):hover > .hist-cell:first-child { background: linear-gradient(var(--hover), var(--hover)), var(--overlay-bg); }
+.history-full .hist-cells.selected > .hist-cell:first-child { background: linear-gradient(var(--active), var(--active)), var(--overlay-bg); }
+.history-full .hist-columns {
+  position: sticky; top: 0; z-index: 2; min-height: 30px; margin: 0 var(--space-3); border-bottom: 1px solid var(--border); border-radius: 0; background: var(--overlay-bg); color: var(--fg-muted);
+  font-size: var(--text-sm); font-weight: var(--weight-medium);
+}
+/* A column that sorts is a button that reads as its heading, the sorted one in the text colour with its arrow, as a
+   Finder list's. */
+.history-full .hist-column { display: inline-flex; align-items: center; gap: 2px; height: 24px; padding: 0; border: 0; background: transparent; color: var(--fg-muted); font: inherit; text-align: left; }
+.history-full .hist-column:hover, .history-full .hist-column.sorted { color: var(--fg); }
+.history-full .hist-column .icon { width: 12px; height: 12px; }
+.history-full .hist-cell { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-muted); }
+.history-full .hist-name { display: flex; align-items: center; gap: var(--space-2); padding-right: 2px; color: var(--fg); }
+.history-full .hist-name .chat-mark { position: relative; top: auto; left: auto; transform: none; flex: none; }
+.history-full .hist-name .chat-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.history-full .hist-name .tag-chips { flex: 0 0 auto; }
+.history-full .hist-kind-cell { display: flex; align-items: center; gap: var(--space-2); }
+.history-full .hist-path { direction: rtl; text-align: left; }
+.history-full :is(.hist-num, .hist-id) { font-variant-numeric: tabular-nums; }
+.history-full .hist-id { font-family: var(--mono); font-size: var(--text-xs); }
+.history-full .hist-tools { display: flex; justify-content: flex-end; }
+.history-full .hist-tools .icon-btn { width: 24px; height: 24px; opacity: 0; }
+.history-full .hist-cells:is(:hover, :focus-visible, .selected) .hist-tools .icon-btn, .history-full .hist-tools .icon-btn[aria-expanded="true"] { opacity: 1; }
+.history-full .hist-sub { position: relative; width: 100%; border-radius: var(--radius-lg); }
+.history-full .hist-sub:hover { background: var(--hover); }
+.history-full .hist-sub .row-tools { display: none; }
+.history-full .hist-sub:is(:hover, :focus-visible, :has(:focus-visible), :has([aria-expanded="true"])) .row-tools { display: flex; }
+.history-full .hist-open { padding-left: calc(var(--space-6) + var(--space-4)); max-width: 720px; }
+/* A row's details stay in sight while the columns scroll sideways, as wide as the window shows (round 11g: at 700 px its
+   Import and Resume went out of sight with the columns), and its facts wrap there, whole. */
+.history-full .hist-item:not(.nested) > .hist-open { position: sticky; left: var(--space-3); width: min(720px, calc(100cqw - 2 * var(--space-3))); max-width: none; }
+.history-full .hist-facts dd { overflow-wrap: anywhere; }
+.history-full .side-empty, .history-full .pick-state { padding: var(--space-3) var(--space-2); }
+.history-full .show-more { width: 100%; height: 32px; border: 0; border-radius: var(--radius-lg); background: transparent; color: var(--fg-muted); font-size: var(--text-sm); text-align: left; padding-left: var(--space-2); }
+.history-full .show-more:hover { background: var(--hover); color: var(--fg); }
+
+/* ---- The Pinned section under the filters/view controls ------------------------------------------------------------ */
+/* Styled as a section heading rather than a project row so Pinned is visually distinct from regular folders: sentence
+   case, no icon, secondary colour, 13 px medium weight (matching `.tag-bar-label`), aligned with the chat rows' logos.
+   Its disclosure chevron sits after the word (shown on hover, focus, or whenever folded), with no hover row background.
+   Shows its count and highest-priority waiting state only while folded, and its ⋯ action on hover. Uses its own class
+   rather than `.project-row` so drag-and-drop and project ordering do not treat it as a project. */
+#sidebar .pinned-heading {
+  gap: var(--space-1); color: var(--fg-muted); font-size: var(--text-sm); font-weight: var(--weight-bold); line-height: 18px;
+  cursor: default; user-select: none; -webkit-user-select: none;
+}
+#sidebar .pinned-heading:hover { background: transparent; }
+#sidebar .pinned-heading-label { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#sidebar .pinned-fold { display: grid; place-items: center; flex: none; width: 14px; height: 14px; opacity: 0; transition: opacity var(--basic) ease, transform var(--basic) ease; }
+#sidebar .pinned-fold .icon { width: 14px; height: 14px; }
+#sidebar .pinned-heading:is(:hover, :focus-visible, :has(:focus-visible), [aria-expanded="false"]) .pinned-fold { opacity: 1; }
+#sidebar .pinned-heading[aria-expanded="false"] .pinned-fold { transform: rotate(-90deg); }
+#sidebar .pinned-heading > .row-gap { flex: 1 1 0; min-width: 0; }
+/* Pinned's one list: each chat's project at its row's end before its state or age (`placeMark`), at the secondary size
+   in the secondary colour, a remote one's machine mark before it, its name whole up to 96 px (Orca's pinned project chip,
+   `max-w-24`) and cut past that, the whole in its tooltip; a "·" between it and the age, as VS Code's pinned row reads
+   "repo · time". The title gives way first: a project cut to "m…" names nothing. The project never takes more than half
+   the line, so that in a sidebar near its narrowest the title keeps the other half. */
+#sidebar .chat-place { display: inline-flex; align-items: center; flex: none; max-width: 50%; margin-inline-end: -2px; color: var(--fg-muted); font-size: var(--text-sm); line-height: 16px; white-space: nowrap; }
+#sidebar .chat-place .connection-mark { margin-inline-end: var(--space-1); }
+#sidebar .chat-place-name { min-width: 0; max-width: 96px; overflow: hidden; text-overflow: ellipsis; }
+#sidebar .chat-place::after { content: "·"; flex: none; padding-inline-start: 6px; }
+/* With Show time off a row with no state ends with its project: no "·" after it, and the gap before the empty end given
+   back, so that the project ends where an age or a state ends. */
+#sidebar .chat-place:has(+ .row-end:empty) { margin-inline-end: calc(-1 * var(--space-2)); }
+#sidebar .chat-place:has(+ .row-end:empty)::after { display: none; }
+/* In a sidebar narrower than its 275 px default, where title, project and age no longer fit (at 200 px the title was cut
+   to one letter), the age gives way, as the Codex app shows none on a pinned row (`hidePinnedThreadTimestamps`), and a
+   state's words give way to its icon, as under the pointer, its words its tooltip: the title and its project stay. */
+#sidebar .pinned-group { container: pinned / inline-size; }
+@container pinned (width < 250px) {
+  #sidebar .chat-place + .row-end > .age { display: none; }
+  #sidebar .chat-place:has(+ .row-end > .age)::after { display: none; }
+  #sidebar .chat-place + .row-end .chat-state > :not(.icon, .spinner) { display: none; }
+}
+#sidebar .section-count { color: var(--fg-muted); font-size: var(--text-sm); font-weight: var(--weight-medium); font-variant-numeric: tabular-nums; }
+/* A pinned row with a second line (Details, or flat Pinned list): line 1 is fixed at 24 px (the height of the row's
+   hover tools) so nothing jumps on hover; line 2 stays at the list's 13 px secondary size (`.chat-line`). */
+#sidebar .pinned-group .chat-row.has-line { min-height: 0; padding-top: 4px; padding-bottom: 4px; row-gap: 2px; }
+#sidebar .pinned-group .chat-row.has-line > .chat-main { height: 24px; }
+#sidebar .pinned-group .chat-row.has-line .chat-mark { top: 16px; }
+#sidebar .pinned-group .chat-line { gap: var(--space-3); }
+/* A project's group (D6): its name once at the secondary size, in the weight of a project's row and of Pinned's heading
+   (in the heavier weight it stood out over the heading it sits under), its machine at its right where it is not this Mac;
+   its chats one step in, as the project's own chats stand under its row below. */
+#sidebar .pinned-project-group + .pinned-project-group { margin-top: var(--space-2); }
+#sidebar .pinned-project-label {
+  display: flex; align-items: center; gap: var(--space-2); min-height: 26px; padding: var(--space-1) var(--space-2) 2px;
+  color: var(--fg); font-size: var(--text-sm); font-weight: var(--weight-medium); line-height: 18px;
+}
+#sidebar .pinned-project-label > .icon { width: 14px; height: 14px; flex: none; color: var(--fg-muted); }
+/* The name takes the room between, so the tools and the machine stand at the right whether the tools show or not. */
+#sidebar .pinned-project-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Its machine at its right as on the project's row (`.project-machine`'s rule); its 22 px within the label's line, so a
+   label with a machine is as tall as one without (26 px). */
+#sidebar .pinned-project-label > .project-machine { margin-block: -2px; font-weight: var(--weight); }
+/* The project row's tools under the pointer or the keys: at the right edge, or drawn at the machine's left where it has
+   one (`.project-machine`'s rule); 24 px within the label's 26, so nothing grows. At rest they take no room (no width,
+   their gap given back) but stay in the keys' order, not `display: none`, so that Option+Tab and Shift+Option+Tab both
+   reach them. */
+#sidebar .pinned-project-label > .row-tools { display: flex; width: 0; margin: -3px 0 -3px calc(-1 * var(--space-2)); overflow: hidden; }
+#sidebar .pinned-project-label:is(:hover, :has(:focus-visible), :has([aria-expanded="true"])) > .row-tools { width: auto; margin: -3px calc(-1 * var(--space-1)) -3px 0; overflow: visible; }
+#sidebar .pinned-project-label:is(:hover, :has(:focus-visible), :has([aria-expanded="true"])):has(> .project-machine) > .row-tools { margin-right: 0; }
+#sidebar .pinned-project-group .chat-row { padding-left: calc(var(--space-6) * 2 + var(--space-2)); }
+#sidebar .pinned-project-group .chat-row .chat-mark { left: calc(var(--space-6) + var(--space-2)); }
+
+/* ---- Remote folder browser ----------------------------------------------------------------------------------------- */
+/* The path's field with "Go to parent folder" before it, and under them that folder's folders, a list of a fixed height
+   so that the dialog keeps its size from one folder to the next. */
+.remote-folder .folder-path { display: flex; align-items: center; gap: var(--space-1); }
+.remote-folder .folder-path .input { flex: 1; min-width: 0; }
+.remote-folder .folder-list { height: 280px; max-height: 40vh; }
+.remote-folder .folder-row { width: 100%; border: 0; background: transparent; color: var(--fg); text-align: left; }
+.remote-folder .folder-row > .icon { flex: none; color: var(--fg-muted); }
+
+/* ---- The Tags dialog ----------------------------------------------------------------------------------------------- */
+.tags-dialog .tag-rows { display: flex; flex-direction: column; gap: 2px; }
+.tags-dialog .tag-row { display: flex; align-items: center; gap: var(--space-1); height: 32px; }
+.tags-dialog .tag-color .tag-dot { width: 10px; height: 10px; }
+.tags-dialog .tag-name { flex: 1; min-width: 0; height: var(--control); padding: 0 var(--space-2); border: 0; border-radius: var(--radius-md); background: transparent; color: var(--fg); font-size: var(--text-sm); text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tags-dialog .tag-name:hover { background: var(--hover); }
+.tags-dialog .rename-field { height: var(--control); }
+
+/* ---- Edit project and Local environment ---------------------------------------------------------------------------- */
+:is(.edit-project, .local-environment) .edit-label { display: flex; flex-direction: column; gap: var(--space-1); color: var(--fg); font-size: var(--text-sm); font-weight: var(--weight-medium); line-height: 18px; }
+/* A row's name with its line under it, as a setting's name and hint stand (`.setting-text`), in the dialog's label. */
+.local-environment .edit-head { display: flex; flex-direction: column; }
+.edit-project .edit-folders { display: flex; flex-direction: column; gap: 2px; }
+.edit-project .edit-folder > .icon { color: var(--fg-muted); }
+.edit-project .dialog-error { white-space: pre-line; }
+/* Setup script in monospace at `--code-size`, matching a code block (`chat.css`): 4 rows growing to 12, then scrolling,
+   without line wrapping. */
+.local-environment .env-script {
+  height: auto; max-height: calc(12lh + 2 * var(--space-2) + 2px); padding: var(--space-2); resize: none; overflow: auto;
+  font-family: var(--mono); font-size: var(--code-size); line-height: max(20px, 1.5em); white-space: pre; overflow-wrap: normal;
+}
+.local-environment .order-list:empty { display: none; }
+/* A machine's mark wherever a machine is named (`final-sidebar/shared.js` `connectionMark`): a server in the colour picked
+   for it, its state a dot at its corner cut out of the glyph by a ring of the surface under it (Orca's `VmHostIcon`): green
+   Connected, amber on its way (pulsing) or waiting on the person, red failed, hollow Off. This Mac's has no dot. */
+.connection-mark { position: relative; display: inline-grid; place-items: center; flex: none; width: 14px; height: 14px; margin-inline-end: 6px; color: var(--fg-muted); vertical-align: -2px; }
+.connection-mark > .icon { width: 14px; height: 14px; }
+.connection-badge { position: absolute; right: -3px; bottom: -3px; width: 7px; height: 7px; border-radius: 50%; background: var(--fg-muted); box-shadow: 0 0 0 1.5px var(--mark-ground, var(--bg)); }
+.connection-mark[data-tone="ok"] > .connection-badge { background: var(--success); }
+.connection-mark[data-tone="busy"] > .connection-badge { background: var(--warning); animation: pulse 1.25s ease-in-out infinite; }
+.connection-mark[data-tone="warn"] > .connection-badge { background: var(--warning); }
+.connection-mark[data-tone="bad"] > .connection-badge { background: var(--danger); }
+.connection-mark[data-tone="off"] > .connection-badge { background: var(--mark-ground, var(--bg)); box-shadow: inset 0 0 0 1.5px var(--fg-muted), 0 0 0 1.5px var(--mark-ground, var(--bg)); }
+.connection-mark[data-tone="local"] > .connection-badge { display: none; }
+:is(.menu, .palette, .dialog) { --mark-ground: var(--overlay-bg); }
+.sidebar-selection { display: flex; gap: var(--space-1); align-items: center; height: var(--row); padding: 0 var(--space-2); position: sticky; top: 0; background: var(--bg); z-index: 2; color: var(--fg-muted); font-size: var(--text-sm); }
+.chat-row.multi-selected { box-shadow: inset 2px 0 var(--accent); background: var(--active); }
+.chat-row.multi-selected .row-tools { opacity: 1; }
+
+/* ---- The Fork dialog: context choice, model control, and replies to start from ------------------------------------- */
+.fork-dialog .fork-modes { display: grid; gap: 2px; }
+.fork-dialog .fork-mode input[type="radio"] { flex: none; margin: 0; accent-color: var(--accent); }
+.fork-dialog .fork-agent { display: flex; }
+.fork-dialog .fork-replies { display: grid; gap: 2px; max-height: 248px; overflow-y: auto; }
+.fork-dialog .fork-reply input[type="radio"] { flex: none; margin: 0; accent-color: var(--accent); }

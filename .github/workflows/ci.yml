@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Typecheck, UI build & lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 26
+        uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            ui/package-lock.json
+
+      - name: Install root dependencies
+        run: npm ci
+
+      - name: Install UI dependencies
+        run: npm ci --prefix ui
+
+      - name: Typecheck engine & server
+        run: npm run typecheck
+
+      - name: Typecheck UI
+        run: npm run typecheck:ui
+
+      - name: Build UI bundle
+        run: npm run build:ui
+
+      - name: Check theme & design tokens
+        run: npm run check:tokens
+
+      - name: Syntax-check public scripts
+        run: find public -name '*.js' -print0 | xargs -0 -n 1 node --check

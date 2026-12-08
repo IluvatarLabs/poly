@@ -1,0 +1,610 @@
+// Poly as a Mac app: one window that shows Poly's own GUI (`public/`, the page `npm start` serves to a browser), with
+// the engine running as this app's child and reached over a pipe (`Engine.swift`, `Bridge.swift`): no server, no port.
+// Closing the window leaves the engine and its turns running; the Dock icon opens the window again. Quit ends the
+// engine, and asks first while a chat or a terminal runs; it and the window's close have the page save its files first.
+// The menu bar sends the page its commands, with the keys the page gives them; the app posts the notifications the page
+// asks for, and opens the chat of the one clicked; a folder given to the Dock icon is added as a project.
+import AppKit
+import SwiftUI
+import UserNotifications
+
+@main
+struct PolyApp: App {
+    // The delegate owns the one `Engine` and the window: Quit needs them there, and SwiftUI has no hook for Quit.
+    @NSApplicationDelegateAdaptor private var delegate: AppDelegate
+
+    var body: some Scene {
+        // No window scene: the window is AppKit's own (`MainWindow.swift`), made by the delegate at launch, so that the
+        // title bar's band is the page's (a tab there drags, and only the page's empty top row moves the window). This
+        // scene opens no window and nothing opens it (Settings… is the page's, `PolyCommands`): SwiftUI builds the menu
+        // bar from a scene's commands and keeps them following `MenuKeys`.
+        Settings { EmptyView() }
+            .commands { PolyCommands(delegate: delegate) }
+    }
+}
+
+/// The menu bar. An item of the page's only sends the page its command (`window.polyCommand`), which does what the
+/// same key does there; the page hears the key first, and the menu acts when the page lets the key pass. Those items
+/// show and answer the keys the page gives them (`MenuKeys`). The app keeps zoom, full screen, Close's window, Show
+/// Logs, About Poly and Quit for itself, and Close and Find keep their keys, which never change. Hide, Hide Others,
+/// Show All, Quit, the rest of Edit and the Window menu are the system's.
+private struct PolyCommands: Commands {
+    let delegate: AppDelegate
+    private var bridge: Bridge { delegate.commandBridge }
+
+    var body: some Commands {
+        CommandGroup(replacing: .appInfo) {
+            Button("About Poly") { delegate.showAbout() }
+            if delegate.updates.controller != nil { CheckForUpdatesItem(updates: delegate.updates) }
+        }
+        CommandGroup(replacing: .appSettings) { item("Settings…", "settings.open") }
+        // In place of New Window: one window shows Poly.
+        CommandGroup(replacing: .newItem) {
+            item("New Chat", "chat.new")
+            item("New Standalone Chat", "chat.standalone")
+            item("Add Project…", "project.add")
+            item("Import Projects…", "project.import")
+            Divider()
+            item("New Terminal", "terminal.new")
+            item("Split Terminal", "terminal.split")
+            Divider()
+            item("New Tab", "tab.new")
+            item("Reopen Closed Tab", "tab.reopen")
+        }
+        // Close closes the panel's tab in front, or the window when the page has no tab to close.
+        CommandGroup(replacing: .saveItem) {
+            Divider()
+            Button("Close") {
+                bridge.command("tab.close") { took in
+                    if took != true { delegate.closeWindow() }
+                }
+            }
+            .keyboardShortcut("w")
+            item("Close Other Tabs", "tab.close-others")
+        }
+        // Omit Page Setup and Print from the File menu.
+        CommandGroup(replacing: .printItem) {}
+        // The system's Find, Spelling, Substitutions, Transformations and Speech. Its Find, Find Next and Find
+        // Previous run the page's own find through the responder chain to `AppDelegate.performFindPanelAction`,
+        // since the web view answers no find action: one Find menu in Edit, not two.
+        TextEditingCommands()
+        // Before the system's Enter Full Screen (⌃⌘F), which this placement holds and the app keeps.
+        CommandGroup(before: .sidebar) {
+            item("Toggle Sidebar", "view.sidebar")
+            item("Toggle Right Panel", "view.right")
+            // The chat's terminals, wherever they stand.
+            item("Toggle Terminals", "view.bottom")
+            // Status bar visibility toggle; the page persists its state (`status-bar.js`).
+            item("Toggle Status Bar", "view.status-bar")
+            item("Terminal", "terminal.toggle")
+            item("Activity", "view.activity")
+            item("History", "view.history")
+            item("Changes", "view.review")
+            item("Files", "view.files")
+            item("Checks", "view.checks")
+            Divider()
+            item("Previous Tab", "tab.prev")
+            item("Next Tab", "tab.next")
+            Divider()
+            // History navigation among visited chats.
+            item("Back", "nav.back")
+            item("Forward", "nav.forward")
+            item("Previous Sidebar Item", "chat.prev")
+            item("Next Sidebar Item", "chat.next")
+            Divider()
+            item("Command Menu", "palette.open")
+            Divider()
+            Button("Zoom In") { bridge.zoom(1) }.keyboardShortcut("+")
+            Button("Zoom Out") { bridge.zoom(-1) }.keyboardShortcut("-")
+            Button("Actual Size") { bridge.zoom(0) }.keyboardShortcut("0")
+            Divider()
+        }
+        CommandGroup(replacing: .help) {
+            item("Keyboard Shortcuts", "shortcuts.open")
+            Button("Show Logs") { NSWorkspace.shared.activateFileViewerSelecting([Engine.logFile]) }
+        }
+    }
+
+    private func item(_ title: String, _ command: String) -> PageItem {
+        PageItem(title: title, command: command, delegate: delegate)
+    }
+}
+
+/// One item of the menu bar whose command the page runs: it sends the command, and shows and answers the key the page
+/// gives it. A view, so that the item follows `MenuKeys` as it changes.
+private struct PageItem: View {
+    let title: String
+    let command: String
+    let delegate: AppDelegate
+    private var bridge: Bridge { delegate.commandBridge }
+
+    var body: some View {
+        Button(title) { delegate.commandBridge.command(command) }.keyboardShortcut(bridge.menuKeys[command])
+            .disabled(bridge.menuKeys.off.contains(command))
+    }
+}
+
+/// The keys of the menu items whose commands the page runs. The page sends the key of each command when it loads and
+/// whenever the user changes a shortcut (`menuKeys`); until then each item uses its default key from the table. It
+/// acts on the menu bar only.
+@MainActor @Observable
+final class MenuKeys {
+    /// Each item's command, with its key to begin with, or none.
+    private static let table: [String: KeyboardShortcut?] = [
+        "settings.open": KeyboardShortcut(","),
+        "chat.new": KeyboardShortcut("n"),
+        "chat.standalone": KeyboardShortcut("o", modifiers: [.command, .option]),
+        "project.add": KeyboardShortcut("o"),
+        "project.import": nil,
+        "terminal.new": KeyboardShortcut("`", modifiers: [.control, .shift]),
+        "terminal.split": nil,
+        "tab.new": KeyboardShortcut("t"),
+        "tab.reopen": KeyboardShortcut("t", modifiers: [.command, .shift]),
+        "tab.close-others": KeyboardShortcut("w", modifiers: [.command, .option]),
+        "view.sidebar": KeyboardShortcut("b"),
+        "view.right": KeyboardShortcut("b", modifiers: [.command, .option]),
+        "view.bottom": KeyboardShortcut("j"),
+        "view.status-bar": nil,
+        "terminal.toggle": KeyboardShortcut("`", modifiers: .control),
+        "view.activity": KeyboardShortcut("u", modifiers: [.command, .option]),
+        "view.history": nil,
+        "view.review": KeyboardShortcut("g", modifiers: [.control, .shift]),
+        "view.files": KeyboardShortcut("e", modifiers: [.command, .shift]),
+        "view.checks": nil,
+        "tab.prev": KeyboardShortcut("[", modifiers: [.command, .shift]),
+        "tab.next": KeyboardShortcut("]", modifiers: [.command, .shift]),
+        "nav.back": KeyboardShortcut("["),
+        "nav.forward": KeyboardShortcut("]"),
+        "chat.prev": KeyboardShortcut("[", modifiers: [.command, .option]),
+        "chat.next": KeyboardShortcut("]", modifiers: [.command, .option]),
+        "palette.open": KeyboardShortcut("k"),
+        "shortcuts.open": KeyboardShortcut("/"),
+    ]
+    private var keys = MenuKeys.table
+    /// The commands whose items are disabled, as the page last said (`off`); none until it says.
+    private(set) var off: Set<String> = []
+
+    /// The key the item of `command` shows and answers, or none.
+    subscript(command: String) -> KeyboardShortcut? { keys[command] ?? nil }
+
+    /// Takes the page's `{ keys: { [command id]: { key, modifiers } | null }, off }`: each command it names that has an
+    /// item here gets that key, or none for null, and each it does not name its key of the table. A command with no item
+    /// in this build's menu bar is passed over, and a key the menu bar cannot show leaves its item with none, so that one
+    /// entry never keeps every other item at its old key, which the page lets pass and the item would run. Answers which
+    /// keys it could not show, or nil.
+    func take(_ message: Any) -> String? {
+        guard let given = (message as? [String: Any])?["keys"] as? [String: Any] else { return "No keys were given." }
+        var taken = Self.table
+        var unshown: [String] = []
+        for (command, value) in given where Self.table.keys.contains(command) {
+            guard let fields = value as? [String: Any], let key = (fields["key"] as? String).flatMap(Self.key),
+                let modifiers = (fields["modifiers"] as? [String]).flatMap(Self.modifiers)
+            else {
+                taken.updateValue(nil, forKey: command)
+                if !(value is NSNull) { unshown.append(command) }
+                continue
+            }
+            taken[command] = KeyboardShortcut(key, modifiers: modifiers)
+        }
+        keys = taken
+        off = Set((message as? [String: Any])?["off"] as? [String] ?? [])
+        Self.redrawMenuBar()
+        guard !unshown.isEmpty else { return nil }
+        return "The menu bar cannot show the keys of \(unshown.sorted().joined(separator: ", "))."
+    }
+
+    /// SwiftUI draws an item of the menu bar again only when its menu is about to open (`menuNeedsUpdate`): until then
+    /// the item keeps its old key, and that old key, which the page no longer takes and so lets pass, runs the item,
+    /// while the new one does not. Each menu is refreshed, as AppKit refreshes it before it opens, once SwiftUI has
+    /// applied the change (on the next turn of the main queue: asked in the same turn, an already-drawn item keeps its
+    /// old key).
+    private static func redrawMenuBar() {
+        DispatchQueue.main.async {
+            for item in NSApp.mainMenu?.items ?? [] {
+                guard let menu = item.submenu else { continue }
+                menu.delegate?.menuNeedsUpdate?(menu)
+            }
+        }
+    }
+
+    /// A key by the page's name for it: a lowercase letter, a digit, one of `` ` [ ] ; ' , . / \ - = ``, or a named key.
+    private static func key(_ name: String) -> KeyEquivalent? {
+        switch name {
+        case "return": return .return
+        case "tab": return .tab
+        case "space": return .space
+        case "escape": return .escape
+        case "delete": return .delete
+        case "up": return .upArrow
+        case "down": return .downArrow
+        case "left": return .leftArrow
+        case "right": return .rightArrow
+        default: break
+        }
+        if name.count == 1, let character = name.first,
+            ("a"..."z").contains(character) || ("0"..."9").contains(character) || "`[];',./\\-=".contains(character)
+        {
+            return KeyEquivalent(character)
+        }
+        // F1 to F12, by the characters AppKit gives them for a menu item's key (`NSF1FunctionKey` on).
+        if let number = (1...12).first(where: { name == "f\($0)" }),
+            let scalar = Unicode.Scalar(UInt32(NSF1FunctionKey + number - 1))
+        {
+            return KeyEquivalent(Character(scalar))
+        }
+        return nil
+    }
+
+    private static func modifiers(_ names: [String]) -> SwiftUI.EventModifiers? {
+        var modifiers: SwiftUI.EventModifiers = []
+        for name in names {
+            switch name {
+            case "command": modifiers.insert(.command)
+            case "shift": modifiers.insert(.shift)
+            case "option": modifiers.insert(.option)
+            case "control": modifiers.insert(.control)
+            default: return nil
+            }
+        }
+        return modifiers
+    }
+}
+
+/// Starts the engine once at launch, and ends it before the app goes.
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate, NSMenuItemValidation {
+    static weak var current: AppDelegate?
+    var closePolicies: [ObjectIdentifier: ClosePolicy] = [:]
+    var closingByShortcut = false
+    var statusItem: NSStatusItem?
+    var globalKeys: GlobalKeys?
+    var searchKeyError: String?
+    var notificationClaims: [String: String] = [:]
+
+    func closeWindow() {
+        closingByShortcut = true
+        defer { closingByShortcut = false }
+        NSApp.keyWindow?.performClose(nil)
+    }
+
+    func watchClose(_ window: NSWindow) {
+        let id = ObjectIdentifier(window)
+        guard closePolicies[id] == nil else { return }
+        let policy = ClosePolicy(original: window.delegate)
+        closePolicies[id] = policy
+        window.delegate = policy
+    }
+    /// The page a menu command or a global key goes to: the one window's.
+    var commandBridge: Bridge { bridge }
+
+    /// Whether the window was in full screen when Poly quit.
+    private static let fullScreenKey = "fullScreen"
+
+    let engine = Engine()
+    /// Sparkle's updater, in a release build only (`FinalMac/Updates.swift`).
+    let updates = Updates()
+    private(set) lazy var bridge = Bridge(engine: engine)
+    /// The one window, made at launch, or sooner when a folder or link given to the app at launch asks for it
+    /// (`windowMade`): when closed, it is kept with its page and restored when reopened.
+    private var main: MainWindow?
+    private var window: NSWindow? { main?.window }
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        Self.current = self
+        updateMenuBar()
+        updateDockIcon()
+        // ⌥K from anywhere, held only when the user turned it on (Settings › General, `setSearchKey`); why it could not
+        // be held now is shown beside its choice, which stays on for the next launch to try again.
+        if UserDefaults.standard.bool(forKey: "searchKey") { setSearchKey(true) }
+        // One window: the system's window tabs would open a second from their "+" button.
+        NSWindow.allowsAutomaticWindowTabbing = false
+        // What is typed in the page is kept as typed: smart quotes, smart dashes and spelling correction are off, since
+        // a curled quote, a dash for two hyphens or a corrected word breaks a command or code. The system's text
+        // replacements, the entries the user wrote in System Settings, are left to the system, matching Chromium's
+        // Cocoa view (`isAutomaticTextReplacementEnabled`). WebKit reads each from these keys of the app's defaults,
+        // and the system's setting only where the key is absent, once, before its first page. Registered, so written
+        // nowhere; before the web view is made. Spelling is still marked where the page asks (`spellcheck`).
+        UserDefaults.standard.register(defaults: [
+            "WebAutomaticQuoteSubstitutionEnabled": false,
+            "WebAutomaticDashSubstitutionEnabled": false,
+            "WebAutomaticSpellingCorrectionEnabled": false,
+        ])
+        // Before launch ends, so that a click on a notification that opened Poly reaches it as well.
+        UNUserNotificationCenter.current().delegate = self
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // The window first, showing "Starting Poly…" while the engine starts; shown as the scene showed it, without
+        // bringing Poly to the front (`open -g` keeps it behind).
+        let window = windowMade().window
+        window.makeKeyAndOrderFront(nil)
+        // Restore full screen if Poly quit in it, on the next turn of the main loop once it is on screen.
+        if UserDefaults.standard.bool(forKey: Self.fullScreenKey), !window.styleMask.contains(.fullScreen) {
+            Task { window.toggleFullScreen(nil) }
+        }
+        Task { await engine.start() }
+    }
+
+    /// The window, made once: its close asked through `ClosePolicy` (`NativeSettings.swift`).
+    private func windowMade() -> MainWindow {
+        if let main { return main }
+        let made = MainWindow(engine: engine, bridge: bridge)
+        main = made
+        watchClose(made.window)
+        return made
+    }
+
+    /// Closing the window leaves Poly and its engine running.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    /// The Dock icon clicked, or Poly opened again while it runs, with its window closed or in the Dock: the window
+    /// comes back where it was, with its page. The Dock brings Poly to the front itself; `open -g` leaves it behind.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard !flag else { return true }
+        present()
+        return false
+    }
+
+    /// Folders given to the Dock icon, or opened with Poly: each is added as a project by its path, and the first is
+    /// opened. A folder already added is opened directly.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls where ["threads", "new", "settings"].contains(url.host ?? "") && url.scheme == "poly" {
+            show()
+            bridge.send("mac.deeplink", url.absoluteString)
+        }
+        let folders = urls.filter(\.hasDirectoryPath).map(\.path)
+        guard let first = folders.first else { return }
+        show()
+        for folder in folders { bridge.send("project.add", folder) }
+        if folders.count > 1 { bridge.send("project.add", first) }
+    }
+
+    /// Poly comes to the front with its window, opening it again where it was closed.
+    func show() {
+        NSApp.activate()
+        present()
+    }
+
+    /// The window in front of Poly's, out of the Dock and opened again where it was closed.
+    private func present() {
+        let window = windowMade().window
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    /// Shows the standard macOS About panel with Poly's icon, version, short description, and copyright.
+    func showAbout() {
+        NSApp.activate()
+        let style = NSMutableParagraphStyle()
+        style.alignment = .center
+        style.lineSpacing = 3
+        let credits = NSAttributedString(
+            string: "Multi-agent coding IDE for Claude Code, Codex, and Antigravity.",
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 12),
+                .foregroundColor: NSColor.labelColor,
+                .paragraphStyle: style,
+            ]
+        )
+        var options: [NSApplication.AboutPanelOptionKey: Any] = [
+            .applicationName: "Poly",
+            .credits: credits,
+        ]
+        if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
+            options[.applicationVersion] = version
+        }
+        if let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String {
+            options[.version] = build
+        }
+        NSApp.orderFrontStandardAboutPanel(options: options)
+    }
+
+    // MARK: Find
+
+    /// The system's Find menu (`TextEditingCommands`) sends `performFindPanelAction:` up the responder chain, and the
+    /// web view answers no find action: the app runs the page's own find, a focused terminal's (`terminal.find…`), or
+    /// else the chat's (`chat.find…`), just as Close falls back to the window when the page closes no tab.
+    @objc func performFindPanelAction(_ sender: Any?) {
+        guard let action = Self.findActions[(sender as? NSMenuItem)?.tag ?? 0] else { return }
+        let bridge = commandBridge
+        bridge.command("terminal.\(action)") { took in
+            if took != true { bridge.command("chat.\(action)") }
+        }
+    }
+
+    /// Find…, Find Next and Find Previous, by their `NSFindPanelAction` tags; the page has none of the system's others.
+    private static let findActions: [Int: String] = [
+        Int(NSFindPanelAction.showFindPanel.rawValue): "find", Int(NSFindPanelAction.next.rawValue): "find-next",
+        Int(NSFindPanelAction.previous.rawValue): "find-prev",
+    ]
+
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        item.action != #selector(performFindPanelAction(_:)) || Self.findActions[item.tag] != nil
+    }
+
+    // MARK: Notifications
+
+    /// Shown while Poly is in front too: the page asks for one then only when the user's setting says Always.
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter, willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        [.banner, .list, .sound]
+    }
+
+    /// A click on a notification: Poly comes to the front with its window, and the page opens the chat.
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse
+    ) async {
+        let chat = response.notification.request.content.userInfo["chat"] as? String
+        await opened(chat: chat)
+    }
+
+    private func opened(chat: String?) {
+        show()
+        if let chat { bridge.send("chat.open", chat) }
+    }
+
+    // MARK: Quit
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        UserDefaults.standard.set(window?.styleMask.contains(.fullScreen) == true, forKey: Self.fullScreenKey)
+        // AppKit keeps the app alive, its run loop turning, until the reply.
+        Task {
+            // The page's files are settled first, while the engine that writes them runs; the page's `beforeunload`
+            // does nothing in a web view, and a large file is saved only on ⌘S, on its tab's close and as it leaves view.
+            guard case .go(let lost, _) = await settleFiles(by: "Quitting") else {
+                sender.reply(toApplicationShouldTerminate: false)
+                return
+            }
+            let question = Self.question(await engine.running())
+            if lost != nil || question != nil {
+                let alert = NSAlert()
+                alert.messageText = "Quit Poly?"
+                alert.informativeText = [lost, question].compactMap { $0 }.joined(separator: "\n\n")
+                // Where edits would be lost, Cancel comes first and is the default, as in the window's close, so that
+                // Return never loses them; about running chats alone, Quit stays the default.
+                let quitFirst = lost == nil
+                for title in quitFirst ? ["Quit", "Cancel"] : ["Cancel", "Quit"] { alert.addButton(withTitle: title) }
+                guard alert.runModal() == (quitFirst ? .alertFirstButtonReturn : .alertSecondButtonReturn) else {
+                    sender.reply(toApplicationShouldTerminate: false)
+                    return
+                }
+            }
+            // Always: the engine ends before the app goes, so no agent, command or shell outlives it, nor computer use's
+            // helper, which ends with the engine (`macos/PolyCUA/PolyCUA.swift`).
+            await engine.stop()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
+    /// "Saving N files…" on the window while `savePage` waits on the page, or nothing.
+    private var savingSheet: NSPanel?
+    /// How many `savePage` calls are waiting on the page (Quit and the window's close may both be): the last to finish
+    /// takes the sheet away, whichever put it up.
+    private var savesWaiting = 0
+
+    /// The page's files saved for Quit or the window's close (`Bridge.saveAll`), with "Saving N files…" on the window
+    /// once that takes longer than a moment, so that ⌘Q never looks hung (shown after 800 ms, matching VS Code).
+    func savePage(force: Bool = false) async -> [Bridge.Unsaved]? {
+        savesWaiting += 1
+        let progress = Task {
+            try? await Task.sleep(for: .milliseconds(800))
+            guard !Task.isCancelled, let window, window.attachedSheet == nil else { return }
+            let count = await bridge.unsaved()?.count
+            // Again after the count: another call's sheet, or any other, may have come up meanwhile.
+            guard !Task.isCancelled, count != 0, savingSheet == nil, window.attachedSheet == nil else { return }
+            let sheet = Self.savingSheet(count)
+            savingSheet = sheet
+            window.beginSheet(sheet, completionHandler: nil)
+        }
+        let unsaved = await bridge.saveAll(force: force)
+        progress.cancel()
+        savesWaiting -= 1
+        if savesWaiting == 0, let sheet = savingSheet {
+            savingSheet = nil
+            sheet.sheetParent?.endSheet(sheet)
+        }
+        return unsaved
+    }
+
+    /// What became of the page's files before Quit or the window's close (`settleFiles`).
+    enum FilesSettled {
+        /// The person chose Cancel at the question: nothing goes.
+        case cancelled
+        /// Go on: `lost`, what to say of edits that would be lost (`lostEdits`), nil where none; `asked`, the person
+        /// answered the question about them, which stands for the window's own "Close this window?".
+        case go(lost: String?, asked: Bool)
+    }
+
+    /// The page's files before Quit or the window's close (`by` names which), as `UnsavedQuestion` decides from what
+    /// the page says (`Bridge.unsaved`): with Auto save off and files with edits, the person is asked Save, Cancel or
+    /// Don't Save, and the page saves only at Save (`savePage(force:)`); with Auto save on, it saves as before; where the
+    /// page does not say, nothing is saved, and the person is told Poly has not said, with Cancel first.
+    func settleFiles(by act: String) async -> FilesSettled {
+        switch UnsavedQuestion.decide(await bridge.unsaved()) {
+        case .unknown:
+            return .go(lost: Self.lostEdits(nil, by: act), asked: false)
+        case .saveAsBefore:
+            return .go(lost: Self.lostEdits(await savePage(), by: act), asked: false)
+        case .ask(let message, let informative):
+            let alert = NSAlert()
+            alert.messageText = message
+            alert.informativeText = informative
+            for title in UnsavedQuestion.buttons { alert.addButton(withTitle: title) }
+            // ⌘D for Don't Save, as in every Mac app's question; Cancel answers Esc by its title.
+            alert.buttons[2].keyEquivalent = "d"
+            alert.buttons[2].keyEquivalentModifierMask = .command
+            switch alert.runModal() {
+            case .alertFirstButtonReturn:
+                return .go(lost: Self.lostEdits(await savePage(force: true), by: act), asked: true)
+            case .alertThirdButtonReturn:
+                return .go(lost: nil, asked: true)
+            default:
+                return .cancelled
+            }
+        }
+    }
+
+    /// A sheet with the system's spinner and "Saving 2 files…", or "Saving files…" where the page gave no count.
+    private static func savingSheet(_ count: Int?) -> NSPanel {
+        let spinner = NSProgressIndicator()
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.startAnimation(nil)
+        let words =
+            switch count {
+            case 1?: "Saving 1 file…"
+            case let count?: "Saving \(count) files…"
+            case nil: "Saving files…"
+            }
+        let stack = NSStackView(views: [spinner, NSTextField(labelWithString: words)])
+        stack.spacing = 8
+        stack.edgeInsets = NSEdgeInsets(top: 20, left: 24, bottom: 20, right: 24)
+        let panel = NSPanel(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: false)
+        panel.contentView = stack
+        panel.setContentSize(stack.fittingSize)
+        return panel
+    }
+
+    /// What Quit, or closing the window (`by` names which), says of the files the page could not save (`saveAll`), or
+    /// nothing when it saved them all: at most ten, one per line with why.
+    static func lostEdits(_ unsaved: [Bridge.Unsaved]?, by act: String) -> String? {
+        guard let unsaved else {
+            return "Poly has not said whether every open file is saved. \(act) loses any edits that are not."
+        }
+        guard !unsaved.isEmpty else { return nil }
+        let head =
+            unsaved.count == 1
+            ? "This file could not be saved. \(act) loses its edits."
+            : "These \(unsaved.count) files could not be saved. \(act) loses their edits."
+        let lines = unsaved.prefix(10).map { file in
+            let name = file.name.isEmpty ? file.path : file.name
+            return name.isEmpty ? file.why : file.why.isEmpty ? name : "\(name): \(file.why)"
+        }
+        let more = unsaved.count > 10 ? ["and \(unsaved.count - 10) more"] : []
+        return ([head] + lines + more).joined(separator: "\n")
+    }
+
+    /// What Quit says runs, or nothing when nothing does: "1 chat is running and 2 terminals are running commands.
+    /// Quitting stops them."
+    private static func question(_ running: (chats: Int, terminals: Int)?) -> String? {
+        guard let running else {
+            return "Poly has not said whether a chat or a terminal is running. Quitting stops any that is."
+        }
+        var parts: [String] = []
+        switch running.chats {
+        case 0: break
+        case 1: parts.append("1 chat is running")
+        case let count: parts.append("\(count) chats are running")
+        }
+        switch running.terminals {
+        case 0: break
+        case 1: parts.append("1 terminal is running a command")
+        case let count: parts.append("\(count) terminals are running commands")
+        }
+        guard !parts.isEmpty else { return nil }
+        let stops = running.chats + running.terminals == 1 ? "it" : "them"
+        return "\(parts.joined(separator: " and ")). Quitting stops \(stops)."
+    }
+}

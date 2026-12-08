@@ -1,0 +1,87 @@
+/* One Light: Herdr state.rs:423; terminal: Orca popular-light.ts:29. */
+/* Fetched by theme.js when this palette is in force; `:root:root` so that it wins over styles.css wherever it is linked. */
+:root:root[data-palette="one-light"] {
+  color-scheme: light;
+  --bg: #fafafa;
+  --sidebar: #f2f2f3;
+  --panel-bg: #f2f2f3;
+  --overlay-bg: #fefefe;
+  --surface-raised: #f4f4f4;
+  --surface-input: #fefefe;
+  --surface-strong: #fefefe;
+  --bubble-bg: #eeeeef;
+  --code-bg: #f2f2f3;
+  --code-inline-bg: #383a420d;
+  --hover: #383a420a;
+  --list-active: #eaebeb;
+  --chip-bg: #383a420d;
+  --border: #e2e2e2;
+  --border-strong: #cdcdcf;
+  --input-border: #cdcecf;
+  --text: #383a42;
+  --text-strong: #222328;
+  --muted: #4f515b;
+  --faint: #4f515a;
+  --accent: #4078f2;
+  --accent-strong: #386ad5;
+  --on-accent: #16171a;
+  --focus: #4078f2;
+  --link: #3c6bd4;
+  --selection: #cddbf8;
+  --search-match: #c1840140;
+  --search-match-current: #c18401;
+  --search-match-current-text: #1f1f1f;
+  --codex: #0184bc;
+  --codex-bg: #0184bc14;
+  --claude: #986801;
+  --claude-bg: #98680114;
+  --gemini: #4078f2;
+  --gemini-bg: #4078f214;
+  --success: #257827;
+  --success-bg: #50a14f14;
+  --warning: #8d5f00;
+  --warning-bg: #c1840114;
+  --warning-border: #c1840159;
+  --danger: #c1342b;
+  --danger-bg: #e456490f;
+  --danger-border: #e4564940;
+  --syntax-text: #383a42;
+  --syntax-keyword: #a626a4;
+  --syntax-string: #50a14f;
+  --syntax-comment: #686b77;
+  --syntax-number: #986801;
+  --syntax-function: #4078f2;
+  --syntax-property: #0184bc;
+  --backdrop: #383a424c;
+  --shadow-sm: 0 1px 2px #383a4214;
+  --shadow-lg: 0 16px 48px #383a4230, 0 0 0 1px #383a420f;
+  --step-read: #4078f2;
+  --step-run: #a626a4;
+  --step-edit: #c18401;
+  --step-add: #50a14f;
+  --step-delete: #e45649;
+  --step-web: #0184bc;
+  --step-agent: #986801;
+  --term-black: #383a42;
+  --term-red: #e45649;
+  --term-green: #50a14f;
+  --term-yellow: #c18401;
+  --term-blue: #4078f2;
+  --term-magenta: #a626a4;
+  --term-cyan: #0184bc;
+  --term-white: #a0a1a7;
+  --term-bright-black: #696c77;
+  --term-bright-red: #e45649;
+  --term-bright-green: #50a14f;
+  --term-bright-yellow: #c18401;
+  --term-bright-blue: #4078f2;
+  --term-bright-magenta: #a626a4;
+  --term-bright-cyan: #0184bc;
+  --term-bright-white: #fafafa;
+}
+/* Increase contrast (Settings › Appearance, or the system's; `theme.js` sets `data-contrast`): the lines at 1.5:1 and 2:1. */
+:root:root[data-palette="one-light"][data-contrast="more"] {
+  --border: #c4c4c4;
+  --border-strong: #ababac;
+  --input-border: #aaabac;
+}

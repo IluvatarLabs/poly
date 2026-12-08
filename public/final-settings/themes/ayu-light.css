@@ -1,0 +1,87 @@
+/* Ayu Light: Zed ayu.json "Ayu Light"; terminal: Zed ayu.json "Ayu Light". */
+/* Fetched by theme.js when this palette is in force; `:root:root` so that it wins over styles.css wherever it is linked. */
+:root:root[data-palette="ayu-light"] {
+  color-scheme: light;
+  --bg: #fcfcfc;
+  --sidebar: #ececed;
+  --panel-bg: #ececed;
+  --overlay-bg: #fefefe;
+  --surface-raised: #f7f7f8;
+  --surface-input: #fefefe;
+  --surface-strong: #fefefe;
+  --bubble-bg: #f2f3f3;
+  --code-bg: #ececed;
+  --code-inline-bg: #5c61660d;
+  --hover: #5c61660a;
+  --list-active: #cfd0d2;
+  --chip-bg: #5c61660d;
+  --border: #dbdcdd;
+  --border-strong: #c7c9ca;
+  --input-border: #c7c8c9;
+  --text: #4b4e53;
+  --text-strong: #373a3d;
+  --muted: #4b4e53;
+  --faint: #4b4e53;
+  --accent: #3b9ee5;
+  --accent-strong: #348bca;
+  --on-accent: #252729;
+  --focus: #3b9ee5;
+  --link: #3976a2;
+  --selection: #cee6f6;
+  --search-match: #f1ad4940;
+  --search-match-current: #f1ad49;
+  --search-match-current-text: #1f1f1f;
+  --codex: #4dbf99;
+  --codex-bg: #4dbf9914;
+  --claude: #fa8d3e;
+  --claude-bg: #fa8d3e14;
+  --gemini: #3b9ee5;
+  --gemini-bg: #3b9ee514;
+  --success: #466000;
+  --success-bg: #85b30414;
+  --warning: #7a4f00;
+  --warning-bg: #f1ad4914;
+  --warning-border: #f1ad4959;
+  --danger: #a22b32;
+  --danger-bg: #ef72710f;
+  --danger-border: #ef727140;
+  --syntax-text: #5c6166;
+  --syntax-keyword: #fa8d3e;
+  --syntax-string: #86b300;
+  --syntax-comment: #abb0b6;
+  --syntax-number: #a37acc;
+  --syntax-function: #f2ad48;
+  --syntax-property: #3b9ee5;
+  --backdrop: #5c61664c;
+  --shadow-sm: 0 1px 2px #5c616614;
+  --shadow-lg: 0 16px 48px #5c616630, 0 0 0 1px #5c61660f;
+  --step-read: #3b9ee5;
+  --step-run: #a37acc;
+  --step-edit: #f1ad49;
+  --step-add: #85b304;
+  --step-delete: #ef7271;
+  --step-web: #4dbf99;
+  --step-agent: #fa8d3e;
+  --term-black: #5c6166;
+  --term-red: #ef7271;
+  --term-green: #85b304;
+  --term-yellow: #f1ad49;
+  --term-blue: #3b9ee5;
+  --term-magenta: #55b4d3;
+  --term-cyan: #4dbf99;
+  --term-white: #fcfcfc;
+  --term-bright-black: #3b9ee5;
+  --term-bright-red: #febab6;
+  --term-bright-green: #c7d98f;
+  --term-bright-yellow: #fed5a3;
+  --term-bright-blue: #abcdf2;
+  --term-bright-magenta: #b1d8e8;
+  --term-bright-cyan: #ace0cb;
+  --term-bright-white: #ffffff;
+}
+/* Increase contrast (Settings › Appearance, or the system's; `theme.js` sets `data-contrast`): the lines at 1.5:1 and 2:1. */
+:root:root[data-palette="ayu-light"][data-contrast="more"] {
+  --border: #bebebf;
+  --border-strong: #a4a5a6;
+  --input-border: #a4a5a6;
+}

@@ -1,0 +1,737 @@
+// Error categories, the agents Poly can run, and the two read-only probes: the model list and the plan usage each CLI
+// reports. Logins are outside Poly: Poly signs in to nothing and reads no credential. What a CLI itself says it runs
+// on is read with its usage, and of it only the provider and the plan are kept: never an e-mail, an organization or
+// a workspace. Claude's probes load the user's user-level settings, as every chat does, with every hook and MCP server
+// off; Codex's run on the user's config.toml with its hooks and `notify` off. A probe starts a CLI, sends no prompt,
+// and runs only when the user asks or the page first shows.
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import type { Options } from '@anthropic-ai/claude-agent-sdk';
+import { findCommand, namedProgram, resolveBinary, searchBinary, NATIVE_NAMES } from './binaries.ts';
+import { CODEX_COMPACT, CodexClient, codexCredits, codexUsageWindows, enabledSkills } from './codex.ts';
+import { AGENTS, PolyError, type Agent, type AgentInfo, type CustomAgent, type Diagnosis, type NativeAgent, type PlanUsage, type UsageAnswer } from './contract.ts';
+import { claudeProvider } from './final-machines/permissions.ts';
+import { makerModels, matchAddress } from './final-machines/provider-catalogue.ts';
+import { codexHome } from '../server/explorer.ts';
+import type { AgentCommand } from './worker-types.ts';
+
+const execFileAsync = promisify(execFile);
+
+const isNative = (agent: Agent): agent is NativeAgent => (AGENTS as readonly string[]).includes(agent);
+/** Agents whose models and plan usage Poly can read directly from their CLI without starting a session. */
+const hasDirectProbes = (agent: Agent): boolean => isNative(agent) || agent === 'antigravity';
+/** Antigravity's binary: the user's configured program (Settings › Agents), else `agy` found on PATH / usual folders. */
+const antigravityBinary = (override?: string | null): string | null => {
+  if (override) return findCommand(override) ?? override;
+  const named = namedProgram('antigravity');
+  return (named ? findCommand(named) ?? named : null) || findCommand('agy');
+};
+
+/**
+ * The other agents offered, each run by its own installed command with the ACP Registry's arguments for it, under the
+ * registry's id (each agent's `agent.json`). Antigravity CLI (`agy acp`) is offered first as a first-class ACP harness.
+ * Hermes Agent is not in the registry and runs by its own documented `hermes acp`. Pi runs through its registry adapter,
+ * `pi-acp`. Cursor's documentation names its command `agent`, and `cursor-agent` is the registry's binary: `cursor-agent`
+ * is looked for first, because `agent` is a name other programs have too. `freeAllowance` marks, for Settings › Agents'
+ * search, each agent whose own documentation offers a free allowance.
+ *
+ * `install`: the agent's own installer, one shell line, which Settings runs in a terminal tab at the user's click
+ * (following Orca's setup terminal flow).
+ *
+ * `connect`: for an agent that carries providers of its own, the command its own documentation names to connect a
+ * provider, which Settings runs in a terminal tab at the user's click as it runs `install`; the agent keeps what it is
+ * given, and Poly writes none of its files. `then`: what its documentation says to type once it runs. Omitted where the
+ * agent's documentation names no command for connecting a provider (GitHub Copilot CLI uses `providers.json`,
+ * `COPILOT_PROVIDER_*`, or `/model` inside a session; Junie uses `/account` inside a session, `--auth`, or environment
+ * variables; siGit uses environment variables or `providers.toml` and ACP `authenticate`), and omitted for agents that
+ * carry no providers of their own (Antigravity, Cursor, Kiro, Devin).
+ *
+ * `freeModels`: the agent carries free models of its own: OpenCode's free models on its Zen list
+ * (https://opencode.ai/docs/console/models) and Kilo's Auto Free through Kilo Gateway (https://kilo.ai/pricing). Not
+ * Cursor, whose Free plan is limited usage without third-party models (https://cursor.com/docs/models-and-pricing), a
+ * free allowance like Antigravity's and Codex's plans which are not marked either. Shown on the empty-agent onboarding
+ * view (`public/final-conversation/no-agent.js`).
+ */
+interface Harness { id: string; name: string; commands: string[]; args: string[]; install: string; connect?: { line: string; then?: string }; freeAllowance?: true; freeModels?: true }
+const HARNESSES: Harness[] = [
+  { id: 'antigravity', name: 'Antigravity', commands: ['agy'], args: ['acp'], install: 'curl -fsSL https://antigravity.google/cli/install.sh | bash', freeAllowance: true },
+  { id: 'opencode', name: 'OpenCode', commands: ['opencode'], args: ['acp'], install: 'curl -fsSL https://opencode.ai/install | bash', freeAllowance: true, freeModels: true,
+    connect: { line: 'opencode auth login' } }, // https://opencode.ai/docs/cli/providers/
+  { id: 'github-copilot-cli', name: 'GitHub Copilot CLI', commands: ['copilot'], args: ['--acp'], install: 'curl -fsSL https://gh.io/copilot-install | bash', freeAllowance: true },
+  { id: 'cursor', name: 'Cursor', commands: ['cursor-agent', 'agent'], args: ['acp'], install: 'curl https://cursor.com/install -fsS | bash', freeAllowance: true },
+  { id: 'pi-acp', name: 'Pi', commands: ['pi-acp'], args: [], install: 'npm install -g @earendil-works/pi-coding-agent pi-acp',
+    // pi-acp's README ("Launch pi in a terminal for interactive login/setup"), and Pi's ("run /login inside Pi to connect a
+    // subscription or API key"): https://github.com/svkozak/pi-acp, https://github.com/badlogic/pi-mono
+    connect: { line: 'pi-acp --terminal-login', then: '/login' } },
+  { id: 'hermes', name: 'Hermes Agent', commands: ['hermes'], args: ['acp'], install: 'curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash',
+    connect: { line: 'hermes model' } }, // https://hermes-agent.nousresearch.com/docs/integrations/providers
+  { id: 'kiro', name: 'Kiro CLI', commands: ['kiro-cli'], args: ['acp', '--agent-engine=v3'], install: 'curl -fsSL https://cli.kiro.dev/install | bash', freeAllowance: true },
+  { id: 'junie', name: 'Junie', commands: ['junie'], args: ['--acp=true'], install: 'curl -fsSL https://junie.jetbrains.com/install.sh | bash', freeAllowance: true },
+  { id: 'kilo', name: 'Kilo', commands: ['kilo'], args: ['acp'], install: 'curl -fsSL https://kilo.ai/cli/install | bash', freeAllowance: true, freeModels: true,
+    connect: { line: 'kilo auth login' } }, // https://kilo.ai/docs/code-with-ai/platforms/cli-reference ("kilo auth login [url] log in to a provider")
+  { id: 'devin', name: 'Devin', commands: ['devin'], args: ['acp'], install: 'curl -fsSL https://cli.devin.ai/install.sh | bash', freeAllowance: true },
+  { id: 'autohand', name: 'Autohand Code', commands: ['autohand'], args: ['--acp'], install: 'curl -fsSL https://autohand.ai/install.sh | bash', freeAllowance: true,
+    connect: { line: 'autohand --setup' } }, // https://github.com/autohandai/code-cli/blob/main/docs/guides/ACP.md
+  { id: 'sigit', name: 'siGit Code', commands: ['sigit'], args: [], install: 'npm install -g @getsigit/sigit', freeAllowance: true },
+];
+/** Claude Code's and Codex's own installers. */
+const NATIVE_INSTALL: Record<string, string> = {
+  claude: 'curl -fsSL https://claude.ai/install.sh | bash',
+  codex: 'curl -fsSL https://chatgpt.com/codex/install.sh | sh',
+};
+
+/**
+ * The agents Poly can run: Claude and Codex, installed or not; each offered agent, installed or not, one not found with
+ * `installed` false and `command` null, for Settings › Agents to list; and the user's own, added by command in Settings,
+ * as Zed's custom agent servers are. `command` is the program the worker starts with `args`: the one the user named for
+ * the agent, else the one found on the login shell's `PATH` or in the usual program folders; null where there is none.
+ * `found` is what the search alone finds; an added agent has its own command and neither `found` nor a preset installer.
+ */
+export function agentInfos(custom: CustomAgent[]): AgentInfo[] {
+  const natives = AGENTS.map((id): AgentInfo => {
+    const command = resolveBinary(id);
+    return { id, name: NATIVE_NAMES[id], kind: 'native', installed: command !== null, command, args: [], custom: false, install: NATIVE_INSTALL[id] ?? null, connect: null, freeAllowance: false, freeModels: false, found: searchBinary(id) };
+  });
+  const offered = HARNESSES.map((harness): AgentInfo => {
+    const found = harness.commands.map(name => findCommand(name)).find(program => program !== null) ?? null;
+    const command = namedProgram(harness.id) ?? found;
+    return {
+      id: harness.id, name: harness.name, kind: 'acp', installed: command !== null, command, args: [...harness.args], custom: false,
+      install: harness.install, connect: harness.connect ? { line: harness.connect.line, then: harness.connect.then ?? null } : null,
+      freeAllowance: harness.freeAllowance === true, freeModels: harness.freeModels === true, found,
+    };
+  });
+  const own = custom.map((agent): AgentInfo => {
+    const command = findCommand(agent.command);
+    return { id: agent.id, name: agent.name, kind: 'acp', installed: command !== null, command, args: [...agent.args], custom: true, install: null, connect: null, freeAllowance: false, freeModels: false, found: null };
+  });
+  return [...natives, ...offered, ...own];
+}
+
+// The first category whose words appear in the error decides; anything else is an execution error.
+const ERROR_CATEGORIES: [string, RegExp][] = [
+  // The CLI's own words that its session is gone, archived, or open in another client (following T3 Code and the Codex
+  // TUI's `unarchive_prompt.rs`), read before "not found" names a missing install.
+  ['session-gone', /No conversation found with session ID|no rollout found for thread id|thread not found|Session not found:|Failed to rebuild agent:/i],
+  ['session-archived', /session [^\n]{0,120}is archived|thread [^\n]{0,120}is archived/i],
+  ['session-busy', /already has an active writer/i],
+  // An empty pay-per-token balance is a limit too, matching each catalogue maker's documented error messages as well as
+  // Anthropic's and OpenAI's (`provider-catalogue.json`): DeepSeek's and MiniMax's "insufficient balance", MiniMax's
+  // "insufficient credit", Kimi's "balance is insufficient", Anthropic's "credit balance is too low", HTTP "402 Payment
+  // Required", and Alibaba Cloud's `Arrearage` / "please make sure your account is in good standing".
+  ['quota', /usage.?limit|rate.?limit|hit.*limit|limit.*reset|out of.*usage|quota|429|RESOURCE_EXHAUSTED|credits?.*(?:exhaust|deplet)|UsageLimitExceeded|insufficient (?:account )?(?:balance|credit)|balance (?:is )?(?:insufficient|too low|exhausted|empty)|\b402 Payment Required\b|Arrearage|please make sure your account is in good standing/i],
+  // A program that is not there, in the words the CLIs and the SDK give it ("Claude Code executable not found at", "Codex's
+  // CLI was not found", "command not found"); never a provider's "404 Not Found" or "model not found", which stay errors.
+  ['installation', /ENOENT|\b(?:executable|binary|CLI|command)\b[^\n]{0,60}\b(?:not|could not be) found|not installed|Cannot find package/i],
+  ['permission', /permission|approv|denied|sandbox|EACCES|EPERM/i],
+  ['interrupted', /abort|cancel|stopped|interrupt/i],
+  ['protocol', /protocol|JSON|without complet|oversized|invalid.*event|unexpected.*event/i],
+];
+
+export function classifyError(error: unknown): string {
+  let text: string;
+  if (typeof error === 'string') {
+    text = error;
+  } else {
+    const shape = error as { code?: unknown; message?: unknown; data?: unknown } | null;
+    text = [shape?.code || '', shape?.message || '', JSON.stringify(shape?.data || error || {})].join(' ');
+  }
+  return ERROR_CATEGORIES.find(([, words]) => words.test(text))?.[0] ?? 'execution';
+}
+
+/**
+ * Guided diagnostics: deterministic local rules over the visible error and details. Each category has weighted signals;
+ * the most specific match wins (earlier wins ties), otherwise `unknown`. Does not query external status pages.
+ */
+const DIAGNOSES: [Diagnosis, [RegExp, number][]][] = [
+  ['sandbox_approval', [
+    [/\bsandbox\b[^\n]{0,80}\b(?:blocked|denied|not permitted|permission denied)\b|blocked by (?:sandbox|policy)/i, 150], [/operation not permitted/i, 60],
+    [/approval required|missing approval|requires approval/i, 140],
+  ]],
+  ['auth', [
+    [/\b401\b|unauthori[sz]ed/i, 130], [/(?:expired|invalid)\s+(?:(?:access|refresh|id)\s+)?token|token\s+(?:has\s+)?expired|invalid_api_key/i, 140],
+    [/failed refresh|refresh token|sign in/i, 120], [/account mismatch|wrong account/i, 120],
+  ]],
+  ['permissions', [
+    [/\b403\b|forbidden/i, 130], [/rbac|missing workspace access/i, 140], [/permission denied/i, 120], [/access denied/i, 120], [/not allowed|requires[^\n]{0,80}access/i, 110],
+  ]],
+  ['network', [
+    [/enotfound|getaddrinfo/i, 140], [/\bdns\b/i, 60], [/timed? out|timeout|deadline has elapsed/i, 110], [/econnreset|econnrefused|enetunreach|os error 51/i, 140],
+    [/network error|network is unreachable|network unreachable|fetch failed/i, 80], [/certificate/i, 120], [/blocked host/i, 110], [/proxy|vpn/i, 60],
+  ]],
+  ['quota_rate_limit', [[/\b429\b|too many requests/i, 130], [/rate limit|rate_limit|rate-limit/i, 120], [/quota|usage limit|limit exceeded/i, 110]]],
+  ['workspace_setup', [
+    [/missing repo|repository [^\n]{0,120}not found|not a git repository/i, 120], [/missing dependency|module not found|command not found/i, 120],
+    [/unsupported environment|config [^\n]{0,120}missing|enoent/i, 80],
+  ]],
+];
+export function diagnose(message: string, details: string | null = null): Diagnosis {
+  const text = [message, details ?? ''].map(part => part.slice(0, 32_768)).join('\n');
+  let found: { category: Diagnosis; specificity: number } | null = null;
+  for (const [category, signals] of DIAGNOSES) {
+    for (const [pattern, specificity] of signals) if (pattern.test(text) && (!found || specificity > found.specificity)) found = { category, specificity };
+  }
+  return found?.category ?? 'unknown';
+}
+
+/**
+ * The SDK probes' launch options: the user's user-level settings, the level every chat also loads (`src/claude.ts`,
+ * `launchOptions`), so that a provider, a key command or a narrowed model list named there is what the reading reports;
+ * no project's own, so that what it shows does not change with the project that asked; every hook off, no MCP server, and
+ * no prompt (`silentPrompt`).
+ */
+const PROBE: Partial<Options> = { settingSources: ['user'], settings: { disableAllHooks: true }, mcpServers: {}, strictMcpConfig: true, disallowedTools: ['mcp__*'] };
+
+/** A plan-usage window in the contract's one shape for the page (`PlanUsage`): `used` a percentage from 0 to 100. */
+type UsageWindow = PlanUsage['windows'][number];
+
+/** Codex's rate-limit snapshot as the probe reads it (`v2/account.rs:694-707`): its two windows and its credits. */
+type CodexWindow = { usedPercent?: unknown; windowDurationMins?: number; resetsAt?: unknown };
+interface CodexSnapshot { primary?: CodexWindow | null; secondary?: CodexWindow | null; credits?: Parameters<typeof codexCredits>[0] }
+
+/**
+ * Claude's own name for each plan-usage window, by its key, and the model it is for (null where it is for none): the one
+ * table a Refresh and a live reading both name windows from.
+ */
+const CLAUDE_WINDOWS: Record<string, { name: string; scope: string | null }> = {
+  five_hour: { name: '5-hour', scope: null },
+  seven_day: { name: 'Weekly', scope: null },
+  // The seven-day window for OAuth apps (`sdk.d.ts:4479-4486`).
+  seven_day_oauth_apps: { name: 'Weekly · OAuth apps', scope: null },
+  seven_day_opus: { name: 'Weekly · Opus', scope: 'opus' },
+  seven_day_sonnet: { name: 'Weekly · Sonnet', scope: 'sonnet' },
+};
+/** A Claude window's name and model by its key; a key the table does not have is named by itself. */
+export function claudeWindow(key: string): { name: string; scope: string | null } {
+  return Object.hasOwn(CLAUDE_WINDOWS, key) ? { ...CLAUDE_WINDOWS[key] } : { name: key, scope: null };
+}
+
+type ClaudePeriod = { utilization?: unknown; resets_at?: string | null; display_name?: unknown };
+/**
+ * Claude's 5-hour and weekly windows, including model-scoped weekly ones; `utilization` is "Percentage of the window
+ * used, 0-100" (`sdk.d.ts:4461`).
+ */
+function claudeUsageWindows(limits: (Record<string, ClaudePeriod | undefined> & { model_scoped?: ClaudePeriod[] }) | null | undefined): UsageWindow[] {
+  const rows: { name: string; scope: string | null; period?: ClaudePeriod }[] = Object.keys(CLAUDE_WINDOWS).map(key => ({ ...claudeWindow(key), period: limits?.[key] }));
+  for (const period of Array.isArray(limits?.model_scoped) ? limits.model_scoped : []) {
+    if (period?.display_name) rows.push({ name: `Weekly · ${String(period.display_name)}`, scope: String(period.display_name).toLowerCase(), period });
+  }
+  return rows.filter(row => typeof row.period?.utilization === 'number').map(({ name, scope, period }) => ({
+    name, used: period?.utilization as number, resetsAt: period?.resets_at || null, status: null, scope,
+  }));
+}
+
+/** What Refresh answers: the reading, in the shape a turn's `usage` event carries, or why there is none (in `src/contract.ts`). */
+export type { UsageAnswer };
+
+/** Claude's extra usage where it is turned on, as given (`sdk.d.ts:4520-4526`: in minor units of `currency`, `:6639-6641`). */
+function claudeExtra(extra: { is_enabled?: unknown; monthly_limit?: unknown; used_credits?: unknown; utilization?: unknown; currency?: unknown } | null | undefined): PlanUsage['extra'] | undefined {
+  if (extra?.is_enabled !== true) return undefined;
+  const count = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) ? value : null);
+  return { used: count(extra.used_credits), limit: count(extra.monthly_limit), currency: typeof extra.currency === 'string' ? extra.currency : null, utilization: count(extra.utilization) };
+}
+
+/** Claude Code's report of its credential, the three fields kept of its `account` (`sdk.d.ts:23-32`); the rest is dropped at the read. */
+interface ClaudeCredential { apiProvider?: string; tokenSource?: string; apiKeySource?: string }
+/** The providers Claude Code names (`sdk.d.ts:32`), as display labels; any other except `firstParty` is shown as given. */
+const CLAUDE_PROVIDERS: Record<string, string> = {
+  bedrock: 'Amazon Bedrock', vertex: 'Google Cloud Agent Platform', foundry: 'Microsoft Foundry', anthropicAws: 'Claude Platform on AWS', gateway: 'Claude apps gateway',
+};
+/** The key sources that are a key (`sdk.d.ts:6312-6316`): not `none`, which a claude.ai sign-in, a token or a cloud provider gives. */
+const CLAUDE_KEYS = ['ANTHROPIC_API_KEY', 'apiKeyHelper', '/login managed key'];
+const capitalised = (word: string) => `${word.charAt(0).toUpperCase()}${word.slice(1)}`;
+
+/**
+ * What Claude runs on, in one or two words, the first that applies: its provider, a token, a key, or its plan
+ * (`subscription_type`, "'pro', 'max', 'team', 'enterprise') or null for API key / 3P provider sessions", `sdk.d.ts:4449-4450`);
+ * else nothing.
+ */
+function claudeRunsOn(credential: ClaudeCredential, plan: string | null): string | undefined {
+  // A maker of the catalogue by its name, where Claude Code's address is one, as Codex's heading names its maker.
+  const maker = claudeProvider().named;
+  if (maker) return maker.makerName;
+  const provider = credential.apiProvider;
+  if (provider && provider !== 'firstParty') return CLAUDE_PROVIDERS[provider] ?? provider;
+  if (credential.tokenSource === 'ANTHROPIC_AUTH_TOKEN') return 'Auth token';
+  if (credential.apiKeySource && CLAUDE_KEYS.includes(credential.apiKeySource)) return 'API key';
+  return plan ? `Claude ${capitalised(plan)}` : undefined;
+}
+
+/**
+ * Codex's own names for a ChatGPT plan, as its `/status` shows them (`tui/src/subscription.rs:12-39`, the `Status` labels,
+ * at `rust-v0.167.0`), by the plan's word on the wire (`protocol/src/account.rs:9-49`, lower case). A word the table does
+ * not have is shown with its first letter capitalised.
+ */
+const CODEX_PLANS: Record<string, string> = {
+  free: 'Free', go: 'Go', plus: 'Plus', pro: 'Pro 200', prolite: 'Pro 100', promax: 'Pro 500', team: 'Business',
+  self_serve_business_usage_based: 'Business', business: 'Enterprise', self_serve_business_prolite: 'Business Premium',
+  enterprise_cbp_automation: 'Enterprise (Automation)', enterprise: 'Enterprise', ent26: 'Enterprise', enterprise_cbp_usage_based: 'Enterprise',
+  edu: 'Edu', edu_plus: 'Edu Plus', edu_pro: 'Edu Pro', sci: 'Academic Researchers', sci_plus: 'Academic Researchers Plus', unknown: 'Unknown',
+};
+/** Codex's account, the two fields kept of `account/read` (`v2/account.rs:18-51`); its e-mail and workspace are dropped at the read. */
+interface CodexAccount { type: string | null; plan: string | null; requiresOpenaiAuth: boolean | null }
+/** Codex's provider: `config/read`'s `model_provider` with no `cwd`, and that provider's own `name` where its config defines it. */
+interface CodexProvider { id: string | null; name: string | null }
+/**
+ * What Codex runs on: a provider its config defines, by its own name; else its account, as `/status` names it
+ * (`tui/src/status/card.rs:763-773`); else nothing.
+ */
+function codexRunsOn(provider: CodexProvider | null, account: CodexAccount | null): string | undefined {
+  if (provider?.name) return provider.name;
+  switch (account?.type) {
+    case 'chatgpt': return account.plan ? `ChatGPT ${CODEX_PLANS[account.plan] ?? capitalised(account.plan)}` : 'ChatGPT';
+    case 'apiKey': return 'API key';
+    case 'amazonBedrock': return 'Amazon Bedrock';
+    case 'gcp': return 'Google Vertex AI';
+    default: return undefined;
+  }
+}
+
+/** What a probe read: the reading's parts, why there is no window, and what the CLI says it runs on. */
+interface Read {
+  windows: UsageWindow[]; reason: string; extra?: PlanUsage['extra']; credits?: PlanUsage['credits'];
+  runsOn?: string; offPlan?: boolean; errorKind?: 'unreachable' | 'account'; detail?: string;
+}
+
+/**
+ * Plain user-facing wording for failed plan-usage reads across Codex, Claude and Antigravity, keeping the raw CLI error
+ * in `detail` for its tooltip and distinguishing unreachable/transport failures from account refusals ("Not available
+ * for this account").
+ */
+const USAGE_AGENT_NAMES: Record<string, string> = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity' };
+const usageAgentName = (provider: Agent): string => USAGE_AGENT_NAMES[provider] ?? capitalised(provider);
+const unreachableUsageMessage = (provider: Agent): string => `Couldn't reach ${usageAgentName(provider)}'s usage.`;
+const USAGE_TRANSPORT_ERROR = /error sending request|fetch failed|network|econnrefused|econnreset|enotfound|enetunreach|etimedout|getaddrinfo|timed?\s*out|\babort(?:ed)?\b|\bproxy\b|\b5\d\d\b|deadline_exceeded|\bunavailable\b/i;
+const USAGE_ACCOUNT_REFUSAL = /\bnot available for this account\b|only available for chatgpt|chatgpt account required|requires a chatgpt|\bno subscription\b|\bnot eligible\b|\bunauthenticated\b|\bunauthorized\b|\bauthentication required\b|\bnot logged in\b|\bsign in\b|\blogin required\b|\breauthenticate\b|\bpermission_denied\b|\b401\b|\b403\b/i;
+function usageFailure(provider: Agent, raw: string, account = false): Pick<Read, 'reason' | 'errorKind' | 'detail'> {
+  const detail = raw.trim();
+  if (account || (!USAGE_TRANSPORT_ERROR.test(detail) && USAGE_ACCOUNT_REFUSAL.test(detail))) {
+    return { reason: 'Not available for this account', errorKind: 'account', ...(detail ? { detail } : {}) };
+  }
+  return { reason: unreachableUsageMessage(provider), errorKind: 'unreachable', ...(detail ? { detail } : {}) };
+}
+
+/** Each agent's last probe of its plan usage, or the one under way. */
+const usageRead = new Map<Agent, Promise<UsageAnswer>>();
+const noReading = (reason: string): Promise<UsageAnswer> => Promise.resolve({ available: false, reason, reading: null });
+
+/**
+ * Plan usage windows for one agent, as its probe last read them. The probe starts the CLI, so it runs only with
+ * `refresh` (a manual Refresh) or `first`: otherwise nothing is started, and before a first reading the answer says
+ * there is none (live sessions' own readings reach the page as `usage` events, in the same shape). Unreadable usage
+ * says why. An ACP agent reports none, since the protocol has no usage-limit signal. `first` reads, as `refresh` does,
+ * only where no reading of that agent has been made in this run of the engine; else it answers the one there is. With
+ * the reading come what the CLI says it runs on and whether it is off a plan.
+ */
+export function invalidateCodexModels(): void { modelLists.delete('codex'); }
+/** Clears cached model/usage probes after Settings changes an agent's executable path. */
+export function invalidateAgentProbes(agent?: Agent): void {
+  if (agent) { modelLists.delete(agent); usageRead.delete(agent); }
+  else { modelLists.clear(); usageRead.clear(); }
+}
+export function providerUsage(provider: Agent, { bin, workspace = os.homedir(), refresh = false, first = false }: { bin?: string | null; workspace?: string; refresh?: boolean; first?: boolean } = {}): Promise<UsageAnswer> {
+  if (!hasDirectProbes(provider)) return noReading('This agent does not report plan usage.');
+  const known = usageRead.get(provider);
+  if (!refresh && !(first && !known)) return known ?? noReading('No reading yet.');
+  const executable = bin === undefined ? (isNative(provider) ? resolveBinary(provider) : antigravityBinary()) : bin;
+  const promise = (isNative(provider) ? readUsage(provider, executable, workspace) : readAntigravityUsage(executable, workspace))
+    .then(({ windows, reason, extra, credits, runsOn, offPlan, errorKind, detail }): UsageAnswer => ({
+      ...(windows.length || extra || credits
+        ? { available: true, reason: null, reading: { at: new Date().toISOString(), windows, ...(extra ? { extra } : {}), ...(credits ? { credits } : {}) } }
+        : { available: false, reason, reading: null, ...(errorKind ? { errorKind } : {}), ...(detail ? { detail } : {}) }),
+      ...(runsOn ? { runsOn } : {}),
+      ...(offPlan ? { offPlan: true } : {}),
+    }))
+    .catch((error): UsageAnswer => ({
+      available: false, reading: null, ...usageFailure(provider, (error as Error)?.message || 'Usage could not be read.'),
+    }));
+  usageRead.set(provider, promise);
+  // Transient unreachable reads stay in `usageRead` only while in flight so a later reload (`first=1`) can retry cleanly.
+  promise.then(answer => { if (answer.errorKind === 'unreachable' && usageRead.get(provider) === promise) usageRead.delete(provider); });
+  return promise;
+}
+
+const AGY_LEVEL_ORDER = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
+const AGY_LEVEL_SUFFIX = /^(.*)-(low|medium|high|xhigh|max)$/;
+
+/**
+ * Antigravity's plan usage from its native `agy usage --json` subcommand (zero turns, zero tokens, empty
+ * conversation_id). Parses `command.data.groups` buckets, skips disabled (unmetered) buckets, drops 1970 placeholder
+ * reset timestamps, and scopes Gemini vs third-party pools to match model selection.
+ */
+async function readAntigravityUsage(bin: string | null, workspace: string): Promise<Read> {
+  if (!bin) return { windows: [], reason: 'Install the Antigravity CLI first.' };
+  let stdout = '';
+  let execError: (Error & { stdout?: unknown; stderr?: unknown }) | null = null;
+  try {
+    ({ stdout } = await execFileAsync(bin, ['usage', '--json'], { cwd: workspace, timeout: 20_000, maxBuffer: 512 * 1024 }));
+  } catch (error) {
+    execError = error as Error & { stdout?: unknown; stderr?: unknown };
+    stdout = typeof execError.stdout === 'string' ? execError.stdout : '';
+  }
+  const envelopes: Record<string, unknown>[] = [];
+  for (const line of stdout.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('{')) continue;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) envelopes.push(parsed as Record<string, unknown>);
+    } catch { /* Ignore non-JSON log lines. */ }
+  }
+  const errorLine = envelopes.find(item => item.status === 'ERROR' && typeof item.error === 'string');
+  if (errorLine) return { windows: [], ...usageFailure('antigravity', String(errorLine.error)) };
+  if (execError) {
+    const stderr = typeof execError.stderr === 'string' ? execError.stderr.trim() : '';
+    return { windows: [], ...usageFailure('antigravity', stderr || execError.message || 'Usage could not be read.') };
+  }
+  const envelope = envelopes.find(item => item.status === 'SUCCESS' && (item.command as { name?: unknown } | undefined)?.name === 'usage');
+  if (!envelope) return { windows: [], reason: 'Not reported' };
+  // Safety check (Orca `didRunModelTurn`): never treat a billed turn response as a quota envelope.
+  if ((typeof envelope.num_turns === 'number' && envelope.num_turns > 0) || (typeof envelope.conversation_id === 'string' && envelope.conversation_id)) {
+    return { windows: [], ...usageFailure('antigravity', 'Antigravity returned a turn response instead of usage.') };
+  }
+  const data = (envelope.command as { data?: { groups?: unknown } }).data;
+  const groups = Array.isArray(data?.groups) ? data.groups : [];
+  const windows: UsageWindow[] = [];
+  const windowLabel = (window: unknown, name: unknown): string => {
+    if (window === '5h') return '5-hour';
+    if (window === 'weekly') return 'Weekly';
+    const raw = typeof name === 'string' ? name.replace(/\s+Limit\s+Remaining$/i, '').trim() : '';
+    return raw || String(window || 'Limit');
+  };
+  const groupPrefix = (groupName: string, bucketId: string): { label: string; scope: string | null } => {
+    if (bucketId.startsWith('gemini-') || /\bgemini\b/i.test(groupName)) return { label: 'Gemini', scope: 'gemini,orchestrator' };
+    if (bucketId.startsWith('3p-') || /\bclaude\b/i.test(groupName)) return { label: 'Claude & GPT', scope: 'claude,gpt' };
+    return { label: groupName, scope: null };
+  };
+  for (const group of groups) {
+    if (!group || typeof group !== 'object') continue;
+    const g = group as { name?: unknown; buckets?: unknown };
+    const groupName = typeof g.name === 'string' && g.name ? g.name : '';
+    const buckets = Array.isArray(g.buckets) ? [...g.buckets] : [];
+    const rank = (b: unknown) => {
+      const w = (b as { window?: unknown } | null)?.window;
+      return w === '5h' ? 0 : w === 'weekly' ? 1 : 2;
+    };
+    buckets.sort((a, b) => rank(a) - rank(b));
+    for (const raw of buckets) {
+      if (!raw || typeof raw !== 'object') continue;
+      const bucket = raw as { id?: unknown; name?: unknown; window?: unknown; remaining_fraction?: unknown; reset_time?: unknown; disabled?: unknown };
+      if (bucket.disabled === true || typeof bucket.remaining_fraction !== 'number' || !Number.isFinite(bucket.remaining_fraction)) continue;
+      const id = typeof bucket.id === 'string' ? bucket.id : '';
+      const used = Math.min(100, Math.max(0, Math.round((1 - bucket.remaining_fraction) * 100)));
+      const resetRaw = typeof bucket.reset_time === 'string' ? bucket.reset_time : '';
+      const resetMs = resetRaw ? Date.parse(resetRaw) : NaN;
+      // Unstarted quota pools carry the Unix epoch (`1970-01-01T00:00:00Z`), which is not a real reset time.
+      const resetsAt = Number.isFinite(resetMs) && resetMs > 0 ? resetRaw : null;
+      const { label, scope } = groupPrefix(groupName, id);
+      const win = windowLabel(bucket.window, bucket.name);
+      windows.push({ name: label ? `${label} · ${win}` : win, used, resetsAt, status: null, scope });
+    }
+  }
+  return { windows, reason: 'Not reported' };
+}
+
+/**
+ * Antigravity's models from `agy models` (tab-separated `<id>\t<Display Name>` lines), collapsed into the same model
+ * families and thinking levels that `agy acp`'s `configOptions` (`model` + `thought_level`) accept (matching Orca's
+ * `parseAgyModelListing` / `antigravityModelChoices`).
+ */
+async function readAntigravityModels(bin: string | null, workspace: string): Promise<Record<string, unknown>> {
+  if (!bin) throw new PolyError('not-installed', "Antigravity's CLI was not found. Install it, or configure its path in Settings › Agents.");
+  const { stdout } = await execFileAsync(bin, ['models'], { cwd: workspace, timeout: 15_000, maxBuffer: 512 * 1024 });
+  const raw: { id: string; name: string }[] = [];
+  for (const line of stdout.split(/\r?\n/)) {
+    const parts = line.split('\t').map(part => part.trim());
+    if (parts.length === 2 && parts[0] && parts[1]) raw.push({ id: parts[0], name: parts[1] });
+  }
+  const exactIds = new Set(raw.map(item => item.id));
+  const familyVariants = new Map<string, { label: string; levels: Set<string>; firstLevel: string }>();
+  for (const item of raw) {
+    const match = AGY_LEVEL_SUFFIX.exec(item.id);
+    if (!match) continue;
+    const [, family, level] = match;
+    if (exactIds.has(family)) continue;
+    const entry = familyVariants.get(family) ?? { label: item.name.replace(/\s*\([^()]+\)$/, ''), levels: new Set<string>(), firstLevel: level };
+    entry.levels.add(level);
+    familyVariants.set(family, entry);
+  }
+  const seen = new Set<string>();
+  const models: Record<string, unknown>[] = [];
+  for (const item of raw) {
+    const match = AGY_LEVEL_SUFFIX.exec(item.id);
+    const family = match?.[1];
+    const group = family ? familyVariants.get(family) : undefined;
+    if (family && group && group.levels.size > 1) {
+      if (seen.has(family)) continue;
+      seen.add(family);
+      const supportedEffortLevels = AGY_LEVEL_ORDER.filter(level => group.levels.has(level));
+      models.push({
+        id: family, value: family, model: family, displayName: group.label, supportedEffortLevels,
+        ...(models.length === 0 ? { isDefault: true } : {}),
+      });
+    } else if (!seen.has(item.id)) {
+      seen.add(item.id);
+      models.push({ id: item.id, value: item.id, model: item.id, displayName: item.name, ...(models.length === 0 ? { isDefault: true } : {}) });
+    }
+  }
+  return { models, source: 'provider', manualSelection: false };
+}
+
+// A prompt that never sends anything, so the SDK only answers control requests until it is aborted.
+function silentPrompt(controller: AbortController) {
+  return (async function* () {
+    await new Promise(resolve => controller.signal.addEventListener('abort', resolve, { once: true }));
+  })() as AsyncIterable<never>;
+}
+
+/** Claude's `get_usage` answer, the fields read (`sdk.d.ts:4433-4527`). */
+interface ClaudeUsage {
+  subscription_type?: unknown; rate_limits_available?: unknown;
+  rate_limits?: (Parameters<typeof claudeUsageWindows>[0] & { extra_usage?: Parameters<typeof claudeExtra>[0] }) | null;
+}
+
+// The windows the CLI reports, what more it reports of its plan, and what it says it runs on; where there are no windows, why.
+async function readUsage(provider: NativeAgent, bin: string | null, workspace: string): Promise<Read> {
+  if (!bin) return { windows: [], reason: 'Install the provider CLI first.' };
+  if (provider === 'claude') {
+    const { query } = await import('@anthropic-ai/claude-agent-sdk');
+    const controller = new AbortController();
+    const stream = query({ prompt: silentPrompt(controller), options: { cwd: workspace, pathToClaudeCodeExecutable: bin, ...PROBE, abortController: controller } });
+    const timeout = setTimeout(() => controller.abort(), 10_000);
+    try {
+      // Claude Code's report of its credential comes with its initialize reply, with no prompt sent (`sdk.d.ts:4809-4820`).
+      // Only three fields are kept; e-mail and organization are dropped.
+      const credential: ClaudeCredential = await stream.initializationResult().then(({ account }) => ({
+        ...(typeof account?.apiProvider === 'string' ? { apiProvider: account.apiProvider } : {}),
+        ...(typeof account?.tokenSource === 'string' ? { tokenSource: account.tokenSource } : {}),
+        ...(typeof account?.apiKeySource === 'string' ? { apiKeySource: account.apiKeySource } : {}),
+      }), () => ({}));
+      // Claude Code exposes plan usage only through an experimental SDK call; its absence means "not reported".
+      const read = (stream as unknown as { usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET?: (options: { skipBehaviors: boolean }) => Promise<ClaudeUsage> }).usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET;
+      if (typeof read !== 'function') return { windows: [], reason: 'This Claude Code version does not report plan usage.', runsOn: claudeRunsOn(credential, null) };
+      const result = await read.call(stream, { skipBehaviors: true });
+      const limits = result?.rate_limits_available ? result.rate_limits ?? null : null;
+      const plan = typeof result?.subscription_type === 'string' && result.subscription_type ? result.subscription_type : null;
+      const runsOn = claudeRunsOn(credential, plan);
+      const offPlan = result?.rate_limits_available === false && plan === null && runsOn !== undefined;
+      const windows = limits ? claudeUsageWindows(limits) : [];
+      const extra = claudeExtra(limits?.extra_usage);
+      // When plan rate limits apply (`rate_limits_available`) yet the endpoint returned no data, report unreachable.
+      if (!windows.length && !extra && result?.rate_limits_available === true) {
+        return { windows: [], ...usageFailure('claude', 'Claude Code returned no usage data.'), runsOn };
+      }
+      return {
+        windows, extra, reason: 'Not reported',
+        runsOn,
+        // Off a plan where plan limits do not apply, Claude Code names no plan and names what it runs on instead: an
+        // API key, a token, a cloud provider, or a gateway (`sdk.d.ts:4449-4454`). Naming none means there is no sign-in
+        // (`tokenSource` "none" on `firstParty`), which is not paying per token: its answer carries its reason, as one
+        // with no reading does. A plan whose limits could not be read is still a plan.
+        offPlan,
+      };
+    } finally {
+      clearTimeout(timeout);
+      controller.abort();
+      stream.close();
+    }
+  }
+  const client = new CodexClient({ bin, cwd: workspace, isolated: true });
+  try {
+    await client.initialize();
+    // Codex's own report of its sign-in and its provider, beside its limits, on the same app-server, as its `/status`
+    // reads them; `config/read` with no `cwd`, so that no project's own layers decide it (`v2/config.rs:390-397`). Of the
+    // account only its kind and its plan are kept (`v2/account.rs:18-51`), and of the config only the provider's id and name.
+    const [limits, account, config] = await Promise.allSettled([
+      client.request<{ rateLimits?: CodexSnapshot | null }>('account/rateLimits/read', {}, 5000),
+      client.request<{ account?: { type?: unknown; planType?: unknown } | null; requiresOpenaiAuth?: unknown }>('account/read', {}, 5000)
+        .then(({ account: found, requiresOpenaiAuth }): CodexAccount => ({
+          type: typeof found?.type === 'string' ? found.type : null, plan: typeof found?.planType === 'string' ? found.planType : null,
+          requiresOpenaiAuth: typeof requiresOpenaiAuth === 'boolean' ? requiresOpenaiAuth : null,
+        })),
+      client.request<{ config?: { model_provider?: unknown; model_providers?: Record<string, { name?: unknown; base_url?: unknown; env_key?: unknown; experimental_bearer_token?: unknown } | null> | null } }>('config/read', { includeLayers: false }, 5000)
+        .then(({ config: read }): CodexProvider => {
+          const id = typeof read?.model_provider === 'string' ? read.model_provider : null;
+          const defined = id ? read?.model_providers?.[id] : null;
+          // One saved by its maker's name (its key in its table, none in a shell variable) is said by that name, as its row in
+          // Settings says it (`pages.js` `byName`).
+          const maker = defined?.experimental_bearer_token && !defined.env_key ? matchAddress('codex', defined.base_url)?.maker.name : null;
+          return { id, name: defined ? maker || (typeof defined.name === 'string' && defined.name ? defined.name : id) : null };
+        }),
+    ]);
+    const known = account.status === 'fulfilled' ? account.value : null;
+    const snapshot = limits.status === 'fulfilled' ? limits.value.rateLimits ?? null : null;
+    // Codex refuses its limits to an account that is not a ChatGPT one (`account_processor.rs`,
+    // `get_account_rate_limits_response`), which its own `/status` says in these words (`tui/src/status/card.rs`,
+    // `rate_limit_lines`); network/transport failures become a plain unreachable line with the raw error in `detail`;
+    // a fulfilled empty snapshot is "Not reported".
+    const failure = limits.status === 'fulfilled'
+      ? { reason: 'Not reported' }
+      : usageFailure('codex', (limits.reason as Error)?.message || 'Usage could not be read.', Boolean(known && known.type !== 'chatgpt'));
+    return {
+      windows: codexUsageWindows(snapshot), credits: codexCredits(snapshot?.credits),
+      ...failure,
+      runsOn: codexRunsOn(config.status === 'fulfilled' ? config.value : null, known),
+      // Off a plan where Codex's account is not a ChatGPT one: an API key, a cloud provider, or no account at all on a
+      // provider that needs no OpenAI sign-in (`requiresOpenaiAuth` false). No account where an OpenAI sign-in is needed
+      // means no sign-in, not a key.
+      offPlan: known !== null && (known.type ? known.type !== 'chatgpt' : known.requiresOpenaiAuth === false),
+    };
+  } finally {
+    client.close();
+  }
+}
+
+/**
+ * The commands Poly never forwards to an agent, whatever its list holds: `/model`, `/config`, and `/autocompact`.
+ */
+const NEVER = ['model', 'config', 'autocompact'];
+/**
+ * An agent's command list as the `/` menu offers it: excludes `/model`, `/config`, and `/autocompact` by name or alias.
+ * Applied uniformly to every agent's list.
+ */
+export function offered(list: AgentCommand[], extra: readonly string[] = []): AgentCommand[] {
+  const blocked = extra.length ? [...NEVER, ...extra] : NEVER;
+  return list.filter(command => ![command.name, ...command.aliases].some(name => blocked.includes(name.toLowerCase().replace(/^\//, ''))));
+}
+
+/**
+ * Codex's commands for a chat's folder: its own `/compact` where the chat has a Codex thread (`thread`), then each
+ * skill Codex lists as enabled for that folder, by its short description, else its description (`v2/plugin.rs:471-489`).
+ * Read from a Codex process started with the user's hooks and `notify` off (reaching no model), and closed when it
+ * answers; nothing is cached here (the engine keeps each chat's list). Each skill is marked `skill` so the composer
+ * also lists it under `$`, where `$name` goes in the message text and Codex reads it as the skill
+ * (`skills/src/selection.rs`, `collect_explicit_skill_mentions`).
+ */
+export async function codexCommands({ bin, workspace, thread }: { bin?: string | null; workspace: string; thread: boolean }): Promise<AgentCommand[]> {
+  const program = bin === undefined ? resolveBinary('codex') : bin;
+  if (!program) throw new Error("Codex's CLI was not found. Install it, or set POLY_CODEX_BIN to its path.");
+  const client = new CodexClient({ bin: program, cwd: workspace, isolated: true });
+  try {
+    await client.initialize();
+    const skills = (await enabledSkills(client, workspace)).map((skill): AgentCommand => ({
+      name: skill.name, description: skill.interface?.shortDescription || skill.shortDescription || skill.description || '', hint: '', aliases: [], skill: true,
+    }));
+    return offered([...(thread ? [CODEX_COMPACT] : []), ...skills]);
+  } finally {
+    client.close();
+  }
+}
+
+/**
+ * Claude Code's own `/` list for a folder before a chat's Claude process has run there, read via `supportedCommands()`
+ * (an initialize request, no model request), with the folder's own settings so its project commands and skills are
+ * listed, and with MCP servers and hooks off like every probe. Cached per folder while Poly runs; a chat's own process
+ * replaces it with its own list once it starts (`src/engine.ts`, `commands`).
+ */
+const claudeLists = new Map<string, Promise<AgentCommand[]>>();
+export function claudeCommandsIn(workspace: string, bin: string | null = resolveBinary('claude')): Promise<AgentCommand[]> {
+  const known = claudeLists.get(workspace);
+  if (known) return known;
+  const read = (async () => {
+    if (!bin) throw new PolyError('not-installed', "Claude Code's CLI was not found. Install it, or set POLY_CLAUDE_BIN to its path.");
+    const { query } = await import('@anthropic-ai/claude-agent-sdk');
+    const { claudeCommands } = await import('./claude.ts');
+    const controller = new AbortController();
+    const stream = query({ prompt: silentPrompt(controller), options: {
+      cwd: workspace, pathToClaudeCodeExecutable: bin, settingSources: ['user', 'project', 'local'], settings: { disableAllHooks: true },
+      mcpServers: {}, strictMcpConfig: true, abortController: controller,
+    } });
+    const timeout = setTimeout(() => controller.abort(), 6000);
+    try {
+      return claudeCommands(await stream.supportedCommands(), []);
+    } finally {
+      clearTimeout(timeout);
+      controller.abort();
+      stream.close();
+    }
+  })();
+  claudeLists.set(workspace, read);
+  read.catch(() => { if (claudeLists.get(workspace) === read) claudeLists.delete(workspace); });
+  return read;
+}
+
+/** Each agent's model list, read once while Poly runs, or the read under way. */
+const modelLists = new Map<Agent, Promise<Record<string, unknown>>>();
+/**
+ * What an agent's list was read under, so that a provider saved in Settings › Agents is followed by the list at the next
+ * request: Claude Code's user settings' provider and model variables (`env`, no key's value), where a maker's page names
+ * its models (`permissions.ts` `writeClaudeProvider`, run in the reader); Codex's `config.toml` as it stands, whose maker
+ * tables add their models (`makerModels`).
+ */
+const modelListKeys = new Map<Agent, string>();
+function modelListKey(provider: Agent): string {
+  if (provider === 'codex') {
+    try { const { mtimeMs, size } = fs.statSync(path.join(codexHome(), 'config.toml')); return `${mtimeMs}:${size}`; } catch { return ''; }
+  }
+  if (provider !== 'claude') return '';
+  try {
+    const file = path.join(path.resolve(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude')), 'settings.json');
+    const env = (JSON.parse(fs.readFileSync(file, 'utf8')) as { env?: Record<string, unknown> } | null)?.env;
+    return JSON.stringify(Object.entries(env && typeof env === 'object' ? env : {})
+      .filter(([key]) => /^(?:ANTHROPIC_BASE_URL|ANTHROPIC_MODEL|ANTHROPIC_DEFAULT_[A-Z]+_MODEL|CLAUDE_CODE_USE_[A-Z]+)$/.test(key)).sort());
+  } catch { return ''; }
+}
+
+/**
+ * The models an agent offers: read once for each agent while Poly runs, in the folder of the first request, and again
+ * with `refresh`. A list that could not be read is read again at the next request. An ACP agent's models come from its
+ * session (`ChatState.selectors`), so its list here is empty.
+ */
+export function listModels(provider: Agent, options: { bin?: string | null; workspace?: string; refresh?: boolean } = {}): Promise<Record<string, unknown>> {
+  if (!hasDirectProbes(provider)) return Promise.resolve({ models: [], source: 'provider' });
+  const known = modelLists.get(provider);
+  const key = modelListKey(provider);
+  if (known && !options.refresh && modelListKeys.get(provider) === key) return known;
+  modelListKeys.set(provider, key);
+  const workspace = options.workspace || os.homedir();
+  const promise = isNative(provider)
+    ? readModels(provider, options.bin || resolveBinary(provider), workspace)
+    : readAntigravityModels(antigravityBinary(options.bin), workspace);
+  modelLists.set(provider, promise);
+  promise.then(list => {
+    if (modelLists.get(provider) !== promise) return;
+    const models = Array.isArray(list.models) ? list.models as { id?: unknown; model?: unknown }[] : [];
+    readLists.set(provider, models.flatMap(model => (typeof (model.id ?? model.model) === 'string' ? [String(model.id ?? model.model)] : [])));
+  }, () => { if (modelLists.get(provider) === promise) modelLists.delete(provider); });
+  return promise;
+}
+
+/** Each agent's models as its last read list named them, for a limit's offer of another model; none until one was read. */
+const readLists = new Map<Agent, string[]>();
+export function knownModels(provider: Agent): string[] {
+  return readLists.get(provider) ?? [];
+}
+
+async function readModels(provider: NativeAgent, bin: string | null, workspace: string): Promise<Record<string, unknown>> {
+  // An agent whose CLI is not found is refused as a turn on it is (`engine.ts`, 'not-installed'), in the same words: its
+  // models are never read from the SDK's own bundled program, which another machine's install leaves out (`remote.ts`).
+  if (!bin) throw new PolyError('not-installed', `${NATIVE_NAMES[provider]}'s CLI was not found. Install it, or set POLY_${provider.toUpperCase()}_BIN to its path.`);
+  if (provider === 'claude') {
+    const { query } = await import('@anthropic-ai/claude-agent-sdk');
+    const controller = new AbortController();
+    const stream = query({ prompt: silentPrompt(controller), options: { cwd: workspace, pathToClaudeCodeExecutable: bin, ...PROBE, abortController: controller } });
+    const timeout = setTimeout(() => controller.abort(), 6000);
+    try {
+      const models = await stream.supportedModels();
+      return { models: models.map(model => ({ ...model, id: model.value, model: model.value })), source: 'provider', manualSelection: true };
+    } finally {
+      clearTimeout(timeout);
+      controller.abort();
+      stream.close();
+    }
+  }
+  const client = new CodexClient({ bin, cwd: workspace, isolated: true });
+  try {
+    await client.initialize();
+    const result = await client.request<{ data: unknown[]; nextCursor?: string | null }>('model/list', { limit: 100, includeHidden: false });
+    // Codex's own list, then each maker its configuration defines, its models under its name (`makerModels`).
+    const { config = {} } = await client.request<{ config?: Record<string, unknown> }>('config/read', { includeLayers: false, cwd: workspace });
+    return { models: [...result.data, ...makerModels(config)], source: 'provider', nextCursor: result.nextCursor };
+  } finally {
+    client.close();
+  }
+}

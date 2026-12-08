@@ -1,0 +1,1548 @@
+// Any other agent, through the Agent Client Protocol, run as editors that host third-party agents
+// run them: its own command with its ACP arguments (`config.bin`, `config.args`), in the chat's folder, speaking JSON-RPC
+// one message a line on its stdio (the protocol's `docs/protocol/v1/transports.mdx`), as Poly's Codex client does
+// (`src/codex.ts`), so with no new dependency. Poly names itself, offers the agent no file system or terminal of its own
+// and no MCP servers, and never calls `authenticate`: the agent signs in as its own docs say, and one that is not signed
+// in refuses with its own words (H4). One session per process: a new one, or the chat's own loaded where the agent offers
+// `session/load`; then one `session/prompt` for each turn. Stop is `session/cancel`. The agent's updates go to the core
+// whole, as events of type `acp`; its selectors and its requests for permission go to the user as it sends them.
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import fsSync from 'node:fs';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { AgentSelector, ApprovalChoice, EndedSubagent, FileChange, StepKind, SubagentRecord } from './contract.ts';
+import type { SessionRecord } from './session-records.ts';
+import { offered } from './providers.ts';
+import { POLY_VERSION } from './version.ts';
+import type { ApprovalAnswer, ApprovalAsk, EventItem, TaskInfo, TurnInput, WorkerCallbacks, WorkerConfig } from './worker-types.ts';
+
+const CLIENT_INFO = { name: 'poly', title: 'Poly', version: POLY_VERSION };
+/**
+ * How long the agent may take to answer each request of its start (`initialize`, `session/new`, `session/load`): T3 Code's
+ * bound for the same requests, "A live child that never answers the handshake would otherwise hold the start open
+ * forever" (`packages/provider-acp/src/server/AcpSessionRuntime.ts:87-89`, `:1404-1420`). Zed sets none and waits for the
+ * answer or the agent's exit (`crates/agent_servers/src/acp/runtime.rs:132-161`), so an agent that waits on a question it
+ * printed would wait as long as the user does; an agent's exit ends the wait here too (`AcpClient`).
+ */
+const STARTUP_MS = 90_000;
+/** The selectors kept from the protocol's older fields, named by the field each comes from (H8). */
+const MODES = 'modes';
+const MODELS = 'models';
+const CATEGORIES: string[] = ['mode', 'model', 'thought_level', 'model_config'];
+/** The protocol's four kinds of permission option, as the contract names what each grants (`tool-calls.mdx:227-241`). */
+const CHOICE_KINDS: Record<string, ApprovalChoice['kind']> = { allow_once: 'once', allow_always: 'always', reject_once: 'deny', reject_always: 'deny' };
+
+interface RpcMessage {
+  id?: number | string;
+  method?: string;
+  params?: Record<string, unknown>;
+  result?: unknown;
+  error?: { code?: number; message?: string; data?: unknown };
+}
+interface Pending { resolve(value: unknown): void; reject(error: Error): void; timer: NodeJS.Timeout | undefined }
+
+interface SelectValue { value: string; name?: string; description?: string | null }
+interface ConfigOption {
+  id: string; name?: string; category?: string | null; type?: string; currentValue?: unknown;
+  options?: (SelectValue | { group?: string; name?: string; options?: SelectValue[] })[];
+}
+interface ModeState { currentModeId: string; availableModes: { id: string; name?: string; description?: string | null }[] }
+interface ModelState { currentModelId: string; availableModels: { modelId: string; name?: string; description?: string | null }[] }
+interface Initialized {
+  protocolVersion?: unknown;
+  agentCapabilities?: { loadSession?: boolean; promptCapabilities?: { image?: boolean }; sessionCapabilities?: { additionalDirectories?: unknown } | null };
+  authMethods?: { id?: string; name?: string; description?: string | null }[];
+}
+interface Opened { sessionId?: string; configOptions?: ConfigOption[]; modes?: ModeState | null; models?: ModelState | null }
+/** Human-readable detail carried in a JSON-RPC error's `data` field, including Google Cloud Code Assist error JSON. */
+function rpcErrorDetail(data: unknown): string {
+  const raw = typeof data === 'string' ? data
+    : data && typeof data === 'object' ? String((data as { details?: unknown; message?: unknown }).details ?? (data as { message?: unknown }).message ?? '') : '';
+  const text = raw.trim();
+  if (!text) return '';
+  const cloud = /^Cloud Code Assist API error \(\d{3}\):\s*/.exec(text);
+  if (cloud) {
+    try {
+      const parsed = JSON.parse(text.slice(cloud[0].length)) as { error?: { message?: unknown } };
+      if (typeof parsed?.error?.message === 'string' && parsed.error.message.trim()) return parsed.error.message.trim();
+    } catch { /* Fall through to raw detail. */ }
+  }
+  return text;
+}
+
+/** Antigravity ACP notices that signal a failed turn even when `session/prompt` answers `end_turn` (Orca `antigravity-dialect.ts`). */
+const AGY_TURN_FAILURE_NOTICE = /^\s*(?:\u26a0 (?:UNAUTHENTICATED \(code 401\)|agent executor error): [^\n]*|API key not valid\. Please pass a valid API key\.|Agent execution error: failed to create Gemini client: [^\n]*|Agent connection was lost and could not be re-established: Failed to rebuild agent: [\s\S]*)\s*$/;
+
+/** Maps Poly's permission/plan selection to Antigravity's native ACP `mode` config option; null keeps the session's own mode. */
+function antigravityModeFor(input: Pick<TurnInput, 'mode' | 'approvalPolicy' | 'plan'>): string | null {
+  if (input.mode === 'read' || input.plan === true) return 'plan';
+  if (input.approvalPolicy === 'ask') return 'default';
+  if (input.approvalPolicy === 'auto') return 'auto';
+  return null;
+}
+
+/**
+ * True when Antigravity launches with `--dangerously-skip-permissions`: only where the user chose Full access in
+ * Poly. Under the CLI's own settings Poly adds nothing: `agy acp` reads `~/.gemini/antigravity-cli/settings.json` itself
+ * and applies its `toolPermission` (`always-proceed` included), as its 1.5.24 binary shows: its ACP server binds and reads
+ * the CLI settings (`acp/server.(*Server).bindCLISettings`, `(*serverTurns).ReadCliSettings`), resolves each tool's
+ * permission from them (`(*settingsProvider).EffectivePermissionMode`, `(*Server).resolveToolPermission`) before it asks
+ * the client (`requestPermissionFromClient`), logs "CLI settings initialized: permissions=%+v, toolPermission=%s", and its
+ * changelog (1.5.9) says "`agy acp` now loads your settings and authentication options instead of falling back to defaults".
+ */
+function isAntigravityFull(input: Pick<TurnInput, 'mode' | 'approvalPolicy' | 'plan'>): boolean {
+  return input.mode !== 'read' && input.plan !== true && input.approvalPolicy === 'full';
+}
+
+// ---- Antigravity CLI native sub-agent registry & transcripts ----------------------------------------------------------
+// `agy acp` spawns sub-agents via `invoke_subagent` and writes their descriptors into
+// `~/.gemini/antigravity-cli/brain/<parent>/.system_generated/subagents/<child>.json` and their full step logs into
+// `~/.gemini/antigravity-cli/brain/<child>/.system_generated/logs/transcript.jsonl`. Reading these native files brings
+// Antigravity sub-agents into Poly's sidebar, right panel Agents, live chat steps, and agent-session tabs 1:1 with `agy`.
+const AGY_SAFE_ID = /^[A-Za-z0-9_-]+$/;
+const AGY_FILE_TOOLS = new Set(['write_file', 'edit_file', 'replace_file_content', 'multi_replace_file_content']);
+
+interface AgyTranscriptStep {
+  step_index?: number;
+  source?: string;
+  type?: string;
+  status?: string;
+  created_at?: string;
+  model?: string;
+  input_tokens?: number;
+  cache_read_tokens?: number;
+  output_tokens?: number;
+  content?: string;
+  error?: string;
+  tool_calls?: { name?: string; args?: Record<string, unknown> }[];
+}
+
+export interface AgySubagentMeta {
+  id: string;
+  role: string | null;
+  typeName: string | null;
+  state: string;
+  spawnStepIndex: number | null;
+  workspace: string | null;
+}
+
+const AGY_TRANSCRIPT_REL = path.join('.system_generated', 'logs', 'transcript.jsonl');
+
+function antigravityBrainDir(id: string): string | null {
+  if (!id || !AGY_SAFE_ID.test(id)) return null;
+  return path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain', id);
+}
+
+/**
+ * Path to an Antigravity conversation's native `transcript.jsonl`, falling back between `antigravity-cli` and desktop
+ * `antigravity` brain directories; null if `id` is not a safe conversation id.
+ */
+export function antigravityTranscriptPath(id: string, appDataDir?: string | null): string | null {
+  if (!id || !AGY_SAFE_ID.test(id)) return null;
+  const cli = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain', id, AGY_TRANSCRIPT_REL);
+  const desktop = path.join(os.homedir(), '.gemini', 'antigravity', 'brain', id, AGY_TRANSCRIPT_REL);
+  const candidates = appDataDir === 'antigravity' ? [desktop, cli] : [cli, desktop];
+  for (const candidate of candidates) {
+    try { if (fsSync.existsSync(candidate)) return candidate; } catch { /* Try fallback root. */ }
+  }
+  return candidates[0];
+}
+
+function parseAgyJsonLines(raw: string): AgyTranscriptStep[] {
+  const steps: AgyTranscriptStep[] = [];
+  for (const line of raw.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object') steps.push(parsed as AgyTranscriptStep);
+    } catch { /* Ignore a partial trailing line while agy is still flushing it. */ }
+  }
+  return steps;
+}
+
+function parseAgyArgs(raw: unknown): Record<string, unknown> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof value === 'string') {
+      try { out[key] = JSON.parse(value); } catch { out[key] = value; }
+    } else {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+function cleanAgyOutput(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.replace(/^(?:(?:Created At|Completed At):[^\n]*\n)+/gm, '').trimEnd();
+  return cleaned || null;
+}
+
+function extractAgyMessage(content: string, type?: string): string {
+  if (type === 'SYSTEM_MESSAGE') {
+    const systemMsg = /<SYSTEM_MESSAGE>[\s\S]*?\[Message\][^\n]*?content=([\s\S]*?)\s*<\/SYSTEM_MESSAGE>/i.exec(content);
+    // SessionStart hooks and SDK notices are `SYSTEM_MESSAGE` records without `[Message]`; never treat them as prompts.
+    return systemMsg ? systemMsg[1].trim() : '';
+  }
+  const userReq = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i.exec(content);
+  if (userReq) return userReq[1].trim();
+  if (/^\s*<USER_REQUEST>\b/i.test(content)) return content.replace(/^\s*<USER_REQUEST>\s*/i, '').trim();
+  return content.trim();
+}
+
+function relativeTo(cwd: string, filePath: string): string {
+  if (!cwd || !filePath || !path.isAbsolute(filePath)) return filePath;
+  const rel = path.relative(cwd, filePath);
+  return rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? rel : filePath;
+}
+
+function uriToPath(uri: unknown): string | null {
+  if (typeof uri !== 'string' || !uri) return null;
+  if (uri.startsWith('file://')) {
+    try { return fileURLToPath(uri); } catch { return null; }
+  }
+  return uri;
+}
+
+function parseAgySubagentMeta(raw: string): AgySubagentMeta | null {
+  try {
+    const data = JSON.parse(raw) as {
+      conversationId?: unknown;
+      subagentDescriptor?: { typeName?: unknown; role?: unknown };
+      state?: unknown;
+      spawnStepIndex?: unknown;
+      workspaceUris?: unknown;
+    };
+    const id = typeof data?.conversationId === 'string' && AGY_SAFE_ID.test(data.conversationId) ? data.conversationId : '';
+    if (!id) return null;
+    const role = typeof data.subagentDescriptor?.role === 'string' && data.subagentDescriptor.role.trim()
+      ? data.subagentDescriptor.role.trim() : null;
+    const typeName = typeof data.subagentDescriptor?.typeName === 'string' && data.subagentDescriptor.typeName.trim()
+      ? data.subagentDescriptor.typeName.trim() : null;
+    const workspaces = Array.isArray(data.workspaceUris) ? data.workspaceUris : [];
+    return {
+      id, role, typeName,
+      state: typeof data.state === 'string' ? data.state : '',
+      spawnStepIndex: typeof data.spawnStepIndex === 'number' ? data.spawnStepIndex : null,
+      workspace: uriToPath(workspaces[0]),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function antigravitySubagentInfo(sessionId: string, subId: string): AgySubagentMeta | null {
+  const dir = antigravityBrainDir(sessionId);
+  if (!dir || !AGY_SAFE_ID.test(subId)) return null;
+  try {
+    return parseAgySubagentMeta(fsSync.readFileSync(path.join(dir, '.system_generated', 'subagents', `${subId}.json`), 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function listAgySubagents(sessionId: string): AgySubagentMeta[] {
+  const dir = antigravityBrainDir(sessionId);
+  if (!dir) return [];
+  const subDir = path.join(dir, '.system_generated', 'subagents');
+  let names: string[];
+  try { names = fsSync.readdirSync(subDir); } catch { return []; }
+  const out: AgySubagentMeta[] = [];
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue;
+    try {
+      const parsed = parseAgySubagentMeta(fsSync.readFileSync(path.join(subDir, name), 'utf8'));
+      if (parsed) out.push(parsed);
+    } catch { /* Ignore unreadable entry. */ }
+  }
+  return out.sort((a, b) => (a.spawnStepIndex ?? Number.MAX_SAFE_INTEGER) - (b.spawnStepIndex ?? Number.MAX_SAFE_INTEGER));
+}
+
+function readAgyTranscriptSync(id: string): AgyTranscriptStep[] {
+  const dir = antigravityBrainDir(id);
+  if (!dir) return [];
+  try {
+    return parseAgyJsonLines(fsSync.readFileSync(path.join(dir, '.system_generated', 'logs', 'transcript.jsonl'), 'utf8'));
+  } catch {
+    return [];
+  }
+}
+
+interface AgyChildInspection {
+  task: string | null;
+  model: string | null;
+  startedAt: string | null;
+  endedAt: string | null;
+  tools: number;
+  tokens: number;
+  latest: string | null;
+  finished: boolean;
+  failed: boolean;
+  canceled: boolean;
+  output: string | null;
+}
+
+const agyChildCache = new Map<string, { mtimeMs: number; size: number; value: AgyChildInspection }>();
+
+function inspectAgyChild(childId: string): AgyChildInspection {
+  const dir = antigravityBrainDir(childId);
+  const transcriptPath = dir ? path.join(dir, '.system_generated', 'logs', 'transcript.jsonl') : null;
+  let stat: fsSync.Stats | null = null;
+  if (transcriptPath) {
+    try { stat = fsSync.statSync(transcriptPath); } catch { stat = null; }
+  }
+  const cached = stat ? agyChildCache.get(childId) : undefined;
+  if (cached && stat && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) return cached.value;
+
+  const steps = stat && transcriptPath ? parseAgyJsonLines(fsSync.readFileSync(transcriptPath, 'utf8')) : [];
+  let task: string | null = null;
+  let model: string | null = null;
+  let startedAt: string | null = null;
+  let tools = 0;
+  let tokens = 0;
+  let latest: string | null = null;
+  let sentMessage: string | null = null;
+  let finalText: string | null = null;
+  for (const step of steps) {
+    if (!startedAt && typeof step.created_at === 'string' && step.created_at) startedAt = step.created_at;
+    if (step.source === 'SYSTEM_SDK') continue;
+    if (!task && (step.type === 'SYSTEM_MESSAGE' || step.type === 'USER_INPUT') && typeof step.content === 'string') {
+      const text = extractAgyMessage(step.content, step.type);
+      if (text) task = text;
+    }
+    if (step.type === 'PLANNER_RESPONSE') {
+      if (!model && typeof step.model === 'string' && step.model.trim()) model = step.model.trim();
+      tokens += (typeof step.input_tokens === 'number' ? step.input_tokens : 0)
+        + (typeof step.cache_read_tokens === 'number' ? step.cache_read_tokens : 0)
+        + (typeof step.output_tokens === 'number' ? step.output_tokens : 0);
+      if (Array.isArray(step.tool_calls)) {
+        for (const call of step.tool_calls) {
+          tools += 1;
+          if (typeof call?.name === 'string' && call.name) latest = call.name;
+          if (call?.name === 'send_message') {
+            const args = parseAgyArgs(call.args);
+            if (typeof args.Message === 'string' && args.Message.trim()) sentMessage = args.Message.trim();
+          }
+        }
+      }
+      if (typeof step.content === 'string' && step.content.trim()) finalText = step.content.trim();
+    }
+  }
+  const last = steps.at(-1);
+  const lastHasCalls = Array.isArray(last?.tool_calls) && last.tool_calls.length > 0;
+  const finished = last?.type === 'PLANNER_RESPONSE' && last.status === 'DONE' && !lastHasCalls;
+  const failed = last?.type === 'PLANNER_RESPONSE' && last.status === 'ERROR';
+  const canceled = last?.status === 'CANCELED' || last?.status === 'CANCELLED';
+  const endedAt = (finished || failed || canceled) && typeof last?.created_at === 'string' && last.created_at ? last.created_at : null;
+  const value: AgyChildInspection = {
+    task, model, startedAt, endedAt, tools, tokens, latest, finished, failed, canceled, output: sentMessage || (finished ? finalText : null),
+  };
+  if (stat) {
+    if (agyChildCache.size > 256) agyChildCache.clear();
+    agyChildCache.set(childId, { mtimeMs: stat.mtimeMs, size: stat.size, value });
+  }
+  return value;
+}
+
+/** Recovers Antigravity sub-agents recorded natively on disk for a parent session (including pre-restart / pre-tracking turns). */
+export function antigravitySubagentsFor(sessionId: string): EndedSubagent[] {
+  const metas = listAgySubagents(sessionId);
+  if (!metas.length) return [];
+  return metas.map(meta => {
+    const child = inspectAgyChild(meta.id);
+    const state: EndedSubagent['state'] = (child.canceled || /KILLED|STOPPED|CANCELLED/i.test(meta.state)) ? 'stopped'
+      : (child.failed || /FAILED|ERROR/i.test(meta.state)) ? 'failed' : 'done';
+    return {
+      id: meta.id,
+      agent: 'antigravity',
+      name: meta.role || meta.typeName || meta.id.slice(0, 8),
+      state,
+      startedAt: child.startedAt,
+      endedAt: child.endedAt,
+      type: meta.typeName,
+      task: child.task,
+      tokens: child.tokens > 0 ? child.tokens : null,
+      tools: child.tools > 0 ? child.tools : null,
+      latest: null,
+      canMessage: true,
+    };
+  });
+}
+
+function parentReportedSubagents(parentSessionId: string): Map<string, string> {
+  const reports = new Map<string, string>();
+  for (const step of readAgyTranscriptSync(parentSessionId)) {
+    if (step.type !== 'SYSTEM_MESSAGE' || typeof step.content !== 'string') continue;
+    const match = /\[Message\][^\n]*?sender=([A-Za-z0-9_-]+)[^\n]*?content=([\s\S]*?)\s*<\/SYSTEM_MESSAGE>/i.exec(step.content);
+    if (match) reports.set(match[1], match[2].trim());
+  }
+  return reports;
+}
+
+async function parseAntigravityTranscript(id: string, cwd: string, options: { includeSystemMessages?: boolean } = {}): Promise<SessionRecord[]> {
+  const transcriptPath = antigravityTranscriptPath(id);
+  if (!transcriptPath) return [];
+  let raw: string;
+  try {
+    raw = await fs.readFile(transcriptPath, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+  const steps = parseAgyJsonLines(raw);
+  const records: SessionRecord[] = [];
+  for (let index = 0; index < steps.length; index += 1) {
+    const step = steps[index];
+    if (step.source === 'SYSTEM_SDK') continue;
+    const at = typeof step.created_at === 'string' && step.created_at ? step.created_at : null;
+    if ((step.type === 'USER_INPUT' || (options.includeSystemMessages === true && step.type === 'SYSTEM_MESSAGE')) && typeof step.content === 'string') {
+      const text = extractAgyMessage(step.content, step.type);
+      if (text) records.push({ type: 'message', role: 'user', text, at });
+      continue;
+    }
+    if (step.type !== 'PLANNER_RESPONSE') continue;
+    if (typeof step.content === 'string' && step.content.trim()) {
+      records.push({ type: 'message', role: 'assistant', text: step.content.trim(), at });
+    }
+    const calls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
+    for (let callIndex = 0; callIndex < calls.length; callIndex += 1) {
+      const call = calls[callIndex];
+      const name = typeof call?.name === 'string' && call.name ? call.name : 'tool';
+      const args = parseAgyArgs(call?.args);
+      const next = steps[index + 1 + callIndex];
+      const result = next?.type === 'GENERIC' ? next : null;
+      const output = result ? (cleanAgyOutput(result.content) ?? (typeof result.error === 'string' ? result.error : null)) : null;
+      const status = result?.status === 'ERROR' ? 'failed' : 'ok';
+      let kind: StepKind = 'tool';
+      let title = name;
+      let input: unknown = args;
+      let files: FileChange[] = [];
+      let exitCode: number | null = null;
+      if (name === 'run_command') {
+        kind = 'command';
+        const command = typeof args.CommandLine === 'string' ? args.CommandLine : typeof args.command === 'string' ? args.command : '';
+        input = { command };
+        const code = output ? /Command exited with code (-?\d+)/.exec(output) : null;
+        if (code) exitCode = Number(code[1]);
+      } else if (AGY_FILE_TOOLS.has(name)) {
+        kind = 'file-change';
+        const file = typeof args.Path === 'string' ? args.Path : typeof args.TargetFile === 'string' ? args.TargetFile : typeof args.path === 'string' ? args.path : '';
+        if (file) files = [{ path: relativeTo(cwd, file), kind: name === 'write_file' ? 'add' : 'update' }];
+      } else if (name === 'invoke_subagent') {
+        kind = 'agent';
+        title = String(args.Role || args.TypeName || 'Sub-agent');
+        input = {
+          type: typeof args.TypeName === 'string' ? args.TypeName : null,
+          task: typeof args.Prompt === 'string' ? args.Prompt : null,
+          model: typeof args.Model === 'string' ? args.Model : null,
+        };
+      } else if (name === 'search_web') {
+        kind = 'search';
+      }
+      records.push({
+        type: 'step', id: `${id}:s${step.step_index ?? index}:${callIndex}`,
+        kind, title, input, output, status, exitCode, files,
+      });
+    }
+  }
+  return records;
+}
+
+/** Reads a top-level Antigravity conversation's native `transcript.jsonl` into Poly's `SessionRecord[]` shape. */
+export async function readAntigravityTranscript(id: string, cwd: string): Promise<SessionRecord[]> {
+  return parseAntigravityTranscript(id, cwd, { includeSystemMessages: false });
+}
+
+/** Reads an Antigravity sub-agent's native `transcript.jsonl` into Poly's `SubagentRecord[]` shape. */
+export async function readAntigravitySubagent(subId: string, cwd: string): Promise<SubagentRecord[]> {
+  return parseAntigravityTranscript(subId, cwd, { includeSystemMessages: true });
+}
+
+export interface OfflineSubagentOptions {
+  approvalPolicy?: WorkerConfig['approvalPolicy'];
+  mode?: WorkerConfig['mode'];
+  plan?: boolean;
+  timeoutMs?: number;
+  /**
+   * Each of the sub-agent's requests for permission, put to the person as any turn's request is (the chat's card), and
+   * their answer; Poly approves nothing by itself.
+   */
+  ask: (request: ApprovalAsk) => Promise<ApprovalAnswer>;
+}
+
+export interface OfflineSubagentHandle {
+  sessionId: string;
+  done: Promise<void>;
+  close(): void;
+}
+
+const SUBAGENT_PROMPT_TIMEOUT_MS = 10 * 60_000;
+
+/**
+ * Sends a direct follow-up message to an Antigravity sub-agent conversation via `agy acp` `session/load` +
+ * `session/prompt` (every sub-agent is a first-class Antigravity conversation ID). Used when the parent process
+ * is no longer running. Handles client RPC / permission requests cleanly and returns a tracked handle.
+ */
+export async function messageAntigravitySubagent(
+  bin: string,
+  args: string[],
+  cwd: string,
+  subId: string,
+  text: string,
+  images: string[],
+  options: OfflineSubagentOptions,
+): Promise<OfflineSubagentHandle> {
+  if (!AGY_SAFE_ID.test(subId)) throw new Error('Invalid Antigravity sub-agent id.');
+  if (!text.trim() && !images.length) throw new Error('Write a message.');
+  const launchArgs = isAntigravityFull({
+    mode: options.mode ?? 'edit',
+    approvalPolicy: options.approvalPolicy ?? 'cli',
+    plan: options.plan ?? false,
+  }) && !args.includes('--dangerously-skip-permissions')
+    ? [...args, '--dangerously-skip-permissions']
+    : args;
+  const client = new AcpClient(bin, launchArgs, cwd);
+  // A request for permission goes to the user as a live turn's does (`permit`), under the sub-agent's name;
+  // the process ending answers nothing more. Every other client method is refused, as `runAcp` refuses it.
+  // The card names the sub-agent as the chat lists it (`public/cards.js`, `asked`); this is its name where it does not.
+  const name = subId.slice(0, 8);
+  let open = true;
+  client.on('request', (message: RpcMessage) => {
+    const id = message.id as number | string;
+    if (message.method === 'session/request_permission' && message.params?.sessionId === subId) {
+      const params = message.params;
+      const opts = (Array.isArray(params.options) ? params.options : []).filter(isOption);
+      options.ask(permissionAsk(id, params, (params.toolCall ?? {}) as Record<string, unknown>, opts, { id: subId, name }))
+        .then(answer => { if (open) client.send({ id, result: { outcome: outcomeOf(answer, opts, false) } }); },
+          () => { if (open) client.send({ id, result: { outcome: { outcome: 'cancelled' } } }); });
+      return;
+    }
+    client.send({ id, error: { code: -32601, message: 'Method not found' } });
+  });
+  try {
+    const init = await client.request<Initialized>('initialize', {
+      protocolVersion: 1,
+      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+      clientInfo: CLIENT_INFO,
+    }, STARTUP_MS);
+    if (init?.protocolVersion !== 1) {
+      throw new Error(`The agent speaks version ${String(init?.protocolVersion)} of ACP, and Poly speaks version 1.`);
+    }
+    if (init.agentCapabilities?.loadSession !== true) {
+      throw new Error('This agent cannot load its sub-agent session: it does not offer session/load.');
+    }
+    if (images.length && init.agentCapabilities?.promptCapabilities?.image !== true) {
+      throw new Error('This agent does not take images, so nothing was sent.');
+    }
+    await client.request<Opened | null>('session/load', { sessionId: subId, cwd, mcpServers: [] }, STARTUP_MS);
+    const prompt: Record<string, unknown>[] = [
+      ...(text || !images.length ? [{ type: 'text', text }] : []),
+      ...await Promise.all(images.map(imageBlock)),
+    ];
+    const timeoutMs = options.timeoutMs ?? SUBAGENT_PROMPT_TIMEOUT_MS;
+    const promptReq = client.request('session/prompt', { sessionId: subId, prompt }, timeoutMs);
+    const earlyError = await Promise.race([
+      promptReq.then(() => null, (error: Error) => error),
+      new Promise<null>(resolve => {
+        const timer = setTimeout(() => resolve(null), 150);
+        timer.unref?.();
+      }),
+    ]);
+    if (earlyError) {
+      client.close();
+      throw earlyError;
+    }
+    const done = promptReq
+      .then(() => {}, () => {})
+      .finally(() => { open = false; client.close(); });
+    return {
+      sessionId: subId,
+      done,
+      close: () => client.close(),
+    };
+  } catch (error) {
+    client.close();
+    throw error;
+  }
+}
+
+interface PermissionOption { optionId: string; name: string; kind: string; _meta?: Record<string, unknown> }
+
+/** The agent's process over stdio: JSON-RPC 2.0, one message a line, nothing else on stdout (`transports.mdx:14-24`). */
+class AcpClient extends EventEmitter {
+  child: ChildProcessWithoutNullStreams;
+  pending = new Map<number, Pending>();
+  counter = 0;
+  closed = false;
+  /** What the agent wrote that is not a protocol message, as it came: its error stream and its output's other lines. */
+  heard = '';
+  /** Output not yet ended by a line feed: a question the agent waits on has none (`words`). */
+  buffered = '';
+
+  constructor(bin: string, args: string[], cwd: string) {
+    super();
+    // The engine's environment unchanged: Poly adds no extra env vars for an ACP agent.
+    this.child = spawn(bin, args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], shell: false, env: { ...process.env } });
+    // The last 16 KB, as Zed keeps an agent's stderr to show when its start fails (`crates/agent_servers/src/acp/transport.rs:120-136`).
+    const hear = (text: string) => { this.heard = (this.heard + text).slice(-16_000); };
+    this.child.stderr.setEncoding('utf8');
+    this.child.stderr.on('data', (chunk: string) => hear(chunk));
+    const end = (error: Error) => {
+      if (this.closed) return;
+      this.closed = true;
+      for (const entry of this.pending.values()) {
+        clearTimeout(entry.timer);
+        entry.reject(error);
+      }
+      this.pending.clear();
+      this.emit('closed', error);
+    };
+    const receive = (line: string) => {
+      if (this.closed || !line.trim()) return;
+      let message: RpcMessage;
+      try {
+        message = JSON.parse(line);
+      } catch {
+        // Not a protocol message, which ends the connection, as Coincide's does (`provider_transport.rs:302-303`): it is
+        // the agent's own words, shown as they are, with what the agent wrote before them.
+        hear(`${line}\n`);
+        this.close();
+        end(new Error(`${this.words()}\nThe agent wrote this where an ACP message was due.`));
+        return;
+      }
+      if (message.method === undefined) {
+        const waiting = this.pending.get(Number(message.id));
+        if (!waiting) return;
+        clearTimeout(waiting.timer);
+        this.pending.delete(Number(message.id));
+        if (message.error) {
+          const base = message.error.message || 'The agent refused the request.';
+          const detail = rpcErrorDetail(message.error.data);
+          const full = detail && !base.includes(detail) ? `${base}: ${detail}` : base;
+          waiting.reject(Object.assign(new Error(full), { code: message.error.code, data: message.error.data }));
+        } else waiting.resolve(message.result);
+      } else {
+        this.emit(message.id === undefined ? 'notification' : 'request', message);
+      }
+    };
+    // Only LF ends a frame, as in Poly's Codex client: U+2028 and U+2029 are valid inside JSON strings.
+    this.child.stdout.setEncoding('utf8');
+    this.child.stdout.on('data', (chunk: string) => {
+      this.buffered += chunk;
+      let newline: number;
+      while (!this.closed && (newline = this.buffered.indexOf('\n')) !== -1) {
+        const line = this.buffered.slice(0, newline);
+        this.buffered = this.buffered.slice(newline + 1);
+        receive(line);
+      }
+    });
+    this.child.stdout.on('end', () => {
+      const rest = this.buffered;
+      this.buffered = '';
+      if (rest && !this.closed) receive(rest);
+    });
+    this.child.on('error', end);
+    this.child.on('close', (code, signal) => end(new Error(this.words() || `The agent's process ended (${code ?? signal}).`)));
+    this.child.stdin.on('error', () => {});
+  }
+
+  /** The agent's own words: what it wrote that is not a protocol message, and output it left without a line feed. */
+  words(): string {
+    const open = this.buffered.trimStart().startsWith('{') ? '' : this.buffered;
+    return `${this.heard}${open}`.trim();
+  }
+
+  send(message: Record<string, unknown>): void {
+    if (!this.closed) this.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
+  }
+
+  /** A request; `timeout` null waits as long as the agent works, as a turn does. */
+  request<T = unknown>(method: string, params: unknown, timeout: number | null = 20_000): Promise<T> {
+    if (this.closed) return Promise.reject(new Error('The agent\'s process has ended.'));
+    const id = ++this.counter;
+    return new Promise<T>((resolve, reject) => {
+      const timer = timeout === null ? undefined : setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`The agent did not answer ${method} in ${Math.round(timeout / 1000)} s.`));
+      }, timeout);
+      this.pending.set(id, { resolve: resolve as (value: unknown) => void, reject, timer });
+      this.send({ id, method, params });
+    });
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.child.stdin.end();
+    this.child.kill('SIGTERM');
+  }
+}
+
+/**
+ * The selectors as the protocol says to read them: the session's config options where it sends any, and otherwise its
+ * `modes` and `models` (`session-config-options.mdx:460-471`); beside config options, a `modes` list where no option of
+ * category `mode` is sent, as Pi sends its thinking levels (H8). Only `select` options: Poly advertises no other kind,
+ * and one of a kind not known is left out (`:251`). A group of values is read as its values.
+ */
+function selectorsOf(config: ConfigOption[], modes: ModeState | null, models: ModelState | null): AgentSelector[] {
+  const list = config.filter(option => option?.type === 'select' && typeof option.id === 'string').map((option): AgentSelector => ({
+    id: option.id,
+    name: String(option.name ?? option.id),
+    category: CATEGORIES.includes(String(option.category)) ? option.category as AgentSelector['category'] : 'other',
+    current: String(option.currentValue ?? ''),
+    options: (option.options ?? [])
+      .flatMap(entry => ('options' in entry && Array.isArray(entry.options) ? entry.options : [entry as SelectValue]))
+      .map(value => ({ value: String(value.value), name: String(value.name ?? value.value), description: value.description ?? null })),
+  }));
+  if (modes && !list.some(selector => selector.category === 'mode')) {
+    list.push({
+      id: MODES, name: 'Mode', category: 'mode', current: String(modes.currentModeId),
+      options: modes.availableModes.map(mode => ({ value: String(mode.id), name: String(mode.name ?? mode.id), description: mode.description ?? null })),
+    });
+  }
+  if (models && !config.length) {
+    list.push({
+      id: MODELS, name: 'Model', category: 'model', current: String(models.currentModelId),
+      options: models.availableModels.map(model => ({ value: String(model.modelId), name: String(model.name ?? model.modelId), description: model.description ?? null })),
+    });
+  }
+  return list;
+}
+
+/**
+ * The agent's refusal in its own words, with the ways to sign in that it lists (`authMethods`): an agent that is not
+ * signed in refuses the session or the turn, and the user signs in as its own docs say.
+ */
+function withSignIn(error: unknown, methods: Initialized['authMethods']): Error {
+  const failure = error instanceof Error ? error : new Error(String(error));
+  const ways = (Array.isArray(methods) ? methods : [])
+    .map(method => [method?.name ?? method?.id, method?.description].filter(Boolean).join(': '))
+    .filter(Boolean);
+  if (!ways.length) return failure;
+  return Object.assign(new Error(`${failure.message}\nThe agent lists these ways to sign in: ${ways.join('; ')}.`), { code: (failure as { code?: unknown }).code });
+}
+
+/**
+ * The user's answer as the agent's own option: the one chosen, where it allows or refuses as the answer does; else, for a
+ * plain approve or deny, the agent's one-time option of that kind, as Coincide answers (`provider_acp.rs:195-215`). A turn
+ * that was stopped, or an answer the agent offers no option for, is `cancelled` (`tool-calls.mdx:195-213`).
+ */
+/**
+ * A request for permission as the person's card shows it: the agent's choices under its own names, and the warning
+ * Antigravity puts on them (`agy.security.warning`), for a live turn's (`runAcp`, `permit`) and an offline sub-agent's
+ * (`messageAntigravitySubagent`) alike.
+ */
+function permissionAsk(id: number | string, params: Record<string, unknown>, call: Record<string, unknown>, options: PermissionOption[], sub: { id: string; name: string } | null): ApprovalAsk {
+  const warning = options
+    .map(option => option._meta?.['agy.security.warning'] as { title?: unknown; message?: unknown } | undefined)
+    .map(item => (typeof item?.message === 'string' && item.message.trim()) || (typeof item?.title === 'string' && item.title.trim()) || '')
+    .find(Boolean);
+  return {
+    ...params, toolCall: call,
+    id: String(id), kind: String(call.name ?? call.kind ?? 'tool'),
+    title: typeof call.title === 'string' ? call.title : null,
+    description: warning ? warning.slice(0, 512) : null,
+    choices: options.map(option => ({ id: option.optionId, kind: CHOICE_KINDS[option.kind], label: String(option.name ?? option.optionId) })),
+    defaultDeny: false, note: false, sub,
+  };
+}
+
+function outcomeOf(answer: ApprovalAnswer, options: PermissionOption[], stopped: boolean): Record<string, unknown> {
+  if (stopped) return { outcome: 'cancelled' };
+  const chosen = answer.choice === undefined ? undefined : options.find(option => option.optionId === answer.choice);
+  const option = chosen && chosen.kind.startsWith('allow') === answer.allow
+    ? chosen
+    : options.find(entry => entry.kind === (answer.allow ? 'allow_once' : 'reject_once'));
+  return option ? { outcome: 'selected', optionId: option.optionId } : { outcome: 'cancelled' };
+}
+
+const isOption = (value: unknown): value is PermissionOption => {
+  const option = value as PermissionOption | null;
+  return typeof option?.optionId === 'string' && typeof option.kind === 'string' && Object.hasOwn(CHOICE_KINDS, option.kind);
+};
+
+// An image of the turn as the protocol's image block (`content.mdx:42-63`), by the file's extension.
+async function imageBlock(file: string): Promise<Record<string, unknown>> {
+  const extension = path.extname(file).slice(1).toLowerCase();
+  return { type: 'image', mimeType: `image/${extension === 'jpg' ? 'jpeg' : extension}`, data: (await fs.readFile(file)).toString('base64') };
+}
+
+// ACP agents that do not advertise sub-agents report no background work.
+const noBackgroundWork = async (): Promise<never> => {
+  throw new Error('This agent reports no background work.');
+};
+
+/**
+ * One ACP agent's process: open or load its session, then run each turn the worker gives on it, until the process is to
+ * end. A turn the agent refuses, or a selector it refuses to take, ends that turn alone, and the session stays; the agent's
+ * process going away, or its refusing the session, ends the process.
+ */
+export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): Promise<void> {
+  const { event, approval, metadata, cancelled, turnEnded, selectors } = callbacks;
+  const isAntigravity = config.provider === 'antigravity';
+  // Antigravity has no full-access session mode; `--dangerously-skip-permissions` is its own CLI launch flag for the Full
+  // access the person chose in Poly (`isAntigravityFull`); under the CLI's own settings `agy acp` applies them itself.
+  const launchArgs = isAntigravity && isAntigravityFull(config)
+    && !config.args.includes('--dangerously-skip-permissions')
+    ? [...config.args, '--dangerously-skip-permissions']
+    : config.args;
+  const skipPermissions = launchArgs.includes('--dangerously-skip-permissions');
+  const client = new AcpClient(config.bin, launchArgs, config.workspace);
+  metadata({ cliStartedAt: new Date().toISOString() });
+  // The agent's process closing, or a message this adapter could not handle, ends the process.
+  let die!: (error: Error) => void;
+  const dead = new Promise<never>((_, reject) => { die = reject; });
+  dead.catch(() => {});
+  client.on('closed', die);
+
+  let sessionId: string | null = null;
+  // `session/load` replays the conversation before it answers (`session-setup.mdx:136`): the chat's log holds it already.
+  let replaying = false;
+  let configOptions: ConfigOption[] = [];
+  let modes: ModeState | null = null;
+  let models: ModelState | null = null;
+  const current = () => selectorsOf(configOptions, modes, models);
+  const report = () => selectors(current());
+  // Each tool call as the agent last reported it, for the turn: a request for permission may name only its id
+  // (`tool-calls.mdx:169-171`).
+  const calls = new Map<string, Record<string, unknown>>();
+  // Antigravity's task list as each of its `update_steps` calls last gave it, so that a call reported again passes it on once.
+  const agySteps = new Map<string, string>();
+  // Mid-turn steers for Antigravity (`agy acp`), which steers an active turn when another `session/prompt` arrives on
+  // the same session: it immediately resolves the prior `session/prompt` with `end_turn` and transfers turn completion
+  // to the new request. It puts the message into its conversation as it arrives ("Sending user message to
+  // conversation", its `acp-server-*.log`, 2026-12-05), so a steer it accepted is taken then: held instead until no
+  // tool call was open, it stayed "Waiting" while agy ran a command in the background and answered it (94 minutes in
+  // one chat), was put back in the box at a Stop though agy kept it, and so was sent twice.
+  type PromptResult = { stopReason?: string; usage?: Record<string, unknown> } | null;
+  interface ActivePrompt { request: Promise<PromptResult>; settled: Promise<void> }
+  let inTurn = false;
+  let activePrompt: ActivePrompt | null = null;
+  let handover: Promise<void> | null = null;
+  let pendingPermissions = 0;
+  let steerSerial: Promise<void> = Promise.resolve();
+  // Text chunks streamed in the current segment of the turn, so Antigravity fatal notice lines are detected on `end_turn`.
+  let streamedText = '';
+  let resetSegment = false;
+
+  // Live Antigravity sub-agent tracking (`invoke_subagent` + `~/.gemini/antigravity-cli/brain/<session>/.system_generated/subagents/`).
+  interface PendingAgySpawn {
+    toolCallId: string;
+    role: string | null;
+    typeName: string | null;
+    prompt: string | null;
+    model: string | null;
+    startedAt: string;
+  }
+  interface TrackedAgySub {
+    id: string;
+    role: string | null;
+    typeName: string | null;
+    task: string | null;
+    model: string | null;
+    workspace: string | null;
+    startedAt: string;
+    state: TaskInfo['state'];
+    tools: number | null;
+    tokens: number | null;
+    latest: string | null;
+    output: string | null;
+    reportedStart: boolean;
+    reportedEnd: boolean;
+  }
+  const initialSubIds = new Set<string>();
+  const pendingSpawns: PendingAgySpawn[] = [];
+  const agySubs = new Map<string, TrackedAgySub>();
+  const stoppedSubs = new Set<string>();
+  const loadedSubs = new Set<string>();
+  const activeSubPrompts = new Map<string, Promise<PromptResult>>();
+  let lastAgyTasksJson = '[]';
+  let subPollTimer: NodeJS.Timeout | null = null;
+  const stopSubPoll = () => {
+    if (subPollTimer) { clearTimeout(subPollTimer); subPollTimer = null; }
+  };
+  const syncAgySubagents = (finalizingTurn = false) => {
+    if (!isAntigravity || !sessionId) return;
+    const session = sessionId;
+    const metas = listAgySubagents(session);
+    const metaById = new Map(metas.map(meta => [meta.id, meta]));
+    for (const meta of metas) {
+      if (initialSubIds.has(meta.id) || agySubs.has(meta.id)) continue;
+      let matchAt = pendingSpawns.findIndex(spawn =>
+        (meta.role && spawn.role && meta.role === spawn.role)
+        && (!meta.typeName || !spawn.typeName || meta.typeName === spawn.typeName));
+      if (matchAt < 0 && meta.role) matchAt = pendingSpawns.findIndex(spawn => spawn.role === meta.role);
+      if (matchAt < 0 && pendingSpawns.length) matchAt = 0;
+      const spawn = matchAt >= 0 ? pendingSpawns.splice(matchAt, 1)[0] : null;
+      agySubs.set(meta.id, {
+        id: meta.id,
+        role: meta.role ?? spawn?.role ?? null,
+        typeName: meta.typeName ?? spawn?.typeName ?? null,
+        task: spawn?.prompt ?? null,
+        model: spawn?.model && spawn.model !== 'inherit' ? spawn.model : null,
+        workspace: meta.workspace,
+        startedAt: spawn?.startedAt ?? new Date().toISOString(),
+        state: 'running',
+        tools: null, tokens: null, latest: null, output: null,
+        reportedStart: false, reportedEnd: false,
+      });
+    }
+    const parentReports = agySubs.size ? parentReportedSubagents(session) : new Map<string, string>();
+    for (const sub of agySubs.values()) {
+      const meta = metaById.get(sub.id);
+      const child = inspectAgyChild(sub.id);
+      const metaState = meta?.state ?? '';
+      if (sub.reportedEnd) {
+        if (activeSubPrompts.has(sub.id) || (!stoppedSubs.has(sub.id) && !child.finished && !child.failed && !child.canceled && !/KILLED|STOPPED|CANCELLED|FAILED|ERROR/i.test(metaState))) {
+          sub.reportedEnd = false;
+          sub.state = 'running';
+        } else continue;
+      }
+      if (child.model) sub.model = child.model;
+      if (!sub.task && child.task) sub.task = child.task;
+      if (child.startedAt) sub.startedAt = child.startedAt;
+      if (child.tools > 0) sub.tools = child.tools;
+      if (child.tokens > 0) sub.tokens = child.tokens;
+      if (child.latest) sub.latest = child.latest;
+      if (parentReports.has(sub.id)) sub.output = parentReports.get(sub.id) ?? sub.output;
+      else if (child.output) sub.output = child.output;
+      if (activeSubPrompts.has(sub.id)) sub.state = 'running';
+      else if (stoppedSubs.has(sub.id) || child.canceled || /KILLED|STOPPED|CANCELLED/i.test(metaState)) sub.state = 'stopped';
+      else if (child.failed || /FAILED|ERROR/i.test(metaState)) sub.state = 'failed';
+      else if (child.finished || (finalizingTurn && parentReports.has(sub.id))) sub.state = 'done';
+      else sub.state = 'running';
+
+      const name = sub.role || sub.typeName || sub.id.slice(0, 8);
+      if (!sub.reportedStart) {
+        sub.reportedStart = true;
+        event({
+          type: 'acp', session_id: session, sub: sub.id,
+          item: {
+            sessionUpdate: 'subagent', id: sub.id, state: 'running',
+            name, type: sub.typeName, task: sub.task, model: sub.model, startedAt: sub.startedAt,
+          } as unknown as EventItem,
+        });
+      }
+      if (sub.state !== 'running') {
+        sub.reportedEnd = true;
+        event({
+          type: 'acp', session_id: session, sub: sub.id,
+          item: {
+            sessionUpdate: 'subagent', id: sub.id, state: sub.state,
+            name, type: sub.typeName, task: sub.task, model: sub.model,
+            tools: sub.tools, tokens: sub.tokens, output: sub.output,
+          } as unknown as EventItem,
+        });
+      }
+    }
+    const activeList: TaskInfo[] = [...agySubs.values()]
+      .filter(sub => !sub.reportedEnd)
+      .map(sub => ({
+        id: sub.id, kind: 'agent', title: sub.role || sub.typeName || sub.id.slice(0, 8),
+        cwd: sub.workspace ?? config.workspace, sub: null, state: 'running',
+        stoppable: true, output: false,
+        type: sub.typeName, task: sub.task, startedAt: sub.startedAt,
+        tools: sub.tools, tokens: sub.tokens, latest: sub.latest, canMessage: true,
+      }));
+    const nextJson = JSON.stringify(activeList);
+    if (nextJson !== lastAgyTasksJson) {
+      lastAgyTasksJson = nextJson;
+      callbacks.tasks(activeList);
+    }
+    if (activeList.length > 0 || pendingSpawns.length > 0) {
+      if (!subPollTimer) {
+        subPollTimer = setTimeout(() => { subPollTimer = null; syncAgySubagents(false); }, 400);
+        subPollTimer.unref?.();
+      }
+    } else {
+      stopSubPoll();
+    }
+  };
+
+  const launchPrompt = (prompt: Record<string, unknown>[]): ActivePrompt => {
+    const request = client.request<PromptResult>('session/prompt', { sessionId: sessionId!, prompt }, null);
+    const settled = request.then(() => {}, () => {});
+    return { request, settled };
+  };
+  let steerHandler: ((text: string, id: string, joined?: boolean, images?: string[]) => Promise<void>) | null = null;
+  const updateSteerable = () => {
+    if (!isAntigravity) return;
+    callbacks.steerable(inTurn && !cancelled() && pendingPermissions === 0 ? steerHandler : null);
+  };
+
+  client.on('notification', (message: RpcMessage) => {
+    const params = message.params;
+    const session = sessionId;
+    if (message.method !== 'session/update' || !params || !session || params.sessionId !== session) return;
+    const update = params.update as Record<string, unknown> | undefined;
+    if (!update || typeof update !== 'object') return;
+    // What the session runs with is the agent's state, also while it replays (`session-config-options.mdx:379-458`;
+    // `session-modes.mdx:106-122`).
+    if (update.sessionUpdate === 'config_option_update' && Array.isArray(update.configOptions)) {
+      configOptions = update.configOptions as ConfigOption[];
+      report();
+    }
+    if (update.sessionUpdate === 'current_mode_update' && modes && typeof update.currentModeId === 'string') {
+      modes = { ...modes, currentModeId: update.currentModeId };
+      report();
+    }
+    if (update.sessionUpdate === 'session_info_update' && typeof update.title === 'string' && update.title.trim()) {
+      callbacks.title(update.title.trim());
+    }
+    // The commands the agent offers, whole, each time it names them, as Zed replaces its list with them
+    // (`crates/agent_servers/src/acp/session_updates.rs:269-270`, `:360-362`): each one's name, description and input hint
+    // (`AvailableCommand`, `{ name, description, input?: { hint } }`, the protocol's schema).
+    // Antigravity's `/logout` clears the shared account across all chats on this host, so it is withheld (Orca `antigravity-dialect.ts`).
+    if (update.sessionUpdate === 'available_commands_update' && Array.isArray(update.availableCommands)) {
+      callbacks.commands(offered((update.availableCommands as { name?: unknown; description?: unknown; input?: { hint?: unknown } | null }[])
+        .filter(command => typeof command?.name === 'string' && command.name)
+        .map(command => ({
+          name: String(command.name), description: typeof command.description === 'string' ? command.description : '',
+          hint: typeof command.input?.hint === 'string' ? command.input.hint : '', aliases: [],
+        })), isAntigravity ? ['logout'] : []));
+    }
+    if ((update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') && typeof update.toolCallId === 'string') {
+      calls.set(update.toolCallId, { ...calls.get(update.toolCallId), ...update });
+    }
+    // Coincide also leaves out what an agent marks as replayed (`provider_acp.rs:558-566`).
+    const replayed = (params._meta as { isReplay?: unknown } | undefined)?.isReplay === true
+      || (update._meta as { isReplay?: unknown } | undefined)?.isReplay === true;
+    if (replaying || replayed) return;
+    if (update.sessionUpdate === 'agent_message_chunk') {
+      const content = update.content as { type?: string; text?: unknown } | undefined;
+      if (content?.type === 'text' && typeof content.text === 'string') {
+        if (resetSegment) { streamedText = ''; resetSegment = false; }
+        streamedText += content.text;
+        if (isAntigravity && content.text.includes('conversation://')) syncAgySubagents(false);
+      }
+    } else if (update.sessionUpdate === 'tool_call') {
+      resetSegment = true;
+    }
+    const knownCall = typeof update.toolCallId === 'string' ? calls.get(update.toolCallId) : undefined;
+    const callName = typeof update.name === 'string' && update.name ? update.name
+      : typeof knownCall?.name === 'string' && knownCall.name ? String(knownCall.name)
+        : typeof update.title === 'string' && update.title ? update.title
+          : typeof knownCall?.title === 'string' ? String(knownCall.title) : '';
+    const isAgySubagentCall = isAntigravity
+      && (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update')
+      && callName === 'invoke_subagent';
+    if (isAgySubagentCall && typeof update.toolCallId === 'string') {
+      const merged = calls.get(update.toolCallId) ?? update;
+      const input = (merged.rawInput ?? merged.args) as Record<string, unknown> | undefined;
+      if (update.status === 'failed') {
+        const dropAt = pendingSpawns.findIndex(item => item.toolCallId === update.toolCallId);
+        if (dropAt >= 0) pendingSpawns.splice(dropAt, 1);
+      } else if (!pendingSpawns.some(item => item.toolCallId === update.toolCallId)) {
+        pendingSpawns.push({
+          toolCallId: update.toolCallId,
+          role: typeof input?.Role === 'string' && input.Role.trim() ? input.Role.trim() : null,
+          typeName: typeof input?.TypeName === 'string' && input.TypeName.trim() ? input.TypeName.trim() : null,
+          prompt: typeof input?.Prompt === 'string' && input.Prompt.trim() ? input.Prompt.trim() : null,
+          model: typeof input?.Model === 'string' && input.Model.trim() ? input.Model.trim() : null,
+          startedAt: new Date().toISOString(),
+        });
+      }
+      // If a future agy release includes `conversationId` in `rawOutput`, register it immediately even before disk sync.
+      const outObj = update.rawOutput && typeof update.rawOutput === 'object' ? update.rawOutput as Record<string, unknown> : null;
+      const directId = typeof outObj?.conversationId === 'string' && AGY_SAFE_ID.test(outObj.conversationId) ? outObj.conversationId : '';
+      if (directId && !agySubs.has(directId)) {
+        const dropAt = pendingSpawns.findIndex(item => item.toolCallId === update.toolCallId);
+        const spawn = dropAt >= 0 ? pendingSpawns.splice(dropAt, 1)[0] : null;
+        agySubs.set(directId, {
+          id: directId, role: spawn?.role ?? null, typeName: spawn?.typeName ?? null,
+          task: spawn?.prompt ?? null, model: spawn?.model && spawn.model !== 'inherit' ? spawn.model : null,
+          workspace: uriToPath(Array.isArray(outObj?.workspaceUris) ? outObj.workspaceUris[0] : null),
+          startedAt: spawn?.startedAt ?? new Date().toISOString(), state: 'running',
+          tools: null, tokens: null, latest: null, output: null, reportedStart: false, reportedEnd: false,
+        });
+      }
+    }
+    // Antigravity keeps its task list with a tool of its own, `update_steps` (`{ steps: [{ title, status }] }`, each
+    // `pending`, `in_progress` or `done`, the whole list each time; seen on agy 1.5.24), and sends no ACP `plan` update.
+    // Each list it gives is passed on as the `plan` update it stands for, read as any ACP agent's plan (`src/turn.ts`,
+    // `plan`), and the call is not a step, so the list is shown once.
+    const isAgySteps = isAntigravity
+      && (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update')
+      && callName === 'update_steps';
+    if (isAgySteps && typeof update.toolCallId === 'string') {
+      const merged = calls.get(update.toolCallId) ?? update;
+      const input = (merged.rawInput ?? merged.args) as { steps?: { title?: unknown; status?: unknown }[] } | undefined;
+      const entries = (Array.isArray(input?.steps) ? input.steps : [])
+        .filter(step => typeof step?.title === 'string' && step.title.trim())
+        .map(step => ({ content: String(step.title), status: step.status === 'done' ? 'completed' : step.status === 'in_progress' ? 'in_progress' : 'pending' }));
+      const key = JSON.stringify(entries);
+      if (entries.length && agySteps.get(update.toolCallId) !== key) {
+        agySteps.set(update.toolCallId, key);
+        event({ type: 'acp', session_id: session, item: { sessionUpdate: 'plan', entries } as unknown as EventItem });
+      }
+    }
+    // Antigravity ends every model reply with a `usage_update` of the tokens used (T3 Code's `replyEndsWithUsageUpdate`,
+    // `AntigravityAdapterV2.ts`; agy 1.5.25 sends it after a reply, and its answer to a message sent mid-reply follows it
+    // with no tool call between, 2026-12-06): the reply is whole there (`replyEnded`). Not where it is one of its fatal
+    // notices, which the turn's end gives as its error and not as a reply too (`turn`, `src/turn.ts` `end`). Nor once Stop
+    // has reached the worker (`cancelled`): agy sends one 5 ms after `session/cancel`, mid-reply, and the reply stopped
+    // there is cut short, which the turn's end marks (`partial`) only where it is still unwritten (review, 2026-12-06).
+    const replyEnded = isAntigravity && update.sessionUpdate === 'usage_update' && typeof update.used === 'number' && update.used > 0
+      && !AGY_TURN_FAILURE_NOTICE.test(streamedText) && !cancelled();
+    // Suppress the raw `invoke_subagent` tool call unless it failed; `syncAgySubagents` represents it as a `kind: 'agent'` step.
+    if ((!isAgySubagentCall || update.status === 'failed') && !isAgySteps) {
+      event({ type: 'acp', session_id: session, item: update as unknown as EventItem, ...(replyEnded ? { replyEnded: true as const } : {}) });
+    }
+    if (isAgySubagentCall || (isAntigravity && (callName === 'manage_subagents' || callName === 'send_message'))) {
+      syncAgySubagents(false);
+    }
+    if (isAntigravity && update.sessionUpdate === 'usage_update' && typeof update.used === 'number' && update.used > 0) {
+      resetSegment = true;
+      syncAgySubagents(false);
+    }
+  });
+
+  // A request for permission goes to the user with the choices the agent sends, under the agent's own names; Poly
+  // approves nothing by itself. Stop answers it `cancelled`, as the protocol requires (`prompt-turn.mdx:648`).
+  const permit = async (id: number | string, params: Record<string, unknown>, subTarget: { id: string; name: string } | null = null) => {
+    const options = (Array.isArray(params.options) ? params.options : []).filter(isOption);
+    const asked = (params.toolCall ?? {}) as Record<string, unknown>;
+    const call = { ...(typeof asked.toolCallId === 'string' ? calls.get(asked.toolCallId) : undefined), ...asked };
+    // `agy acp` rejects mid-turn steering while a permission or question request is pending (-32603); suspend `steerable`
+    // while waiting on the parent session so Enter queues cleanly, and restore it as soon as the request is answered.
+    if (!subTarget) {
+      pendingPermissions += 1;
+      updateSteerable();
+    }
+    try {
+      const answer = await approval(permissionAsk(id, params, call, options, subTarget));
+      client.send({ id, result: { outcome: outcomeOf(answer, options, cancelled()) } });
+    } finally {
+      if (!subTarget) {
+        pendingPermissions = Math.max(0, pendingPermissions - 1);
+        updateSteerable();
+      }
+    }
+  };
+  client.on('request', (message: RpcMessage) => {
+    const id = message.id as number | string;
+    const reqSession = typeof message.params?.sessionId === 'string' ? message.params.sessionId : null;
+    if (message.method === 'session/request_permission' && reqSession) {
+      if (reqSession === sessionId) {
+        permit(id, message.params!).catch(error => die(error as Error));
+        return;
+      }
+      if (isAntigravity && loadedSubs.has(reqSession)) {
+        const sub = agySubs.get(reqSession);
+        const name = sub?.role || sub?.typeName || reqSession.slice(0, 8);
+        permit(id, message.params!, { id: reqSession, name }).catch(error => die(error as Error));
+        return;
+      }
+    }
+    // Poly offers the agent no file system, terminal or other method of a client's (`initialize`), and answers as a
+    // receiver answers a method it does not implement (`error.mdx:41-43`).
+    client.send({ id, error: { code: -32601, message: 'Method not found' } });
+  });
+
+  // A selector set by the agent's own request: a config option with `session/set_config_option`, whose answer is the
+  // whole state again; the older `modes` and `models` with `session/set_mode` and `session/set_model` (H8).
+  const setOption = async (id: string, value: string): Promise<void> => {
+    if (!current().some(selector => selector.id === id)) throw new Error(`This agent reports no selector "${id}".`);
+    if (configOptions.some(option => option.id === id)) {
+      const result = await client.request<{ configOptions?: ConfigOption[] } | null>('session/set_config_option', { sessionId, configId: id, value });
+      if (Array.isArray(result?.configOptions)) configOptions = result.configOptions;
+    } else if (id === MODES && modes) {
+      await client.request('session/set_mode', { sessionId, modeId: value });
+      modes = { ...modes, currentModeId: value };
+    } else if (id === MODELS && models) {
+      await client.request('session/set_model', { sessionId, modelId: value });
+      models = { ...models, currentModelId: value };
+    }
+    report();
+  };
+
+  // Where the agent did not answer a request of its start (the wait ran out), what it wrote meanwhile is its own words,
+  // shown first (H4): why it cannot run, or a question it waits on, which Poly answers for no one. Zed shows an agent's
+  // stderr only when it has gone without answering (`crates/agent_servers/src/acp.rs:85-102`; `acp/debug_log.rs:260-279`).
+  // An answer of the agent's own, a JSON-RPC error (it carries its `code`), is shown as it is; an end of the connection
+  // holds the agent's words already (`AcpClient`).
+  const starting = (error: unknown): Error => {
+    const failure = error instanceof Error ? error : new Error(String(error));
+    const words = client.words();
+    if (Object.hasOwn(failure, 'code') || !words || failure.message.includes(words)) return failure;
+    return new Error(`${words}\n${failure.message}`);
+  };
+
+  try {
+    let init: Initialized;
+    try {
+      init = await client.request<Initialized>('initialize', {
+        protocolVersion: 1,
+        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+        clientInfo: CLIENT_INFO,
+      }, STARTUP_MS);
+    } catch (error) {
+      throw starting(error);
+    }
+    // A version Poly does not speak is said, and the connection closed (`initialization.mdx:95-101`).
+    if (init?.protocolVersion !== 1) throw new Error(`The agent speaks version ${String(init?.protocolVersion)} of the Agent Client Protocol, and Poly speaks version 1.`);
+    // The project's other folders, as the protocol's `additionalDirectories` on the session's start or its load, sent
+    // only where the agent advertises `sessionCapabilities.additionalDirectories`, as a client must
+    // (`docs/rfds/additional-directories.mdx:13-25`, `:112`, `:418`; stabilized, `docs/updates.mdx:190-194`); else the agent has the
+    // chat's folder alone, and the engine says so.
+    const roots = config.folders?.length && init.agentCapabilities?.sessionCapabilities?.additionalDirectories
+      ? { additionalDirectories: [...config.folders] } : {};
+    let opened: Opened | null;
+    if (config.sessionId) {
+      // Only where the agent advertises it (`session-setup.mdx:89-106`). Coincide refuses the same (`provider_acp.rs:647`).
+      if (init.agentCapabilities?.loadSession !== true) throw new Error('This agent cannot load its earlier session: it does not offer session/load.');
+      sessionId = config.sessionId;
+      replaying = true;
+      try {
+        opened = await client.request<Opened | null>('session/load', { sessionId, cwd: config.workspace, mcpServers: [], ...roots }, STARTUP_MS);
+      } catch (error) {
+        throw withSignIn(starting(error), init.authMethods);
+      } finally {
+        replaying = false;
+      }
+    } else {
+      try {
+        opened = await client.request<Opened | null>('session/new', { cwd: config.workspace, mcpServers: [], ...roots }, STARTUP_MS);
+      } catch (error) {
+        throw withSignIn(starting(error), init.authMethods);
+      }
+      if (typeof opened?.sessionId !== 'string' || !opened.sessionId) throw new Error('The agent opened no session: it sent no session id.');
+      sessionId = opened.sessionId;
+    }
+    const session: string = sessionId;
+    // Every sub-agent the session already lists is past: one runs in the `agy acp` process that spawned it (its stop and
+    // its message go to that process, `stopTask`, `messageSubagent`), and a session is resumed in a new process only
+    // once its last one has ended (engine.ts `exited`), its sub-agents with it, as `give`'s notice says. agy leaves a
+    // killed one's descriptor at `SUBAGENT_STATE_ALIVE` and its transcript unfinished, so it was taken as running in
+    // every new process and reported as ended again on each reconnect. A past one the user messages is tracked again by `messageSubagent`.
+    if (isAntigravity && config.sessionId) {
+      for (const existing of listAgySubagents(session)) initialSubIds.add(existing.id);
+    }
+    if (config.folders?.length) callbacks.folders('additionalDirectories' in roots);
+    if (Array.isArray(opened?.configOptions)) configOptions = opened.configOptions;
+    if (opened?.modes && Array.isArray(opened.modes.availableModes)) modes = opened.modes;
+    if (opened?.models && Array.isArray(opened.models.availableModels)) models = opened.models;
+    report();
+    // Initial CLI defaults reported by the fresh session, so returning to "Default model", "Default" effort, or
+    // "CLI settings" restores them in place without restarting or sticking on an earlier pick.
+    const initialValues = new Map(current().map(selector => [selector.id, selector.current]));
+    let modelDefaultThought = current().find(selector => selector.category === 'thought_level')?.current ?? null;
+    const explicitApplied = new Set<string>();
+    const takesImages = init.agentCapabilities?.promptCapabilities?.image === true;
+    const buildPrompt = async (text: string, images: string[]): Promise<Record<string, unknown>[]> => [
+      ...(text || !images.length ? [{ type: 'text', text }] : []),
+      ...await Promise.all(images.map(imageBlock)),
+    ];
+    // Poly gives the agent no MCP servers, and the protocol has no way for an agent to report its own to a client.
+    callbacks.controls({
+      stopTask: isAntigravity
+        ? async (id: string) => {
+          if (!AGY_SAFE_ID.test(id)) throw new Error('Invalid Antigravity sub-agent id.');
+          if (!agySubs.has(id) && !antigravitySubagentInfo(session, id)) {
+            throw new Error('There is no such sub-agent in this session.');
+          }
+          // Live-verified on agy 1.5.24: `session/cancel` targeting the child's conversationId cancels its active step
+          // immediately without requiring `session/load` and without canceling the parent turn.
+          stoppedSubs.add(id);
+          client.send({ method: 'session/cancel', params: { sessionId: id } });
+          syncAgySubagents(false);
+        }
+        : noBackgroundWork,
+      stopAll: isAntigravity
+        ? async (options: { sub?: string; agents?: boolean }) => {
+          if (options.sub) {
+            if (!AGY_SAFE_ID.test(options.sub)) throw new Error('Invalid Antigravity sub-agent id.');
+            stoppedSubs.add(options.sub);
+            client.send({ method: 'session/cancel', params: { sessionId: options.sub } });
+            syncAgySubagents(false);
+            return;
+          }
+          for (const sub of agySubs.values()) {
+            if (sub.reportedEnd) continue;
+            stoppedSubs.add(sub.id);
+            client.send({ method: 'session/cancel', params: { sessionId: sub.id } });
+          }
+          syncAgySubagents(false);
+        }
+        : noBackgroundWork,
+      taskOutput: noBackgroundWork,
+      subagent: isAntigravity ? (id => readAntigravitySubagent(id, config.workspace)) : noBackgroundWork,
+      setOption,
+      ...(isAntigravity ? {
+        messageSubagent: async (id: string, text: string, images: string[] = []) => {
+          if (!AGY_SAFE_ID.test(id)) throw new Error('Invalid Antigravity sub-agent id.');
+          const meta = antigravitySubagentInfo(session, id);
+          const existing = agySubs.get(id);
+          if (!existing && !meta) throw new Error('There is no such sub-agent in this session.');
+          if (!text.trim() && !images.length) throw new Error('Write a message.');
+          if (images.length && !takesImages) throw new Error('This agent does not take images, so nothing was sent.');
+          const blocks = await buildPrompt(text, images);
+          const subCwd = existing?.workspace ?? meta?.workspace ?? config.workspace;
+          if (!loadedSubs.has(id)) {
+            if (init.agentCapabilities?.loadSession !== true) {
+              throw new Error('This agent cannot load its sub-agent session: it does not offer session/load.');
+            }
+            // Live-verified on agy 1.5.24: loading a child conversationId on the same `agy acp` process succeeds
+            // natively; our notification listener filters `params.sessionId !== session` so replay stays isolated.
+            await client.request<Opened | null>('session/load', { sessionId: id, cwd: subCwd, mcpServers: [] }, STARTUP_MS);
+            loadedSubs.add(id);
+          }
+          stoppedSubs.delete(id);
+          let sub = agySubs.get(id);
+          if (!sub) {
+            const child = inspectAgyChild(id);
+            sub = {
+              id,
+              role: meta?.role ?? null,
+              typeName: meta?.typeName ?? null,
+              task: child.task,
+              model: child.model,
+              workspace: subCwd,
+              startedAt: child.startedAt ?? new Date().toISOString(),
+              state: 'running',
+              tools: child.tools > 0 ? child.tools : null,
+              tokens: child.tokens > 0 ? child.tokens : null,
+              latest: child.latest,
+              output: child.output,
+              reportedStart: true,
+              reportedEnd: false,
+            };
+            agySubs.set(id, sub);
+          } else {
+            sub.state = 'running';
+            sub.reportedEnd = false;
+          }
+          const promptReq = client.request<PromptResult>('session/prompt', { sessionId: id, prompt: blocks }, null);
+          activeSubPrompts.set(id, promptReq);
+          syncAgySubagents(false);
+          const earlyError = await Promise.race([
+            promptReq.then(() => null, (error: Error) => error),
+            new Promise<null>(resolve => {
+              const timer = setTimeout(() => resolve(null), 150);
+              timer.unref?.();
+            }),
+          ]);
+          if (earlyError) {
+            if (activeSubPrompts.get(id) === promptReq) activeSubPrompts.delete(id);
+            syncAgySubagents(false);
+            throw earlyError;
+          }
+          void promptReq.then(
+            result => {
+              if (activeSubPrompts.get(id) === promptReq) activeSubPrompts.delete(id);
+              if (result?.stopReason === 'cancelled') stoppedSubs.add(id);
+              syncAgySubagents(false);
+            },
+            () => {
+              if (activeSubPrompts.get(id) === promptReq) activeSubPrompts.delete(id);
+              syncAgySubagents(false);
+            },
+          );
+          return { sessionId: id };
+        },
+        setMode: async next => {
+          // `--dangerously-skip-permissions` is a launch flag on `agy acp`: neither dropping it nor enabling it can happen
+          // mid-process, so reject live changes to/from `full` so `engine.ts` restarts the process cleanly on the next turn.
+          if (skipPermissions || isAntigravityFull(next)) return false;
+          const target = antigravityModeFor(next);
+          const modeSelector = current().find(selector => selector.category === 'mode');
+          if (!modeSelector) return false;
+          const wanted = target ?? (explicitApplied.has(modeSelector.id) ? initialValues.get(modeSelector.id) ?? null : null);
+          if (!wanted || !modeSelector.options.some(opt => opt.value === wanted)) return false;
+          if (modeSelector.current !== wanted) await setOption(modeSelector.id, wanted);
+          if (target) explicitApplied.add(modeSelector.id);
+          else explicitApplied.delete(modeSelector.id);
+          return true;
+        },
+      } : {}),
+      mcpStatus: async () => [],
+      reconnectMcp: async () => { throw new Error('This agent reports no MCP servers.'); },
+      // Generic ACP agents take no message while working; Antigravity steers natively but takes back no sent steer.
+      takeBack: async () => { throw new Error(isAntigravity ? 'Antigravity takes back no message sent into the turn.' : 'This agent takes no message while it works.'); },
+      sendNow: async () => { throw new Error(isAntigravity ? 'Antigravity has no Send now for a message sent into the turn.' : 'This agent takes no message while it works.'); },
+    });
+    if (isAntigravity) {
+      const runSteer = async (text: string, id: string, joined = false, images: string[] = []): Promise<void> => {
+        if (!inTurn || !activePrompt || cancelled()) throw new Error('This turn has finished.');
+        if (images.length && !takesImages) throw new Error('This agent does not take images, so nothing was sent.');
+        const blocks = await buildPrompt(text, images);
+        const prev = activePrompt;
+        if (!inTurn || !prev || cancelled()) throw new Error('This turn has finished.');
+        let finishHandover!: () => void;
+        handover = new Promise<void>(resolve => { finishHandover = resolve; });
+        try {
+          const next = launchPrompt(blocks);
+          const outcome = await Promise.race([
+            prev.settled.then(() => ({ kind: 'accepted' as const })),
+            next.request.then(
+              () => ({ kind: 'accepted' as const }),
+              (error: Error) => ({ kind: 'rejected' as const, error }),
+            ),
+            dead.then(
+              () => ({ kind: 'accepted' as const }),
+              (error: Error) => ({ kind: 'rejected' as const, error }),
+            ),
+          ]);
+          if (outcome.kind === 'rejected') throw outcome.error;
+          activePrompt = next;
+          if (!joined) callbacks.taken([id]);
+        } finally {
+          handover = null;
+          finishHandover();
+        }
+      };
+      steerHandler = (text, id, joined = false, images = []) => {
+        const attempt = steerSerial.then(() => runSteer(text, id, joined, images));
+        steerSerial = attempt.then(() => {}, () => {});
+        return attempt;
+      };
+    }
+
+    // What the user picked among the agent's selectors, given where it differs from what the session runs with: model
+    // first (re-reading selectors afterward, since changing models can add, remove or reset `thought_level`), then the
+    // remaining selectors. For Antigravity, model / thought_level / mode come exclusively from the unified controls
+    // (`input.model`, `input.effort`, `antigravityModeFor`) so stale `options` keys cannot hijack them.
+    const apply = async (input: TurnInput) => {
+      const picks = input.options;
+      const desired = (selector: AgentSelector): { value: string | undefined; explicit: boolean } => {
+        if (isAntigravity && selector.category === 'model') {
+          if (input.model) return { value: input.model, explicit: true };
+          return { value: explicitApplied.has(selector.id) ? initialValues.get(selector.id) : undefined, explicit: false };
+        }
+        if (isAntigravity && selector.category === 'thought_level') {
+          if (input.effort) return { value: input.effort, explicit: true };
+          return { value: explicitApplied.has(selector.id) ? (modelDefaultThought ?? initialValues.get(selector.id)) : undefined, explicit: false };
+        }
+        if (isAntigravity && selector.category === 'mode') {
+          const target = antigravityModeFor(input);
+          if (target) return { value: target, explicit: true };
+          return { value: explicitApplied.has(selector.id) ? initialValues.get(selector.id) : undefined, explicit: false };
+        }
+        if (picks?.[selector.id] !== undefined) return { value: picks[selector.id], explicit: true };
+        if (selector.category === 'model' && input.model) return { value: input.model, explicit: true };
+        if (selector.category === 'thought_level' && input.effort) return { value: input.effort, explicit: true };
+        return { value: undefined, explicit: false };
+      };
+      const applyOne = async (selector: AgentSelector): Promise<boolean> => {
+        const { value, explicit } = desired(selector);
+        if (value === undefined || !selector.options.some(option => option.value === value)) return false;
+        const changed = selector.current !== value;
+        if (changed) await setOption(selector.id, value);
+        if (explicit) explicitApplied.add(selector.id);
+        else explicitApplied.delete(selector.id);
+        return changed;
+      };
+      for (const id of current().filter(selector => selector.category === 'model').map(selector => selector.id)) {
+        const now = current().find(selector => selector.id === id);
+        if (!now) continue;
+        const modelChanged = await applyOne(now);
+        if (modelChanged) {
+          // Changing models resets `thought_level` to the new model's own default; capture it before applying `input.effort`.
+          const thought = current().find(selector => selector.category === 'thought_level');
+          modelDefaultThought = thought?.current ?? null;
+          if (thought) explicitApplied.delete(thought.id);
+        }
+      }
+      for (const id of current().filter(selector => selector.category !== 'model').map(selector => selector.id)) {
+        const now = current().find(selector => selector.id === id);
+        if (now) await applyOne(now);
+      }
+    };
+    // One turn: the user's picks, then the prompt. It ends as the agent's answer to the prompt says
+    // (`prompt-turn.mdx:612-630`); an agent's refusal ends this turn alone, with its words and, for a missing sign-in
+    // (`error.mdx:34`), the ways to sign in it lists.
+    const turn = async (input: TurnInput): Promise<Error | null> => {
+      streamedText = '';
+      resetSegment = false;
+      let accumulatedUsage: Record<string, unknown> | null = null;
+      const addUsage = (usage: Record<string, unknown> | undefined) => {
+        if (!usage || typeof usage !== 'object') return;
+        if (!accumulatedUsage) { accumulatedUsage = { ...usage }; return; }
+        for (const [key, value] of Object.entries(usage)) {
+          if (typeof value === 'number' && Number.isFinite(value)) {
+            const prior = accumulatedUsage[key];
+            accumulatedUsage[key] = typeof prior === 'number' && Number.isFinite(prior) ? prior + value : value;
+          } else if (accumulatedUsage[key] === undefined) {
+            accumulatedUsage[key] = value;
+          }
+        }
+      };
+      try {
+        await apply(input);
+        const nowSelectors = current();
+        const model = nowSelectors.find(selector => selector.category === 'model')?.current;
+        const effort = nowSelectors.find(selector => selector.category === 'thought_level')?.current;
+        if (model || effort) metadata({ ...(model ? { effectiveModel: model } : {}), ...(effort ? { effectiveEffort: effort } : {}) });
+        // Coincide sends no prompt to an agent that does not take images (`provider_acp.rs:633-637`).
+        if (input.images.length && !takesImages) return new Error('This agent does not take images, so nothing was sent.');
+        const prompt = await buildPrompt(input.prompt, input.images);
+        // From this check to the prompt nothing waits, so a Stop either came before it or reaches the handler.
+        if (cancelled()) return new Error('Run interrupted.');
+        // Stop is the protocol's cancel, sent when Stop arrives (`prompt-turn.mdx:632-665`); the agent answers
+        // the prompt `cancelled`.
+        callbacks.stopped(() => {
+          updateSteerable();
+          client.send({ method: 'session/cancel', params: { sessionId: session } });
+        });
+        inTurn = true;
+        activePrompt = launchPrompt(prompt);
+        updateSteerable();
+        try {
+          let finalResult: PromptResult = null;
+          while (activePrompt) {
+            const currentPrompt: ActivePrompt = activePrompt;
+            let result: PromptResult;
+            try {
+              result = await currentPrompt.request;
+            } catch (error) {
+              if (handover) await handover;
+              if (activePrompt !== currentPrompt) continue;
+              throw error;
+            }
+            addUsage(result?.usage);
+            if (handover) await handover;
+            if (activePrompt !== currentPrompt) continue;
+            finalResult = result;
+            break;
+          }
+          const reason = String(finalResult?.stopReason);
+          if (isAntigravity && reason === 'end_turn' && AGY_TURN_FAILURE_NOTICE.test(streamedText)) {
+            return new Error(streamedText.trim());
+          }
+          if (isAntigravity) syncAgySubagents(true);
+          const usage = accumulatedUsage ?? finalResult?.usage;
+          event({ type: 'acp', session_id: session, result: reason, ...(usage ? { usage } : {}) });
+          if (reason === 'end_turn') return null;
+          return new Error(reason === 'cancelled' ? 'Run interrupted.' : `The agent ended this turn: ${reason}.`);
+        } finally {
+          inTurn = false;
+          activePrompt = null;
+          updateSteerable();
+          callbacks.stopped(null);
+        }
+      } catch (error) {
+        return (error as { code?: unknown }).code === -32000 ? withSignIn(error, init.authMethods) : error as Error;
+      }
+    };
+
+    let sessionReadyAt: string | null = new Date().toISOString();
+    for (let next: TurnInput | null = config; next !== null;) {
+      // Each turn reports the session it runs on, which is open from here on.
+      event({ type: 'acp', session_id: session });
+      metadata({ transport: 'acp', ...(sessionReadyAt ? { sessionReadyAt } : {}) });
+      sessionReadyAt = null;
+      const failure: Error | null = await Promise.race([turn(next), dead]);
+      calls.clear();
+      next = await Promise.race([turnEnded(failure), dead]);
+    }
+  } finally {
+    stopSubPoll();
+    callbacks.steerable(null);
+    callbacks.controls(null);
+    client.close();
+  }
+}

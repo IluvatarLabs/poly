@@ -1,0 +1,1242 @@
+// One running turn: translates adapter events (from the worker protocol in `src/worker-types.ts`) into log
+// records and live state (`RecordBody`, `LiveTurn`). Completed items are persisted; text and output in progress
+// stay live. Each agent's events are handled by its own reader: Claude SDK messages, Codex items, or ACP
+// session updates.
+import { randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
+import { codexSourceReads } from './final-sidebar/sources.ts';
+import path from 'node:path';
+import { contextReading } from './context-state.ts';
+import type {
+  Agent, CacheReading, ErrorCategory, FileChange, LiveTurn, OwnSettings, PlanStep, RecordBody, ReplyQuestion, ReviewFinding, Spend, StepKind, TurnErrorDetail,
+  TurnStatus, Usage,
+} from './contract.ts';
+import { claudeWindow, classifyError, diagnose } from './providers.ts';
+import { codexAsyncQuestions } from './questions.ts';
+import { turnUsage } from './usage.ts';
+import type { ClaudeBlock, ClaudeMessage, EventItem, ProviderEvent, RunMetadata } from './worker-types.ts';
+
+import { boundedText } from './final-conversation/text.ts';
+import { ClaudeTurnPatch } from './final-conversation/claude-patch.ts';
+const conversationPatches = new WeakMap<Turn, string>();
+const claudePatches = new WeakMap<Turn, ClaudeTurnPatch>();
+function keepClaudePatch(turn: Turn, cwd: string, agent: Agent, event: ProviderEvent, append: (body: RecordBody) => void): void {
+  if (agent !== 'claude' || event.type !== 'user' || event.sub || event.parent_tool_use_id || !event.tool_use_result) return;
+  let capture = claudePatches.get(turn);
+  if (!capture) { capture = new ClaudeTurnPatch(cwd); claudePatches.set(turn, capture); }
+  try {
+    const patch = capture.update(event.tool_use_result);
+    if (patch !== null) conversationPatches.set(turn, patch);
+  } catch (error) {
+    conversationPatches.delete(turn);
+    append({ type: 'message', id: randomUUID(), turn: turn.live.id, role: 'notice', agent, displayOnly: true, text: `Turn patch unavailable: ${(error as Error).message}` });
+  }
+}
+// A turn's hook runs, held until its end and written there as one record (event, name, source, status, and output,
+// deduplicated with counts), avoiding log bloat when user hooks fire frequently on every turn.
+type ConversationHookRun = import('./contract.ts').ConversationHookRun;
+const conversationHooks = new WeakMap<Turn, { agent: Agent; runs: ConversationHookRun[] }>();
+// `_written`: the record is written at the turn's end (`finishConversationPatch`), not here.
+function keepConversationHook(turn: Turn, agent: Agent, event: ProviderEvent, _written?: (body: RecordBody) => void): boolean {
+  if (event.type !== 'conversation.hook' || !event.hook) return false;
+  const { event: name, name: handler, status, source, output } = event.hook;
+  const run: ConversationHookRun = { event: name, name: handler, status, ...(source ? { source } : {}), ...(output ? { output } : {}) };
+  const held = conversationHooks.get(turn) ?? { agent, runs: [] };
+  const same = held.runs.find(item => item.event === run.event && item.name === run.name && item.status === run.status && item.source === run.source && item.output === run.output);
+  if (same) same.count = (same.count ?? 1) + 1;
+  else held.runs.push(run);
+  conversationHooks.set(turn, held);
+  return true;
+}
+function keepConversationPatch(turn: Turn, event: ProviderEvent): boolean {
+  if (event.type !== 'conversation.patch' || typeof event.text !== 'string') return false;
+  conversationPatches.set(turn, event.text);
+  return true;
+}
+function finishConversationPatch(turn: Turn, cwd: string, append: (record: RecordBody) => void): void {
+  const hooks = conversationHooks.get(turn);
+  conversationHooks.delete(turn);
+  if (hooks) append({ type: 'message', id: randomUUID(), turn: turn.live.id, agent: hooks.agent, role: 'notice', text: '', hooks: hooks.runs, displayOnly: true });
+  const patch = conversationPatches.get(turn);
+  conversationPatches.delete(turn);
+  if (patch?.trim()) append({ type: 'meta', turnPatch: { turn: turn.live.id, patch, cwd, undone: false } });
+}
+function timedCommand(step: Omit<OpenStep, 'output'>): Omit<OpenStep, 'output'> {
+  return step.kind === 'command' ? { ...step, since: step.since ?? Date.now() } : step;
+}
+const now = () => new Date().toISOString();
+/** The two native agents' names. An ACP agent's is the one its `AgentInfo` gives, which the engine passes in. */
+export { NATIVE_NAMES as NAMES } from './binaries.ts';
+/** How much of a running step's output is kept live (its tail); the persisted record keeps the CLI's full output. */
+const LIVE_OUTPUT = 16_000;
+/** Default Claude prompt cache lifetime when no reading provides one. */
+const UNKNOWN_TTL_MS = 300_000;
+
+/** A step's output: at most 16,000 characters, the first 60 % and the last 40 %, with a line saying what was left out. */
+export function cutOutput(text: string, max = 16_000): string {
+  return boundedText(text, max, `\n[… ${text.length - max} characters left out …]\n`, 'characters');
+}
+
+/** The error categories of the contract, from `classifyError`'s words. */
+export function category(classified: string): ErrorCategory {
+  return ({
+    quota: 'limit', installation: 'not-installed', interrupted: 'interrupted',
+    'session-gone': 'session-gone', 'session-archived': 'session-archived', 'session-busy': 'session-busy',
+  } as Record<string, ErrorCategory>)[classified] ?? 'other';
+}
+
+/**
+ * Identifies errors that belong in the `limit` category (plan limit or exhausted balance): Claude's `billing_error`
+ * or `rate_limit` assistant error, or HTTP 402 (`api_error_status`); Codex's `usageLimitExceeded` or
+ * `httpConnectionFailed` with HTTP 402. Errors without these structured markers fall back to text classification.
+ */
+const CLAUDE_LIMITS = ['billing_error', 'rate_limit'];
+function codexLimit(error: unknown): boolean {
+  const info = (error as { codexErrorInfo?: unknown } | null | undefined)?.codexErrorInfo;
+  return info === 'usageLimitExceeded' || (info as { httpConnectionFailed?: { httpStatusCode?: unknown } } | null | undefined)?.httpConnectionFailed?.httpStatusCode === 402;
+}
+
+/**
+ * Extracts a Codex error's variant name from `codexErrorInfo` (either a string or a single-key object such as
+ * `{ "httpConnectionFailed": { "httpStatusCode": 502 } }`).
+ */
+const codexCode = (info: unknown): string | undefined => (typeof info === 'string' && info ? info
+  : info && typeof info === 'object' ? Object.keys(info)[0] : undefined);
+/** The HTTP status a Codex error's kind carries (`httpConnectionFailed`, `responseTooManyFailedAttempts`, … `{ httpStatusCode }`;
+ *  `unauthorized`, a 401), or null. */
+const codexStatus = (info: unknown): number | null => {
+  if (info === 'unauthorized') return 401;
+  const status = info && typeof info === 'object' ? (Object.values(info)[0] as { httpStatusCode?: unknown } | null)?.httpStatusCode : null;
+  return typeof status === 'number' ? status : null;
+};
+/**
+ * Parses Codex's retry attempt counts from its notice (`"Reconnecting... {n}/{max}"`); Codex sends no retry delay.
+ */
+const RECONNECTING = /^Reconnecting(?:\.\.\.)?\s+(\d+)\/(\d+)$/;
+
+// ---- Tool helpers (lineCounts, toolInput, fileChanges) --------------------------------------------------------------
+
+const lineCount = (value: unknown): number => {
+  const text = String(value ?? '');
+  return text ? text.split('\n').length - (text.endsWith('\n') ? 1 : 0) : 0;
+};
+
+// Lines two texts share in order (their longest common subsequence), skipped when that would be slow.
+function sharedLines(a: string[], b: string[]): number {
+  if (!a.length || !b.length || a.length * b.length > 1_000_000) return 0;
+  let row = new Uint32Array(b.length + 1);
+  for (let i = 1; i <= a.length; i++) {
+    const next = new Uint32Array(b.length + 1);
+    for (let j = 1; j <= b.length; j++) next[j] = a[i - 1] === b[j - 1] ? row[j - 1] + 1 : Math.max(row[j], next[j - 1]);
+    row = next;
+  }
+  return row[b.length];
+}
+
+/** Lines removed and added when one text replaces another; common head and tail lines are set aside first. */
+export function lineCounts(before: unknown = '', after: unknown = ''): { added: number; removed: number } {
+  const split = (value: unknown) => (String(value ?? '') ? String(value ?? '').split('\n') : []);
+  const a = split(before);
+  const b = split(after);
+  let head = 0;
+  while (head < a.length && head < b.length && a[head] === b[head]) head++;
+  let tail = 0;
+  while (tail < a.length - head && tail < b.length - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail++;
+  const kept = sharedLines(a.slice(head, a.length - tail), b.slice(head, b.length - tail));
+  return { added: b.length - head - tail - kept, removed: a.length - head - tail - kept };
+}
+
+type Input = Record<string, unknown>;
+
+function editCounts(name: string, input: Input): { added: number; removed?: number } | null {
+  if (name === 'Edit' && (typeof input.old_string === 'string' || typeof input.new_string === 'string')) return lineCounts(input.old_string, input.new_string);
+  if (name === 'MultiEdit' && Array.isArray(input.edits)) {
+    return input.edits.reduce<{ added: number; removed: number }>((sum, edit: { old_string?: unknown; new_string?: unknown }) => {
+      const counts = lineCounts(edit?.old_string, edit?.new_string);
+      return { added: sum.added + counts.added, removed: sum.removed + counts.removed };
+    }, { added: 0, removed: 0 });
+  }
+  if (name === 'Write' && typeof input.content === 'string') return { added: lineCount(input.content) };
+  return null;
+}
+
+function autoReviewRecord(event: ProviderEvent, turn: string, agent: Agent): RecordBody | null {
+  return event.autoReview ? { type: 'message', id: `review-${event.autoReview.id}`, turn, agent,
+    role: 'notice', text: `Auto-review: ${event.autoReview.status}`, displayOnly: true, autoReview: event.autoReview } : null;
+}
+function shorten(value: unknown, limit: number): unknown {
+  if (typeof value === 'string') return value.length > limit ? `${value.slice(0, limit)}… [${value.length - limit} more characters]` : value;
+  if (Array.isArray(value)) return value.slice(0, 50).map(item => shorten(item, limit));
+  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, shorten(item, limit)]));
+  return value;
+}
+
+/**
+ * Returns a tool's input unchanged up to `max` JSON characters; over that, long strings are shortened. Persisted
+ * records keep inputs whole (no cap); compact single-line displays pass an explicit `max`.
+ */
+export function toolInput(name: string, input: unknown, max = Infinity): unknown {
+  if (!input || typeof input !== 'object') return input ?? null;
+  const value = input as Input;
+  if (JSON.stringify(value).length <= max) return value;
+  const counts = editCounts(name, value);
+  for (const limit of [4000, 1500, 400, 100]) {
+    const attempt = { ...(shorten(value, limit) as Input), ...(counts ? { lineCounts: counts } : {}) };
+    if (JSON.stringify(attempt).length <= max) return attempt;
+  }
+  const scalars = Object.entries(value).filter(([, item]) => typeof item !== 'object').map(([key, item]) => [key, shorten(item, 200)]);
+  return { ...Object.fromEntries(scalars.slice(0, 20)), shortened: true };
+}
+
+function diffCounts(diff: unknown, kind: string): { added: number; removed: number } | null {
+  const text = String(diff ?? '');
+  if (!text) return null;
+  const rows = text.split('\n');
+  if (!rows.some(row => row.startsWith('@@'))) {
+    if (kind === 'add') return { added: lineCount(text), removed: 0 };
+    return kind === 'delete' ? { added: 0, removed: lineCount(text) } : null;
+  }
+  let added = 0;
+  let removed = 0;
+  for (const row of rows) {
+    if (row.startsWith('+') && !row.startsWith('+++')) added++;
+    else if (row.startsWith('-') && !row.startsWith('---')) removed++;
+  }
+  return { added, removed };
+}
+
+const requireDiff = createRequire(import.meta.url);
+let acpDiffLib: { createTwoFilesPatch(a: string, b: string, before: string, after: string): string } | null = null;
+function acpUpdateDiff(before: string, after: string): string | undefined {
+  try {
+    acpDiffLib ||= requireDiff('./final-conversation/diff.cjs') as { createTwoFilesPatch(a: string, b: string, before: string, after: string): string };
+    const patch = acpDiffLib.createTwoFilesPatch('a', 'b', before, after);
+    const hunk = patch.indexOf('@@');
+    if (hunk < 0) return undefined;
+    const text = patch.slice(hunk);
+    return text.length <= DIFF_MAX ? text : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Maximum unified diff length kept per file on a step; longer diffs are omitted. */
+const DIFF_MAX = 16_000;
+
+/**
+ * Formats one file's change as a unified diff. Codex provides updates as unified diffs and added/deleted files as full
+ * contents; the latter are wrapped as a single hunk adding or removing every line. Diffs exceeding `DIFF_MAX` are omitted.
+ */
+function unifiedDiff(diff: string, kind: FileChange['kind']): string | undefined {
+  if (!diff) return undefined;
+  let text = diff;
+  if (kind !== 'update') {
+    const lines = diff.split('\n');
+    const ends = diff.endsWith('\n');
+    if (ends) lines.pop();
+    const added = kind === 'add';
+    const range = `1,${lines.length}`;
+    text = `@@ -${added ? '0,0' : range} +${added ? range : '0,0'} @@\n${lines.map(line => `${added ? '+' : '-'}${line}`).join('\n')}\n${ends ? '' : '\\ No newline at end of file\n'}`;
+  }
+  return text.length <= DIFF_MAX ? text : undefined;
+}
+
+/**
+ * Parses review findings from Codex's formatted review text: after a "Review comment:" or "Full review comments:"
+ * heading, each `- {title} — {path}:{start}-{end}` item followed by two-space-indented body lines.
+ */
+function reviewFindings(text: string): ReviewFinding[] {
+  const lines = text.split('\n');
+  const heading = lines.findLastIndex(line => line === 'Review comment:' || line === 'Full review comments:');
+  if (heading === -1) return [];
+  const found: (ReviewFinding & { lines: string[] })[] = [];
+  for (const line of lines.slice(heading + 1)) {
+    const head = /^- (.*) — (.+):(\d+)-(\d+)$/.exec(line);
+    if (head) found.push({ title: head[1], body: '', path: head[2], start: Number(head[3]), end: Number(head[4]), lines: [] });
+    else if (line.startsWith('  ') && found.length) found[found.length - 1].lines.push(line.slice(2));
+  }
+  return found.map(({ lines: body, ...finding }) => ({ ...finding, body: body.join('\n') }));
+}
+
+/** Normalizes Codex file changes into path, kind, destination path, line counts, and unified diff (`unifiedDiff`). */
+export function fileChanges(changes: unknown): FileChange[] {
+  if (!Array.isArray(changes)) return [];
+  // Preserve every file change reported by Codex.
+  return changes.map((change: Input | null): FileChange => {
+    const kindValue = change?.kind as string | { type?: string; move_path?: string } | undefined;
+    const raw = String(typeof kindValue === 'string' ? kindValue : kindValue?.type || change?.type || '').toLowerCase();
+    const kind = ['add', 'added', 'create', 'created'].includes(raw) ? 'add' : ['delete', 'deleted', 'remove', 'removed'].includes(raw) ? 'delete' : 'update';
+    const moved = (typeof kindValue === 'object' ? kindValue?.move_path : undefined) || change?.move_path;
+    const counts = typeof change?.diff === 'string' ? diffCounts(change.diff, kind) : null;
+    const diff = typeof change?.diff === 'string' ? unifiedDiff(change.diff, kind) : undefined;
+    return { path: String(change?.path || change?.file || ''), kind, ...(moved ? { to: String(moved) } : {}), ...(counts || {}), ...(diff ? { diff } : {}) };
+  }).filter(change => change.path);
+}
+
+// ---- The turn -------------------------------------------------------------------------------------------------------
+
+/**
+ * A step that has started and not finished. `sub`: the sub-agent whose step it is. `server`: a Codex MCP
+ * call's server, kept with its record. `since`: when a timed step began in Unix milliseconds (Codex's `startedAtMs`
+ * or when a Claude thinking block began streaming), used to compute its recorded `ms`.
+ */
+export interface OpenStep { id: string; kind: StepKind; title: string; input: unknown; output: string; files: FileChange[]; sub?: string; server?: string; since?: number }
+
+/**
+ * A sub-agent itself, tracked as a step of kind `agent` from start until end (which may outlive the turn that
+ * started it; its record is written under that turn's id). The chat keeps these across turns (`TurnOptions.subs`).
+ */
+export interface OpenSub {
+  /** The turn that started it. */
+  turn: string;
+  agent: Agent;
+  step: OpenStep;
+  /** Runs on after its tool result: backgrounded Claude sub-agents and all Codex sub-agents. */
+  background: boolean;
+  /** Claude: the tool call that started it, until its task names its own id. */
+  tool: string | null;
+  /** It was in a list of the agent's background work: when it leaves that list, it has ended. */
+  listed: boolean;
+}
+
+/** A sub-agent's state, as the CLI names it, as its step's status: done, failed, or anything else that ends it. */
+const SUB_STATUS: Record<string, 'ok' | 'failed' | 'interrupted'> = {
+  done: 'ok', completed: 'ok', failed: 'failed', stopped: 'interrupted', killed: 'interrupted', interrupted: 'interrupted',
+};
+const FINAL = new Set(Object.keys(SUB_STATUS));
+
+/**
+ * A step belonging to a sub-agent, which outlives the turn it started in and is written once when it ends by
+ * whichever turn hears its completion. `turn`: the turn that started the sub-agent.
+ */
+export interface SubStep extends OpenStep { agent: Agent; turn: string }
+
+/** Builds the completion record for a sub-agent step. `state`: how its CLI last named its final status. */
+export function subRecord(sub: OpenSub, state: string, output: string | null): RecordBody {
+  const { id, kind, title, input: given, files, since } = sub.step;
+  // Carry over CLI-reported duration, token, and tool counts onto the step record itself rather than keeping them in `input`.
+  const { ms: counted, tokens, tools, ...input } = given && typeof given === 'object' && !Array.isArray(given) ? given as Record<string, unknown> : { ms: undefined, tokens: undefined, tools: undefined };
+  const ms = typeof counted === 'number' ? counted : typeof since === 'number' ? Date.now() - since : undefined;
+  return {
+    type: 'step', id, turn: sub.turn, agent: sub.agent, kind, title, input: given && typeof given === 'object' && !Array.isArray(given) ? input : given,
+    output, status: SUB_STATUS[state] ?? 'ok', exitCode: null, files,
+    ...(ms !== undefined ? { ms } : {}), ...(typeof tokens === 'number' ? { tokens } : {}), ...(typeof tools === 'number' ? { tools } : {}),
+  };
+}
+
+/**
+ * Writes a sub-agent's completion record once; an id already ended is ignored. Shared by turns and the engine when
+ * a CLI exits without reporting an explicit end.
+ */
+export function endSub(work: Pick<TurnOptions, 'subs' | 'ended'>, id: string, state: string, output: string | null, append: (body: RecordBody) => void): void {
+  const sub = work.subs.get(id);
+  work.subs.delete(id);
+  if (!sub || work.ended.has(id)) return;
+  work.ended.add(id);
+  append(subRecord(sub, state, output));
+}
+
+/** The steps of an agent's sub-agents still open when its process has gone: they ended with it, and are written so, once. */
+export function closeSubSteps(steps: Map<string, SubStep>, agent: Agent, append: (body: RecordBody) => void): void {
+  for (const [id, step] of [...steps]) {
+    if (step.agent !== agent) continue;
+    steps.delete(id);
+    append({
+      type: 'step', id, turn: step.turn, agent, kind: step.kind, title: step.title, input: step.input, output: step.output,
+      status: 'interrupted', exitCode: null, files: step.files, ...(step.sub ? { sub: step.sub } : {}),
+    });
+  }
+}
+
+export interface TurnOptions {
+  id: string;
+  agent: Agent;
+  /** The agent's name, for the notices this turn writes. */
+  name: string;
+  /** The chat's folder (its worktree's, else its project's), which step paths are made relative to. */
+  project: string;
+  /** The session's counters before this turn: null for a new session, nulls where they are unknown (`src/usage.ts`). */
+  baseline: Usage | null;
+  /** The chat's sub-agents that have not ended, by id, shared by its turns (`OpenSub`). */
+  subs: Map<string, OpenSub>;
+  /** The chat's sub-agents' own steps still running, by id, shared by its turns (`SubStep`). */
+  subSteps: Map<string, SubStep>;
+  /** The chat's sub-agents whose end is written (`endSub`). */
+  ended: Set<string>;
+  /** Appends one record of this chat. */
+  append(body: RecordBody): void;
+  /** The live state moved. */
+  moved(): void;
+}
+
+const FILE_TOOLS = ['Edit', 'MultiEdit', 'Write', 'NotebookEdit'];
+/** Claude Code's tool that starts a sub-agent: `Agent`, `Task` before it was renamed. */
+const AGENT_TOOLS = ['Agent', 'Task'];
+/** A Claude tool call's kind as a step's: the conversation's, and a sub-agent's (`src/claude.ts`, `subagentSteps`). */
+export const claudeKind = (name: string): 'command' | 'file-change' | 'tool' => (name === 'Bash' ? 'command' : FILE_TOOLS.includes(name) ? 'file-change' : 'tool');
+/** An ACP tool call's kind as a step's (`tool-calls.mdx`, "kinds"). */
+const ACP_KINDS: Record<string, StepKind> = { execute: 'command', edit: 'file-change', delete: 'file-change', move: 'file-change' };
+/** The text of ACP content: a block, or a tool call's list of `content` entries (`content.mdx`). */
+function acpText(content: unknown): string {
+  if (Array.isArray(content)) return content.map(acpText).filter(Boolean).join('\n');
+  const block = content && typeof content === 'object' ? content as { type?: string; text?: unknown; content?: unknown } : null;
+  if (block?.type === 'text' && typeof block.text === 'string') return block.text;
+  if (block?.type === 'content') return acpText(block.content);
+  return '';
+}
+/** A Claude tool result's text, as a step's output is read from it: the conversation's, and a sub-agent's. */
+export const resultText = (content: unknown): string => {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content) && content.every(part => part && typeof part === 'object')) {
+    const text = (content as { type?: string; text?: string }[]).filter(part => part.type === 'text').map(part => part.text ?? '');
+    if (text.length === content.length) return text.join('\n');
+  }
+  return JSON.stringify(content ?? '');
+};
+
+/** Error recorded when Poly stops while a turn is running (written on shutdown or on next startup for unfinished turns). */
+export const POLY_STOPPED: { category: ErrorCategory; message: string } = { category: 'restart', message: 'Poly stopped while this turn ran.' };
+
+export class Turn {
+  readonly live: LiveTurn;
+  private readonly o: TurnOptions;
+  private readonly open = new Map<string, OpenStep>();
+  private readonly declined = new Set<string>();
+  private readonly compactions = new Set<string>();
+  /** Whether the agent reported its session in this turn. */
+  sessionSeen = false;
+  /** The user stopped this turn, or Poly is closing. Set by the engine. */
+  stopped = false;
+  /** Poly is closing, and the user had not stopped this turn. Set by the engine. */
+  closing = false;
+  /**
+   * Send now: the waiting messages the person asked Claude Code to send at once, until each is taken (or the turn ends).
+   * Meanwhile the cut Claude Code makes for them is no failure: the tool it cut was interrupted, and its result for the cut
+   * neither ends the turn nor fails it. Set by the engine, each with Claude Code's answer once it came (`asked` until).
+   */
+  readonly sendingNow = new Map<string, 'asked' | 'stopped' | 'delivering'>();
+  /** The CLI's result for the interrupt has arrived after Stop: the turn stays stopped. */
+  private cut = false;
+  private session: string | null = null;
+  private terminal = false;
+  private limitSeen = false;
+  /** Rate limit model and reset timestamp when reported by the CLI. */
+  private limitDetail: { model?: string; resetsAt?: string } = {};
+  private replied = false;
+  private errorWritten = false;
+  /** Structured agent error with the CLI's error kind (`code`) and Codex's `additionalDetails` (`details`) when provided. */
+  private agentError: { message: string; category: string; code?: string; details?: string } | null = null;
+  /**
+   * The HTTP status the CLI said its provider refused with, where it said one: Claude Code's `api_error_status`, Codex's
+   * `codexErrorInfo` `httpStatusCode` (its `unauthorized` a 401). For the engine alone, which reads a 401 or 403 as the key's
+   * refusal (`src/final-machines/keys.ts`); written in no record.
+   */
+  private http: number | null = null;
+  private failure: { message: string; category: string } | null = null;
+  private totals: Usage | null = null;
+  private cache: CacheReading | null = null;
+  private effectiveModel: string | null = null;
+  private effectiveEffort: string | null = null;
+  /** The session's running cost/token figure as last reported by the CLI in this turn; never summed across turns. */
+  private spend: Spend | null = null;
+  /**
+   * Position of this turn in its native session for `turn-end`: Claude's last main-thread assistant message `uuid`
+   * (for `resumeSessionAt`), or Codex's turn id (for `thread/revert`). Null if none was reported.
+   */
+  private anchor: string | null = null;
+  /** Claude's currently streaming thinking block: its step id and start timestamp. */
+  private thinking: { id: string; since: number } | null = null;
+  /** Completed Codex review text and parsed findings, held until the matching assistant reply claims them. */
+  private reviewed: { text: string; findings: ReviewFinding[] } | null = null;
+
+  constructor(options: TurnOptions) {
+    this.o = options;
+    const at = now();
+    this.live = {
+      id: options.id, agent: options.agent, startedAt: at, phase: 'starting', lastEventAt: at, steerable: false, text: null,
+      steps: [], requests: [], usage: null, context: null, model: null,
+    };
+  }
+
+  private moved(phase?: string): void {
+    this.live.lastEventAt = now();
+    if (phase) this.live.phase = phase;
+    this.o.moved();
+  }
+
+  private message(role: 'assistant' | 'error' | 'notice', text: string, extra: { id?: string; partial?: true; questions?: ReplyQuestion[]; plan?: true; findings?: ReviewFinding[]; displayOnly?: true } = {}): void {
+    const { id = randomUUID(), ...rest } = extra;
+    this.o.append({ type: 'message', id, turn: this.o.id, role, agent: this.o.agent, text, ...rest });
+    if (role === 'assistant') this.replied = true;
+  }
+
+  private reportError(text: string, classified: string, detail: { code?: string; details?: string } = {}): void {
+    this.agentError ||= { message: text, category: classified, ...(detail.code ? { code: detail.code } : {}), ...(detail.details ? { details: detail.details } : {}) };
+    if (this.errorWritten) return;
+    this.errorWritten = true;
+    this.message('error', cutOutput(text));
+  }
+
+  // `own`: initial thread settings reported by Codex when starting a thread, persisted on its session record.
+  private sessionIs(id: string, own?: OwnSettings): void {
+    if (!id || id === this.session) return;
+    this.session = id;
+    this.sessionSeen = true;
+    this.o.append({ type: 'session', turn: this.o.id, agent: this.o.agent, id, ...(own ? { own } : {}) });
+    if (this.live.phase === 'starting') this.live.phase = 'working';
+  }
+
+  // A path inside the chat's folder is written relative to it.
+  private relative(file: unknown): string {
+    const value = typeof file === 'string' ? file : '';
+    if (!path.isAbsolute(value)) return value;
+    const inside = path.relative(this.o.project, value);
+    return inside && !inside.startsWith('..') && !path.isAbsolute(inside) ? inside : value;
+  }
+
+  private files(list: FileChange[]): FileChange[] {
+    return list.map(file => ({ ...file, path: this.relative(file.path), ...(file.to ? { to: this.relative(file.to) } : {}) }));
+  }
+
+  // Currently running steps: this turn's, its sub-agents' own steps, and active sub-agents it started.
+  private showSteps(): void {
+    const subs = [...this.o.subs.values()].filter(sub => sub.turn === this.o.id).map(sub => sub.step);
+    const steps = [...this.o.subSteps.values()].filter(step => step.turn === this.o.id);
+    this.live.steps = [...this.open.values(), ...steps, ...subs].map(({ id, kind, title, input, output, sub }) => ({ id, kind, title, input, output, ...(sub ? { sub } : {}) }));
+  }
+
+  // A sub-agent's own step is the chat's, not this turn's: it stays open at this turn's end (`end`), and moves no phase.
+  private start(step: Omit<OpenStep, 'output'>): void {
+    if (this.open.has(step.id) || this.o.subSteps.has(step.id)) return;
+    step = timedCommand(step);
+    if (step.sub) this.o.subSteps.set(step.id, { ...step, output: '', agent: this.o.agent, turn: this.o.subs.get(step.sub)?.turn ?? this.o.id });
+    else this.open.set(step.id, { ...step, output: '' });
+    this.showSteps();
+    this.moved(step.sub ? undefined : step.kind === 'reasoning' ? 'reasoning' : 'tool');
+  }
+
+  // A sub-agent's step belongs to the turn that started the sub-agent, which may already have ended. Steps with
+  // `since` record elapsed milliseconds to `at` (Codex's `completedAtMs`) or now.
+  private finish(id: string, outcome: { output: string | null; status: 'ok' | 'failed' | 'declined' | 'interrupted'; exitCode?: number | null; files?: FileChange[]; at?: number }, fallback?: Omit<OpenStep, 'output'>): void {
+    const shared = this.o.subSteps.get(id);
+    const step = this.open.get(id) ?? shared ?? (fallback ? { ...fallback, output: '' } : undefined);
+    if (!step) return;
+    this.open.delete(id);
+    this.o.subSteps.delete(id);
+    const ms = step.since === undefined ? undefined : Math.max(0, (outcome.at ?? Date.now()) - step.since);
+    this.o.append({
+      type: 'step', id: step.id, turn: shared?.turn ?? (step.sub ? this.o.subs.get(step.sub)?.turn ?? this.o.id : this.o.id), agent: this.o.agent,
+      kind: step.kind, title: step.title, input: step.input, output: outcome.output, status: outcome.status,
+      exitCode: outcome.exitCode ?? null, files: outcome.files ?? step.files, ...(step.sub ? { sub: step.sub } : {}), ...(step.server ? { server: step.server } : {}),
+      ...((fallback?.sourceReads || step.sourceReads)?.length ? { sourceReads: fallback?.sourceReads || step.sourceReads } : {}),
+      ...(ms === undefined ? {} : { ms }),
+    });
+    this.showSteps();
+    this.moved(step.sub ? undefined : 'working');
+  }
+
+  /**
+   * Completes a reasoning step with its full CLI text. Empty reasoning (e.g. omitted Claude thinking or Codex reasoning
+   * without summary) writes no record and clears any open placeholder step.
+   */
+  private reasoned(id: string, title: string, text: string, at?: number, since?: number): void {
+    if (text.trim()) {
+      this.finish(id, { output: text, status: 'ok', at }, { id, kind: 'reasoning', title, input: null, files: [], ...(since === undefined ? {} : { since }) });
+      return;
+    }
+    if (!this.open.delete(id)) return;
+    this.showSteps();
+    this.moved('working');
+  }
+
+  // Streaming output delta (such as Codex's `item.delta`), keeping the tail live up to `LIVE_OUTPUT`.
+  private delta(id: string, text: string): void {
+    const step = this.open.get(id) ?? this.o.subSteps.get(id);
+    if (!step || !text) return;
+    step.output = (step.output + text).slice(-LIVE_OUTPUT);
+    this.showSteps();
+    this.moved();
+  }
+
+  // Starts tracking a sub-agent until it ends; an id already ended stays ended.
+  private subStarted(id: string, step: Omit<OpenStep, 'id' | 'output' | 'files'>, how: { background: boolean; tool: string | null }): void {
+    // Record start timestamp for computing duration when the sub-agent ends (`subRecord`).
+    if (!this.o.subs.has(id) && !this.o.ended.has(id)) this.o.subs.set(id, { turn: this.o.id, agent: this.o.agent, step: { id, since: Date.now(), ...step, output: '', files: [] }, listed: false, ...how });
+    this.showSteps();
+    this.moved();
+  }
+
+  // A sub-agent ended, as its CLI's own end event says, with its state and what it reported: the one writer of its end
+  // (`src/worker-types.ts`, `tasks`). One never seen starting is written all the same; none is written twice (`endSub`).
+  private subEnded(id: string, state: string, output: string | null, seen?: Omit<OpenStep, 'id' | 'output' | 'files'>): void {
+    if (!this.o.subs.has(id) && seen && !this.o.ended.has(id)) {
+      this.o.subs.set(id, { turn: this.o.id, agent: this.o.agent, step: { id, ...seen, output: '', files: [] }, background: true, tool: null, listed: false });
+    }
+    endSub(this.o, id, state, output, this.o.append);
+    this.showSteps();
+    this.moved();
+  }
+
+  private plan(steps: unknown): void {
+    const reported = (Array.isArray(steps) ? steps : []) as { text?: unknown; status?: unknown }[];
+    // Keep every non-empty plan step as reported by Codex or Claude's TodoWrite.
+    const plan: PlanStep[] = reported.filter(step => typeof step?.text === 'string' && step.text.trim()).map(step => ({
+      text: String(step.text).trim(),
+      status: step.status === 'done' || step.status === 'active' ? step.status : 'pending',
+    }));
+    this.o.append({
+      type: 'step', id: randomUUID(), turn: this.o.id, agent: this.o.agent, kind: 'plan', title: 'plan', input: { steps: plan },
+      output: null, status: 'ok', exitCode: null, files: [],
+    });
+  }
+
+  private compacted(id: string, text: string): void {
+    if (this.compactions.has(id)) return;
+    this.compactions.add(id);
+    this.message('notice', text);
+    this.moved('working');
+  }
+
+  /** A request the user denied: the step it belonged to is written `declined`. */
+  decline(id: string): void {
+    this.declined.add(id);
+  }
+
+  /** What the worker said when its adapter failed. */
+  fail(message: string, classified: string): void {
+    this.failure ||= { message, category: classified };
+  }
+
+  metadata(metadata: RunMetadata): void {
+    // Adapters report 'unknown' when a model is unspecified; persist null instead. Update `live.model` as soon as the
+    // CLI reports the effective model.
+    if (metadata.effectiveModel && metadata.effectiveModel !== 'unknown') this.effectiveModel = this.live.model = metadata.effectiveModel;
+    if (metadata.effectiveEffort !== undefined) this.effectiveEffort = metadata.effectiveEffort ?? null;
+    if (metadata.usage) {
+      const counted = turnUsage(this.o.agent, metadata.usage, this.o.baseline);
+      if (counted) {
+        this.live.usage = counted.usage;
+        this.totals = counted.totals;
+      }
+    }
+    // Claude's `total_cost_usd` is the session's running total (read latest rather than summing), with `costBasis: 'unknown'`
+    // marking unpriced models; Codex reports `total.totalTokens` for the thread.
+    if (typeof metadata.costUSD === 'number' && Number.isFinite(metadata.costUSD)) {
+      const models = (metadata.usage as { modelUsage?: Record<string, { costBasis?: unknown } | null> } | undefined)?.modelUsage ?? {};
+      const unpriced = Object.entries(models).find(([, model]) => model?.costBasis === 'unknown')?.[0] ?? null;
+      this.spend = { cost: { amount: metadata.costUSD, currency: 'USD' }, unpriced, tokens: null };
+    }
+    const total = (metadata.usage as { total?: { totalTokens?: unknown } | null } | undefined)?.total?.totalTokens;
+    if (this.o.agent === 'codex' && typeof total === 'number' && Number.isFinite(total)) this.spend = { cost: null, unpriced: null, tokens: total };
+    const at = now();
+    const reading = contextReading(this.o.agent, metadata, at);
+    if (reading) {
+      const known = this.live.context;
+      this.live.context = {
+        used: reading.used ?? reading.lastRequestInput ?? known?.used ?? null, window: reading.capacity ?? known?.window ?? null,
+        // The CLI's own context usage percentage, as reported by the adapter.
+        percent: reading.percent ?? known?.percent ?? null, sense: reading.sense ?? known?.sense ?? null,
+      };
+      // Claude's cache reading is updated once per main-agent request.
+      if (this.o.agent === 'claude' && reading.source === 'claude-last-request-input') this.cache = { ttlMs: reading.cacheTtlMs ?? UNKNOWN_TTL_MS, readAt: at };
+    }
+    this.moved();
+  }
+
+  event(event: ProviderEvent): void {
+    if (!event || typeof event !== 'object') return;
+    if (keepConversationPatch(this, event)) return;
+    keepClaudePatch(this, this.o.project, this.o.agent, event, this.o.append);
+    if (keepConversationHook(this, this.o.agent, event, this.o.append)) { this.moved(); return; }
+    // Clear retry state once any non-retry main-thread event arrives (sub-agent events do not clear it).
+    const retrying = event.type === 'turn.retry' || (event.type === 'system' && event.subtype === 'api_retry');
+    if (this.live.retry && !retrying && !event.sub) this.live.retry = null;
+    switch (event.type) {
+      case 'relay.auto-review': {
+        const record = autoReviewRecord(event, this.o.id, this.o.agent);
+        if (record) this.o.append(record);
+        this.moved();
+        return;
+      }
+      case 'relay.progress':
+        this.moved(event.phase || undefined);
+        return;
+      case 'relay.plan':
+        this.plan(event.steps);
+        this.moved();
+        return;
+      case 'relay.notice':
+        this.message('notice', cutOutput(String(event.text ?? '')), event.displayOnly ? { displayOnly: true } : {});
+        this.moved();
+        return;
+      // A message sent from another device via Remote Control, or injected into the session by a plugin, channel, or another chat.
+      case 'relay.remote-message':
+        this.o.append({ type: 'message', id: String(event.id || randomUUID()), turn: this.o.id, role: 'user', agent: this.o.agent, text: String(event.text ?? ''), ...(event.from ? { from: event.from } : { origin: 'remote' as const }) });
+        this.moved();
+        return;
+      // A request answered on another device: close its card and record the answer.
+      case 'relay.request-closed': {
+        const at = this.live.requests.findIndex(request => request.id === String(event.id ?? ''));
+        if (at >= 0) {
+          const [request] = this.live.requests.splice(at, 1);
+          this.o.append({ type: 'answer', turn: this.o.id, agent: request.agent, kind: request.kind, asked: String(request.title ?? request.ask.kind ?? 'A request'), answered: 'Answered on another device' });
+        }
+        this.moved();
+        return;
+      }
+      // Stopped from another device: end the turn as interrupted rather than failed.
+      case 'relay.stopped-elsewhere':
+        this.stopped = true;
+        this.message('notice', 'Stopped from another device.');
+        this.moved();
+        return;
+      case 'relay.delta': {
+        const id = String(event.id ?? 'reply');
+        if (this.live.text?.id !== id) this.live.text = { id, text: '' };
+        this.live.text.text += String(event.text ?? '');
+        this.moved('responding');
+        return;
+      }
+      case 'relay.compaction':
+        if (event.stage === 'complete') this.compacted(String(event.id), `${this.o.name} compacted its context.`);
+        else this.moved('compacting');
+        return;
+    }
+    if (this.o.agent === 'claude') this.claude(event);
+    else if (this.o.agent === 'codex') this.codex(event);
+    else this.acp(event);
+  }
+
+  // Codex events. Events carrying `sub` belong to a sub-agent thread: they never set the chat's session or end its
+  // turn, and their items are tracked as the sub-agent's own steps.
+  private codex(event: ProviderEvent): void {
+    const sub = typeof event.sub === 'string' && event.sub ? event.sub : undefined;
+    if (!sub) {
+      if (event.type === 'thread.started' && event.thread_id) this.sessionIs(event.thread_id, event.own);
+      // Capture the turn id reported by Codex when the turn starts.
+      if (event.type === 'turn.started' && typeof event.id === 'string' && event.id) this.anchor = event.id;
+      if (event.type === 'turn.completed') this.terminal = true;
+      // Codex `TurnError`: preserve its error kind and `additionalDetails`.
+      if (event.type === 'turn.failed') {
+        const error = event.error as { message?: string; codexErrorInfo?: unknown; additionalDetails?: unknown } | undefined;
+        this.http ??= codexStatus(error?.codexErrorInfo);
+        this.reportError(error?.message || JSON.stringify(event.error ?? event), codexLimit(event.error) ? 'quota' : classifyError(event.error ?? event.message), {
+          code: codexCode(error?.codexErrorInfo), ...(typeof error?.additionalDetails === 'string' ? { details: error.additionalDetails } : {}),
+        });
+      }
+      // Codex `error` notification with `willRetry`: track the automatic retry while the turn continues.
+      if (event.type === 'turn.retry') {
+        const error = event.error as { message?: unknown; codexErrorInfo?: unknown } | null | undefined;
+        const counts = RECONNECTING.exec(String(error?.message ?? '').trim());
+        this.live.retry = { attempt: counts ? Number(counts[1]) : null, max: counts ? Number(counts[2]) : null, at: null, code: codexCode(error?.codexErrorInfo) ?? null };
+      }
+    }
+    if (event.type === 'item.delta') {
+      this.delta(String(event.id ?? ''), String(event.delta ?? ''));
+      return;
+    }
+    const item = event.item;
+    if (!item || (event.type !== 'item.started' && event.type !== 'item.completed')) {
+      this.moved();
+      return;
+    }
+    const completed = event.type === 'item.completed';
+    const id = String(item.id || randomUUID());
+    // Sub-agent lifecycle event with Codex's name, path, model, and effort.
+    if (item.type === 'sub_agent' && item.agent?.id) {
+      const agent = item.agent;
+      const task = typeof agent.task === 'string' && agent.task.trim() ? agent.task : null;
+      const seen = { kind: 'agent' as const, title: agent.name || agent.path || agent.id, input: { path: agent.path ?? null, model: agent.model ?? null, effort: agent.effort ?? null, task } };
+      if (agent.state && FINAL.has(agent.state)) {
+        // Merge final token/tool counts and task description from the sub-agent thread so the finished row matches the live one.
+        const open = this.o.subs.get(agent.id);
+        if (open) {
+          const before = open.step.input as Record<string, unknown> | null ?? {};
+          open.step.input = {
+            ...before, ...(typeof agent.tokens === 'number' ? { tokens: agent.tokens } : {}), ...(typeof agent.tools === 'number' ? { tools: agent.tools } : {}),
+            ...(task && !before.task ? { task } : {}),
+          };
+        }
+        this.subEnded(agent.id, agent.state, null, seen);
+      }
+      else this.subStarted(agent.id, seen, { background: true, tool: null });
+      return;
+    }
+    if (item.type === 'agent_message') {
+      // A sub-agent's messages are read when it is opened (`subagent`).
+      if (sub) return;
+      if (!completed) {
+        if (this.live.text?.id !== id) this.live.text = { id, text: String(item.text ?? '') };
+        this.moved('responding');
+        return;
+      }
+      const questions = codexAsyncQuestions(item.questions).map((question): ReplyQuestion => ({
+        title: question.question, options: question.options.length ? question.options.map(option => option.label) : null,
+      }));
+      const text = typeof item.text === 'string' ? item.text : this.live.text?.id === id ? this.live.text.text : '';
+      if (this.live.text?.id === id) this.live.text = null;
+      // Attach parsed review findings to the assistant reply matching the completed review text (`exited_review_mode`).
+      const findings = this.reviewed?.text === text ? this.reviewed.findings : undefined;
+      if (findings) this.reviewed = null;
+      this.message('assistant', text, { id, ...(questions.length ? { questions } : {}), ...(findings ? { findings } : {}) });
+      this.moved('working');
+      return;
+    }
+    // Review completion: capture text and findings before Codex emits it as the turn's assistant reply.
+    if (item.type === 'exited_review_mode') {
+      if (!sub && completed) this.reviewed = { text: String(item.text ?? ''), findings: reviewFindings(String(item.text ?? '')) };
+      this.moved();
+      return;
+    }
+    // Codex's proposed plan item (Markdown): written on completion as an assistant message flagged `plan` so the UI renders
+    // the plan card; streamed deltas appear as in-progress reply text.
+    if (item.type === 'plan') {
+      if (sub) return;
+      if (!completed) {
+        this.moved('responding');
+        return;
+      }
+      const text = typeof item.text === 'string' && item.text ? item.text : this.live.text?.id === id ? this.live.text.text : '';
+      if (this.live.text?.id === id) this.live.text = null;
+      if (text.trim()) this.message('assistant', text, { id, plan: true });
+      this.moved('working');
+      return;
+    }
+    // Codex reasoning completes with its full summary, timed from its start timestamp.
+    if (item.type === 'reasoning' && completed) {
+      if (!sub) this.reasoned(id, 'reasoning', String(item.text ?? ''), item.at);
+      return;
+    }
+    const step = this.codexStep(id, item, sub);
+    if (!step) {
+      this.moved();
+      return;
+    }
+    if (!completed) {
+      if (step.kind === 'command' && typeof item.at === 'number') step.since = item.at;
+      this.start(step);
+      return;
+    }
+    const status = item.status === 'interrupted' ? 'interrupted' : item.status === 'declined' ? 'declined'
+      : item.status === 'failed' || item.error || (typeof item.exit_code === 'number' && item.exit_code !== 0) ? 'failed' : 'ok';
+    const output = item.type === 'command_execution' ? String(item.aggregated_output ?? '')
+      : item.type === 'mcp_tool_call' ? (typeof item.result === 'string' ? item.result : JSON.stringify(item.result ?? '')) : null;
+    this.finish(id, { output, status, exitCode: typeof item.exit_code === 'number' ? item.exit_code : null, files: step.files, at: item.at }, step);
+  }
+
+  private codexStep(id: string, item: EventItem, sub: string | undefined): Omit<OpenStep, 'output'> | null {
+    const under = sub ? { sub } : {};
+    if (item.type === 'command_execution') {
+      const command = Array.isArray(item.command) ? item.command.join(' ') : String(item.command ?? '');
+      // A `!` shell command run directly by the user (`source: 'userShell'`).
+      const user = (item as { source?: unknown }).source === 'userShell';
+      return { id, kind: 'command', title: 'command_execution', input: { command, ...(user ? { user } : {}) }, files: [], ...under, ...codexSourceReads(item) };
+    }
+    if (item.type === 'file_change') return { id, kind: 'file-change', title: 'file_change', input: null, files: this.files(fileChanges(item.changes)), ...under };
+    // Preserve the MCP server name alongside the tool name.
+    if (item.type === 'mcp_tool_call') return { id, kind: 'tool', title: item.tool || 'mcp_tool_call', input: null, files: [], ...(item.server ? { server: item.server } : {}), ...under };
+    // Codex web search and image view steps.
+    if (item.type === 'web_search') return { id, kind: 'search', title: 'web_search', input: { query: String(item.text ?? '') }, files: [], ...under };
+    if (item.type === 'image_view') return { id, kind: 'image', title: 'image_view', input: { path: String(item.text ?? '') }, files: [], ...under };
+    // Codex reasoning step, timed from `startedAtMs`, with summary text arriving via `item.delta`.
+    if (item.type === 'reasoning') return { id, kind: 'reasoning', title: 'reasoning', input: null, files: [], since: item.at ?? Date.now(), ...under };
+    return null;
+  }
+
+  // Claude Code sub-agent task lifecycle messages: links the spawned task id and tracks background execution.
+  private claudeTask(event: ProviderEvent): void {
+    const task = event as unknown as { subtype?: string; task_id?: unknown; tool_use_id?: unknown; task_type?: unknown; is_backgrounded?: unknown; status?: unknown; summary?: unknown; usage?: { total_tokens?: unknown; tool_uses?: unknown; duration_ms?: unknown } };
+    const id = typeof task.task_id === 'string' ? task.task_id : '';
+    if (!id) return;
+    if (task.subtype === 'task_started' && task.task_type === 'local_agent' && typeof task.tool_use_id === 'string') {
+      const sub = this.o.subs.get(task.tool_use_id);
+      if (!sub || sub.tool !== task.tool_use_id) return;
+      this.o.subs.delete(task.tool_use_id);
+      sub.step.id = id;
+      sub.background = task.is_backgrounded === true;
+      this.o.subs.set(id, sub);
+      this.showSteps();
+      this.moved();
+    }
+    if (task.subtype === 'task_notification' && typeof task.status === 'string' && this.o.subs.has(id)) {
+      // Record tool uses, tokens, and duration reported by Claude Code on sub-agent completion.
+      const usage = task.usage;
+      const sub = this.o.subs.get(id)!;
+      if (usage && typeof usage === 'object') {
+        sub.step.input = {
+          ...(sub.step.input && typeof sub.step.input === 'object' ? sub.step.input as Record<string, unknown> : {}),
+          ...(typeof usage.total_tokens === 'number' ? { tokens: usage.total_tokens } : {}), ...(typeof usage.tool_uses === 'number' ? { tools: usage.tool_uses } : {}),
+          ...(typeof usage.duration_ms === 'number' ? { ms: usage.duration_ms } : {}),
+        };
+      }
+      this.subEnded(id, task.status, typeof task.summary === 'string' ? task.summary : null);
+    }
+  }
+
+  private claude(event: ProviderEvent): void {
+    // The session is the one the main loop reports when it starts and when it ends a turn.
+    if (event.session_id && ((event.type === 'system' && event.subtype === 'init') || event.type === 'result')) this.sessionIs(event.session_id);
+    // Sub-agent messages stay inside their tool step; details are read on demand when opened.
+    const main = !event.parent_tool_use_id;
+    const claude = typeof event.message === 'object' ? event.message as ClaudeMessage : undefined;
+    const blocks: ClaudeBlock[] = Array.isArray(claude?.content) ? claude.content : [];
+    if (event.type === 'rate_limit_event' && event.rate_limit_info?.status === 'rejected') {
+      this.limitSeen = true;
+      // Record the scoped model and reset timestamp for the rejected rate-limit window.
+      const info = event.rate_limit_info as { rateLimitType?: unknown; resetsAt?: unknown };
+      const scope = typeof info.rateLimitType === 'string' ? claudeWindow(info.rateLimitType).scope : null;
+      this.limitDetail = {
+        ...(scope && this.live.model ? { model: this.live.model } : {}),
+        ...(typeof info.resetsAt === 'number' ? { resetsAt: new Date(info.resetsAt * 1000).toISOString() } : {}),
+      };
+    }
+    // Claude Code API retry notice: track attempt count, scheduled retry time, and error kind.
+    if (event.type === 'system' && event.subtype === 'api_retry') {
+      const retry = event as unknown as { attempt?: unknown; max_retries?: unknown; retry_delay_ms?: unknown; error?: unknown };
+      const delay = typeof retry.retry_delay_ms === 'number' && Number.isFinite(retry.retry_delay_ms) ? retry.retry_delay_ms : null;
+      this.live.retry = {
+        attempt: typeof retry.attempt === 'number' ? retry.attempt : null, max: typeof retry.max_retries === 'number' ? retry.max_retries : null,
+        at: delay === null ? null : new Date(Date.now() + delay).toISOString(), code: typeof retry.error === 'string' ? retry.error : null,
+      };
+      this.moved();
+      return;
+    }
+    if (event.type === 'system' && event.subtype === 'permission_denied' && event.tool_use_id) this.declined.add(event.tool_use_id);
+    if (event.type === 'system' && (event.subtype === 'task_started' || event.subtype === 'task_notification')) {
+      this.claudeTask(event);
+      return;
+    }
+    if (event.type === 'system' && event.subtype === 'compact_boundary') {
+      const meta = event.compact_metadata;
+      const before = typeof meta?.pre_tokens === 'number' ? `, from ${meta.pre_tokens} tokens` : '';
+      this.compacted(String(event.uuid || randomUUID()), `Claude compacted its context${meta?.trigger === 'manual' ? ' on request' : ''}${before}.`);
+      return;
+    }
+    if (event.type === 'stream_event' && main && event.event?.type === 'content_block_delta' && event.event.delta?.type === 'text_delta') {
+      this.live.text ??= { id: randomUUID(), text: '' };
+      this.live.text.text += event.event.delta.text ?? '';
+      this.moved('responding');
+      return;
+    }
+    // Claude streaming thinking blocks: open a reasoning step once thinking text begins and complete it when the assistant
+    // message arrives. Sub-agent thinking stays inside its own step.
+    const own = main && !event.agent_id;
+    if (event.type === 'stream_event' && own && event.event?.type === 'content_block_start' && event.event.content_block?.type === 'thinking') {
+      this.thinking = { id: randomUUID(), since: Date.now() };
+    }
+    if (event.type === 'stream_event' && own && event.event?.type === 'content_block_delta' && event.event.delta?.type === 'thinking_delta' && this.thinking) {
+      const { id, since } = this.thinking;
+      const text = event.event.delta.thinking ?? '';
+      if (text && !this.open.has(id)) this.start({ id, kind: 'reasoning', title: 'thinking', input: null, files: [], since });
+      this.delta(id, text);
+    }
+    if (event.type === 'assistant' && main) {
+      // Record the last main-thread assistant message uuid as the turn anchor.
+      if (own && typeof event.uuid === 'string' && event.uuid) this.anchor = event.uuid;
+      // Complete each streamed thinking block carried by this assistant message.
+      for (const block of own ? blocks.filter(item => item.type === 'thinking') : []) {
+        const open = this.thinking;
+        this.thinking = null;
+        this.reasoned(open?.id ?? randomUUID(), 'thinking', block.thinking ?? '', undefined, open?.since);
+      }
+      const text = blocks.filter(block => block.type === 'text').map(block => block.text ?? '').join('\n');
+      if (event.error) {
+        // Preserve Claude Code's structured error kind (`SDKAssistantMessageError`).
+        // A provider's HTTP 402, which Claude Code gives the kind `unknown` (DeepSeek's "Insufficient Balance", Anthropic's
+        // `billing_error` at 402), is the end of a balance: a limit (`api_error_status`, on the message as on the result).
+        const status = (event as { api_error_status?: unknown }).api_error_status;
+        if (typeof status === 'number') this.http ??= status;
+        this.reportError(text || String(event.error), CLAUDE_LIMITS.includes(String(event.error)) || status === 402 ? 'quota' : classifyError(`${String(event.error)} ${text}`), { code: String(event.error) });
+        this.live.text = null;
+      } else if (text) {
+        this.message('assistant', text, { id: this.live.text?.id });
+        this.live.text = null;
+      }
+      for (const block of blocks.filter(item => item.type === 'tool_use' && item.id)) {
+        const name = String(block.name);
+        const input = (block.input && typeof block.input === 'object' ? block.input : {}) as Input;
+        // Track spawned sub-agent by its type and task description.
+        if (AGENT_TOOLS.includes(name)) {
+          const type = typeof input.subagent_type === 'string' ? input.subagent_type : null;
+          const task = typeof input.description === 'string' ? input.description : null;
+          this.subStarted(String(block.id), { kind: 'agent', title: type ?? name, input: { type, task } }, { background: input.run_in_background === true, tool: String(block.id) });
+          continue;
+        }
+        this.start({ id: String(block.id), kind: claudeKind(name), title: name, input: toolInput(name, block.input), files: this.claudeFiles(name, input) });
+      }
+      this.moved();
+      return;
+    }
+    if (event.type === 'user' && main) {
+      for (const block of blocks.filter(item => item.type === 'tool_result' && item.tool_use_id)) {
+        const id = String(block.tool_use_id);
+        const output = resultText(block.content);
+        // A sub-agent in the foreground ends with its tool's result; one in the background runs on, and ends with its task.
+        const sub = [...this.o.subs.values()].find(item => item.tool === id);
+        if (sub) {
+          if (!sub.background) this.subEnded(sub.step.id, block.is_error ? (this.stopped || this.sendingNow.size ? 'stopped' : 'failed') : 'done', output);
+          continue;
+        }
+        const step = this.open.get(id);
+        // Claude's Write tool indicates in its result text whether the file was created or updated.
+        const files = step?.title === 'Write' ? step.files.map(file => ({ ...file, kind: /\bcreated\b/i.test(output) ? 'add' as const : 'update' as const })) : undefined;
+        // After a Stop, Claude rejects the in-flight tool as interrupted; mark that step interrupted.
+        // The same applies after Send now, whose interrupt cuts the tool for the message sent.
+        if (block.is_error && (this.stopped || this.sendingNow.size) && !this.declined.has(id)) this.finish(id, { output: step?.output ?? '', status: 'interrupted' });
+        else this.finish(id, { output, status: this.declined.has(id) ? 'declined' : block.is_error ? 'failed' : 'ok', ...(files ? { files } : {}) });
+      }
+      return;
+    }
+    if (event.type === 'result') {
+      // The CLI's own result for a user-stopped turn is the interrupt itself, not an agent error, and nothing after it
+      // completes the turn; a success before any interrupt result stands.
+      if (this.stopped && event.subtype === 'error_during_execution') this.cut = true;
+      // Send now: Claude Code's result for the cut it made for the message sent (`error_during_execution`, its terminal
+      // reason `aborted_tools` or `aborted_streaming`, `sdk.d.ts` `TerminalReason`) is no error and no end; the turn goes on
+      // to that message and ends with the CLI's next result.
+      const forSend = !this.stopped && this.sendingNow.size > 0 && /^aborted_/.test(String(event.terminal_reason ?? ''));
+      this.terminal = !forSend && !this.cut && event.subtype === 'success' && !event.is_error;
+      if (!this.terminal && !this.cut && !forSend) {
+        const status = (event as { api_error_status?: unknown }).api_error_status;
+        if (typeof status === 'number') this.http ??= status;
+        const text = event.result || event.errors?.join('\n') || event.subtype || 'Claude could not complete this turn.';
+        this.reportError(text, classifyError(event.result || event.errors?.join(' ') || ''));
+      } else if (this.terminal && event.result && !this.replied) {
+        this.message('assistant', event.result);
+      }
+      // Tool calls refused by Claude Code's own rules, hooks, or reviewer; the turn continues.
+      const denied = [...new Set((event.permission_denials || []).map(denial => denial.tool_name).filter(Boolean))];
+      if (denied.length) this.message('notice', `Claude was not allowed to use ${denied.join(', ')}, so ${denied.length === 1 ? 'that call' : 'those calls'} did not run.`);
+    }
+    this.moved();
+  }
+
+  private claudeFiles(name: string, input: Input): FileChange[] {
+    if (!FILE_TOOLS.includes(name)) return [];
+    const file = this.relative(name === 'NotebookEdit' ? input.notebook_path : input.file_path);
+    if (!file) return [];
+    const counts = name === 'NotebookEdit' ? null : editCounts(name, input);
+    return [{ path: file, kind: 'update', ...(counts || {}) }];
+  }
+
+  // The reply so far, written whole when the agent turns to a tool, or where the adapter says it ended (`replyEnded`,
+  // Antigravity's): ACP streams a reply and never says it is complete.
+  private flushText(): void {
+    if (this.live.text?.text) this.message('assistant', this.live.text.text, { id: this.live.text.id });
+    this.live.text = null;
+  }
+
+  /**
+   * The reply an ACP agent is writing now, by the id its record will have (`flushText`, `end`), for a message the person
+   * sent into the turn, which arrived during it (`src/engine.ts`, `taken`). Antigravity goes on writing that reply and
+   * reads the message once it ends, so the reply is never cut there: it stays whole and the message is told after it
+   * (`during`). Null for Claude and Codex, which this leaves as they were, and where no words have come.
+   */
+  replyInFlight(): string | null {
+    return this.o.agent !== 'claude' && this.o.agent !== 'codex' && this.live.text?.text ? this.live.text.id : null;
+  }
+
+  // ACP agent session updates (`type: 'acp'`, update in `item`). The prompt result carries the stop reason: only
+  // `end_turn` completes the turn; any other stop reason fails the turn.
+  private acp(event: ProviderEvent): void {
+    if (typeof event.session_id === 'string' && event.session_id) this.sessionIs(event.session_id);
+    if (typeof event.result === 'string') {
+      if (event.usage) {
+        const read = turnUsage(this.o.agent, event.usage, this.o.baseline);
+        if (read) {
+          this.live.usage = read.usage;
+          if (read.totals) this.totals = read.totals;
+        }
+      }
+      this.terminal = event.result === 'end_turn';
+      this.moved();
+      return;
+    }
+    const update = (event.item ?? {}) as unknown as Record<string, unknown>;
+    switch (update.sessionUpdate) {
+      case 'agent_message_chunk': {
+        const raw = acpText(update.content);
+        const text = this.live.text ? raw : raw.replace(/^\n+/, '');
+        if (!text) break;
+        this.live.text ??= { id: randomUUID(), text: '' };
+        this.live.text.text += text;
+        this.moved('responding');
+        return;
+      }
+      case 'agent_thought_chunk':
+        this.moved('reasoning');
+        return;
+      case 'tool_call':
+      case 'tool_call_update':
+        this.acpTool(update);
+        return;
+      case 'subagent': {
+        const id = typeof update.id === 'string' ? update.id : '';
+        if (!id) break;
+        const task = typeof update.task === 'string' && update.task.trim() ? update.task.trim() : null;
+        const type = typeof update.type === 'string' && update.type.trim() ? update.type.trim() : null;
+        const model = typeof update.model === 'string' && update.model.trim() ? update.model.trim() : null;
+        const name = typeof update.name === 'string' && update.name.trim() ? update.name.trim() : (type || id);
+        const seen = { kind: 'agent' as const, title: name, input: { type, model, task } };
+        const state = typeof update.state === 'string' ? update.state : '';
+        if (state && FINAL.has(state)) {
+          const open = this.o.subs.get(id);
+          if (open) {
+            const before = open.step.input as Record<string, unknown> | null ?? {};
+            open.step.input = {
+              ...before,
+              ...(typeof update.tokens === 'number' ? { tokens: update.tokens } : {}),
+              ...(typeof update.tools === 'number' ? { tools: update.tools } : {}),
+              ...(model && !before.model ? { model } : {}),
+              ...(task && !before.task ? { task } : {}),
+            };
+          }
+          this.subEnded(id, state, typeof update.output === 'string' ? update.output : null, seen);
+        } else {
+          this.subStarted(id, seen, { background: true, tool: null });
+        }
+        return;
+      }
+      case 'plan': {
+        const entries = Array.isArray(update.entries) ? update.entries as { content?: unknown; status?: unknown }[] : [];
+        this.plan(entries.map(entry => ({ text: entry.content, status: entry.status === 'completed' ? 'done' : entry.status === 'in_progress' ? 'active' : 'pending' })));
+        break;
+      }
+      // Session context usage (`used` of `size` tokens) and cumulative cost when reported by the ACP agent.
+      case 'usage_update': {
+        // Antigravity's reply ends here (`replyEnded`, `src/acp.ts`): written whole now, so that what follows, such as its
+        // answer to a message sent while it wrote this one, is a reply of its own and never joined to it.
+        if (event.replyEnded) this.flushText();
+        if (typeof update.used === 'number' && typeof update.size === 'number') this.live.context = { used: update.used, window: update.size, percent: null, sense: null };
+        const cost = update.cost as { amount?: unknown; currency?: unknown } | null | undefined;
+        if (typeof cost?.amount === 'number' && Number.isFinite(cost.amount) && typeof cost.currency === 'string') {
+          this.spend = { cost: { amount: cost.amount, currency: cost.currency }, unpriced: null, tokens: null };
+        }
+        break;
+      }
+      case 'compaction_update':
+        if (update.status === 'completed') {
+          this.compacted(String(update.compactionId ?? update.id ?? randomUUID()), `${this.o.name} compacted its context.`);
+          return;
+        }
+        this.moved('compacting');
+        return;
+    }
+    this.moved();
+  }
+
+  // An ACP tool call, from its first report to its end (`tool-calls.mdx`): its name, its input and its output as the
+  // agent reports them, and the files a diff names.
+  private acpTool(update: Record<string, unknown>): void {
+    const id = typeof update.toolCallId === 'string' ? update.toolCallId : '';
+    if (!id) return;
+    const raw = update.rawInput && typeof update.rawInput === 'object' ? update.rawInput as Input : null;
+    const content = Array.isArray(update.content) ? update.content as { type?: string; path?: unknown; oldText?: unknown; newText?: unknown }[] : [];
+    const diffs = content.filter(item => item.type === 'diff' && typeof item.path === 'string').map((item): FileChange => {
+      const kind = item.oldText === null || item.oldText === undefined ? 'add' : 'update';
+      const diff = kind === 'add' && typeof item.newText === 'string'
+        ? unifiedDiff(item.newText, 'add')
+        : kind === 'update' && typeof item.oldText === 'string' && typeof item.newText === 'string'
+          ? acpUpdateDiff(item.oldText, item.newText)
+          : undefined;
+      return { path: this.relative(item.path), kind, ...lineCounts(item.oldText ?? '', item.newText ?? ''), ...(diff ? { diff } : {}) };
+    });
+    let step = this.open.get(id);
+    if (!step) {
+      this.flushText();
+      const name = typeof update.name === 'string' && update.name ? update.name : String(update.title ?? 'tool');
+      const kind = ACP_KINDS[String(update.kind ?? '')] ?? 'tool';
+      const command = raw && (
+        typeof raw.command === 'string' ? raw.command
+          : Array.isArray(raw.command) ? raw.command.join(' ')
+          : typeof raw.CommandLine === 'string' ? raw.CommandLine
+          : typeof raw.command_line === 'string' ? raw.command_line
+          : typeof raw.commandLine === 'string' ? raw.commandLine
+          : null
+      );
+      const input = kind === 'command' ? { command: command ?? String(update.title ?? '') } : toolInput(name, update.rawInput ?? null);
+      const located = Array.isArray(update.locations) ? (update.locations as { path?: unknown }[]).filter(item => typeof item.path === 'string').map((item): FileChange => ({ path: this.relative(item.path), kind: 'update' })) : [];
+      this.start({ id, kind, title: name, input, files: kind === 'file-change' ? (diffs.length ? diffs : located) : [] });
+      step = this.open.get(id);
+      if (!step) return;
+    } else if (diffs.length && step.kind === 'file-change') {
+      step.files = diffs;
+    }
+    const text = acpText(content);
+    // ACP sends tool call content in full on each update; use it as step output when no `rawOutput` is provided.
+    if (text) {
+      step.output = text;
+      this.showSteps();
+    }
+    if (update.status !== 'completed' && update.status !== 'failed') {
+      this.moved();
+      return;
+    }
+    const rawOut = update.rawOutput && typeof update.rawOutput === 'object' && !Array.isArray(update.rawOutput)
+      ? update.rawOutput as Record<string, unknown> : null;
+    const combined = rawOut && [rawOut.combinedOutput, rawOut.combined_output, rawOut.output].find(v => typeof v === 'string') as string | undefined;
+    const streams = rawOut ? [rawOut.stdout, rawOut.stderr].filter((v): v is string => typeof v === 'string' && v.length > 0).join('\n') : '';
+    const rawText = combined || streams || undefined;
+    const exitCode = rawOut && typeof (rawOut.exitCode ?? rawOut.exit_code) === 'number' ? Number(rawOut.exitCode ?? rawOut.exit_code) : null;
+    const output = update.rawOutput === undefined || update.rawOutput === null ? step.output || null
+      : typeof update.rawOutput === 'string' ? (update.rawOutput || step.output || null)
+      : rawText ? rawText
+      : step.output ? step.output
+      : rawOut && (combined !== undefined || typeof rawOut.stdout === 'string' || typeof rawOut.stderr === 'string' || !Object.keys(rawOut).length) ? null
+      : JSON.stringify(update.rawOutput);
+    this.finish(id, { output, exitCode, status: this.declined.has(id) ? 'declined' : update.status === 'failed' ? 'failed' : 'ok' });
+  }
+
+  /**
+   * Finalizes the turn when the agent finishes (`over`) or its process exits: flushes any partial text, marks open
+   * steps interrupted, writes any error record, and appends `turn-end`. The CLI's own result (or ACP stop reason)
+   * decides whether the turn completed. Background sub-agents remain open beyond the turn.
+   */
+  end({ over, exit, signal, diagnostic }: { over: boolean; exit: number | null; signal: string | null; diagnostic: string }): { status: TurnStatus; error: ({ category: ErrorCategory; message: string } & TurnErrorDetail) | null; http: number | null } {
+    const stopped = this.stopped;
+    // A Stop that arrives after the CLI reported success does not undo it.
+    const succeeded = this.terminal && !this.failure;
+    // The CLI interrupted the turn on its own (for example, Codex after a refusal that ends the turn).
+    const cut = !succeeded && !stopped && !this.agentError && this.failure?.category === 'interrupted';
+    const status: TurnStatus = succeeded && (stopped || over || exit === 0) ? 'completed' : stopped || cut ? 'interrupted' : 'failed';
+    const failureText = status === 'failed' ? (this.agentError?.message ?? this.failure?.message ?? '').trim() : '';
+    // Avoid duplicating a fatal ACP reply notice (e.g. `⚠ UNAUTHENTICATED ...`) as both a partial assistant reply and an error.
+    if (this.live.text?.text && (!failureText || this.live.text.text.trim() !== failureText)) {
+      this.message('assistant', this.live.text.text, { id: this.live.text.id, ...(status === 'completed' ? {} : { partial: true as const }) });
+    }
+    this.live.text = null;
+    // Open steps of this turn were interrupted; sub-agent steps belong to the chat and stay open until they end.
+    // Drop empty reasoning steps that never produced text.
+    for (const [id, step] of [...this.open]) {
+      if (step.kind === 'reasoning' && !step.output.trim()) this.open.delete(id);
+      else this.finish(id, { output: step.output, status: 'interrupted' });
+    }
+    // A sub-agent in the foreground ends with its turn.
+    for (const sub of [...this.o.subs.values()].filter(item => item.turn === this.o.id && !item.background)) endSub(this.o, sub.step.id, 'stopped', null, this.o.append);
+    let error: ({ category: ErrorCategory; message: string } & TurnErrorDetail) | null = null;
+    if (status === 'interrupted') error = this.closing ? POLY_STOPPED : { category: 'interrupted', message: cut ? cutOutput(this.failure?.message ?? '', 2000) : 'Stopped by the user.' };
+    if (status === 'failed') {
+      const message = this.agentError?.message ?? this.failure?.message
+        ?? (diagnostic.trim() || `${this.o.name} stopped without finishing its turn (exit ${exit ?? signal ?? 'unknown'}).`);
+      // A rate-limit notice classifies a failed turn as `limit` without failing a turn by itself. Include the CLI's
+      // error code and diagnosis alongside the error message.
+      const code = this.agentError?.code;
+      error = {
+        category: this.limitSeen ? 'limit' : category(this.agentError?.category ?? this.failure?.category ?? classifyError(message)), message: cutOutput(message, 2000),
+        ...(code ? { code } : {}), diagnosis: diagnose(message, this.agentError?.details ?? null),
+        ...(this.limitSeen ? this.limitDetail : {}),
+      };
+      if (!this.errorWritten) {
+        this.errorWritten = true;
+        this.message('error', cutOutput(message));
+      }
+    }
+    finishConversationPatch(this, this.o.project, this.o.append);
+    this.o.append({
+      type: 'turn-end', turn: this.o.id, status, error, usage: this.live.usage, totals: this.totals, context: this.live.context,
+      cache: this.o.agent === 'claude' ? this.cache : null, effectiveModel: this.effectiveModel, effectiveEffort: this.effectiveEffort,
+      spend: this.spend, ...(this.anchor ? { anchor: this.anchor } : {}),
+    });
+    return { status, error, http: status === 'failed' ? this.http : null };
+  }
+}

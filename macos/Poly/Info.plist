@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>NSMicrophoneUsageDescription</key><string>Poly uses the microphone for dictation into the message box.</string>
+	<key>NSSpeechRecognitionUsageDescription</key><string>Poly transcribes your dictation on this Mac into the message box.</string>
+	<key>NSAppleEventsUsageDescription</key><string>Poly lets tools run in its terminals and by its agents automate apps on this Mac when you ask them to.</string>
+	<key>NSBluetoothAlwaysUsageDescription</key><string>Poly lets tools run in its terminals and by its agents use Bluetooth devices when you ask them to.</string>
+	<key>NSCalendarsFullAccessUsageDescription</key><string>Poly lets tools run in its terminals and by its agents use your calendars when you ask them to.</string>
+	<key>NSCameraUsageDescription</key><string>Poly lets tools run in its terminals and by its agents use the camera when you ask them to.</string>
+	<key>NSContactsUsageDescription</key><string>Poly lets tools run in its terminals and by its agents use your contacts when you ask them to.</string>
+	<key>NSLocalNetworkUsageDescription</key><string>Poly lets tools run in its terminals and by its agents, such as ssh, reach machines and servers on your local network.</string>
+	<key>NSLocationUsageDescription</key><string>Poly lets tools run in its terminals and by its agents use your location when you ask them to.</string>
+	<key>NSRemindersFullAccessUsageDescription</key><string>Poly lets tools run in its terminals and by its agents use your reminders when you ask them to.</string>
+	<key>SUFeedURL</key><string>https://github.com/IluvatarLabs/poly/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key><string>NpKG7hOh3mQR2u0b94oIuvXSeglipU4ill4ubhD1W0Q=</string>
+	<key>SUEnableAutomaticChecks</key><true/>
+	<key>SUAutomaticallyUpdate</key><true/>
+	<key>CFBundleURLTypes</key>
+	<array><dict>
+		<key>CFBundleURLName</key><string>Poly links</string>
+		<key>CFBundleURLSchemes</key><array><string>poly</string></array>
+	</dict></array>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.folder</string>
+			</array>
+		</dict>
+	</array>
+</dict>
+</plist>

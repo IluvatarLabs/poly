@@ -1,0 +1,56 @@
+/* Catppuccin Frappé — palette adapted from catppuccin/vscode (MIT); see THIRD_PARTY_NOTICES.md */
+/* Fetched by theme.js when this palette is in force; `:root:root` so that it wins over styles.css wherever it is linked. */
+:root:root[data-palette="catppuccin-frappe"] {
+  --bg: var(--catalog-bg); --sidebar: var(--catalog-sidebar); --panel-bg: var(--catalog-sidebar);
+  --text: var(--catalog-fg); --text-strong: var(--catalog-fg); --syntax-text: var(--catalog-fg);
+  --overlay-bg: color-mix(in srgb, var(--bg), var(--text) 5%); --surface-raised: var(--overlay-bg);
+  --surface-input: var(--overlay-bg); --surface-strong: color-mix(in srgb, var(--bg), var(--text) 16%);
+  --bubble-bg: var(--surface-strong); --code-bg: var(--bg); --code-inline-bg: color-mix(in srgb, var(--text) 8%, transparent);
+  --hover: color-mix(in srgb, var(--text) 7%, transparent); --list-active: var(--surface-strong); --chip-bg: var(--hover);
+  --border: color-mix(in srgb, var(--bg), var(--text) 11.4%); --border-strong: color-mix(in srgb, var(--bg), var(--text) 19.1%); --input-border: var(--border-strong);
+  --muted: #c5cff3; --faint: var(--muted);
+  --accent: var(--catalog-accent); --accent-strong: var(--accent); --on-accent: var(--catalog-on);
+  --focus: var(--catalog-fg); --link: var(--catalog-fg); --selection: var(--surface-strong);
+  --term-black: #000000;
+  --term-red: #cd3131;
+  --term-green: #0dbc79;
+  --term-yellow: #e5e510;
+  --term-blue: #2472c8;
+  --term-magenta: #bc3fbc;
+  --term-cyan: #11a8cd;
+  --term-white: #e5e5e5;
+  --term-bright-black: #666666;
+  --term-bright-red: #f14c4c;
+  --term-bright-green: #23d18b;
+  --term-bright-yellow: #f5f543;
+  --term-bright-blue: #3b8eea;
+  --term-bright-magenta: #d670d6;
+  --term-bright-cyan: #29b8db;
+  --term-bright-white: #e5e5e5;
+  --catalog-bg: #303446; --catalog-fg: #c6d0f5; --catalog-sidebar: #292c3c; --catalog-accent: #ca9ee6; --catalog-on: #000000;
+  --term-black: #51576d;
+  --term-red: #e78284;
+  --term-green: #a6d189;
+  --term-yellow: #e5c890;
+  --term-blue: #8caaee;
+  --term-magenta: #f4b8e4;
+  --term-cyan: #81c8be;
+  --term-white: #a5adce;
+  --term-bright-black: #626880;
+  --term-bright-red: #e67172;
+  --term-bright-green: #8ec772;
+  --term-bright-yellow: #d9ba73;
+  --term-bright-blue: #7b9ef0;
+  --term-bright-magenta: #f2a4db;
+  --term-bright-cyan: #5abfb5;
+  --term-bright-white: #b5bfe2;
+  /* r1#21: the state colours drawn as text, at 4.5:1 on this palette's surfaces. */
+  --success: #7dd39a;
+  --danger: #ffa9b5;
+}
+/* Increase contrast (Settings › Appearance, or the system's; `theme.js` sets `data-contrast`): the lines at 1.5:1 and 2:1. */
+:root:root[data-palette="catppuccin-frappe"][data-contrast="more"] {
+  --border: #53586b;
+  --border-strong: #656b81;
+  --input-border: var(--border-strong);
+}

@@ -1,0 +1,87 @@
+/* Kanagawa Lotus: Herdr state.rs:527; terminal: by role (ours). */
+/* Fetched by theme.js when this palette is in force; `:root:root` so that it wins over styles.css wherever it is linked. */
+:root:root[data-palette="kanagawa-lotus"] {
+  color-scheme: light;
+  --bg: #f2ecbc;
+  --sidebar: #ece6b8;
+  --panel-bg: #ece6b8;
+  --overlay-bg: #fbf9eb;
+  --surface-raised: #ede7b9;
+  --surface-input: #fbf9eb;
+  --surface-strong: #fbf9eb;
+  --bubble-bg: #e9e3b7;
+  --code-bg: #ece6b8;
+  --code-inline-bg: #5454640d;
+  --hover: #5454640a;
+  --list-active: #e5e0b5;
+  --chip-bg: #5454640d;
+  --border: #dcd6ad;
+  --border-strong: #c8c39e;
+  --input-border: #c8c3a0;
+  --text: #454552;
+  --text-strong: #32323c;
+  --muted: #43436c;
+  --faint: #494858;
+  --accent: #4d699b;
+  --accent-strong: #445c88;
+  --on-accent: #ffffff;
+  --focus: #4d699b;
+  --link: #4d699b;
+  --selection: #dcd5ac;
+  --search-match: #77713f40;
+  --search-match-current: #77713f;
+  --search-match-current-text: #ffffff;
+  --codex: #4e8ca2;
+  --codex-bg: #4e8ca214;
+  --claude: #cc6d00;
+  --claude-bg: #cc6d0014;
+  --gemini: #4d699b;
+  --gemini-bg: #4d699b14;
+  --success: #50682e;
+  --success-bg: #6f894e14;
+  --warning: #686230;
+  --warning-bg: #77713f14;
+  --warning-border: #77713f59;
+  --danger: #b42c43;
+  --danger-bg: #c840530f;
+  --danger-border: #c8405340;
+  --syntax-text: #545464;
+  --syntax-keyword: #624c83;
+  --syntax-string: #6f894e;
+  --syntax-comment: #43436c;
+  --syntax-number: #cc6d00;
+  --syntax-function: #4d699b;
+  --syntax-property: #4e8ca2;
+  --backdrop: #5454644c;
+  --shadow-sm: 0 1px 2px #54546414;
+  --shadow-lg: 0 16px 48px #54546430, 0 0 0 1px #5454640f;
+  --step-read: #4d699b;
+  --step-run: #624c83;
+  --step-edit: #77713f;
+  --step-add: #6f894e;
+  --step-delete: #c84053;
+  --step-web: #4e8ca2;
+  --step-agent: #cc6d00;
+  --term-black: #545464;
+  --term-red: #c84053;
+  --term-green: #6f894e;
+  --term-yellow: #77713f;
+  --term-blue: #4d699b;
+  --term-magenta: #624c83;
+  --term-cyan: #4e8ca2;
+  --term-white: #cac6a6;
+  --term-bright-black: #43436c;
+  --term-bright-red: #c84053;
+  --term-bright-green: #6f894e;
+  --term-bright-yellow: #77713f;
+  --term-bright-blue: #4d699b;
+  --term-bright-magenta: #624c83;
+  --term-bright-cyan: #4e8ca2;
+  --term-bright-white: #dfdab1;
+}
+/* Increase contrast (Settings › Appearance, or the system's; `theme.js` sets `data-contrast`): the lines at 1.5:1 and 2:1. */
+:root:root[data-palette="kanagawa-lotus"][data-contrast="more"] {
+  --border: #bdb895;
+  --border-strong: #a5a184;
+  --input-border: #a5a185;
+}

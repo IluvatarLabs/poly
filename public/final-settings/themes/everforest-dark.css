@@ -1,0 +1,87 @@
+/* Everforest Dark: OpenCode everforest.json "dark"; terminal: Orca popular-dark-extended.ts:124. */
+/* Fetched by theme.js when this palette is in force; `:root:root` so that it wins over styles.css wherever it is linked. */
+:root:root[data-palette="everforest-dark"] {
+  color-scheme: dark;
+  --bg: #2d353b;
+  --sidebar: #242a2f;
+  --panel-bg: #242a2f;
+  --overlay-bg: #373e42;
+  --surface-raised: #373e42;
+  --surface-input: #3c4245;
+  --surface-strong: #484c4d;
+  --bubble-bg: #3a4144;
+  --code-bg: #242a2f;
+  --code-inline-bg: #d3c6aa14;
+  --hover: #d3c6aa0f;
+  --list-active: #414648;
+  --chip-bg: #d3c6aa12;
+  --border: #42484b;
+  --border-strong: #505455;
+  --input-border: #505455;
+  --text: #dbd0b9;
+  --text-strong: #e5ddcc;
+  --muted: #d4d1c2;
+  --faint: #d5d0c1;
+  --accent: #a7c080;
+  --accent-strong: #93a971;
+  --on-accent: #202529;
+  --focus: #b4c993;
+  --link: #a7c080;
+  --selection: #586653;
+  --search-match: #dbbc7f4c;
+  --search-match-current: #dbbc7f;
+  --search-match-current-text: #1f1f1f;
+  --codex: #83c092;
+  --codex-bg: #83c0921f;
+  --claude: #e69875;
+  --claude-bg: #e698751f;
+  --gemini: #7fbbb3;
+  --gemini-bg: #7fbbb31f;
+  --success: #a7c080;
+  --success-bg: #a7c0801a;
+  --warning: #dbbc7f;
+  --warning-bg: #dbbc7f14;
+  --warning-border: #dbbc7f4c;
+  --danger: #ff9798;
+  --danger-bg: #e67e801a;
+  --danger-border: #e67e8059;
+  --syntax-text: #d3c6aa;
+  --syntax-keyword: #d699b6;
+  --syntax-string: #a7c080;
+  --syntax-comment: #7a8478;
+  --syntax-number: #a7c080;
+  --syntax-function: #7fbbb3;
+  --syntax-property: #83c092;
+  --backdrop: #1215188c;
+  --shadow-sm: 0 1px 2px #0000004d;
+  --shadow-lg: 0 16px 48px #00000080, 0 0 0 1px #ffffff0a;
+  --step-read: #7fbbb3;
+  --step-run: #d699b6;
+  --step-edit: #dbbc7f;
+  --step-add: #a7c080;
+  --step-delete: #e67e80;
+  --step-web: #83c092;
+  --step-agent: #e69875;
+  --term-black: #475258;
+  --term-red: #e67e80;
+  --term-green: #a7c080;
+  --term-yellow: #dbbc7f;
+  --term-blue: #7fbbb3;
+  --term-magenta: #d699b6;
+  --term-cyan: #83c092;
+  --term-white: #d3c6aa;
+  --term-bright-black: #697379;
+  --term-bright-red: #e67e80;
+  --term-bright-green: #a7c080;
+  --term-bright-yellow: #dbbc7f;
+  --term-bright-blue: #7fbbb3;
+  --term-bright-magenta: #d699b6;
+  --term-bright-cyan: #83c092;
+  --term-bright-white: #d3c6aa;
+}
+/* Increase contrast (Settings › Appearance, or the system's; `theme.js` sets `data-contrast`): the lines at 1.5:1 and 2:1. */
+:root:root[data-palette="everforest-dark"][data-contrast="more"] {
+  --border: #555b5d;
+  --border-strong: #696c6d;
+  --input-border: #696c6d;
+}
