@@ -1,0 +1,62 @@
+name: Bug report
+description: Report a bug or unexpected behavior in Poly
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please use **Help › Copy Diagnostics** inside Poly (or `⌘K` → **Copy Diagnostics**) to copy redacted system info and recent engine logs. Double-check the pasted text before submitting to make sure nothing sensitive remains.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe what went wrong and what you expected to happen instead.
+      placeholder: Expected behavior vs. actual behavior...
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Clear steps to trigger the issue.
+      placeholder: |
+        1. Open a project and start a chat with...
+        2. Switch to...
+        3. Observe...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install_method
+    attributes:
+      label: How did you install Poly?
+      options:
+        - Prebuilt Mac app (GitHub Release / Homebrew)
+        - Built from source (Xcode)
+        - Browser backup (npm start)
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: agents
+    attributes:
+      label: Coding agents involved
+      options:
+        - label: Claude Code
+        - label: Codex
+        - label: Antigravity
+        - label: Another ACP agent (please name in diagnostics or description)
+        - label: None / IDE UI only
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Redacted diagnostics
+      description: Paste output from **Help › Copy Diagnostics** (includes Poly version, macOS version, installed CLI versions, and the last 60 redacted lines of `engine.log`; zero chat transcripts or keys).
+      render: markdown
+      placeholder: Paste output from Help › Copy Diagnostics here...
+    validations:
+      required: false

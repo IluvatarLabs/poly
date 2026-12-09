@@ -21,7 +21,7 @@ See [Build from source](../README.md#build-from-source) for building with Xcode 
 Poly requires no Poly account and no Poly login. It runs whichever coding agent CLIs are already installed and signed in on your Mac:
 
 - **First-class agents:** [Claude Code](https://code.claude.com/docs), [Codex](https://github.com/openai/codex), and **Antigravity** (`agy acp`), with full model lists, effort selectors, and plan-usage readings.
-- **Built-in ACP recipes:** OpenCode, GitHub Copilot CLI, Cursor, Pi, Hermes Agent, Kiro CLI, Junie, Kilo, Devin, Autohand Code, and siGit Code.
+- **Built-in ACP recipes:** OpenCode, DeepSeek Harness (`dsh --profile acp`), GitHub Copilot CLI, Cursor, Pi, Hermes Agent, Kiro CLI, Junie, Kilo, Devin, Autohand Code, and siGit Code.
 - **Any custom ACP agent:** add any [Agent Client Protocol](https://agentclientprotocol.com) command under **Settings › Agents › Add an agent…**.
 
 If no agent is installed when you open a project, the new-chat view lists popular agents (including ones with free models such as OpenCode and Kilo) with one-click **Install** buttons that run each agent's official installer in a visible terminal tab. You can also click **Choose a provider…** to run Claude Code with a third-party API key and no subscription.
@@ -32,6 +32,7 @@ Sign in to each CLI through its own terminal login command (`claude`, `codex`, `
 
 1. Press `⌘O` (**File › Add Project…**) or drag a folder onto Poly's Dock icon to add a project.
    - To add several repositories at once, choose **File › Import Projects…**.
+   - To clone a GitHub repository (`gh repo list` / `gh repo clone`) or any Git URL (`git clone`) directly into a new project, run **Clone Repository…** from `⌘K`, **Projects**, or the **Create project** dialog.
    - To create a brand-new folder, open the Command Menu (`⌘K`) and run **New Project from Scratch…**.
 2. Press `⌘N` (**File › New Chat**) to start a chat in the current project.
    - Need a quick chat outside any repository? Press `⌥⌘O` (**File › New Standalone Chat**). Standalone chats start in `~` by default (configurable in **Settings › General › General chat folder**).
@@ -48,7 +49,7 @@ While a turn is running, sending another message either **steers** the active tu
 
 ## Open existing CLI sessions
 
-Choose **View › History** (or run `History` from `⌘K`) to browse your existing Claude Code, Codex, and Antigravity sessions. Opening a session lets you inspect its transcript or continue it in Poly without modifying or deleting the CLI's own session files.
+Choose **View › History** (or run `History` from `⌘K`) to browse your existing Claude Code, Codex, Antigravity, and ACP harness sessions (including OpenCode, Kilo, and DeepSeek Harness `dsh` when they expose ACP session listing). Opening a session lets you inspect its transcript or continue it in Poly without modifying or deleting the CLI's own session files.
 
 ## Next steps
 

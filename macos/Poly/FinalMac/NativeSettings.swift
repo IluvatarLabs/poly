@@ -1,5 +1,6 @@
 import AppKit
 import Carbon
+import ServiceManagement
 
 @MainActor
 final class ClosePolicy: NSObject, NSWindowDelegate {
@@ -50,6 +51,12 @@ final class ClosePolicy: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         original?.windowWillClose?(notification)
+        Task { @MainActor in AppDelegate.current?.updateActivationPolicy() }
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        original?.windowDidExitFullScreen?(notification)
+        Task { @MainActor in AppDelegate.current?.updateActivationPolicy() }
     }
 }
 
@@ -77,6 +84,20 @@ extension AppDelegate {
             {
                 UserDefaults.standard.set(value == "on", forKey: "menuBar")
                 updateMenuBar()
+                updateActivationPolicy()
+                return (nativePreferences(), nil)
+            }
+            if fields["key"] as? String == "hideDockWhenClosed", let value = fields["value"] as? String,
+                ["on", "off"].contains(value)
+            {
+                UserDefaults.standard.set(value == "on", forKey: "hideDockWhenClosed")
+                updateActivationPolicy()
+                return (nativePreferences(), nil)
+            }
+            if fields["key"] as? String == "launchAtLogin", let value = fields["value"] as? String,
+                ["on", "off"].contains(value)
+            {
+                if let error = setLaunchAtLogin(value == "on") { return (nil, error) }
                 return (nativePreferences(), nil)
             }
             if fields["key"] as? String == "searchKey", let value = fields["value"] as? String,
@@ -101,6 +122,14 @@ extension AppDelegate {
                 return (nil, "A file's whole path is required.")
             }
             return (Self.appsToOpen(URL(filePath: path)), nil)
+        case "pendingUpdate":
+            return (pendingUpdatePayload(), nil)
+        case "restartToUpdate":
+            guard updates.pendingUpdate != nil else { return (nil, "No downloaded update is ready to install.") }
+            updates.restartToUpdate()
+            return (true, nil)
+        case "copyDiagnostics":
+            return (await copyDiagnosticsAsync(), nil)
         default: return (nil, "Unknown Mac action.")
         }
     }
@@ -133,12 +162,18 @@ extension AppDelegate {
     }
 
     func nativePreferences() -> [String: Any] {
+        let loginStatus = SMAppService.mainApp.status
         var values: [String: Any] = [
             "confirmClose": UserDefaults.standard.string(forKey: "confirmClose") ?? "never",
             "menuBar": UserDefaults.standard.bool(forKey: "menuBar") ? "on" : "off",
+            "hideDockWhenClosed": UserDefaults.standard.bool(forKey: "hideDockWhenClosed") ? "on" : "off",
+            "launchAtLogin": loginStatus == .enabled ? "on" : "off",
             "dockIcon": UserDefaults.standard.string(forKey: "dockIcon") ?? "default",
             "searchKey": UserDefaults.standard.bool(forKey: "searchKey") ? "on" : "off",
         ]
+        if loginStatus == .requiresApproval {
+            values["launchAtLoginError"] = "Approve Poly in System Settings › General › Login Items."
+        }
         // Update automatically, only in a build with the updater (`Updates.swift`).
         if updates.controller != nil { values["autoUpdate"] = updates.automatically ? "on" : "off" }
         // Why ⌥K, when enabled, could not be held (another app holds it), shown beside its toggle.
@@ -166,33 +201,49 @@ extension AppDelegate {
     }
 
     func updateMenuBar() {
-        if let statusItem {
-            NSStatusBar.system.removeStatusItem(statusItem)
-            self.statusItem = nil
+        let enabled = UserDefaults.standard.bool(forKey: "menuBar")
+        if enabled {
+            if menuBar == nil { menuBar = MenuBar(app: self) }
+        } else if let existing = menuBar {
+            existing.teardown()
+            menuBar = nil
         }
-        guard UserDefaults.standard.bool(forKey: "menuBar") else { return }
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        item.button?.title = "Poly"
-        let menu = NSMenu()
-        for (title, action) in [
-            ("Open Poly", #selector(trayOpen)), ("New Chat", #selector(trayNew)), ("Usage", #selector(trayUsage)),
-        ] {
-            let entry = NSMenuItem(title: title, action: action, keyEquivalent: "")
-            entry.target = self
-            menu.addItem(entry)
-        }
-        item.menu = menu
-        statusItem = item
     }
 
-    @objc func trayOpen() { show() }
-    @objc func trayNew() {
-        show()
-        bridge.send("chat.new", "")
+    /// Switches between regular Dock+menu-bar app and accessory (menu-bar-only) when the window closes.
+    /// Never hides the Dock icon when the menu bar item is off, so Poly stays reachable.
+    func updateActivationPolicy() {
+        let hide =
+            UserDefaults.standard.bool(forKey: "hideDockWhenClosed")
+            && UserDefaults.standard.bool(forKey: "menuBar")
+            && !isWindowVisible
+        let target: NSApplication.ActivationPolicy = hide ? .accessory : .regular
+        guard NSApp.activationPolicy() != target else { return }
+        NSApp.setActivationPolicy(target)
+        if target == .regular { updateDockIcon() }
     }
-    @objc func trayUsage() {
-        show()
-        bridge.send("mac.usage", "")
+
+    func ensureRegularPolicy() {
+        guard NSApp.activationPolicy() != .regular else { return }
+        NSApp.setActivationPolicy(.regular)
+        updateDockIcon()
+    }
+
+    private func setLaunchAtLogin(_ enabled: Bool) -> String? {
+        do {
+            if enabled {
+                if SMAppService.mainApp.status != .enabled {
+                    try SMAppService.mainApp.register()
+                }
+            } else if SMAppService.mainApp.status != .notRegistered {
+                try SMAppService.mainApp.unregister()
+            }
+            return nil
+        } catch {
+            // When macOS requires Login Items approval, let nativePreferences() report the friendly hint.
+            if enabled && SMAppService.mainApp.status == .requiresApproval { return nil }
+            return error.localizedDescription
+        }
     }
 
     func updateDockIcon() {

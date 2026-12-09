@@ -1,0 +1,340 @@
+/* Side-by-side agent compare banner, dialog, and header control.
+   Uses Poly's filled-surface palette tokens and >= 12 px caption / >= 13 px secondary typography scale. */
+
+/* Quiet, borderless filled header strip mounted at the top of each active compare chat pane. */
+.compare-banner {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 36px;
+  padding: 5px var(--space-3);
+  background: var(--surface-raised);
+  color: var(--fg);
+  font-size: var(--text-sm);
+  line-height: 18px;
+}
+.compare-banner[hidden] { display: none; }
+
+.compare-banner-id {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.compare-banner-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 16px;
+  height: 16px;
+}
+.compare-banner-mark img,
+.compare-banner-mark svg { width: 16px; height: 16px; display: block; }
+
+.compare-banner-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-strong);
+  font-weight: var(--weight-medium);
+}
+
+.compare-badge {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 9999px;
+  background: var(--chip-bg);
+  color: var(--fg-muted);
+  font-size: var(--text-xs);
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.compare-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--fg-muted);
+  font-size: var(--text-sm);
+  white-space: nowrap;
+}
+.compare-status > span:not(.compare-spinner) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.compare-status-btn {
+  display: inline-block;
+  max-width: 100%;
+  height: 24px;
+  padding: 0 var(--space-2);
+  border: 0;
+  border-radius: var(--radius-md);
+  background: var(--chip-bg);
+  color: var(--fg-strong);
+  font-size: var(--text-sm);
+  line-height: 24px;
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.compare-status-btn:hover { background: var(--hover); }
+.compare-status-btn[data-tone="ok"] { color: var(--ok); }
+.compare-status-btn[data-tone="warn"] { color: var(--warn); }
+.compare-status-btn[data-tone="danger"] { color: var(--danger); }
+
+.compare-spinner {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  border: 1.5px solid var(--border-strong);
+  border-top-color: var(--accent);
+  border-radius: 9999px;
+  animation: compare-spin 1s linear infinite;
+}
+@keyframes compare-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .compare-spinner { animation: none; border-top-color: var(--fg-muted); }
+}
+
+.compare-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex: none;
+}
+.compare-keep-btn {
+  height: 24px;
+  padding: 0 var(--space-2);
+  border: 0;
+  border-radius: var(--radius-md);
+  background: var(--primary);
+  color: var(--on-primary);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.compare-keep-btn:hover:not(:disabled) { background: var(--primary-hover); }
+.compare-keep-btn:disabled { opacity: .6; cursor: default; }
+
+.compare-more-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-md);
+}
+.compare-more-btn .icon { width: 14px; height: 14px; }
+
+.compare-banner-prefix {
+  color: var(--fg-muted);
+  font-weight: var(--weight);
+}
+
+.compare-keep-short { display: none; }
+
+/* Compact wrap behavior inside narrow 3-way split panes so the agent/model name and Keep stay fully legible. */
+.pane-body-narrow .compare-banner {
+  flex-wrap: wrap;
+  row-gap: var(--space-1);
+  padding: 5px var(--space-2);
+}
+.pane-body-narrow .compare-banner-id {
+  flex: 1 1 120px;
+  min-width: 96px;
+}
+.pane-body-narrow .compare-banner-actions {
+  margin-left: auto;
+}
+.pane-body-narrow .compare-badge,
+.pane-body-narrow .compare-banner-prefix,
+.pane-body-narrow .compare-keep-full { display: none; }
+.pane-body-narrow .compare-keep-short { display: inline; }
+
+/* ---- Compare setup dialog ------------------------------------------------------------------------------------------- */
+.dialog.compare-dialog {
+  max-height: calc(100vh - 24px);
+  overflow: hidden;
+}
+.dialog.compare-dialog .dialog-form {
+  max-height: calc(100vh - 64px);
+}
+.dialog.compare-dialog .dialog-title,
+.dialog.compare-dialog .dialog-error,
+.dialog.compare-dialog .dialog-actions {
+  flex: none;
+}
+.compare-dialog .dialog-fields,
+.compare-dialog-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+.compare-dialog-stack {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.compare-slots {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.compare-slot {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 6px var(--space-2);
+  border-radius: var(--radius-lg);
+  background: var(--surface-raised);
+}
+
+.compare-slot-badge {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 9999px;
+  background: var(--chip-bg);
+  color: var(--fg-muted);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  line-height: 20px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.compare-slot-picker {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.compare-slot-picker > .model-control:not(.picker-popover) {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.compare-slot-remove {
+  flex: none;
+  width: 24px;
+  height: 24px;
+}
+
+.compare-add-btn {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 var(--space-2);
+  border: 0;
+  border-radius: var(--radius-md);
+  background: var(--chip-bg);
+  color: var(--fg-strong);
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+.compare-add-btn:hover { background: var(--hover); }
+.compare-add-btn .icon { width: 14px; height: 14px; }
+
+.compare-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2);
+}
+
+.compare-mode-card {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-lg);
+  background: var(--surface-raised);
+  cursor: pointer;
+  user-select: none;
+}
+.compare-mode-card:hover:not(.is-disabled) { background: var(--hover); }
+.compare-mode-card.is-selected {
+  background: var(--active);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+.compare-mode-card.is-disabled { opacity: .55; cursor: not-allowed; }
+.compare-mode-card input[type="radio"] { margin-top: 3px; flex: none; }
+
+.compare-mode-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.compare-mode-title {
+  color: var(--fg-strong);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+}
+.compare-mode-desc {
+  color: var(--fg-muted);
+  font-size: var(--text-sm);
+}
+
+.compare-prompt {
+  width: 100%;
+  min-height: 76px;
+  resize: vertical;
+  font-family: var(--font);
+  font-size: var(--text-base);
+  line-height: 21px;
+}
+
+.compare-carry-row {
+  margin-top: 2px;
+}
+
+/* Confirmation dialog list for dirty / running losing peers. */
+.compare-confirm-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin: var(--space-2) 0;
+}
+.compare-confirm-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-lg);
+  background: var(--surface-raised);
+  font-size: var(--text-sm);
+}
+.compare-confirm-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-strong);
+  font-weight: var(--weight-medium);
+}
+.compare-confirm-detail {
+  flex: none;
+  color: var(--warn);
+  font-size: var(--text-sm);
+}
+.compare-confirm-note {
+  margin: var(--space-1) 0 0;
+  color: var(--fg-muted);
+  font-size: var(--text-sm);
+}

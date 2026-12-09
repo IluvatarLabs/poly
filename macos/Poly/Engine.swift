@@ -41,6 +41,8 @@ final class Engine {
 
     func follow(_ id: UUID, _ receive: @escaping ((name: String, data: String)?) -> Void) { followers[id] = receive }
 
+    func unfollow(_ id: UUID) { followers.removeValue(forKey: id) }
+
     private func publish(_ event: (name: String, data: String)?) {
         for receive in followers.values { receive(event) }
     }

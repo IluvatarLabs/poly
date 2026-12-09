@@ -20,7 +20,7 @@ export interface AgentInfo {
   id: string; name: string; kind: 'native' | 'acp'; installed: boolean; command: string | null; args: string[]; custom: boolean;
   /** The agent's own installer, one shell line Settings runs in a terminal on click (`src/providers.ts`, `HARNESSES`); null for a custom agent. */
   install: string | null;
-  /** The agent's own command that connects a provider, run in a terminal on click, and what its documentation says to type once it runs (`src/providers.ts`, `HARNESSES`); null where none is defined. */
+  /** The agent's own command that connects a provider, run in a terminal on click, as written where its bare command on `PATH` is the program Poly runs for the agent, else starting with that program (`src/providers.ts`, `connectLine`), and what its documentation says to type once it runs (`HARNESSES`); null where none is defined. */
   connect: { line: string; then: string | null } | null;
   /** Whether the agent offers a free allowance, as marked in the table of built-in agents (`src/providers.ts`); else false. */
   freeAllowance: boolean;
@@ -28,7 +28,17 @@ export interface AgentInfo {
   freeModels: boolean;
   /** The binary path found by searching the login shell's `PATH` and standard locations, regardless of `Settings.programs`; null for a custom agent. */
   found: string | null;
+  /**
+   * Where the last process of this agent the engine started said it is an OpenCode or Kilo too old to give its local
+   * server a password (`src/agent-server.ts`): that report; else absent.
+   */
+  oldServer?: ServerAuth;
 }
+/**
+ * OpenCode or Kilo, as a process Poly started said it is at `initialize` (`agentInfo`): its name and version, the version
+ * from which its own ACP side sends its local server a password, and whether this one does, and so gets one.
+ */
+export interface ServerAuth { name: string; version: string; minimum: string; on: boolean }
 /** An ACP agent added by its command ("Add an agent…"). */
 export interface CustomAgent { id: string; name: string; command: string; args: string[] }
 export type Access = 'read' | 'edit';
@@ -49,6 +59,8 @@ export interface Engine {
   /** `agent`: the side chat's agent; when absent, uses the chat's own agent (its CLI's own fork); when different, starts a new session with the switch handoff note. */
   createSideConversation(chatId: string, agent?: Agent): Promise<ChatSummary>;
   closeSideConversation(chatId: string): Promise<void>;
+  /** Promotes a side chat into a standalone main chat in the same project, preserving its conversation and working folder. */
+  promoteSideChat(chatId: string): Promise<ChatSummary>;
 }
 export interface ConversationPatch { turn: string; patch: string; cwd: string; undone: boolean }
 export interface ConversationHook { id: string; event: string; name: string; status: string; output: string; source?: string }
@@ -376,11 +388,14 @@ export type RecordBody =
       followUpsPaused?: boolean;
       /** Why the queue paused (`interrupted` or `restart`); absent reads as `interrupted` for legacy logs. */
       followUpsPausedReason?: 'interrupted' | 'restart';
-      sideParent?: string;
-      /** A side chat's number among its parent's, given once, at its making: its name until its own first message ("Side chat N"). */
-      sideNumber?: number;
+      /** Parent chat id for a side chat; explicitly `null` once promoted to a standalone main chat (`promoteSideChat`). */
+      sideParent?: string | null;
+      /** A side chat's number among its parent's, given once, at its making: its name until its own first message ("Side chat N"); `null` once promoted. */
+      sideNumber?: number | null;
       /** A side chat's place in its parent: the parent's last record when it was made. What an agent of it is given of the parent's conversation ends there. */
       sideSeq?: number;
+      /** Former parent chat id after a side chat is promoted (`promoteSideChat`): preserves switch-brief history (`sideBefore`) and first-turn session forking (`forksAtStart`). */
+      promotedFrom?: string;
       /** The Claude Code sub-agent this standalone session continues, with its agent type (`Engine.subagentSession`). */
       subagent?: { chat: string; id: string; type: string | null };
       turnPatch?: ConversationPatch;
@@ -392,6 +407,8 @@ export type RecordBody =
        * (`src/engine.ts`, `open`, `META_SPAN`); absent in a chat never handed off.
        */
       worktree?: Worktree | null;
+      /** The chat's moved folder (`checkout` with `moved: true`), kept alongside `worktree` in each meta record so startup (`open`) recovers it after later meta writes or past `META_SPAN`. */
+      folder?: string;
       /** The chat a fork was made from, and its title at fork time; named in each meta record from then on. */
       forkedFrom?: { chat: string; title: string; forked: boolean };
       /** The time the chat's Continue runs on its own agent at its window's reset; null means none. */
@@ -406,6 +423,8 @@ export type RecordBody =
        * checkout, Files, Changes and terminals follow it; Poly never removes or moves that folder (`src/engine.ts` `follow`).
        */
       followed?: { folder: string } | null;
+      /** Side-by-side compare group membership, cleared (`null`) once resolved (`src/compare.ts`). */
+      compare?: CompareMeta | null;
     }
   /** The user changed the selection without sending. */
   | ({ type: 'selection' } & Selection)
@@ -655,6 +674,87 @@ export interface Engine {
   projectEnvironments(id: string, key?: string): Promise<ReturnType<typeof import('./final-projects/environments.ts').listEnvironments>>;
   createProjectFolder(folder: string): void;
   projectEnvironment(id: string, value?: unknown): Promise<import('./final-projects/environments.ts').Environment>;
+}
+export type CompareMode = 'worktree' | 'shared';
+export interface CompareMeta {
+  group: string;
+  source: string | null;
+  mode: CompareMode;
+  peers: string[];
+  label?: string;
+  baseCommit?: string | null;
+}
+export interface CompareTarget {
+  agent: Agent;
+  model?: string | null;
+  effort?: string | null;
+  access?: Access;
+  approval?: Approval;
+  speed?: string | null;
+  plan?: boolean;
+  label?: string;
+}
+export interface CompareCreateInput {
+  projectId?: string;
+  sourceChatId?: string | null;
+  turn?: string | null;
+  targets: CompareTarget[];
+  mode: CompareMode;
+  prompt?: string;
+  branch?: string;
+  carry?: boolean;
+}
+export interface CompareCreateResult {
+  group: string;
+  mode: CompareMode;
+  chats: ChatSummary[];
+  sends: Record<string, { ok: boolean; turn?: string; error?: string }>;
+}
+export interface ComparePeerStatus {
+  id: string;
+  title: string;
+  agent: Agent | null;
+  model: string | null;
+  label: string | null;
+  status: 'idle' | 'running';
+  last: ChatSummary['last'];
+  worktree: boolean;
+  cwd: string;
+  branch: string | null;
+  running: boolean;
+  dirtyFiles: number | null;
+  changedPaths: string[];
+  aheadCommits: number | null;
+  hasUnreviewedWork: boolean;
+  archived: boolean;
+}
+export interface CompareGroupStatus {
+  group: string;
+  mode: CompareMode;
+  source: string | null;
+  peers: ComparePeerStatus[];
+}
+export interface CompareResolveInput {
+  winnerId: string;
+  disposition?: 'archive' | 'keep-all';
+  force?: boolean;
+}
+export interface CompareResolveResult {
+  needsConfirm?: boolean;
+  resolved?: boolean;
+  group: string;
+  winnerId: string;
+  winner?: ChatSummary;
+  closedIds?: string[];
+  riskyLosers?: ComparePeerStatus[];
+  losers?: ComparePeerStatus[];
+}
+export interface ChatSummary { compare?: CompareMeta | null }
+export interface ChatState { compare?: CompareMeta | null }
+export interface Engine {
+  createCompare(input: CompareCreateInput): Promise<CompareCreateResult>;
+  compareStatus(group: string): Promise<CompareGroupStatus>;
+  resolveCompare(group: string, input: CompareResolveInput): Promise<CompareResolveResult>;
 }
 export interface PendingRequest {
   id: string;
@@ -1323,12 +1423,12 @@ export interface SearchHit { chat: string; project: string; title: string; seq: 
   agent?: Agent; // the agent of the message that matched
 }
 
-/** Harnesses with native session history support (Claude Code, Codex, Antigravity). */
-export type HistoryAgent = 'claude' | 'codex' | 'antigravity';
+/** Agents with History session listing support (native CLIs, Antigravity, and ACP agents advertising `sessionCapabilities.list`). */
+export type HistoryAgent = Agent;
 
 /**
- * A Claude Code, Codex, or Antigravity session as its CLI's own listing gives it, read with no folder.
- * `folder` is its `cwd`; `createdAt` null where the CLI gives none (Claude's is optional).
+ * A CLI session as its harness's own listing gives it, read with no folder.
+ * `folder` is its `cwd`; `createdAt` null where the CLI gives none, and `updatedAt` empty when omitted.
  */
 export interface CliSession { agent: HistoryAgent; id: string; title: string; folder: string; branch: string | null; createdAt: string | null; updatedAt: string }
 /** A session History lists that no chat holds; `project` is the project that holds its folder, or null where none does. */
@@ -1666,7 +1766,7 @@ export interface Engine {
    * nothing ([] before one). The held set is read from every log once a run, and kept as `session` records are written.
    * A CLI not installed gives []; one whose listing fails throws in its own words.
    */
-  historySessions(agent: 'claude' | 'codex' | 'antigravity', options?: { scripted?: boolean; kept?: boolean; fresh?: boolean }): Promise<HistorySession[]>;
+  historySessions(agent: HistoryAgent, options?: { scripted?: boolean; kept?: boolean; fresh?: boolean }): Promise<HistorySession[]>;
   /** Where a session left off, read through its CLI in its folder: its last message and the start of its last reply. */
   historyPreview(session: { agent: HistoryAgent; id: string; folder: string }): Promise<{ lastMessage: string | null; lastReply: string | null }>;
   /**
@@ -1875,6 +1975,14 @@ export interface Engine {
   gitHunk(folder: WorkFolder, input: HunkInput): Promise<void>;
   /** Returns comments on the folder's branch's pull request. */
   prComments(folder: WorkFolder): Promise<{ comments: PrComment[] }>;
+  /** Lists repositories accessible to the user's `gh` account for Clone Repository. */
+  listGithubRepos(limit?: number): Promise<GithubRepository[]>;
+  /** Clones a GitHub repository or Git URL into `destination` and adds it as a project. */
+  cloneProject(input: CloneRepoInput): Promise<Project>;
+  /** Lists open pull requests for a project via the user's `gh` CLI. */
+  listProjectPrs(projectId: string, query?: string): Promise<PullRequestSummary[]>;
+  /** Checks out a pull request into a dedicated worktree and opens a chat in it. */
+  createPrChat(projectId: string, prRef: string, options?: { setup?: string; noSetup?: boolean }): Promise<ChatSummary>;
 
   on(listener: (event: EngineEvent) => void): () => void;
   /** Stops every running turn and waits for their processes to end. */
@@ -1888,4 +1996,40 @@ export interface Engine {
  * connection, as `server/stdio.ts --remote <connection id>`: a project's id is the first 16 hex of the SHA-256 of the
  * connection's id, a NUL and the folder's path, and the engine connects to no machine.
  */
+export interface GithubRepository {
+  nameWithOwner: string;
+  name: string;
+  description: string;
+  isPrivate: boolean;
+  isArchived: boolean;
+  url: string;
+  pushedAt: string | null;
+}
+
+export interface CloneRepoInput {
+  source: 'github' | 'url';
+  repository?: string;
+  url?: string;
+  destination: string;
+  branch?: string;
+}
+
+export interface PullRequestSummary {
+  number: number;
+  title: string;
+  url: string;
+  headRefName: string;
+  baseRefName: string;
+  author: string;
+  draft: boolean;
+  updatedAt: string;
+}
+
+export interface UpdateFromBaseResult {
+  status: 'up-to-date' | 'merged' | 'conflicts';
+  base: string;
+  conflicts: number;
+  message: string;
+}
+
 export type OpenEngine = (options: { dataDir: string; remote?: string }) => Engine;

@@ -32,10 +32,13 @@ export const sameFolder = (a, b) => String(a || '').replace(/\/+$/, '') === Stri
 export const keyOf = id => poly.commands.keyLabel(id) || '';
 
 // ---- What every sidebar file draws with ------------------------------------------------------------------------------
-// Relative row age: "now", "4m", "2h", "3d", "5w".
+// Relative row age: "now", "4m", "2h", "3d", "5w", or "" when no valid timestamp is recorded.
 export function age(iso) {
-  const minutes = Math.floor((Date.now() - Date.parse(iso)) / 60000);
-  if (!Number.isFinite(minutes) || minutes < 1) return 'now';
+  if (!iso) return '';
+  const parsed = Date.parse(iso);
+  if (!Number.isFinite(parsed)) return '';
+  const minutes = Math.floor((Date.now() - parsed) / 60000);
+  if (minutes < 1) return 'now';
   if (minutes < 60) return `${minutes}m`;
   if (minutes < 1440) return `${Math.floor(minutes / 60)}h`;
   if (minutes < 10080) return `${Math.floor(minutes / 1440)}d`;
@@ -53,8 +56,9 @@ export function nextRunLabel(date, now = new Date()) {
 }
 // Shared agent mark (`agent-mark agent-{id}`) wrapping the agent's logo wherever an agent is shown.
 export function agentMark(id) {
-  const logo = typeof marks.agentLogo === 'function' && id ? marks.agentLogo(id, 14) : null;
-  return el('span', { class: `agent-mark agent-${String(id || '').replace(/[^\w-]/g, '')}${logo ? ' has-logo' : ''}`, title: agentName(id), 'aria-hidden': 'true' }, logo);
+  const label = agentName(id);
+  const logo = typeof marks.agentLogo === 'function' && id ? marks.agentLogo(id, 14, label) : null;
+  return el('span', { class: `agent-mark agent-${String(id || '').replace(/[^\w-]/g, '')}${logo ? ' has-logo' : ''}`, title: label, 'aria-hidden': 'true' }, logo);
 }
 export const TAG_COLORS = [
   ['grey', 'Grey'], ['blue', 'Blue'], ['amber', 'Amber'], ['green', 'Green'],
@@ -109,7 +113,14 @@ export const historySummaries = new Map();
 // Side chats are kept separate from project chat lists (`core.js` `sidesApart`) but share the same chat menu wherever
 // shown (tabs, Agents panel, History, sidebar). Their summaries are cached from events and fetched once on demand if needed.
 const sideSummaries = new Map();
-export const summaryOf = chatId => shell.chatSummary(chatId) || sideSummaries.get(chatId) || historySummaries.get(chatId)
+const sideInProjects = chatId => {
+  for (const project of poly.state.projects || []) {
+    const side = (project.sides || []).find(item => item.id === chatId);
+    if (side) return side;
+  }
+  return null;
+};
+export const summaryOf = chatId => shell.chatSummary(chatId) || sideInProjects(chatId) || sideSummaries.get(chatId) || historySummaries.get(chatId)
   || (poly.state.chatId === chatId && poly.state.chat ? poly.state.chat : null);
 export const isSideChat = chat => Boolean(chat?.sideParent && !String(chat.sideParent).startsWith('session:'));
 async function sideSummary(chatId, parentId) {
@@ -137,6 +148,8 @@ export const copyText = (text, done = () => toast('Copied')) => navigator.clipbo
 // In the app the system's folder panel opens at once; a typed path goes in the panel's own ⇧⌘G. The browser backup,
 // which has no panel, has a small dialog with the path.
 export function addProject(...args) { return import('./final-projects/dialogs.js').then(module => module.addProject(...args)); }
+export function cloneRepository(...args) { return import('./final-projects/dialogs.js').then(module => module.cloneRepository(...args)); }
+export function startPrChat(...args) { return import('./final-projects/dialogs.js').then(module => module.startPrChat(...args)); }
 // Adds a folder or resolves an existing project for it; `known` is true if the engine returned an already-listed project.
 export async function addOne(path, name = null, extra = {}) {
   const project = await poly.post('/api/projects', { path, ...(name ? { name } : {}), ...extra });
@@ -149,8 +162,8 @@ export async function afterAdding(added, { at = null } = {}) {
   if (fresh.length && at !== null) await placeProjects(fresh, at);
   const first = added[0];
   if (!first) return;
-  if (first.known) await poly.openProject(first.project.id);
-  else await poly.newChat(first.project.id);
+  if (first.known) await poly.openProject(first.project.id, { reveal: true });
+  else await poly.newChat(first.project.id, { reveal: true });
 }
 // Add folders dropped onto the window or Dock icon, opening the first and reporting any refusals.
 export async function addFolders(paths, { at = null } = {}) {
@@ -206,7 +219,7 @@ export function importProjects(...args) { return import('./final-projects/dialog
 export async function projectMenu(anchor, projectId, extra = []) {
   const project = shell.projectById(projectId);
   if (!project) return;
-  if (project.standalone) return menu(anchor, [{ label: 'New chat', run: () => poly.newChat(projectId).catch(shell.fail) }, ...(!project.connection ? [{ label: 'Choose default folder…', run: () => poly.settings.open('general', 'projectless-folder') }] : [])]);
+  if (project.standalone) return menu(anchor, [{ label: 'New chat', run: () => poly.newChat(projectId, { reveal: false }).catch(shell.fail) }, ...(!project.connection ? [{ label: 'Choose default folder…', run: () => poly.settings.open('general', 'projectless-folder') }] : [])]);
   // Shared "Open in" submenu from `shell.openInItem` (`shell.js`); omitted cleanly if unavailable.
   const openIn = await shell.openInItem?.({ projectId });
   const missing = project.available === false;
@@ -217,7 +230,8 @@ export async function projectMenu(anchor, projectId, extra = []) {
   // the project, and Mark all as read clears unread badges in the project.
   const unread = new Set(poly.store.get('unread', []) || []);
   menu(anchor, [
-    { label: 'New chat', disabled: missing || away, title: away ? `${name} is not connected` : null, run: () => poly.newChat(projectId) },
+    { label: 'New chat', disabled: missing || away, title: away ? `${name} is not connected` : null, run: () => poly.newChat(projectId, { reveal: false }) },
+    ...(project.repo !== false ? [{ label: 'Start chat on PR…', disabled: missing || away, title: away ? `${name} is not connected` : null, run: () => startPrChat(projectId).catch(shell.fail) }] : []),
     '-',
     { label: 'Edit project…', run: () => editProject(projectId) },
     { label: project.pinned ? 'Unpin project' : 'Pin project', run: () => pinProject(projectId).catch(shell.fail) },
@@ -286,7 +300,7 @@ export async function removeProject(projectId) {
 async function restoreProject(projectId) {
   const project = await poly.post('/api/projects', { restore: projectId });
   await shell.readProjects();
-  await poly.openProject(project.id);
+  await poly.openProject(project.id, { reveal: true });
 }
 // Archive all chats in a project after a single confirmation, noting that archived chats remain in History.
 export async function archiveAll(projectId) {
@@ -299,6 +313,9 @@ export async function archiveAll(projectId) {
     body: `This will archive the chats in ${project.name}${words.scheduled ? ' and remove their scheduled tasks, preventing future runs' : ''}. You can find them later in History.` });
   if (!yes) return;
   // Archive each chat individually; if a turn started after confirmation without `stop`, that chat prompts on its own.
+  const ids = chats.map(chat => chat.id);
+  const activeId = poly.state.chatId;
+  const nextId = activeId && ids.includes(activeId) ? shell.neighborChat?.(activeId, ids) ?? null : null;
   let failed = 0;
   let done = 0;
   for (const chat of chats) {
@@ -307,7 +324,7 @@ export async function archiveAll(projectId) {
       if (summary) { shell.applySummary(summary); done += 1; }
     } catch { failed += 1; }
   }
-  await leaveIfGone();
+  await leaveIfGone(activeId, nextId);
   toast(failed ? `Archived ${plural(done, 'chat', 'chats')} in ${project.name}; ${failed} failed` : `Archived ${plural(done, 'chat', 'chats')}`, { error: failed > 0 });
 }
 // Project Local environment dialog: configures the project's setup/cleanup scripts (run in new worktrees before the
@@ -326,17 +343,34 @@ export function runAction(action) {
 // `extra` items, Archive/Unarchive, and Delete (kept separated as destructive).
 // Worktree switcher loads the project's Git worktrees and switches the chat's folder via POST /api/chats/:id/folder.
 const bareRoot = value => String(value || '').replace(/\/+$/, '');
-// Secondary detail line for a working tree in worktree menus: branch name (if not already shown as the title) and the
-// last two path segments, abbreviating UUID worktree directory names to their first 8 characters.
+// Secondary detail line for a working tree in worktree menus: branch name (if not already shown as the title) and a
+// distinctive trailing path suffix (avoiding identical prefixes across long paths and widening past 2 segments if
+// sibling worktrees share the same suffix; UUID directory names are abbreviated to their first 8 characters).
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-export function treeDetail(tree, shownName) {
-  const parts = bareRoot(tree.top).split('/').filter(Boolean).map(part => (UUID.test(part) ? part.slice(0, 8) : part));
-  const where = parts.length <= 2 ? bareRoot(tree.top) : `…/${parts.slice(-2).join('/')}`;
+const treeParts = path => bareRoot(path).split('/').filter(Boolean).map(part => (UUID.test(part) ? part.slice(0, 8) : part));
+export function treeDetail(tree, shownName, allTrees = null) {
+  const raw = bareRoot(tree?.top);
+  const parts = treeParts(raw);
+  let depth = 2;
+  if (Array.isArray(allTrees) && allTrees.length > 1) {
+    const others = allTrees.filter(item => bareRoot(item?.top) !== raw).map(item => treeParts(item?.top));
+    const uniqueAt = n => {
+      const candidate = parts.slice(-n).join('/');
+      return !others.some(other => other.slice(-n).join('/') === candidate);
+    };
+    if (parts.length > 1 && parts.at(-2).length > 20 && uniqueAt(1)) {
+      depth = 1;
+    } else {
+      while (depth < parts.length && !uniqueAt(depth)) depth += 1;
+    }
+  }
+  const where = parts.length <= depth ? raw : `…/${parts.slice(-depth).join('/')}`;
   return [tree.branch && tree.branch !== shownName ? tree.branch : tree.branch ? null : 'detached', where].filter(Boolean).join(' · ');
 }
 async function openChatWorktreeMenu(anchor, chatId, project) {
   const chat = summaryOf(chatId);
   if (!chat || !project) return;
+  const side = isSideChat(chat);
   let trees = [];
   try {
     const answer = await poly.get(`/api/projects/${enc(project.id)}/trees`);
@@ -355,22 +389,22 @@ async function openChatWorktreeMenu(anchor, chatId, project) {
     items.push({ heading: 'Switch worktree' });
     for (const tree of trees) {
       const name = tree.primary ? 'Local (Primary)' : (tree.name || baseName(tree.top));
-      const detail = treeDetail(tree, name);
+      const detail = treeDetail(tree, name, trees);
       const active = bareRoot(tree.top) === current;
-      items.push({ label: name, detail, checked: active, run: () => { if (!active) switchTo(tree.top, name).catch(shell.fail); } });
+      items.push({ label: name, detail, title: tree.top, checked: active, run: () => { if (!active) switchTo(tree.top, name).catch(shell.fail); } });
     }
     items.push('-');
   }
   items.push(
-    {
+    ...(!side ? [{
       label: '+ New worktree…',
       run: async () => {
         const created = await poly.post(`/api/projects/${enc(project.id)}/chats`, { worktree: true });
         shell.applySummary(created);
         shell.emit('trees-changed', { projectId: project.id, chatId: created.id });
-        await poly.openChat(created.id);
+        await poly.openChat(created.id, { reveal: true });
       },
-    },
+    }] : []),
     {
       label: 'Choose folder…',
       run: async () => {
@@ -380,7 +414,23 @@ async function openChatWorktreeMenu(anchor, chatId, project) {
       },
     },
   );
-  menu(anchor, items);
+  const place = anchor && (!(anchor instanceof Element) || anchor.isConnected)
+    ? anchor
+    : (side && document.querySelector(`[data-tab="side:${CSS.escape(chat.sideParent)}:${CSS.escape(chatId)}"]`))
+      || document.querySelector(`.chat-row[data-chat="${CSS.escape(chatId)}"]`)
+      || { x: Math.round(innerWidth / 2), y: 96 };
+  menu(place, items);
+}
+// Promote a side chat into a first-class top-level main chat, detaching its side-chat tab and revealing it in the sidebar.
+export async function promoteSideChat(chatId, parentId = null) {
+  if (!chatId) return;
+  const parent = parentId || summaryOf(chatId)?.sideParent || null;
+  await poly.post(`/api/chats/${enc(chatId)}/promote`, {});
+  sideSummaries.delete(chatId);
+  shell.emit('side-promoted', { id: chatId, parentId: parent });
+  await shell.readProjects();
+  await poly.openChat(chatId, { reveal: true });
+  toast('Moved to main chat');
 }
 
 // `extra`: caller items placed before Archive (danger items after it); `tail`: items appended after Delete (e.g. pane tab actions).
@@ -389,17 +439,17 @@ export function chatMenu(anchor, chatId, extra = [], tail = []) {
   if (items) menu(anchor, items);
 }
 // A side chat's menu (its tab's, its row in Agents): its summary read first where none is kept; `extra` alone if none.
-export async function sideChatItems(chatId, parentId, extra = []) {
-  return (await sideSummary(chatId, parentId).catch(() => null)) ? chatMenuItems(null, chatId, extra) : extra;
+export async function sideChatItems(chatId, parentId, extra = [], anchor = null) {
+  return (await sideSummary(chatId, parentId).catch(() => null)) ? chatMenuItems(anchor, chatId, extra) : extra;
 }
 export function sideChatMenu(anchor, chatId, parentId, extra = []) {
-  sideChatItems(chatId, parentId, extra).then(items => {
+  sideChatItems(chatId, parentId, extra, anchor).then(items => {
     if (items.length && (!(anchor instanceof Element) || anchor.isConnected)) menu(anchor, items);
   }, shell.fail);
 }
 // Side chats share the standard chat menu for actions that apply (Rename, Pin, Tag, Mark as unread when visible as a
-// row, Open in terminal, Copy, Delete side chat). Actions that do not apply to side chats (Switch worktree, Move to
-// project, Fork, Deep link, Archive) and global shortcut labels are omitted because side chats belong to their parent.
+// row, Switch worktree, Move to main chat, Open in terminal, Copy, Delete side chat). Actions that do not apply to side
+// chats (Move to project, Fork, Deep link, Archive) and global shortcut labels are omitted.
 function chatMenuItems(anchor, chatId, extra, tail = []) {
   const chat = summaryOf(chatId);
   if (!chat) return null;
@@ -407,7 +457,7 @@ function chatMenuItems(anchor, chatId, extra, tail = []) {
   const project = shell.projectById(chat.project);
   const running = chat.status === 'running';
   const why = resumeRefusal(chat);
-  const canSwitchWorktree = Boolean(!side && project && project.repo && !project.connection && !project.standalone);
+  const canSwitchWorktree = Boolean(project && project.repo && !project.connection && !project.standalone);
   return [...(shell.columns.items?.(chatId) || []),
     { label: 'Rename chat…', key: side ? null : keyOf('chat.rename'), run: () => renameChat(chatId) },
     { label: chat.pinned ? 'Unpin chat' : 'Pin chat', key: side ? null : keyOf('chat.pin'), run: () => pinChat(chatId).catch(shell.fail) },
@@ -416,6 +466,7 @@ function chatMenuItems(anchor, chatId, extra, tail = []) {
     { label: 'Tag', items: tagItems(chatId) },
     '-',
     ...(canSwitchWorktree ? [{ label: 'Switch worktree…', disabled: running, run: () => openChatWorktreeMenu(anchor, chatId, project).catch(shell.fail) }] : []),
+    ...(side && !chat.archived ? [{ label: 'Move to main chat', run: () => promoteSideChat(chatId, chat.sideParent).catch(shell.fail) }] : []),
     ...(side ? [] : [{ label: 'Move to project…', disabled: running, run: () => moveChatProject(chatId).catch(shell.fail) }]),
     // Fork chat… handles both full-history forks and fresh-context forks in one dialog (details shown via tooltip).
     ...(!chat.empty && !side ? [{ label: 'Fork chat…', title: 'A new chat of its own', run: () => forkChat(chatId).catch(shell.fail) }] : []),
@@ -543,7 +594,7 @@ export async function openChatInTerminal(chatId) {
   const command = String(answer?.terminalCommand || answer?.command || '').trim();
   if (!command) throw new Error('Nothing to resume yet');
   // A side chat's terminal opens beside the chat on screen, its parent's: it is never the window's chat itself.
-  if (poly.state.chatId !== chatId && !isSideChat(chat)) await poly.openChat(chatId);
+  if (poly.state.chatId !== chatId && !isSideChat(chat)) await poly.openChat(chatId, { reveal: false });
   await poly.workbench.terminal({ command });
   return true;
 }
@@ -620,22 +671,28 @@ export async function archiveChat(chatId) {
   if (question && !(await askAbout(chatId, question))) return;
   if (!summaryOf(chatId) || summaryOf(chatId).archived) return;
   const wasOpen = poly.state.chatId === chatId;
+  // Capture visual neighbor BEFORE archiving mutates state (including if an SSE summary arrives ahead of HTTP).
+  const nextId = wasOpen ? shell.neighborChat?.(chatId) ?? null : null;
   const summary = await archiveOne(chatId, running);
   if (!summary) return;
+  const target = poly.state.chatId === chatId
+    ? (nextId && shell.chatSummary(nextId) ? nextId : shell.neighborChat?.(chatId) ?? null)
+    : null;
   shell.applySummary(summary);
-  await leaveIfGone(chatId);
+  await leaveIfGone(chatId, target);
   // Undo/redo for archiving: redo re-archives and prompts again if new work has started since.
   const undo = async () => {
     if (listedNow(chatId)) return;
     await unarchiveChat(chatId);
-    if (wasOpen) await poly.openChat(chatId);
+    if (wasOpen) await poly.openChat(chatId, { reveal: false });
   };
   const redo = async () => {
     if (!listedNow(chatId)) return;
+    const redoNext = poly.state.chatId === chatId ? shell.neighborChat?.(chatId) ?? null : null;
     const again = await archiveOne(chatId, false);
     if (!again) return;
     shell.applySummary(again);
-    await leaveIfGone(chatId);
+    await leaveIfGone(chatId, redoNext);
   };
   // Toast Undo runs the undo stack entry directly so a subsequent ⌘Z does not replay it.
   const entry = poly.undo.push({ location: { chatId }, label: 'Chat restored', undo, redo });
@@ -643,6 +700,40 @@ export async function archiveChat(chatId) {
     { label: 'View', run: () => poly.history.open({ show: 'archived', chat: chatId }) },
     { label: 'Undo', run: () => Promise.resolve(entry.undo()).catch(shell.fail) },
   ] });
+}
+// Bulk archive selected chats (from sidebar multi-select): confirms once via holdsWork/scheduled tasks, captures the
+// active chat's visual neighbor skipping the entire batch before mutating, and registers Undo/Redo.
+export async function archiveMany(ids) {
+  const chats = ids.map(id => shell.chatSummary(id) || historySummaries.get(id)).filter(chat => chat && !chat.archived);
+  if (!chats.length) return;
+  const running = chats.some(holdsWork);
+  if (!await poly.ui.confirm(await manyArchiveWords(chats, running))) return;
+  const targets = chats.map(chat => chat.id);
+  const change = async (list, archived, stop = false) => {
+    const results = await Promise.allSettled(list.map(async id => {
+      const summary = await poly.post(`/api/chats/${enc(id)}/update`, { archived, stop });
+      shell.applySummary(summary); return id;
+    }));
+    const failures = results.filter(result => result.status === 'rejected');
+    if (failures.length) toast(failures.map(result => result.reason.message).join('; '), { error: true });
+    return results.filter(result => result.status === 'fulfilled').map(result => result.value);
+  };
+  const activeId = poly.state.chatId;
+  const nextId = activeId && targets.includes(activeId) ? shell.neighborChat?.(activeId, targets) ?? null : null;
+  const done = await change(targets, true, running);
+  // Leave an archived open chat before showing the Undo toast (route changes dismiss existing toasts).
+  if (activeId && done.includes(activeId)) await leaveIfGone(activeId, nextId);
+  if (done.length) {
+    const restore = async value => {
+      const redoActive = value ? poly.state.chatId : null;
+      const redoNext = redoActive && done.includes(redoActive) ? shell.neighborChat?.(redoActive, done) ?? null : null;
+      const changed = await change(done, value);
+      if (redoActive && changed.includes(redoActive)) await leaveIfGone(redoActive, redoNext);
+      if (changed.length !== done.length) throw new Error('Some chats could not be restored. See the reported errors.');
+    };
+    const entry = poly.undo.push({ location: { chatId: done[0] }, label: 'Archived chats restored', undo: () => restore(false), redo: () => restore(true) });
+    if (done.length === chats.length) toast(`Archived ${done.length} chats`, { action: 'Undo', run: () => Promise.resolve(entry.undo()).catch(shell.fail) });
+  }
 }
 // Unarchive chat: restores it to its project in the sidebar without switching to it.
 export async function unarchiveChat(chatId) {
@@ -679,6 +770,8 @@ export async function deleteChat(chatId) {
   const yes = await askAbout(chatId, busy ? { ...stopAndDelete(chatId), body: `${stopAndDelete(chatId).body}${after}` }
     : { title: isSideChat(chat) ? 'Delete side chat?' : 'Delete chat?', body: `${quoted(chatId)} will be deleted.${after}`, confirm: 'Delete', danger: true });
   if (!yes) return;
+  // Capture visual neighbor BEFORE deletion removes the row (including if SSE `index` overtakes the HTTP response).
+  const nextId = !isSideChat(chat) && poly.state.chatId === chatId ? shell.neighborChat?.(chatId) ?? null : null;
   let failed;
   try { failed = await deleteOne(chatId, busy); }
   catch (error) {
@@ -694,35 +787,48 @@ export async function deleteChat(chatId) {
   }
   lastDeleted = chatId;
   await shell.readProjects();
-  await leaveIfGone(chatId);
+  await leaveIfGone(chatId, nextId);
   const undo = async () => {
     if (lastDeleted !== chatId) throw new Error('Only the chat deleted last can be brought back.');
     await poly.post(`/api/chats/${enc(chatId)}/restore`, {});
     lastDeleted = null;
     await shell.readProjects();
   };
-  const redo = async () => { await deleteOne(chatId); lastDeleted = chatId; await shell.readProjects(); };
+  const redo = async () => {
+    const redoNext = poly.state.chatId === chatId ? shell.neighborChat?.(chatId) ?? null : null;
+    await deleteOne(chatId);
+    lastDeleted = chatId;
+    await shell.readProjects();
+    await leaveIfGone(chatId, redoNext);
+  };
   const entry = poly.undo.push({ location: { chatId }, restoreFirst: true, label: 'Chat restored', undo, redo });
   toast(failed.length ? `Chat deleted. ${failed.join(' ')}` : 'Chat deleted', { error: failed.length > 0, action: 'Undo', run: () => Promise.resolve(entry.undo()).catch(shell.fail) });
 }
 // Several chats deleted (the sidebar's selection, History's Delete all archived): each by `deleteOne`, the failures said
 // together; no Undo, since the engine brings back only the chat deleted last.
 export async function deleteMany(ids, stop = false) {
+  const activeId = poly.state.chatId;
+  const nextId = activeId && ids.includes(activeId) ? shell.neighborChat?.(activeId, ids) ?? null : null;
   const results = await Promise.allSettled(ids.map(id => deleteOne(id, stop).then(failed => ({ id, failed }))));
   const done = results.filter(result => result.status === 'fulfilled').map(result => result.value);
   const refused = results.filter(result => result.status === 'rejected').map(result => result.reason.message);
   const failed = done.flatMap(item => item.failed);
   if (done.length) lastDeleted = null;
   await shell.readProjects();
+  const doneIds = done.map(item => item.id);
+  if (activeId && doneIds.includes(activeId)) await leaveIfGone(activeId, nextId);
   toast([`Deleted ${plural(done.length, 'chat', 'chats')}`, refused.length ? `${refused.length} could not be deleted: ${refused.join('; ')}` : '', ...failed].filter(Boolean).join('. '),
     { error: refused.length + failed.length > 0 });
-  return done.map(item => item.id);
+  return doneIds;
 }
-// When the chat on screen has left the list, its project's next chat opens.
-async function leaveIfGone(chatId = poly.state.chatId) {
+// When the chat on screen has left the list, move to its visual neighbor in the sidebar (or a clean New chat if none
+// remain in the project/section) without scrolling or unfolding the sidebar.
+export async function leaveIfGone(chatId = poly.state.chatId, nextId = null) {
   if (!chatId || poly.state.chatId !== chatId || shell.chatSummary(chatId)) return;
+  const target = nextId && nextId !== chatId && shell.chatSummary(nextId) ? nextId : null;
+  if (target) { await poly.openChat(target, { reveal: false }); return; }
   const project = poly.state.project;
-  if (project && shell.projectById(project.id)) await poly.openProject(project.id);
+  if (project && shell.projectById(project.id)) await poly.newChat(project.id, { reveal: false });
 }
 
 // ---- User tags -------------------------------------------------------------------------------------------------------
@@ -740,6 +846,8 @@ export function mount() {
   commands.register('project.add', { title: 'Add Project…', key: '⌘O', run: path => (typeof path === 'string' && path ? shell.ready.then(() => addProject(path)) : addProject()) });
   // Command for creating a new folder from scratch (Add project opens the native folder picker directly).
   commands.register('project.new-folder', { title: 'New Project from Scratch…', run: () => addProject(null, { scratch: true }) });
+  commands.register('project.clone', { title: 'Clone Repository…', run: () => cloneRepository().catch(shell.fail) });
+  commands.register('chat.from-pr', { title: 'Start Chat on Pull Request…', run: () => (poly.state.project && !poly.state.project.standalone ? startPrChat(poly.state.project.id).catch(shell.fail) : false) });
   commands.register('project.import', { title: 'Import Projects…', run: () => importProjects() });
   commands.register('project.action', {
     title: 'Run Project Action', key: '⇧⌘D',
@@ -767,6 +875,6 @@ export function mount() {
 }
 export async function newStandaloneChat() {
   const chat = await poly.post('/api/standalone-chat', {});
-  await shell.readProjects(); await poly.openChat(chat.id);
+  await shell.readProjects(); await poly.openChat(chat.id, { reveal: true });
 }
 export function openProjects(...args) { return import('./final-projects/dialogs.js').then(module => module.openProjects(...args)); }

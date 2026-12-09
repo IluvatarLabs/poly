@@ -1,7 +1,7 @@
 // Dialogs and the Projects page are loaded only at their first use.
 import { poly, shell } from '../core.js';
 import { connectionLabel, connectionOption } from '../final-sidebar/shared.js';
-import { addFolders, addOne, afterAdding, agentName, baseName, cliName, folderWords, machineName, nextTagColor, notConnected, pinProject, plural, projectMark, projectMenu, putProject, removeProject, sameFolder, setChatTitle, summaryOf, TAG_COLORS, tagDot, titleOf } from '../projects.js';
+import { addFolders, addOne, afterAdding, age, agentName, baseName, cliName, folderWords, machineName, nextTagColor, notConnected, pinProject, plural, projectMark, projectMenu, putProject, removeProject, sameFolder, setChatTitle, summaryOf, TAG_COLORS, tagDot, titleOf } from '../projects.js';
 const { el, icon, menu, toast } = poly.ui;
 const enc = encodeURIComponent;
 
@@ -25,9 +25,12 @@ export async function addProject(path = null, { scratch = false } = {}) {
     if (folder) input.value = folder;
   } }, 'Choose folder…') : null;
   machine.addEventListener('change', () => { if (browse) browse.hidden = Boolean(machine.value); });
+  let close = null;
+  const cloneBtn = el('button', { type: 'button', class: 'btn', onclick: () => { close?.(null); cloneRepository().catch(shell.fail); } }, 'Clone repository…');
   return shell.dialog({
     // "Create project" dialog: target machine (when remotes are connected) and source folder.
-    title: 'Create project', submit: 'Create project',
+    title: 'Create project', submit: 'Create project', extra: cloneBtn,
+    onOpen: (_node, finish) => { close = finish; },
     body: [connected.length ? el('label', { class: 'field' }, el('span', null, 'Machine'), machine) : null,
       el('div', { class: 'field' }, el('span', null, 'Source folder'), mode, el('div', { class: 'order-item' }, input, browse))].filter(Boolean),
     onSubmit: async () => {
@@ -40,6 +43,277 @@ export async function addProject(path = null, { scratch = false } = {}) {
         throw error;
       }
       await afterAdding([added]);
+      return true;
+    },
+  });
+}
+
+function repoNameFromUrl(raw) {
+  const clean = String(raw || '').trim().replace(/[?#].*$/, '').replace(/\/+$/, '').replace(/\.git$/i, '');
+  const tail = clean.split(/[/:]/).pop() || '';
+  return tail && tail !== '.' && tail !== '..' ? tail : '';
+}
+
+function defaultCloneParent() {
+  const active = poly.state.project && !poly.state.project.standalone && !poly.state.project.connection ? poly.state.project.path : '';
+  const first = active || (poly.state.projects || []).find(p => !p.standalone && !p.connection && p.path)?.path || '';
+  if (!first) return '~';
+  const clean = first.replace(/\/+$/, '');
+  const cut = clean.lastIndexOf('/');
+  return cut > 0 ? clean.slice(0, cut) : '~';
+}
+
+// Clone a GitHub repository (`gh repo list` + `gh repo clone`) or any Git URL (`git clone`) into a chosen folder and
+// open it as a project.
+export function cloneRepository() {
+  const connected = (poly.state.connections || []).filter(c => c.state === 'connected');
+  const machine = el('select', { class: 'input', 'aria-label': 'Machine' }, el('option', { value: '' }, 'Local'), connected.map(connectionOption));
+  const source = el('select', { class: 'input', 'aria-label': 'Clone source' },
+    el('option', { value: 'github' }, 'GitHub (via gh)'),
+    el('option', { value: 'url' }, 'Git URL'));
+  const ghSearch = el('input', { class: 'input', type: 'search', placeholder: 'Search your repositories or type owner/name', autocomplete: 'off', 'aria-label': 'GitHub repository' });
+  ghSearch.spellcheck = false;
+  const ghList = el('div', { class: 'dialog-scroll folder-list', role: 'radiogroup', 'aria-label': 'GitHub repositories' });
+  const ghWrap = el('div', { class: 'field pick-field' }, el('span', null, 'Repository'), ghSearch, ghList);
+
+  const urlInput = el('input', { class: 'input', placeholder: 'https://github.com/owner/repo.git or git@github.com:owner/repo.git', autocomplete: 'off', 'aria-label': 'Git URL' });
+  urlInput.spellcheck = false;
+  const urlWrap = el('label', { class: 'field', hidden: true }, el('span', null, 'Repository URL'), urlInput);
+
+  const parentInput = el('input', { class: 'input', value: defaultCloneParent(), placeholder: '~/projects', autocomplete: 'off', 'aria-label': 'Parent folder' });
+  parentInput.spellcheck = false;
+  const browse = poly.app.native ? el('button', { type: 'button', class: 'btn', onclick: async () => {
+    const folder = await poly.app.pickFolder();
+    if (folder) { parentInput.value = folder; updatePreview(); }
+  } }, 'Choose folder…') : null;
+  const nameInput = el('input', { class: 'input', placeholder: 'repo-name', autocomplete: 'off', 'aria-label': 'Folder name' });
+  nameInput.spellcheck = false;
+  const branchInput = el('input', { class: 'input', placeholder: 'Default branch', autocomplete: 'off', 'aria-label': 'Branch (optional)' });
+  branchInput.spellcheck = false;
+  const preview = el('p', { class: 'setting-hint' });
+
+  let manualName = false;
+  let selectedRepo = '';
+  let repos = null;
+  let loadTicket = 0;
+
+  const destinationPath = () => {
+    const base = parentInput.value.trim().replace(/\/+$/, '');
+    const child = nameInput.value.trim().replace(/^\/+|\/+$/g, '');
+    if (!base && !child) return '';
+    return base ? (child ? `${base}/${child}` : base) : child;
+  };
+  const updatePreview = () => {
+    const dest = destinationPath();
+    preview.textContent = dest ? `Clones into ${dest}` : '';
+  };
+  const setAutoName = value => {
+    if (!manualName && value) { nameInput.value = value; updatePreview(); }
+  };
+
+  nameInput.addEventListener('input', () => { manualName = Boolean(nameInput.value.trim()); updatePreview(); });
+  parentInput.addEventListener('input', updatePreview);
+  urlInput.addEventListener('input', () => setAutoName(repoNameFromUrl(urlInput.value)));
+
+  function drawRepos() {
+    if (!Array.isArray(repos)) return;
+    const words = ghSearch.value.trim().toLowerCase();
+    const shown = repos.filter(repo => !words || `${repo.nameWithOwner} ${repo.description}`.toLowerCase().includes(words));
+    if (selectedRepo && !shown.some(repo => repo.nameWithOwner === selectedRepo)) selectedRepo = '';
+    if (!shown.length) {
+      ghList.replaceChildren(el('p', { class: 'pick-state' }, words ? 'No matching repositories in your list. Submit owner/name directly to clone it.' : 'No GitHub repositories found.'));
+      return;
+    }
+    ghList.replaceChildren(...shown.map(repo => {
+      const checked = selectedRepo === repo.nameWithOwner;
+      const radio = el('input', { type: 'radio', name: 'clone-gh-repo', value: repo.nameWithOwner, checked });
+      const detail = [repo.description, repo.pushedAt ? age(repo.pushedAt) : ''].filter(Boolean).join(' · ');
+      const row = el('label', { class: `pick-row${checked ? ' selected' : ''}`, title: repo.url },
+        radio,
+        el('span', { class: 'pick-text' },
+          el('span', { class: 'pick-name' }, repo.nameWithOwner),
+          detail ? el('span', { class: 'pick-detail' }, detail) : null),
+        repo.isPrivate ? el('span', { class: 'badge' }, 'Private') : null,
+        repo.isArchived ? el('span', { class: 'badge' }, 'Archived') : null);
+      radio.addEventListener('change', () => {
+        selectedRepo = repo.nameWithOwner;
+        setAutoName(repo.name || repo.nameWithOwner.split('/').pop() || '');
+        for (const item of ghList.querySelectorAll('.pick-row')) item.classList.toggle('selected', item === row);
+      });
+      return row;
+    }));
+  }
+
+  function loadRepos() {
+    const mine = ++loadTicket;
+    repos = null;
+    ghList.replaceChildren(el('p', { class: 'pick-state' }, el('span', { class: 'spinner' }), 'Loading GitHub repositories…'));
+    const query = machine.value ? `?connection=${enc(machine.value)}` : '';
+    poly.get(`/api/git/github-repos${query}`).then(
+      list => {
+        if (mine !== loadTicket) return;
+        repos = Array.isArray(list) ? list : [];
+        drawRepos();
+      },
+      error => {
+        if (mine !== loadTicket) return;
+        ghList.replaceChildren(el('div', { class: 'pick-state failed' },
+          el('span', { class: 'spacer' }, error.message),
+          el('button', { type: 'button', class: 'btn', onclick: loadRepos }, 'Retry')));
+      },
+    );
+  }
+
+  ghSearch.addEventListener('input', () => {
+    const typed = ghSearch.value.trim();
+    if (/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(typed) || /^(?:https?:\/\/|ssh:\/\/|git@)/i.test(typed)) {
+      selectedRepo = '';
+      setAutoName(repoNameFromUrl(typed));
+    }
+    drawRepos();
+  });
+
+  const syncSource = () => {
+    const isGithub = source.value === 'github';
+    ghWrap.hidden = !isGithub;
+    urlWrap.hidden = isGithub;
+    if (isGithub && repos === null) loadRepos();
+    if (!isGithub) setAutoName(repoNameFromUrl(urlInput.value));
+  };
+  source.addEventListener('change', syncSource);
+  machine.addEventListener('change', () => {
+    selectedRepo = '';
+    if (browse) browse.hidden = Boolean(machine.value);
+    if (machine.value && parentInput.value === defaultCloneParent()) { parentInput.value = '~'; updatePreview(); }
+    if (source.value === 'github') loadRepos();
+  });
+  updatePreview();
+
+  return shell.dialog({
+    title: 'Clone repository', className: 'dialog-wide clone-dialog', submit: 'Clone & open',
+    body: [
+      connected.length ? el('label', { class: 'field' }, el('span', null, 'Machine'), machine) : null,
+      el('label', { class: 'field' }, el('span', null, 'Source'), source),
+      ghWrap,
+      urlWrap,
+      el('div', { class: 'field' }, el('span', null, 'Clone into'), el('div', { class: 'order-item' }, parentInput, browse)),
+      el('label', { class: 'field' }, el('span', null, 'Folder name'), nameInput),
+      el('label', { class: 'field' }, el('span', null, 'Branch (optional)'), branchInput),
+      preview,
+    ].filter(Boolean),
+    onOpen: () => { syncSource(); },
+    onSubmit: async () => {
+      const dest = destinationPath();
+      if (!dest) throw new Error('Enter a destination folder and folder name.');
+      const isGithub = source.value === 'github';
+      const repo = isGithub ? (selectedRepo || ghSearch.value.trim()) : '';
+      const url = isGithub ? '' : urlInput.value.trim();
+      if (isGithub && !repo) throw new Error('Select a GitHub repository or enter owner/name.');
+      if (!isGithub && !url) throw new Error('Enter a Git repository URL.');
+      const body = {
+        source: source.value,
+        ...(isGithub ? { repository: repo } : { url }),
+        destination: dest,
+        ...(branchInput.value.trim() ? { branch: branchInput.value.trim() } : {}),
+        ...(machine.value ? { connection: machine.value } : {}),
+      };
+      const project = await poly.post('/api/projects/clone', body);
+      await afterAdding([{ project, known: Boolean(shell.projectById(project.id)) }]);
+      toast(`Cloned ${project.name}`);
+      return true;
+    },
+  });
+}
+
+// Check out a GitHub pull request into a dedicated worktree (`gh pr checkout`) and open a chat in it.
+export function startPrChat(projectId) {
+  const project = shell.projectById(projectId);
+  if (!project || project.standalone) return undefined;
+  if (notConnected(project)) { toast(`${machineName(project.connection)} is not connected.`, { error: true }); return undefined; }
+
+  const input = el('input', { class: 'input', type: 'search', placeholder: 'Search open PRs or enter #number / PR URL', autocomplete: 'off', 'aria-label': 'Pull request' });
+  input.spellcheck = false;
+  const list = el('div', { class: 'dialog-scroll folder-list', role: 'radiogroup', 'aria-label': 'Open pull requests' });
+
+  let prs = null;
+  let selectedPr = '';
+  let submitForm = null;
+  let loadTicket = 0;
+
+  function drawPrs() {
+    if (!Array.isArray(prs)) return;
+    const words = input.value.trim().toLowerCase();
+    const shown = prs.filter(pr => !words || `#${pr.number} ${pr.number} ${pr.title} ${pr.headRefName} ${pr.author}`.toLowerCase().includes(words));
+    if (selectedPr && !shown.some(pr => `#${pr.number}` === selectedPr)) selectedPr = '';
+    if (!shown.length) {
+      list.replaceChildren(el('p', { class: 'pick-state' }, words ? 'No matching open PRs. Submit a PR number or GitHub link directly.' : 'No open pull requests found.'));
+      return;
+    }
+    list.replaceChildren(...shown.map(pr => {
+      const value = `#${pr.number}`;
+      const checked = selectedPr === value;
+      const radio = el('input', { type: 'radio', name: 'pr-chat-pick', value, checked });
+      const meta = [`${pr.headRefName} → ${pr.baseRefName}`, pr.author ? `@${pr.author}` : '', pr.updatedAt ? age(pr.updatedAt) : ''].filter(Boolean).join(' · ');
+      const row = el('label', { class: `pick-row${checked ? ' selected' : ''}`, title: pr.url },
+        radio,
+        el('span', { class: 'pick-text' },
+          el('span', { class: 'pick-name' }, `#${pr.number} ${pr.title}`),
+          el('span', { class: 'pick-detail' }, meta)),
+        pr.draft ? el('span', { class: 'badge' }, 'Draft') : null);
+      radio.addEventListener('change', () => {
+        selectedPr = value;
+        for (const item of list.querySelectorAll('.pick-row')) item.classList.toggle('selected', item === row);
+      });
+      row.addEventListener('dblclick', () => { selectedPr = value; submitForm?.(); });
+      return row;
+    }));
+  }
+
+  function loadPrs() {
+    const mine = ++loadTicket;
+    prs = null;
+    list.replaceChildren(el('p', { class: 'pick-state' }, el('span', { class: 'spinner' }), 'Loading open pull requests…'));
+    poly.get(`/api/projects/${enc(projectId)}/prs`).then(
+      rows => {
+        if (mine !== loadTicket) return;
+        prs = Array.isArray(rows) ? rows : [];
+        drawPrs();
+      },
+      error => {
+        if (mine !== loadTicket) return;
+        list.replaceChildren(el('div', { class: 'pick-state failed' },
+          el('span', { class: 'spacer' }, error.message),
+          el('button', { type: 'button', class: 'btn', onclick: loadPrs }, 'Retry')));
+      },
+    );
+  }
+
+  input.addEventListener('input', () => {
+    const typed = input.value.trim();
+    if (/^#?\d+$/.test(typed) || /^https?:\/\//i.test(typed)) selectedPr = '';
+    drawPrs();
+  });
+
+  return shell.dialog({
+    title: connectionLabel(project.connection, `Start chat on pull request · ${project.name}`),
+    className: 'dialog-wide pr-dialog',
+    submit: 'Check out & open',
+    body: [
+      el('div', { class: 'field pick-field' }, el('span', null, 'Pull request'), input, list),
+      el('p', { class: 'setting-hint' }, 'Checks out the pull request into its own worktree without changing your main checkout.'),
+    ],
+    onOpen: node => {
+      const form = node.querySelector('form');
+      submitForm = () => form?.requestSubmit();
+      loadPrs();
+    },
+    onSubmit: async () => {
+      const pr = selectedPr || input.value.trim();
+      if (!pr) throw new Error('Select a pull request or enter a PR number or GitHub link.');
+      const chat = await poly.post(`/api/projects/${enc(projectId)}/pr-chat`, { pr });
+      await shell.readProjects();
+      await poly.openChat(chat.id, { reveal: true });
+      toast(`Opened ${chat.title || 'PR chat'}`);
       return true;
     },
   });
@@ -517,14 +791,14 @@ export async function moveChatProject(chatId, to = undefined) {
     if (!target || target.id === summary?.project) return false;
     if (!await moveTo(chatId, target.id, target.name)) return false;
     toast(`Moved to ${target.name}`);
-    if (poly.state.chatId === chatId) await poly.openChat(chatId);
+    if (poly.state.chatId === chatId) await poly.openChat(chatId, { reveal: true });
     return true;
   }
   const target = el('select', { class: 'input', 'aria-label': 'Project' }, el('option', { value: '' }, 'No project'), options.map(p => el('option', { value: p.id }, p.name)));
   target.value = options.some(p => p.id === summary?.project) ? summary.project : '';
   return shell.dialog({ title: 'Move chat to project', body: target, submit: 'Move', onSubmit: async () => {
     if (!await moveTo(chatId, target.value || null, options.find(p => p.id === target.value)?.name || 'project')) return false;
-    await poly.openChat(chatId); return true;
+    await poly.openChat(chatId, { reveal: true }); return true;
   } });
 }
 // "Continue in a new chat…" delegates to the unified Fork dialog in fresh-context mode.
@@ -602,7 +876,7 @@ export async function forkChat(chatId, from = null, { mode: initialMode = null }
   onSubmit: async () => {
     if (mode === 'fresh') {
       const made = await poly.post(`/api/chats/${enc(chatId)}/continue-chat`, { worktree: worktree.checked });
-      await shell.readProjects(); await poly.openChat(made.id);
+      await shell.readProjects(); await poly.openChat(made.id, { reveal: true });
       if (made.draft) poly.composer.fill(made.draft);
       return true;
     }
@@ -610,7 +884,7 @@ export async function forkChat(chatId, from = null, { mode: initialMode = null }
     const made = await poly.post(`/api/chats/${enc(chatId)}/fork`, { turn, worktree: worktree.checked, agent: choice.agent });
     // What the control shows, "Default model" and the CLI's own effort included (null), is the new chat's selection.
     await poly.post(`/api/chats/${enc(made.id)}/select`, { agent: choice.agent, model: choice.model ?? null, effort: choice.effort ?? null });
-    await shell.readProjects(); await poly.openChat(made.id); return true;
+    await shell.readProjects(); await poly.openChat(made.id, { reveal: true }); return true;
   } }).finally(() => { control?.dispose(); control = null; });
 }
 // Rename chat dialog with the current title pre-selected.
@@ -848,18 +1122,20 @@ export async function openProjects() {
       const search = el('input', { class: 'input', type: 'search', placeholder: 'Search projects', 'aria-label': 'Search projects' });
       const list = el('div', { class: 'dialog-scroll' });
       host.append(el('section', { class: 'wb-fill item-tab' }, el('h2', null, 'Projects'),
-        el('div', { class: 'pick-row' }, search, el('button', { type: 'button', class: 'btn', onclick: () => addProject().catch(shell.fail) }, 'New project')),
+        el('div', { class: 'pick-row' }, search,
+          el('button', { type: 'button', class: 'btn', onclick: () => cloneRepository().catch(shell.fail) }, 'Clone repository…'),
+          el('button', { type: 'button', class: 'btn', onclick: () => addProject().catch(shell.fail) }, 'New project')),
         el('div', { class: 'pick-row' }, el('span', { class: 'spacer' }, 'Name'), el('span', null, 'Updated')), list));
       const act = run => () => Promise.resolve(run()).catch(shell.fail);
       function draw() {
         const query = search.value.trim().toLocaleLowerCase();
         const projects = shell.ordered(poly.state.projects).filter(p => !p.standalone && `${p.name} ${p.path}`.toLocaleLowerCase().includes(query));
         list.replaceChildren(...(projects.length ? projects.map(project => el('div', { class: 'pick-row' },
-          el('button', { type: 'button', class: 'side-row spacer', title: folderWords(project, project.path), onclick: act(() => poly.openProject(project.id)) },
+          el('button', { type: 'button', class: 'side-row spacer', title: folderWords(project, project.path), onclick: act(() => poly.openProject(project.id, { reveal: true })) },
             projectMark(project), el('span', { class: 'side-label' }, project.name)),
           el('time', { datetime: project.updatedAt || '', title: project.updatedAt || 'No recorded update' }, project.updatedAt ? poly.ui.time(project.updatedAt) : '—'),
           el('button', { type: 'button', class: 'icon-btn', title: project.pinned ? 'Unpin' : 'Pin', 'aria-label': `${project.pinned ? 'Unpin' : 'Pin'} ${project.name}`, onclick: act(() => pinProject(project.id)) }, icon('pin')),
-          el('button', { type: 'button', class: 'icon-btn', title: `New chat in ${project.name}`, 'aria-label': `New chat in ${project.name}`, disabled: !project.available || notConnected(project), onclick: act(() => poly.newChat(project.id)) }, icon('plus')),
+          el('button', { type: 'button', class: 'icon-btn', title: `New chat in ${project.name}`, 'aria-label': `New chat in ${project.name}`, disabled: !project.available || notConnected(project), onclick: act(() => poly.newChat(project.id, { reveal: true })) }, icon('plus')),
           el('button', { type: 'button', class: 'icon-btn', title: 'More', 'aria-label': `${project.name} options`, 'aria-haspopup': 'menu', onclick: event => projectMenu(event.currentTarget, project.id) }, icon('more'))))
           : [el('p', { class: 'pick-state' }, query ? 'No matching projects.' : 'No projects.')]));
       }

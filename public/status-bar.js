@@ -137,6 +137,11 @@ export function mount(frame) {
     type: 'button', class: 'status-item status-usage', hidden: true,
     onclick: event => poly.commands.run('usage.open', event.currentTarget),
   });
+  // Quiet "Restart to Update" button, shown ONLY when Sparkle has downloaded an update waiting for Quit.
+  const updateBtn = el('button', {
+    type: 'button', class: 'status-item status-update', hidden: true,
+    onclick: () => window.webkit?.messageHandlers?.mac?.postMessage({ action: 'restartToUpdate' }).catch(shell.fail),
+  });
   // Settings button at the status bar's right end (with a sidebar-top fallback when the bar is hidden).
   const settingsBtn = el('button', {
     type: 'button', class: 'status-item status-settings', title: 'Settings (⌘,)', 'aria-label': 'Settings',
@@ -149,7 +154,7 @@ export function mount(frame) {
   drawSettingsTitle();
 
   left.append(machine, git, attention, ports, terminals, cua);
-  right.append(agents, model, context, usage, settingsBtn);
+  right.append(agents, model, context, usage, updateBtn, settingsBtn);
   bar.append(left, right);
   frame.append(bar);
 
@@ -667,6 +672,53 @@ export function mount(frame) {
     usage.replaceChildren(...[mark, el('span', { class: 'status-words' }, named ? [el('span', { class: 'status-long' }, `${windowName} `), label] : label)].filter(Boolean));
     usage.title = figureShown ? figure.title : ring.title;
     usage.setAttribute('aria-label', `Usage. ${usage.title.replace(/\n/g, ' ')}`);
+  }
+
+  // ---- 6b. Pending Sparkle update & native diagnostics bridge (Mac app only; zero chrome when up to date) ------------
+  let pendingUpdate = null;
+  let unregisterRestart = null;
+  function drawUpdate() {
+    const ready = Boolean(pendingUpdate?.ready);
+    updateBtn.hidden = !ready;
+    if (!ready) {
+      unregisterRestart?.();
+      unregisterRestart = null;
+      return;
+    }
+    const version = typeof pendingUpdate.version === 'string' && pendingUpdate.version.trim() ? pendingUpdate.version.trim() : '';
+    updateBtn.replaceChildren(
+      icon('refresh'),
+      el('span', { class: 'status-words status-long' }, 'Restart to Update'),
+      el('span', { class: 'status-words status-short' }, 'Update'),
+    );
+    updateBtn.title = version ? `Poly ${version} is ready to install.\nClick to restart and update` : 'An update is ready to install.\nClick to restart and update';
+    updateBtn.setAttribute('aria-label', version ? `Restart to update to Poly ${version}` : 'Restart to update');
+    unregisterRestart?.();
+    unregisterRestart = poly.commands.register('app.restart-to-update', {
+      title: version ? `Restart to Update (${version})` : 'Restart to Update',
+      run: () => window.webkit?.messageHandlers?.mac?.postMessage({ action: 'restartToUpdate' }).catch(shell.fail),
+    });
+  }
+  function applyPendingUpdate(raw) {
+    let parsed = raw;
+    if (typeof raw === 'string') {
+      try { parsed = JSON.parse(raw); } catch { return; }
+    }
+    pendingUpdate = parsed && typeof parsed === 'object' && parsed.ready === true
+      ? { ready: true, version: String(parsed.version || ''), build: String(parsed.build || '') }
+      : null;
+    drawUpdate();
+  }
+  const macHandler = window.webkit?.messageHandlers?.mac;
+  if (macHandler) {
+    poly.commands.register('mac.update', { run: arg => { applyPendingUpdate(arg); return true; } });
+    poly.commands.register('mac.diagnostics-copied', { run: () => { poly.ui.toast('Copied redacted diagnostics to clipboard.'); return true; } });
+    poly.commands.register('mac.copy-diagnostics', {
+      title: 'Copy Diagnostics',
+      run: () => macHandler.postMessage({ action: 'copyDiagnostics' })
+        .then(() => poly.ui.toast('Copied redacted diagnostics to clipboard.'), shell.fail),
+    });
+    macHandler.postMessage({ action: 'pendingUpdate' }).then(applyPendingUpdate, () => {});
   }
 
   // ---- Observe only the focused composer's indicator nodes (never the text input) ------------------------------------

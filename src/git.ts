@@ -9,8 +9,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { gitExecutable } from './binaries.ts';
-import type { FileChange, GitCommit, GitContents, GitPatch, GitPatchSource, GitReadingAdded, GitView, HunkInput, PrInput, TurnTree } from './contract.ts';
-import { checkRelative, confirmAbove, veryLarge } from '../server/explorer.ts';
+import type { CloneRepoInput, FileChange, GitCommit, GitContents, GitPatch, GitPatchSource, GitReadingAdded, GitView, GithubRepository, HunkInput, PrInput, TurnTree, UpdateFromBaseResult } from './contract.ts';
+import { checkRelative, confirmAbove, refusedPaths, veryLarge } from '../server/explorer.ts';
 
 // An error with the HTTP status the server returns for it.
 const failure = (message: string, status: number) => Object.assign(new Error(message), { status });
@@ -1172,6 +1172,214 @@ export async function gitForcePush(folder: GitFolder): Promise<void> {
 export async function gitAbort(folder: GitFolder, kind: 'merge' | 'rebase'): Promise<void> {
   if (kind !== 'merge' && kind !== 'rebase') throw failure('Abort a merge or a rebase.', 400);
   await must(ownGit(folder.path, [kind, '--abort']));
+}
+
+/**
+ * Pure native Git update from base: fetches the base branch when it is a remote-tracking ref and merges it into the
+ * current checkout (`git merge --no-edit <base>`). Never sends prompts or messages to any agent. When merge conflicts
+ * occur (`MERGE_HEAD` present), returns `{ status: 'conflicts', ... }` so Poly's existing Review conflicts UI takes over.
+ */
+export async function gitUpdateFromBase(folder: GitFolder, chosen?: string): Promise<UpdateFromBaseResult> {
+  const run = gitIn(folder.path);
+  if (await repository(run) === null) throw failure('No Git repository in this folder.', 404);
+  const gitDirRes = await run(['rev-parse', '--git-dir']);
+  if (gitDirRes.status !== 0) throw refusal(gitDirRes);
+  const gitDir = path.resolve(folder.path, text(gitDirRes).replace(/\r?\n$/, ''));
+  const activeOps = await Promise.all(['MERGE_HEAD', 'rebase-merge', 'rebase-apply']
+    .map(name => fs.promises.access(path.join(gitDir, name)).then(() => true, () => false)));
+  if (activeOps.some(Boolean)) throw failure('Finish or abort the current merge or rebase before updating from base.', 409);
+
+  const branchRes = await run(['symbolic-ref', '--quiet', '--short', 'HEAD']);
+  const branchName = branchRes.status === 0 ? text(branchRes).trim() : null;
+  const refs = await refsOf(run, branchName);
+  const trimmed = typeof chosen === 'string' && chosen.trim() ? chosen.trim() : undefined;
+  const against = trimmed ? await baseNamed(run, refs, branchName, trimmed) : baseAgainst(refs, branchName);
+  if (!against) throw trimmed ? notABase(trimmed) : failure('This branch has no base branch to update from.', 409);
+
+  if (against.startsWith('refs/remotes/')) {
+    const rest = against.slice('refs/remotes/'.length);
+    const remotesRes = await run(['remote']);
+    if (remotesRes.status !== 0) throw refusal(remotesRes);
+    const remotes = text(remotesRes).split('\n').map(line => line.trim()).filter(Boolean).sort((a, b) => b.length - a.length);
+    const remote = remotes.find(name => rest.startsWith(`${name}/`));
+    if (remote) {
+      const remoteBranch = rest.slice(remote.length + 1);
+      if (remoteBranch) {
+        const fetched = await ownGit(folder.path, ['fetch', '--prune', '--', remote, `+refs/heads/${remoteBranch}:${against}`], 3 * 60_000);
+        if (fetched.status !== 0) throw refusal(fetched);
+      }
+    }
+  }
+
+  const baseLabel = shortRef(against);
+  const merged = await ownGit(folder.path, ['merge', '--no-edit', against], 5 * 60_000);
+  if (merged.status === 0) {
+    const outText = text(merged).trim();
+    const upToDate = /\bAlready up[- ]to[- ]date\b/i.test(outText);
+    return {
+      status: upToDate ? 'up-to-date' : 'merged',
+      base: baseLabel,
+      conflicts: 0,
+      message: outText || (upToDate ? `Already up to date with ${baseLabel}.` : `Updated from ${baseLabel}.`),
+    };
+  }
+  const hasMergeHead = await fs.promises.access(path.join(gitDir, 'MERGE_HEAD')).then(() => true, () => false);
+  if (hasMergeHead) {
+    const unmergedRes = await run(['diff', '--name-only', '--diff-filter=U', '-z']);
+    const conflicted = unmergedRes.status === 0 ? text(unmergedRes).split('\0').filter(Boolean) : [];
+    return {
+      status: 'conflicts',
+      base: baseLabel,
+      conflicts: conflicted.length,
+      message: `Merge conflicts with ${baseLabel}. Resolve them in Changes or abort the merge.`,
+    };
+  }
+  throw refusal({ ...merged, stderr: [merged.stderr.trim(), text(merged).trim()].filter(Boolean).join('\n') });
+}
+
+const withoutUrlCredentials = (value: string): string => value.replace(/([a-z][a-z0-9+.-]*:\/\/)([^/\s]+)@/gi, '$1***@');
+const redactResult = (result: GitResult): GitResult => ({
+  ...result,
+  stdout: Buffer.from(withoutUrlCredentials(text(result)), 'utf8'),
+  stderr: withoutUrlCredentials(result.stderr),
+  failed: result.failed ? withoutUrlCredentials(result.failed) : null,
+});
+
+/** Lists repositories accessible to the user's `gh` account via `gh repo list`, newest pushed first. */
+export async function listGithubRepos(limit = 100): Promise<GithubRepository[]> {
+  const safeLimit = Math.max(1, Math.min(200, Math.round(Number(limit) || 100)));
+  const result = await ownGh(os.homedir(), [
+    'repo', 'list', '--limit', String(safeLimit),
+    '--json', 'nameWithOwner,name,description,isPrivate,isArchived,url,pushedAt',
+  ], { timeout: 30_000, maxBuffer: 8 * 1024 * 1024 });
+  if (result.status !== 0) throw refusal(result);
+  let rows: unknown;
+  try { rows = JSON.parse(text(result)); } catch { throw failure('gh returned an unreadable repository list.', 502); }
+  if (!Array.isArray(rows)) throw failure('gh returned an unreadable repository list.', 502);
+  return rows
+    .filter((row): row is Record<string, unknown> => Boolean(row && typeof row === 'object' && typeof (row as { nameWithOwner?: unknown }).nameWithOwner === 'string'))
+    .map(row => ({
+      nameWithOwner: String(row.nameWithOwner),
+      name: typeof row.name === 'string' && row.name ? row.name : String(row.nameWithOwner).split('/').pop() || String(row.nameWithOwner),
+      description: typeof row.description === 'string' ? row.description : '',
+      isPrivate: row.isPrivate === true,
+      isArchived: row.isArchived === true,
+      url: typeof row.url === 'string' ? row.url : `https://github.com/${String(row.nameWithOwner)}`,
+      pushedAt: typeof row.pushedAt === 'string' && row.pushedAt ? row.pushedAt : null,
+    }))
+    .sort((a, b) => (b.pushedAt || '').localeCompare(a.pushedAt || ''));
+}
+
+const GITHUB_SLUG = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
+const SCP_GIT_URL = /^[A-Za-z0-9._-]+@[A-Za-z0-9][A-Za-z0-9.-]*:.+$/;
+const ALLOWED_CLONE_SCHEMES = new Set(['https:', 'http:', 'ssh:', 'git:', 'file:']);
+
+/**
+ * Clones a GitHub repository (`gh repo clone`) or any standard Git URL (`git clone`) into `destination`, using the
+ * user's own `gh` and `git`. Rejects unsafe URL schemes, option injection, and existing or refused destinations, and
+ * strips URL credentials from any error output.
+ */
+export async function cloneRepository(input: CloneRepoInput): Promise<{ path: string }> {
+  if (!input || (input.source !== 'github' && input.source !== 'url')) throw failure('Choose a GitHub repository or Git URL to clone.', 400);
+  if (typeof input.destination !== 'string' || !input.destination.trim()) throw failure('Choose a destination folder.', 400);
+  const rawDest = input.destination.trim();
+  if (!path.isAbsolute(rawDest)) throw failure('Give the destination folder as an absolute path.', 400);
+  const dest = path.resolve(rawDest);
+
+  const branch = typeof input.branch === 'string' && input.branch.trim() ? input.branch.trim() : null;
+  if (branch !== null && (branch.startsWith('-') || /[\s\0]/.test(branch))) throw failure('That is not a valid branch name.', 400);
+
+  let githubTarget = '';
+  let cloneUrl = '';
+  if (input.source === 'github') {
+    const raw = typeof input.repository === 'string' ? input.repository.trim() : '';
+    if (!raw || raw.startsWith('-') || /[\s\0]/.test(raw)) throw failure('Choose a GitHub repository (owner/name).', 400);
+    githubTarget = raw;
+    if (!GITHUB_SLUG.test(raw)) {
+      const normalized = githubRepository(raw);
+      if (!normalized) throw failure('Enter a GitHub repository as owner/name or a GitHub URL.', 400);
+      githubTarget = normalized.replace(/^https:\/\/github\.com\//, '');
+    }
+  } else {
+    const rawUrl = typeof input.url === 'string' ? input.url.trim() : '';
+    if (!rawUrl || rawUrl.startsWith('-') || /[\s\0]/.test(rawUrl)) throw failure('Enter a valid Git repository URL.', 400);
+    if (!SCP_GIT_URL.test(rawUrl)) {
+      let parsedUrl: URL;
+      try { parsedUrl = new URL(rawUrl); } catch { throw failure('Enter a valid Git repository URL (https://, ssh://, git://, or git@host:owner/repo).', 400); }
+      if (!ALLOWED_CLONE_SCHEMES.has(parsedUrl.protocol)) throw failure(`Unsupported Git URL scheme: ${parsedUrl.protocol}`, 400);
+    }
+    cloneUrl = rawUrl;
+  }
+
+  const parent = path.dirname(dest);
+  // Resolve the nearest existing ancestor before creating directories so symlinked ancestors cannot bypass session-store guards.
+  const tail: string[] = [];
+  let ancestor = parent;
+  let realAncestor: string | null = null;
+  for (;;) {
+    try {
+      realAncestor = fs.realpathSync(ancestor);
+      break;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error;
+      try {
+        if (fs.lstatSync(ancestor).isSymbolicLink()) throw failure(`${ancestor} is a broken symbolic link.`, 400);
+      } catch (lstatError) {
+        if (typeof (lstatError as { status?: unknown }).status === 'number') throw lstatError;
+        const lcode = (lstatError as NodeJS.ErrnoException).code;
+        if (lcode !== 'ENOENT' && lcode !== 'ENOTDIR') throw lstatError;
+      }
+      const up = path.dirname(ancestor);
+      if (up === ancestor) break;
+      tail.unshift(path.basename(ancestor));
+      ancestor = up;
+    }
+  }
+  const realParentBefore = realAncestor ? path.join(realAncestor, ...tail) : parent;
+  const realDestBefore = path.join(realParentBefore, path.basename(dest));
+  let realExistingDest: string | null = null;
+  try { realExistingDest = fs.realpathSync(dest); } catch { /* Missing or dangling; handled below. */ }
+  const preCheck = [
+    dest, parent, realDestBefore, realParentBefore,
+    ...(realAncestor ? [realAncestor] : []),
+    ...(realExistingDest ? [realExistingDest] : []),
+  ];
+  if (refusedPaths(preCheck).length) throw failure('Choose a destination outside CLI session stores.', 400);
+  if (realAncestor && !fs.statSync(realAncestor).isDirectory()) throw failure(`${ancestor} is not a folder.`, 400);
+
+  // Use lstatSync so dangling symlinks at dest are also caught as existing entries.
+  let destExists = false;
+  try {
+    fs.lstatSync(dest);
+    destExists = true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error;
+  }
+  if (destExists) throw failure(`There is already a file or folder at ${dest}.`, 409);
+
+  if (fs.existsSync(parent)) {
+    if (!fs.statSync(parent).isDirectory()) throw failure(`${parent} is not a folder.`, 400);
+  } else {
+    fs.mkdirSync(parent, { recursive: true });
+  }
+  const realParent = fs.realpathSync(parent);
+  const realDest = path.join(realParent, path.basename(dest));
+  if (refusedPaths([dest, parent, realParent, realDest]).length) {
+    throw failure('Choose a destination outside CLI session stores.', 400);
+  }
+
+  if (input.source === 'github') {
+    const result = await ownGh(realParent, ['repo', 'clone', githubTarget, realDest, ...(branch ? ['--', '--branch', branch] : [])], { timeout: 30 * 60_000 });
+    if (result.status !== 0) throw refusal(redactResult(result));
+  } else {
+    const result = await ownGit(realParent, ['clone', ...(branch ? ['--branch', branch] : []), '--', cloneUrl, realDest], 30 * 60_000, { literal: false });
+    if (result.status !== 0) throw refusal(redactResult(result));
+  }
+
+  if (!fs.existsSync(realDest) || !fs.statSync(realDest).isDirectory()) throw failure('The repository was not cloned to the destination folder.', 500);
+  return { path: fs.realpathSync.native(realDest) };
 }
 
 /** Switches to a branch, or with `create` creates it here first. */

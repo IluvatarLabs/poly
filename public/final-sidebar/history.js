@@ -26,8 +26,10 @@ const SCOPES = [['folder', 'This folder'], ['project', 'Project'], ['all', 'All'
 // `subagent`/`script`/`other`). Ordinary terminal sessions omit a badge on compact rows; the full view lists every kind.
 const KINDS = { terminal: 'Terminal', script: 'Script', exec: 'Exec', app: 'Codex app', ide: 'IDE', subagent: 'Sub-agent', other: 'Other' };
 const kindLabel = session => (session?.kind === 'app' && session.agent === 'antigravity' ? 'Antigravity app' : KINDS[session?.kind] || '');
-// A session is its CLI's, named as the CLI names itself (Claude Code, Codex, Antigravity).
+// Agents prioritized in History ordering; any other installed ACP agent advertising `session/list` is also queried in parallel.
 const HISTORY_AGENTS = ['claude', 'codex', 'antigravity'];
+const RESUMABLE_CLI = new Set(['claude', 'codex', 'antigravity', 'opencode', 'kilo']);
+const DELETABLE_CLI = new Set(['claude', 'codex', 'antigravity']);
 const CLI_NAMES = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity' };
 const cliName = agent => CLI_NAMES[agent] || agentName(agent);
 // Zed's buckets, a week being the ISO week (`threads_archive_view.rs:68-100`).
@@ -137,12 +139,15 @@ export function mount(host, ctx) {
   host.append(el('div', { class: 'history-head' }, back, field, refresh, optionsButton, fullButton), scopeHost, showHost, listBar, notes, list);
 
   // ---- Reading ---------------------------------------------------------------------------------------------------------
-  // The CLIs that list sessions on a machine: Claude Code, Codex and Antigravity where installed; all three until its
-  // agents are read.
+  // Query installed native CLIs, Antigravity, and installed ACP agents in parallel slots; ACP agents without
+  // `sessionCapabilities.list` return [] silently and never block other listings.
   function cliAgents(machine) {
     const agents = machine ? poly.state.remoteAgents?.[machine] : poly.state.agents;
     if (!agents?.length) return [...HISTORY_AGENTS];
-    return HISTORY_AGENTS.filter(id => agents.some(agent => agent.id === id && agent.installed));
+    const installed = agents.filter(agent => agent.installed).map(agent => agent.id);
+    const core = HISTORY_AGENTS.filter(id => installed.includes(id));
+    const extra = installed.filter(id => !HISTORY_AGENTS.includes(id));
+    return [...core, ...extra];
   }
   // A listing asked again replaces the one before it: an older answer that lands later is dropped.
   function readSlot(entry, name, path, apply) {
@@ -263,8 +268,8 @@ export function mount(host, ctx) {
     let text = searchText.get(owner);
     if (text === undefined) {
       const parts = item.kind === 'chat'
-        ? [item.chat.title, item.chat.id, projectWords(item.chat.project), item.chat.checkout?.branch, item.chat.checkout?.tree?.name, folderOf(item), 'poly', cliName(item.chat.agent), item.chat.agent === 'antigravity' ? 'agy' : '']
-        : [item.session.title, item.session.id, cliName(item.session.agent), item.session.agent === 'antigravity' ? 'agy' : '', item.session.branch, item.session.model, item.session.worktree?.name, placeOf(item), item.session.log,
+        ? [item.chat.title, item.chat.id, projectWords(item.chat.project), item.chat.checkout?.branch, item.chat.checkout?.tree?.name, folderOf(item), 'poly', item.chat.agent, cliName(item.chat.agent), item.chat.agent === 'antigravity' ? 'agy' : '']
+        : [item.session.title, item.session.id, item.session.agent, cliName(item.session.agent), item.session.agent === 'antigravity' ? 'agy' : '', item.session.branch, item.session.model, item.session.worktree?.name, placeOf(item), item.session.log,
           kindLabel(item.session), projectWords(item.session.project)];
       text = parts.filter(Boolean).join(' ').toLowerCase();
       searchText.set(owner, text);
@@ -489,8 +494,9 @@ export function mount(host, ctx) {
     }
     const { session } = item;
     const preview = previews.get(item.key);
-    const words = !preview ? ['Loading…'] : preview.error ? [preview.error]
+    const previewParts = !preview ? ['Loading…'] : preview.error ? [preview.error]
       : [preview.lastMessage && [el('strong', null, 'You: '), preview.lastMessage, '\n\n'], preview.lastReply && [el('strong', null, `${agentName(session.agent)}: `), preview.lastReply]].flat().filter(Boolean);
+    const words = previewParts.length ? previewParts : ['No message preview available.'];
     const gone = session.gone ? `There is no folder at ${session.folder}` : null;
     // Import first, the row's main action (today's Continue in Poly, named for what it does): a Poly chat that continues
     // the session. Resume in New Tab beside it (Orca's "Resume in New Chat"): the session itself in an agent-session tab.
@@ -709,7 +715,7 @@ export function mount(host, ctx) {
         .catch(shell.fail);
       return;
     }
-    poly.openChat(id);
+    poly.openChat(id, { reveal: true });
   }
   function readPreview(item) {
     if (previews.get(item.key)?.lastMessage !== undefined) return;
@@ -794,19 +800,21 @@ export function mount(host, ctx) {
     const compressed = /\.zst$/.test(String(session.log || '')) ? 'The log is compressed' : null;
     const held = holderOf(item);
     const gone = session.gone ? `There is no folder at ${session.folder}` : null;
+    const canResume = RESUMABLE_CLI.has(session.agent);
+    const canDelete = DELETABLE_CLI.has(session.agent);
     menu(anchor, [
       ...(held ? [{ label: 'Open chat', run: () => openChat(held) }]
         : [{ label: 'Import', disabled: Boolean(gone), title: gone, run: () => importSession(item) },
           { label: 'Resume in New Tab', disabled: Boolean(gone), title: gone, run: () => openTab(item) }]),
       '-',
-      { label: 'Copy resume command', run: () => copyResume(item) },
+      { label: 'Copy resume command', disabled: !canResume, title: canResume ? null : `${cliName(session.agent)} has no command-line resume command`, run: () => copyResume(item) },
       { label: 'Copy session ID', run: () => copyText(session.id) },
       '-',
       { label: 'Open log', disabled: !session.log || Boolean(away || compressed), title: away || compressed, run: () => openLog(item) },
       { label: 'Reveal log in Finder', disabled: !session.log || Boolean(away), title: away, run: () => revealLog(item) },
       { label: 'Reveal folder in Finder', disabled: Boolean(away || session.gone || !session.folder), title: away || (session.gone ? 'The folder is gone' : !session.folder ? 'No folder recorded' : null), run: () => reveal(session.folder) },
       ...(session.agent === 'codex' && !held ? ['-', { label: session.archived ? 'Unarchive session' : 'Archive session', run: () => archive(item, !session.archived) }] : ['-']),
-      { label: 'Delete session…', danger: true, run: () => deleteSession(item) },
+      { label: 'Delete session…', danger: true, disabled: !canDelete, title: canDelete ? null : `Delete from ${cliName(session.agent)} directly`, run: () => deleteSession(item) },
     ]);
   }
   // Chat context menu: uses the standard chat menu plus per-session Copy session ID and Delete session submenus directly
@@ -814,9 +822,10 @@ export function mount(host, ctx) {
   function itemMenu(anchor, item) {
     if (item.kind !== 'chat') { sessionMenu(anchor, item); return; }
     const named = entry => `${cliName(entry.session.agent)} · ${shortId(entry.session.id)}`;
+    const deletable = item.held.filter(entry => DELETABLE_CLI.has(entry.session.agent));
     const sessionItems = item.held.length ? [
       { label: 'Copy session ID', items: item.held.map(entry => ({ label: named(entry), run: () => copyText(entry.session.id) })) },
-      { label: 'Delete session', items: item.held.map(entry => ({ label: `${named(entry)}…`, danger: true, run: () => deleteSession(entry) })) },
+      ...(deletable.length ? [{ label: 'Delete session', items: deletable.map(entry => ({ label: `${named(entry)}…`, danger: true, run: () => deleteSession(entry) })) }] : []),
     ] : [];
     // A side chat's is a chat's menu too (`projects.js` `chatMenuItems`), with its opening and its parent's first.
     const opening = isSideChat(item.chat) ? [

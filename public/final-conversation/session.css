@@ -43,10 +43,14 @@ p.card-asker { font-size: var(--text-base); font-weight: 500; color: var(--fg); 
 /* A side chat's line, under its box as the main chat's line of Local and its branch is (`chat.css` `.composer-footer`):
    its row's height and its text's size, colour and inset those chips' own, so that the boxes beside each other align. */
 .side-conversation-tab .side-foot { flex-wrap: nowrap; min-width: 0; min-height: 28px; font-size: var(--text-sm); line-height: 20px; color: var(--fg-muted); white-space: nowrap; }
-.side-conversation-tab .side-foot > .session-who { padding-left: 8px; }
+.side-conversation-tab .side-foot > .side-where { flex: 0 1 auto; min-width: 0; max-width: 180px; }
+.side-conversation-tab .side-foot > .side-where > .icon { flex: none; }
+.side-conversation-tab .side-foot > .side-where > .where-word { min-width: 0; max-width: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.side-conversation-tab .side-foot > .session-who { flex: none; padding-left: 8px; }
+.side-conversation-tab .side-foot > .side-where + .session-who { padding-left: 2px; }
 .side-conversation-tab .side-foot > .session-who > :first-child { width: 14px; height: 14px; }
-.side-conversation-tab .side-foot .session-of { color: var(--fg-muted); }
-.side-conversation-tab .side-foot .session-tools { gap: 0; }
+.side-conversation-tab .side-foot .session-of { flex: 0 100 auto; min-width: 0; color: var(--fg-muted); }
+.side-conversation-tab .side-foot .session-tools { gap: 2px; }
 .session-tools .btn-small .icon { width: 14px; height: 14px; color: var(--fg-muted); }
 .session-who { display: inline-flex; align-items: center; gap: 8px; flex: 0 1 auto; min-width: 0; }
 .session-who > :first-child:not(.session-name) { flex: none; width: 16px; height: 16px; }

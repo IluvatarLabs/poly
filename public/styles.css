@@ -431,6 +431,8 @@
 .status-usage { flex-shrink: 0; }
 .status-usage[data-level="low"] .status-words { color: var(--warn); font-weight: var(--weight-medium); }
 .status-usage[data-level="critical"] .status-words { color: var(--danger); font-weight: var(--weight-medium); }
+.status-update { flex-shrink: 0; color: var(--link); font-weight: var(--weight-medium); }
+.status-update > .icon, .status-update:hover, .status-update:hover > .icon { color: var(--link); }
 .status-settings { flex: none; padding: 0 10px; border-left: 1px solid var(--border); }
 .sidebar-settings-fallback { display: none; }
 :root[data-status-bar="hidden"] .sidebar-settings-fallback { display: inline-grid; }
@@ -524,14 +526,11 @@
 .pane-tools:empty { display: none; }
 .pane-bodies { position: relative; flex: 1; min-height: 0; }
 .tab-body { position: absolute; inset: 0; display: flex; flex-direction: column; min-height: 0; overflow: auto; }
-/* "Chat" behind another tab stays laid out, unseen, so that its conversation keeps its place. Nothing of it shows or takes
-   a click, whatever its parts set: its pinned prompt sets itself visible (`chat.css`). */
 .tab-body.tab-chat { overflow: hidden; }
 /* With several chats on screen, unfocused panes (`chat-away` from `core.js`) stay at full contrast rather than dimming
    text; instead, the focused pane highlights its tab row's bottom border in the accent colour. A click or focus moving
    into a pane activates it. */
 .panes:has(.tab-body.chat-away:not(.behind)) .pane:has(> .pane-bodies > .tab-body.tab-chat:not(.chat-away):not(.behind)) > .pane-row { border-bottom-color: var(--accent); }
-.tab-body.behind { visibility: hidden; opacity: 0; pointer-events: none; }
 /* Between two panes, a 1 px line and a 7 px resize divider over it ("Resize the pane"). */
 .pane-divider::before { content: ""; position: absolute; background: var(--border); }
 .pane-divider.divider-x::before { top: 0; bottom: 0; left: 3px; width: 1px; }
@@ -628,7 +627,16 @@
 .rename-field { flex: 1; min-width: 0; height: 24px; padding: 0 var(--space-1); border: 1px solid var(--focus); border-radius: var(--radius); background: var(--input-bg); color: var(--fg); font-size: var(--text-base); }
 .side-row.picked { background: var(--active); outline: 1px solid var(--focus); }
 .side-row.dragging { opacity: .5; }
-.drop-line { position: absolute; left: var(--space-2); right: var(--space-2); z-index: 5; height: 2px; border-radius: 9999px; background: var(--focus); pointer-events: none; }
+.drop-line {
+  position: absolute; top: 0; left: var(--space-2); right: var(--space-2); z-index: 5; height: 2px; border-radius: 9999px;
+  background: var(--focus); pointer-events: none; opacity: 0; will-change: transform, opacity;
+  transition: transform 70ms ease-out, opacity 90ms ease-out;
+}
+.drop-line.visible { opacity: 1; }
+.drop-line::before {
+  content: ""; position: absolute; left: -2px; top: -2px; width: 6px; height: 6px; border-radius: 9999px;
+  background: var(--focus);
+}
 .sidebar.dropping { background: var(--hover); }
 
 /* ---- The header ------------------------------------------------------------------------------------------------ */
@@ -710,8 +718,17 @@
 .group-title { margin: var(--space-3) 0 var(--space-2); color: var(--fg-strong); font-size: var(--text-md); font-weight: var(--weight-bold); line-height: 22px; }
 .pick-row { display: flex; align-items: center; gap: var(--space-3); min-height: var(--row); padding: 5px var(--space-2); border-radius: var(--radius-lg); font-size: var(--text-sm); }
 .pick-row:hover { background: var(--hover); }
+.pick-row.selected { background: var(--active); }
 .pick-row.done { opacity: .5; }
-.pick-row input[type="checkbox"] { flex: none; margin: 0; accent-color: var(--accent); }
+.pick-row input[type="checkbox"], .pick-row input[type="radio"] { flex: none; margin: 0; accent-color: var(--accent); }
+.dialog.clone-dialog, .dialog.pr-dialog { max-height: min(680px, calc(100vh - 24px)); }
+.dialog.clone-dialog .dialog-form, .dialog.pr-dialog .dialog-form { max-height: calc(min(680px, 100vh - 24px) - 40px); }
+.dialog.clone-dialog .dialog-form > :not(.pick-field),
+.dialog.pr-dialog .dialog-form > :not(.pick-field) { flex: none; }
+.dialog.clone-dialog .setting-hint, .dialog.pr-dialog .setting-hint { margin: 0; }
+.dialog .pick-field { display: flex; flex-direction: column; flex: 0 1 auto; min-height: 0; gap: var(--space-1); }
+.dialog .pick-field > :not(.folder-list) { flex: none; }
+.dialog .pick-field > .folder-list { flex: 1 1 auto; min-height: 0; max-height: min(240px, 32vh); overflow-y: auto; }
 .pick-text { display: flex; flex-direction: column; flex: 1; min-width: 0; }
 .pick-name { overflow: hidden; color: var(--fg-strong); text-overflow: ellipsis; white-space: nowrap; }
 .pick-detail { overflow: hidden; color: var(--fg-muted); font-size: var(--text-sm); line-height: 18px; text-overflow: ellipsis; white-space: nowrap; }

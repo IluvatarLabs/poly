@@ -178,7 +178,7 @@ poly.prompts = {
 // Toast notice when a chat's worktree is automatically cleaned up or preserved after a failed cleanup (the engine's
 // `chat` event's `notice`; the in-chat notice also stays), linking straight to the chat.
 poly.on('chat-changed', data => {
-  if (typeof data?.notice === 'string' && data.notice) poly.ui.toast(data.notice, data.project ? { action: 'Open chat', run: () => poly.openChat(data.chat) } : {});
+  if (typeof data?.notice === 'string' && data.notice) poly.ui.toast(data.notice, data.project ? { action: 'Open chat', run: () => poly.openChat(data.chat, { reveal: true }) } : {});
 });
 // Customize view for CLI skills, commands, sub-agents, hooks, and instructions, opened from the sidebar and loaded lazily.
 poly.commands.register('customize.open', { title: 'Customize', run: tab => Promise.all([import('./final-settings/customize.js'), sheet()])

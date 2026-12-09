@@ -5,7 +5,7 @@
 // `endGit` ends. Moved here from `src/checks.ts` whole, but for what every host shares, which stayed there.
 import { holds, referenceText, type IssueReference, type Provider, type ReferenceRow } from '../checks.ts';
 import { PolyError } from '../contract.ts';
-import type { CheckRun, ChecksReading, PrAction, PrComment, PrState, ReviewDetail, ReviewItem, ReviewWrite } from '../contract.ts';
+import type { CheckRun, ChecksReading, PrAction, PrComment, PrState, PullRequestSummary, ReviewDetail, ReviewItem, ReviewWrite } from '../contract.ts';
 import { gitIn, gitPr, ownGh, prBases, refusal, type GitFolder, type GitResult } from '../git.ts';
 
 // As `src/git.ts`'s: an error with the HTTP status the server returns for it.
@@ -123,7 +123,8 @@ async function ghJson<T>(folder: GitFolder, args: string[]): Promise<T> {
 }
 
 function githubPr(url: string) {
-  const parsed = new URL(url);
+  let parsed: URL;
+  try { parsed = new URL(url); } catch { throw failure('Enter an HTTPS pull-request link.', 400); }
   const match = /^\/([^/]+)\/([^/]+)\/pull\/([1-9]\d*)\/?$/.exec(parsed.pathname);
   if (parsed.protocol !== 'https:' || parsed.username || parsed.password || !match) throw failure('Enter an HTTPS pull-request link.', 400);
   return { host: parsed.hostname, owner: match[1], repo: match[2], number: Number(match[3]) };
@@ -319,6 +320,56 @@ async function references(folder: GitFolder, query: string): Promise<ReferenceRo
   ]);
   return [...issues.map(row => ({ ...row, kind: 'issue' as const, state: row.state.toLowerCase() })), ...pulls.map(row => ({ ...row, kind: 'pull' as const, state: row.state.toLowerCase() }))]
     .filter(row => holds(row, query)).sort((a, b) => b.number - a.number);
+}
+
+/** Lists open GitHub pull requests for `folder` via `gh pr list`, optionally filtered by `query`. */
+export async function listPullRequests(folder: GitFolder, query = ''): Promise<PullRequestSummary[]> {
+  const rows = await ghJson<{
+    number: number; title: string; url: string; headRefName: string; baseRefName: string;
+    isDraft?: boolean; updatedAt?: string; author?: { login?: string } | null;
+  }[]>(folder, ['pr', 'list', '--state', 'open', '--limit', '50', '--json', 'number,title,url,headRefName,baseRefName,isDraft,updatedAt,author']);
+  const needle = query.trim().toLowerCase();
+  return rows
+    .filter(row => typeof row?.number === 'number' && typeof row?.url === 'string')
+    .map((row): PullRequestSummary => ({
+      number: row.number,
+      title: String(row.title ?? ''),
+      url: row.url,
+      headRefName: String(row.headRefName ?? ''),
+      baseRefName: String(row.baseRefName ?? ''),
+      author: login(row.author),
+      draft: row.isDraft === true,
+      updatedAt: typeof row.updatedAt === 'string' ? row.updatedAt : '',
+    }))
+    .filter(row => !needle || `#${row.number} ${row.number} ${row.title} ${row.headRefName} ${row.author}`.toLowerCase().includes(needle))
+    .sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || '') || b.number - a.number);
+}
+
+/** Validates a PR number (`#123` or `123`) or GitHub HTTPS PR URL and reads its metadata via `gh pr view`. */
+export async function inspectPullRequest(folder: GitFolder, ref: string): Promise<PullRequestSummary & { state: string; isCrossRepository: boolean }> {
+  const trimmed = typeof ref === 'string' ? ref.trim() : '';
+  if (!trimmed || trimmed.startsWith('-') || /[\s\0]/.test(trimmed)) {
+    throw failure('Enter a pull request number (e.g. #123) or GitHub PR link.', 400);
+  }
+  const numeric = /^#?([1-9]\d*)$/.exec(trimmed);
+  const cleanRef = numeric ? numeric[1] : (() => { githubPr(trimmed); return trimmed; })();
+  const row = await ghJson<{
+    number?: unknown; title?: unknown; url?: unknown; headRefName?: unknown; baseRefName?: unknown;
+    isDraft?: unknown; updatedAt?: unknown; author?: { login?: string } | null; state?: unknown; isCrossRepository?: unknown;
+  }>(folder, ['pr', 'view', cleanRef, '--json', 'number,title,url,headRefName,baseRefName,isDraft,updatedAt,author,state,isCrossRepository']);
+  if (typeof row?.number !== 'number' || typeof row?.url !== 'string') throw failure('gh returned an unreadable pull request.', 502);
+  return {
+    number: row.number,
+    title: String(row.title ?? ''),
+    url: row.url,
+    headRefName: String(row.headRefName ?? ''),
+    baseRefName: String(row.baseRefName ?? ''),
+    author: login(row.author),
+    draft: row.isDraft === true,
+    updatedAt: typeof row.updatedAt === 'string' ? row.updatedAt : '',
+    state: typeof row.state === 'string' ? row.state : 'OPEN',
+    isCrossRepository: row.isCrossRepository === true,
+  };
 }
 
 /**

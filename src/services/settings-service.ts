@@ -7,7 +7,7 @@ import path from 'node:path';
 import { findCommand, resolveBinary, setPrograms } from '../binaries.ts';
 import {
   AGENTS, PolyError, type Agent, type AgentInfo, type ChatSession, type ChatSitrep, type Connection, type CustomAgent,
-  type HostAgent, type NativeConfigAction, type NativeConfigResult, type Settings, type SettingsAnswer,
+  type HostAgent, type NativeConfigAction, type NativeConfigResult, type ServerAuth, type Settings, type SettingsAnswer,
   type SettingsPatch, type SitrepStatus, type SitrepTrace, type Tag,
 } from '../contract.ts';
 import { hostAgents } from '../final-machines/agents.ts';
@@ -329,7 +329,21 @@ export class SettingsService {
 
   agents(): AgentInfo[] {
     this.infosValue = agentInfos(this.currentValue.agents);
-    return this.infosValue.map(info => ({ ...info, args: [...info.args] }));
+    return this.infosValue.map(info => {
+      const old = this.oldServers.get(info.id);
+      return { ...info, args: [...info.args], ...(old ? { oldServer: { ...old } } : {}) };
+    });
+  }
+
+  /**
+   * Each agent whose last process said it is an OpenCode or Kilo too old to give its local server a password
+   * (`src/agent-server.ts`), kept while the engine runs, for its row in Settings › Agents; a later process that does not
+   * say so takes it away.
+   */
+  private readonly oldServers = new Map<Agent, ServerAuth>();
+  sawServer(agent: Agent, report: ServerAuth | null): void {
+    if (report && !report.on) this.oldServers.set(agent, report);
+    else this.oldServers.delete(agent);
   }
 
   hostAgents(): Promise<HostAgent[]> {

@@ -428,8 +428,8 @@ export class Turn {
   private agentError: { message: string; category: string; code?: string; details?: string } | null = null;
   /**
    * The HTTP status the CLI said its provider refused with, where it said one: Claude Code's `api_error_status`, Codex's
-   * `codexErrorInfo` `httpStatusCode` (its `unauthorized` a 401). For the engine alone, which reads a 401 or 403 as the key's
-   * refusal (`src/final-machines/keys.ts`); written in no record.
+   * `codexErrorInfo` `httpStatusCode` (its `unauthorized` a 401). For the engine alone, which reads from it and the error's
+   * words what the turn says of its key (`src/final-machines/keys.ts` `keyFault`); written in no record.
    */
   private http: number | null = null;
   private failure: { message: string; category: string } | null = null;

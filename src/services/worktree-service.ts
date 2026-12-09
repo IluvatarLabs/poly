@@ -6,18 +6,19 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   PolyError, type ChatCheckout, type ChatSummary, type CreateChatOptions, type Engine, type EngineEvent,
-  type HandoffInput, type LogRecord, type ProjectTree, type RecordBody, type Remotes, type Terminals,
-  type WorkFolder, type Worktree, type WorktreeStart, type WorktreeState,
+  type HandoffInput, type LogRecord, type ProjectTree, type PullRequestSummary, type RecordBody, type Remotes,
+  type Terminals, type WorkFolder, type Worktree, type WorktreeStart, type WorktreeState,
 } from '../contract.ts';
+import { inspectPullRequest, listPullRequests } from '../final-checks/github.ts';
 import { gitIn, refusal } from '../git.ts';
 import { refusedPaths } from '../../server/explorer.ts';
 import {
-  CLEANUP, createWorktree, finishRemoval, handOffToLocal, handOffToWorktree, inspectRecovery, isLinkedWorktree,
+  CLEANUP, createPrWorktree, createWorktree, finishRemoval, handOffToLocal, handOffToWorktree, inspectRecovery, isLinkedWorktree,
   notCopied, readHead, removeCheckout, restoreRecoveredWorktree, reviewWorktreeInfo, worktreeStartOf,
 } from '../worktree.ts';
 import * as worktreeModule from '../worktree.ts';
 import {
-  NEWBORN_MS, foldersOf, holdsWork, invalid, isDirectory, primaryOf,
+  NEWBORN_MS, foldersOf, holdsWork, invalid, isDirectory, ofSession, primaryOf,
   type ChatEntry, type Meta, type Proc, type Run, type StoredProject,
 } from './engine-types.ts';
 import type { ProjectService } from './project-service.ts';
@@ -53,6 +54,7 @@ export interface WorktreeHost {
   emit: (event: EngineEvent) => void;
   touched: (entry: ChatEntry) => void;
   markSummaryPending: (entry: ChatEntry) => void;
+  savePrLink: (chatId: string, url: string) => void;
   index: () => void;
 }
 
@@ -204,6 +206,42 @@ export class WorktreeService {
       if (fetchWarning) this.host.notice(entry, fetchWarning);
       this.count(chat);
       if (script.trim() && options?.noSetup !== true) this.host.runSetup(entry, script);
+      return this.host.summary(entry);
+    } finally {
+      this.making.delete(chat);
+    }
+  }
+
+  async listProjectPrs(id: string, query = ''): Promise<PullRequestSummary[]> {
+    const project = this.host.projects.project(id);
+    if (project.connection) throw new PolyError('unavailable', 'This project is on another machine.');
+    const folder = primaryOf(project);
+    return listPullRequests({ id, name: project.name, path: folder }, query);
+  }
+
+  async createPrChat(id: string, prRef: string, options: { setup?: string; noSetup?: boolean } = {}): Promise<ChatSummary> {
+    if (id === this.host.projects.standaloneId()) throw invalid('Choose a project repository to check out a pull request.');
+    const project = this.host.projects.project(id);
+    if (project.connection) throw new PolyError('unavailable', 'This project is on another machine.');
+    const carried = this.host.remote !== null ? options?.setup : undefined;
+    if (carried !== undefined && (typeof carried !== 'string' || carried.length > 10_000)) throw invalid('A setup script is text of at most 10,000 characters.');
+    const folder = primaryOf(project);
+    const pr = await inspectPullRequest({ id, name: project.name, path: folder }, prRef);
+    const chat = randomUUID();
+    const environment = (await import('../final-projects/environments.ts')).readEnvironment(folder);
+    const script = environment?.setup ?? (this.host.remote !== null ? carried : project.setup) ?? '';
+    this.making.add(chat);
+    try {
+      const { worktree, refused } = await createPrWorktree(folder, chat, this.worktreeRoot(), pr);
+      const entry = this.host.newChat(folder, worktree, chat);
+      if (this.host.projects.owning.get(folder) !== project) this.host.setMeta(entry, { projectId: this.host.projects.idOf(project) });
+      const title = `PR #${pr.number}${pr.title ? `: ${pr.title}` : ''}`.slice(0, 200);
+      this.host.setMeta(entry, { title: { text: title, by: 'owner' } });
+      this.host.savePrLink(chat, pr.url);
+      if (refused.length) this.host.notice(entry, notCopied(refused));
+      this.count(chat);
+      if (script.trim() && options?.noSetup !== true) this.host.runSetup(entry, script);
+      this.host.markSummaryPending(entry);
       return this.host.summary(entry);
     } finally {
       this.making.delete(chat);
@@ -577,6 +615,7 @@ export class WorktreeService {
     // Remote Control turns off with the process it lives in, as on archive (`stopWork`).
     if (entry.meta.remote?.on) this.host.setMeta(entry, { remote: { on: false, url: null, state: null } });
     for (const proc of ending) this.host.retire(proc);
+    const isSide = Boolean(entry.meta.sideParent && !ofSession(entry));
     const destOwner = this.host.projects.owning.get(real) ?? this.host.projects.holderFor(expanded, real);
     const curOwner = entry.meta.projectId !== undefined ? null : this.host.projects.owning.get(entry.project);
     const own = this.ownWorktreeAt(entry, real);
@@ -584,7 +623,17 @@ export class WorktreeService {
     // chat's (`engine.ts` `follow`, `following`), which the session's next report, from where it now works, settles again.
     if (entry.meta.followed !== null) this.host.setMeta(entry, { followed: null });
     this.host.append(entry, own ? { type: 'checkout', worktree: own.worktree, project: own.project, moved: true } : { type: 'checkout', worktree: null, project: real, moved: true });
-    if (entry.meta.projectId === undefined && !this.host.projects.owning.has(real)) {
+    if (isSide) {
+      // A side chat stays attached to its parent chat's project until promoted, even when moved into another project's folder.
+      if (entry.meta.projectId === undefined) {
+        const parent = this.host.entries.get(entry.meta.sideParent!);
+        const parentOwn = parent && parent.meta.projectId === undefined ? this.host.projects.owning.get(parent.project) : undefined;
+        const parentProjectId = parent?.meta.projectId !== undefined
+          ? parent.meta.projectId
+          : parentOwn ? this.host.projects.idOf(parentOwn) : curOwner ? this.host.projects.idOf(curOwner) : null;
+        this.host.setMeta(entry, { projectId: parentProjectId });
+      }
+    } else if (entry.meta.projectId === undefined && !this.host.projects.owning.has(real)) {
       this.host.setMeta(entry, { projectId: destOwner ? this.host.projects.idOf(destOwner) : curOwner ? this.host.projects.idOf(curOwner) : null });
     }
     this.clearCaches();

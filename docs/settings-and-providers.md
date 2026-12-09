@@ -53,7 +53,7 @@ Open **Settings › Agents › Codex › Provider** to keep **OpenAI**, switch a
 
 ### ACP agents with their own providers
 
-For agents that manage providers internally (such as OpenCode, Kilo, Pi, Hermes Agent, and Autohand Code), click **Provider › Set up…** under the agent's section. Poly shows the agent's own login/setup command and runs it in a terminal tab so the agent stores your key itself.
+For agents that manage providers internally (such as OpenCode, DeepSeek Harness `dsh`, Kilo, Pi, Hermes Agent, and Autohand Code), click **Provider › Set up…** under the agent's section. Poly shows the agent's own login/setup command (such as `dsh web` for DeepSeek Harness) and runs it in a terminal tab so the agent stores your key itself.
 
 ### Multiple API keys with automatic fallback
 
@@ -80,7 +80,9 @@ Open **Settings › Extensions** to manage each CLI's native extensions across *
 - **Notifications (`Settings › Appearance & Keys › Notifications`):** check macOS notification permission, choose when turn-finished alerts fire (**When a turn ends**: *Never*, *When Poly is not in front*, *Always*), toggle **Permission notifications** and **Question notifications**, and pick or test a built-in or custom notification sound (Mac app).
 - **Mac app & General preferences (`Settings › General`):**
   - **Confirm before closing a window:** *Always*, *Close shortcut only*, or *Never*.
-  - **Show in menu bar:** add a Poly menu-bar item.
+  - **Show in menu bar:** monochrome Poly menu-bar icon (on by default) with live Needs You / Running / Computer Use indicators and a dynamic menu to jump straight to waiting, running, or recent chats, start a new chat, open Search/Usage/Settings, check for updates, or quit.
+  - **Hide Dock icon when window is closed:** keeps Poly in the menu bar when you close the main window without cluttering the Dock or `⌘Tab` (requires **Show in menu bar**).
+  - **Launch at login:** automatically start Poly when you sign in to macOS (native macOS Login Items).
   - **Dock icon:** *Poly*, *Light*, or *Dark*.
   - **Search from anywhere with ⌥K:** opt-in global macOS hotkey to open Poly's Command Menu from any app.
   - **Keep the Mac awake while an agent works:** uses macOS `caffeinate` while turns are running.

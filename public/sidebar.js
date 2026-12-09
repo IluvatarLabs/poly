@@ -8,7 +8,7 @@
 import { poly, shell } from './core.js';
 import { bind } from './keys.js';
 import {
-  addFolders, addRemoteFolder, agentMark, age, archiveChat, nextRunLabel, baseName, chatMenu, connectionOf, deleteChat, deleteWords, historySummaries, importProjects, keyOf, machineName,
+  addFolders, addRemoteFolder, agentMark, age, archiveChat, archiveMany, nextRunLabel, baseName, chatMenu, connectionOf, deleteChat, deleteWords, historySummaries, importProjects, keyOf, machineName,
   copyText, deleteMany, editTags, holdsWork, moveChatProject, notConnected, pinChat, projectMark, projectMenu, saveOrder, TAG_COLORS, tagChips, tagDot, tagDots, tagNames, withOwnTask,
 } from './projects.js';
 import { phoneIcon } from './composer.js';
@@ -190,10 +190,9 @@ async function deleteSelected() {
     confirm: busy ? 'Stop and delete' : 'Delete', danger: true })) return;
   const done = await deleteMany(ids, busy);
   for (const id of done) selection.delete(id);
-  if (done.includes(poly.state.chatId) && poly.state.project) await poly.openProject(poly.state.project.id);
   render();
 }
-// Lazy-loaded bulk actions module (`final-sidebar/sidebar.js`): selection bar, bulk Remove/Archive, Clear all unreads.
+// Lazy-loaded bulk actions module (`final-sidebar/sidebar.js`): selection bar, bulk Remove, Clear all unreads.
 let later, more = null;
 const loadMore = () => (later ||= import('./final-sidebar/sidebar.js').then(module => (more = module)).catch(error => { later = null; throw error; }));
 const removeSelectedFromProjects = () => loadMore().then(module => module.removeSelectedFromProjects({ selection, render }));
@@ -202,7 +201,6 @@ const selectionBar = () => more?.selectionBar({ selection, render, selectedActio
 function sidebarChatMenu(anchor, chatId) { chatMenu(anchor, chatId, [
   ...(selection.has(chatId) && selection.size > 1 ? selectedActions() : []),
 ]); }
-const archiveMany = ids => loadMore().then(module => module.archiveMany(ids));
 // Cache of rendered DOM groups and their chat IDs so single-chat summary updates can patch one row in place.
 const drawn = new Map();
 // Read the chat's schedule projection (`src/schedules.ts` `projection`) carried on summaries.
@@ -217,8 +215,18 @@ const isOpen = project => unfolded.has(project.id);
 const onScreen = id => poly.onScreen(id) && document.visibilityState === 'visible';
 // Hide empty chats with no messages unless currently open or holding open terminals.
 const listed = chat => !chat.empty || chat.id === poly.state.chatId || (chat.terminals || 0) > 0;
+// Active non-archived side chats of a main chat, used to roll up live waiting/running status onto parent rows, folded
+// badges, and Activity/Status Bar counts whenever nested "Working side chats" rows are hidden (`!showWorkingSides`).
+function activeSidesOf(chat) {
+  if (!chat || chat.sideParent) return [];
+  const project = shell.projectById(chat.project);
+  return (project?.sides || []).filter(side => side.sideParent === chat.id && !side.archived && !String(side.sideParent).startsWith('session:'));
+}
+const sideRollupFor = chat => (showWorkingSides || chat?.sideParent ? [] : activeSidesOf(chat));
+const chatWaits = chat => Boolean(chat.waitingFor) || sideRollupFor(chat).some(side => Boolean(side.waitingFor));
+const chatRuns = chat => runs(chat) || sideRollupFor(chat).some(runs);
 // Filter logic: OR within each category (agents, states; tags default Any or optional All for 2+ real tags), AND across categories.
-const STATE_TEST = { needs: chat => Boolean(chat.waitingFor), running: runs, unread: chat => unread.has(chat.id) };
+const STATE_TEST = { needs: chatWaits, running: chatRuns, unread: chat => unread.has(chat.id) };
 // Match every whitespace-separated word against chat title, project name, branch/tree name, or tag names.
 function typedIn(chat) {
   if (!query) return true;
@@ -244,7 +252,7 @@ function matches(chat) {
   return typedIn(chat);
 }
 // Activity sort priority: waiting for user, running, background work, unread, then last updated.
-const activityRank = chat => (chat.waitingFor ? 0 : runs(chat) ? 1 : chat.background > 0 ? 2 : unread.has(chat.id) ? 3 : 4);
+const activityRank = chat => (chatWaits(chat) ? 0 : chatRuns(chat) ? 1 : chat.background > 0 ? 2 : unread.has(chat.id) ? 3 : 4);
 const newest = field => (a, b) => String(b[field]).localeCompare(String(a[field]));
 // True if any listed sidebar chat is currently unread.
 export const anyUnread = () => poly.state.projects.some(project => (project.chats || []).some(chat => listed(chat) && unread.has(chat.id)));
@@ -273,14 +281,16 @@ function clearAllUnreads() {
 // ⌥⌘U / View › Activity: toggles filtering the sidebar to chats that need user input, are running, or are unread.
 const ACTIVITY = ['needs', 'running', 'unread'];
 const isActivityOn = () => filters.states.size === ACTIVITY.length && ACTIVITY.every(state => filters.states.has(state));
-// Count listed chats matching Activity and compute badge severity tone (warning if any chat is waiting on the user).
+// Count listed chats matching Activity and compute badge severity tone (warning if any chat or side chat waits on user).
 function activityCount() {
   let count = 0;
   let tone = '';
   for (const project of poly.state.projects) {
     for (const chat of project.chats || []) {
       if (!listed(chat)) continue;
-      if (chat.waitingFor) { count += 1; tone = 'warn'; } else if (runs(chat) || unread.has(chat.id)) { count += 1; tone ||= 'work'; }
+      const sides = showWorkingSides ? standingSides(chat) : [];
+      if (chatWaits(chat) || sides.some(side => side.waitingFor)) { count += 1; tone = 'warn'; }
+      else if (chatRuns(chat) || unread.has(chat.id) || sides.length) { count += 1; tone ||= 'work'; }
     }
   }
   return { count, tone };
@@ -296,14 +306,16 @@ function showActivity() {
   return true;
 }
 // Status bar summary counts ("1 needs you · 2 working"): mutually exclusive across listed chats (waiting takes priority
-// over running so no chat is double-counted; excludes merely unread chats).
+// over running so no chat is double-counted; includes active/waiting side chats; excludes merely unread chats).
 export function attentionCounts() {
   let needs = 0;
   let working = 0;
   for (const project of poly.state.projects || []) {
     for (const chat of project.chats || []) {
       if (!listed(chat)) continue;
-      if (chat.waitingFor) needs += 1; else if (runs(chat)) working += 1;
+      const sides = showWorkingSides ? standingSides(chat) : [];
+      if (chatWaits(chat) || sides.some(side => side.waitingFor)) needs += 1;
+      else if (chatRuns(chat) || sides.some(runs)) working += 1;
     }
   }
   return { needs, working };
@@ -529,20 +541,74 @@ const byTrees = project => group === 'worktree' && !project.standalone && projec
 // A project's chats in the order the sidebar shows them.
 const projectChats = project => (byTrees(project) ? byFolder(project).flatMap(folder => folder.chats) : sortedChats(project));
 // Show the first 10 chats per group followed by "Show more" / "Show less" (or all matches while any filter is active).
-// If the active chat lies past the 10th item, expand its group automatically; in Worktrees view, the cap is per tree.
+// Explicit jump navigation (`reveal: true` in `onRoute`) expands past the cap so the target row is visible; passive
+// route changes never auto-expand. In Worktrees view, the cap is per tree.
 const limitOf = key => (expanded.has(key) || filtering() ? Infinity : LIMIT);
 const headKey = (project, folder) => `${project.id}\u0000${folder.key}`;
 function shownFolders(project) {
   return byFolder(project).map(folder => {
     const key = headKey(project, folder);
-    const open = folder.chats.findIndex(chat => chat.id === poly.state.chatId) >= LIMIT;
-    return { ...folder, more: folder.chats.length > LIMIT && !filtering() ? key : null, chats: open ? folder.chats : folder.chats.slice(0, limitOf(key)) };
+    return { ...folder, more: folder.chats.length > LIMIT && !filtering() ? key : null, chats: folder.chats.slice(0, limitOf(key)) };
   });
 }
 function visibleChats(project) {
   if (byTrees(project)) return shownFolders(project).flatMap(folder => folder.chats);
   return sortedChats(project).slice(0, limitOf(project.id));
 }
+// Visual neighbor lookup for archiving/deleting the active chat (`projects.js` `leaveIfGone`): inspects the active
+// sidebar ordering (respecting grouping, Pinned vs regular section, sort order, and active filters), preferring the
+// immediately following chat in the same section/project and falling back to the immediately preceding one, skipping
+// side chats and every ID in `exclude`. Returns null when no other chat remains in that section/project.
+function pickNeighbor(chats, chatId, skip) {
+  const at = chats.findIndex(chat => chat.id === chatId);
+  if (at < 0) return null;
+  const usable = chat => Boolean(chat && !skip.has(chat.id) && !chat.archived && !isSide(chat) && shell.chatSummary(chat.id));
+  for (let i = at + 1; i < chats.length; i += 1) if (usable(chats[i])) return chats[i].id;
+  for (let i = at - 1; i >= 0; i -= 1) if (usable(chats[i])) return chats[i].id;
+  return null;
+}
+function neighborChat(chatId, exclude = []) {
+  if (!chatId) return null;
+  const skip = new Set([chatId, ...(Array.isArray(exclude) ? exclude : exclude ? [exclude] : [])]);
+  const summary = shell.chatSummary(chatId);
+  const project = summary ? shell.projectById(summary.project) : null;
+  const activeRow = document.activeElement?.closest?.('.chat-row');
+  const activeInPinned = activeRow?.dataset.chat === chatId && Boolean(activeRow.closest('.pinned-group'));
+  const activeInRegular = activeRow?.dataset.chat === chatId && !activeRow.closest('.pinned-group');
+  const inPinned = Boolean(summary?.pinned) && !activeInRegular && (activeInPinned || !includePinnedInProject() || (project && !onlyPinned(project)));
+  if (inPinned) {
+    const pins = pinnedChats();
+    const scope = pinnedGrouped && summary?.project ? pins.filter(chat => chat.project === summary.project) : pins;
+    const picked = pickNeighbor(scope, chatId, skip);
+    if (picked) return picked;
+  }
+  if (group === 'list') return pickNeighbor(allChats(), chatId, skip);
+  if (project) {
+    if (byTrees(project)) {
+      const folders = byFolder(project);
+      const folder = folders.find(entry => entry.chats.some(chat => chat.id === chatId));
+      if (folder) {
+        const inTree = pickNeighbor(folder.chats, chatId, skip);
+        if (inTree) return inTree;
+      }
+      return pickNeighbor(folders.flatMap(entry => entry.chats), chatId, skip);
+    }
+    const inProject = pickNeighbor(sortedChats(project), chatId, skip);
+    if (inProject) return inProject;
+  }
+  // Fallback: inspect currently rendered DOM rows in the same container if summaries were already updated.
+  const row = list?.querySelector?.(`.chat-row[data-chat="${CSS.escape(chatId)}"]:not(.side-chat-row)`);
+  const container = row?.closest?.('.pinned-project-group, .pinned-group, .worktree-group, .project[data-id], .one-list');
+  if (row && container) {
+    const rows = [...container.querySelectorAll('.chat-row:not(.side-chat-row)')];
+    const at = rows.indexOf(row);
+    const usableRow = item => Boolean(item?.dataset.chat && !skip.has(item.dataset.chat) && shell.chatSummary(item.dataset.chat));
+    for (let i = at + 1; i < rows.length; i += 1) if (usableRow(rows[i])) return rows[i].dataset.chat;
+    for (let i = at - 1; i >= 0; i -= 1) if (usableRow(rows[i])) return rows[i].dataset.chat;
+  }
+  return null;
+}
+shell.neighborChat = neighborChat;
 
 // ---- Rows -------------------------------------------------------------------------------------------------------------
 function toolButton(iconName, label, run, extra = {}) {
@@ -574,17 +640,47 @@ function tick() {
 const startTicking = () => { if (!ticking && document.querySelector('.state-time[data-since]')) ticking = setInterval(tick, 1000); };
 // Trailing status/age slot on a chat row: waiting state, running spinner + elapsed time, failed turn, background count,
 // or relative age (never covered by hover buttons). Uses compact labels ("Approval", "Input", "Limited") so titles keep
-// horizontal room, with full descriptions in the tooltip.
+// horizontal room, with full descriptions in the tooltip. When "Working side chats" is off, active/waiting side chats
+// roll up onto their parent row (main waiting > side waiting > main running > side running > failed/bg/age).
 const SHORT_WAIT = { approval: 'Approval', question: 'Input', setup: 'Setup failed', limit: 'Limited' };
+const validSince = value => (typeof value === 'string' && Number.isFinite(Date.parse(value)) ? value : null);
+function earliestSince(chats) {
+  let best = null;
+  let bestMs = Infinity;
+  for (const item of chats) {
+    const value = validSince(item?.since);
+    if (!value) continue;
+    const ms = Date.parse(value);
+    if (ms < bestMs) { bestMs = ms; best = value; }
+  }
+  return best;
+}
 export function stateNode(chat) {
   // Its words are its tooltip too, for while the pointer is on the row and only its icon shows.
   const state = (tone, mark, words, extra = null, title = null) => el('span', { class: 'chat-state', dataset: { tone }, title: title || words }, mark, el('span', null, words), extra);
+  const rollupSides = sideRollupFor(chat);
+  const waitingSide = rollupSides.find(side => Boolean(side.waitingFor)) || null;
+  const runningSides = rollupSides.filter(runs);
   if (chat.waitingFor) return state(chat.waitingFor === 'setup' ? 'danger' : 'warn', icon(chat.waitingFor === 'approval' ? 'approval' : chat.waitingFor === 'question' ? 'question' : 'warning'),
     SHORT_WAIT[chat.waitingFor] || 'Input', null, waitWords(chat));
+  if (waitingSide) {
+    const tip = `Side chat (${waitingSide.title || 'Side chat'}): ${waitWords(waitingSide)}`;
+    return state(waitingSide.waitingFor === 'setup' ? 'danger' : 'warn', icon(waitingSide.waitingFor === 'approval' ? 'approval' : waitingSide.waitingFor === 'question' ? 'question' : 'warning'),
+      SHORT_WAIT[waitingSide.waitingFor] || 'Input', null, tip);
+  }
   // Running state: spinner + elapsed time, with "Working" in tooltip and screen-reader text so titles fit at 275 px.
   if (runs(chat)) {
-    const since = typeof chat.since === 'string' && Number.isFinite(Date.parse(chat.since)) ? chat.since : null;
-    return el('span', { class: 'chat-state', dataset: { tone: 'work' }, title: 'Working' }, el('span', { class: 'spinner' }),
+    const since = validSince(chat.since);
+    const tip = runningSides.length ? `Working (+ ${runningSides.length} side ${runningSides.length === 1 ? 'chat' : 'chats'})` : 'Working';
+    return el('span', { class: 'chat-state', dataset: { tone: 'work' }, title: tip }, el('span', { class: 'spinner' }),
+      el('span', { class: since ? 'sr-only' : null }, 'Working'), since ? el('span', { class: 'state-time', dataset: { since } }, elapsed(since)) : null);
+  }
+  if (runningSides.length) {
+    const since = earliestSince(runningSides);
+    const tip = runningSides.length === 1
+      ? `Side chat working: ${runningSides[0].title || 'Side chat'}`
+      : `${runningSides.length} side chats working`;
+    return el('span', { class: 'chat-state', dataset: { tone: 'work' }, title: tip }, el('span', { class: 'spinner' }),
       el('span', { class: since ? 'sr-only' : null }, 'Working'), since ? el('span', { class: 'state-time', dataset: { since } }, elapsed(since)) : null);
   }
   if (chat.last === 'failed') return state('danger', icon('failed'), 'Failed');
@@ -729,7 +825,7 @@ export function chatRow(chat, { project = false, line: withLine = rowWorktree, i
       if (side) { if (selection.size) { selection.clear(); render(); } openSide(chat); return; }
       if (event.shiftKey || event.metaKey || event.ctrlKey) { event.preventDefault(); selectChat(chat.id, event.shiftKey, event.currentTarget); return; }
       if (selection.size) { selection.clear(); render(); }
-      selectionAnchor = chat.id; poly.openChat(chat.id);
+      selectionAnchor = chat.id; poly.openChat(chat.id, { reveal: false });
     },
     oncontextmenu: event => { event.preventDefault(); if (side) sideMenu({ x: event.clientX, y: event.clientY }, chat); else sidebarChatMenu(event, chat.id); },
   }, chatMark(chat),
@@ -750,17 +846,19 @@ export function chatRow(chat, { project = false, line: withLine = rowWorktree, i
       // In Pinned, Unpin replaces Archive as the hover shortcut (Archive stays in ⋯ / right-click) to keep two hover icons.
       chat.archived || (inPinned && chat.pinned) || side ? null : toolButton('archive', 'Archive chat', () => archiveChat(chat.id).catch(shell.fail), { title: `Archive chat${keyOf('chat.archive') ? ` ${keyOf('chat.archive')}` : ''}` }),
       toolButton('more', 'More', event => (side ? sideMenu(event.currentTarget, chat) : sidebarChatMenu(event.currentTarget, chat.id)), { aria: `${title} options` }))), second);
-  if (side && !inPinned) row.draggable = false;
+  const chatProject = shell.projectById(chat.project);
+  const canDragSideWorktree = side && group === 'worktree' && chatProject && chatProject.repo !== false && !chatProject.standalone;
+  if (side && !inPinned && !canDragSideWorktree) row.draggable = false;
   return row;
 }
 // Folded group summary badge: highest-priority state across contained chats (waiting, running spinner, or unread dot).
-// Includes pinned chats when shown inside folders, and visible working side chats when enabled.
+// Includes pinned chats when shown inside folders, and active/waiting side chats whether Working side chats is on or off.
 function foldedState(project) { return foldedOf([...(project.chats || []), ...(project.chats || []).flatMap(chat => standingSides(chat))], pinnedHere(project)); }
 function foldedOf(all, pinnedToo = includePinnedInProject()) {
   const chats = all.filter(chat => listed(chat) && (pinnedToo || !chat.pinned));
-  const waiting = chats.find(chat => chat.waitingFor);
+  const waiting = chats.find(chat => chat.waitingFor) || chats.find(chatWaits);
   if (waiting) return stateNode(waiting);
-  if (chats.some(runs)) return el('span', { class: 'spinner', title: 'Running' });
+  if (chats.some(chatRuns)) return el('span', { class: 'spinner', title: 'Running' });
   if (chats.some(chat => unread.has(chat.id))) return el('span', { class: 'unread-dot', title: 'Unread' });
   return null;
 }
@@ -773,7 +871,7 @@ function projectTools(project) {
     // Quick hover action to mark all unread chats in this project as read (also available in the project menu).
     counted.some(chat => unread.has(chat.id)) ? toolButton('check', 'Mark all as read', () => markProjectRead(project.id)) : null,
     // Omit + while disconnected so the host name keeps room under the pointer (the status line below offers Connect/Retry).
-    notConnected(project) ? null : toolButton('plus', `New chat in ${project.name}`, () => poly.newChat(project.id), { disabled: project.available === false }),
+    notConnected(project) ? null : toolButton('plus', `New chat in ${project.name}`, () => poly.newChat(project.id, { reveal: false }), { disabled: project.available === false }),
     toolButton('more', 'More', event => projectMenu(event.currentTarget, project.id), { aria: `${project.name} options` }));
 }
 function projectRow(project) {
@@ -786,7 +884,7 @@ function projectRow(project) {
   const away = notConnected(project);
   const location = remote ? `${machine}:${project.path}` : missing ? 'This project folder was deleted or moved' : project.path;
   const counted = project.chats || [];
-  const title = `${location}\n${counted.length} chats · ${counted.filter(runs).length} active · ${counted.filter(chat => unread.has(chat.id)).length} unread · ${counted.filter(chat => chat.waitingFor).length} waiting`;
+  const title = `${location}\n${counted.length} chats · ${counted.filter(chatRuns).length} active · ${counted.filter(chat => unread.has(chat.id)).length} unread · ${counted.filter(chatWaits).length} waiting`;
   // Highlight the active project's folder icon (`current`, updated by onRoute).
   const current = project.id === poly.state.project?.id;
   const named = remote && group !== 'connection';
@@ -841,8 +939,8 @@ const standingSides = (chat, inPinned = false) => {
 };
 // Under a filter, a chat stands where one of its side chats that stands matches, so that Activity or a tag finds it.
 const matchesHere = chat => matches(chat) || (showWorkingSides && filtering() && standingSides(chat).some(matches));
-function openSide(side) {
-  Promise.resolve(poly.openChat(side.sideParent))
+function openSide(side, { reveal = false } = {}) {
+  Promise.resolve(poly.openChat(side.sideParent, { reveal }))
     .then(() => poly.background?.open?.({ kind: 'side', id: side.id, agent: side.agent, title: side.title })).catch(shell.fail);
 }
 const sideMenu = (anchor, side) => import('./projects.js').then(module => module.sideChatMenu(anchor, side.id, side.sideParent)).catch(shell.fail);
@@ -856,7 +954,7 @@ async function newChatIn(project, folder) {
   try {
     const summary = await poly.post('/api/chats/new-in', { project: project.id, folder: folder.key });
     shell.applySummary(summary);
-    await poly.openChat(summary.id);
+    await poly.openChat(summary.id, { reveal: false });
   } catch (error) { shell.fail(error); }
 }
 const openTreeKey = () => {
@@ -911,7 +1009,7 @@ function selectTree(row) {
   const { project, folder } = treeAt(row) || {};
   if (!folder) return;
   const latest = [...folder.chats].sort(newest('updatedAt'))[0];
-  if (latest) poly.openChat(latest.id);
+  if (latest) poly.openChat(latest.id, { reveal: false });
   else if (project.available !== false && !notConnected(project)) newChatIn(project, folder);
 }
 function projectGroup(project) {
@@ -1153,6 +1251,7 @@ function focusOrigin(node) {
   };
 }
 function render() {
+  const savedScroll = list.scrollTop;
   drawn.clear();
   const focused = focusOrigin(document.activeElement);
   const pinned = pinnedGroup();
@@ -1160,17 +1259,38 @@ function render() {
   const projects = shell.ordered(poly.state.projects).filter(project => !filtering() || sortedChats(project).length);
   const rest = group === 'list' ? [oneList()].filter(Boolean)
     : group === 'connection' ? connectionGroups(projects) : projects.map(projectGroup);
-  // Keep `listHead` anchored above `list`, with `Pinned` at the top of `list` under filters and view controls.
-  list.replaceChildren();
+  // Build top-level nodes into an array and swap atomically in one `replaceChildren(...nodes)` call while preserving
+  // `list.scrollTop` so redraws never collapse list height to 0 or snap the sidebar back to the top.
+  const nodes = [];
   const bulk = selectionBar();
-  if (bulk) list.append(bulk);
-  if (pinned) list.append(pinned);
+  if (bulk) nodes.push(bulk);
+  if (pinned) nodes.push(pinned);
   // Show unreadable chat logs above projects (suppressed while any filter is active).
-  if (unreadable.length && !filtering()) list.append(el('div', { class: 'project unreadable-chats', role: 'group', 'aria-label': "Chats that couldn't be loaded" }, unreadable.map(unreadableRow)));
-  list.append(...(filtering() && !pinned && !rest.length ? [noMatch()] : rest));
+  if (unreadable.length && !filtering()) nodes.push(el('div', { class: 'project unreadable-chats', role: 'group', 'aria-label': "Chats that couldn't be loaded" }, unreadable.map(unreadableRow)));
+  nodes.push(...(filtering() && !pinned && !rest.length ? [noMatch()] : rest));
+  list.replaceChildren(...nodes);
+  if (list.scrollTop !== savedScroll) list.scrollTop = savedScroll;
+  if (drag) {
+    drag.lastTarget = null;
+    drag.lineShown = false;
+    drag.line?.classList.remove('visible');
+    if (!drag.row?.isConnected) {
+      const fresh = findRowForDrag(drag);
+      if (fresh) {
+        drag.row = fresh;
+        if (fresh.dataset.pinnedProjectHead) unitOf(fresh)?.classList.add('dragging');
+        else fresh.classList.add('dragging');
+        if (drag.line) list.append(drag.line);
+      } else {
+        endDrag();
+      }
+    }
+  }
   roving(focused);
   renderHead();
   drawFilter();
+  if (list.scrollTop !== savedScroll) list.scrollTop = savedScroll;
+  resumeFlips();
   startTicking();
 }
 // WAI-ARIA roving tabindex: one tree row accepts Tab, arrow keys move between rows.
@@ -1203,12 +1323,14 @@ export function treeKeys(event) {
   event.preventDefault();
   return true;
 }
-// Preserve keyboard focus (including focus inside a row's ⋯ button) when replacing a row in place.
+// Preserve keyboard focus (including focus inside a row's ⋯ button) and sidebar scroll when replacing a row in place.
 function replaceRow(old, fresh) {
+  const savedScroll = list ? list.scrollTop : 0;
   const hadFocus = old.contains(document.activeElement);
   fresh.tabIndex = old.tabIndex;
   old.replaceWith(fresh);
   if (hadFocus) fresh.focus({ preventScroll: true });
+  if (list && list.scrollTop !== savedScroll) list.scrollTop = savedScroll;
 }
 function redrawGroup(key) {
   // Pinned section changes can add or remove the section header, so redraw the full list.
@@ -1216,11 +1338,13 @@ function redrawGroup(key) {
   const entry = drawn.get(key);
   const project = key === LIST ? null : shell.projectById(key);
   if (!entry || (key !== LIST && !project)) { render(); return; }
+  const savedScroll = list.scrollTop;
   const focused = entry.group.contains(document.activeElement) ? focusOrigin(document.activeElement) : null;
   const fresh = key === LIST ? oneList() : projectGroup(project);
   if (!fresh) { render(); return; }
   entry.group.replaceWith(fresh);
   roving(focused);
+  if (list.scrollTop !== savedScroll) list.scrollTop = savedScroll;
 }
 // Snapshot rendered row IDs and worktree headings for a group to detect order/heading changes.
 const shownIds = key => (key === PINNED ? (!filtering() && pinnedFolded ? [] : pinnedChats().map(chat => chat.id))
@@ -1236,19 +1360,64 @@ const stale = key => { const entry = drawn.get(key); return Boolean(entry) && (!
 // visibility or order changed, or the whole list while filters are active.
 function onSummary(summary, previous) {
   // A side chat's summary (above, "Side chats as rows"): its pin kept in Pinned's order; unread where its turn ended while
-  // its tab was out of sight; its rows drawn again where it has any.
+  // its tab was out of sight; its rows (or parent row / folded badge rollup when Working side chats is off) redrawn.
   if (summary.sideParent) {
     if (String(summary.sideParent).startsWith('session:')) return;
     takePin(summary, previous);
     if (previous && runs(previous) && !runs(summary) && !sideShown(summary)) { unread.add(summary.id); keep('unread', unread); }
     if (summary.archived && unread.delete(summary.id)) keep('unread', unread);
-    if (showWorkingSides || summary.pinned || previous?.pinned) render();
-    else if (JSON.stringify(summary.tags || []) !== JSON.stringify(previous?.tags || [])) { drawTags(); if (filterPop?.matches(':popover-open')) drawFilterPop(); }
+    const prevFolder = bare(previous?.checkout?.folder);
+    const nextFolder = bare(summary?.checkout?.folder);
+    if (prevFolder && nextFolder && prevFolder !== nextFolder) {
+      const tEntry = trees.get(summary.project);
+      if (tEntry) tEntry.fresh = false;
+    }
+    if (showWorkingSides || summary.pinned || previous?.pinned) { render(); return; }
+    const sideStateChanged = !previous
+      || previous.status !== summary.status
+      || (previous.subagents || 0) !== (summary.subagents || 0)
+      || (previous.waitingFor || null) !== (summary.waitingFor || null)
+      || Boolean(previous.archived) !== Boolean(summary.archived)
+      || (previous.since || null) !== (summary.since || null)
+      || (previous.title || '') !== (summary.title || '');
+    const tagsChanged = JSON.stringify(summary.tags || []) !== JSON.stringify(previous?.tags || []);
+    if (sideStateChanged) {
+      const parent = shell.chatSummary(summary.sideParent);
+      const project = parent ? shell.projectById(parent.project) : shell.projectById(summary.project);
+      const foldedPinnedHit = Boolean(parent?.pinned && pinnedFolded && !filtering());
+      const foldedMachineHit = Boolean(group === 'connection' && project && foldedMachines.has(project.connection || LOCAL));
+      if (filtering() || sort === 'activity' || foldedPinnedHit || foldedMachineHit) {
+        render();
+        return;
+      }
+      if (parent) {
+        for (const row of list.querySelectorAll(`.chat-row[data-chat="${CSS.escape(parent.id)}"]:not(.side-chat-row)`)) {
+          const inPinned = Boolean(row.closest('.pinned-group'));
+          const inPinnedProject = Boolean(row.closest('.pinned-project-group'));
+          const inList = Boolean(row.closest('.one-list'));
+          const inWorktree = Boolean(row.closest('.worktree-group'));
+          replaceRow(row, inPinned ? listRow(parent, { inPinned: true, hideProject: inPinnedProject }) : chatRow(parent, {
+            project: inList,
+            line: inWorktree ? false : rowWorktree,
+            inPinned: false,
+          }));
+        }
+      }
+      if (project) {
+        const pRow = list.querySelector(`.project-row[data-project="${CSS.escape(project.id)}"]`);
+        if (pRow) replaceRow(pRow, projectRow(project));
+      }
+      drawActivity();
+      startTicking();
+    }
+    if (tagsChanged) { drawTags(); if (filterPop?.matches(':popover-open')) drawFilterPop(); }
     return;
   }
   takePin(summary, previous);
   if (previous && previous.status === 'running' && summary.status !== 'running' && !onScreen(summary.id)) { unread.add(summary.id); keep('unread', unread); }
   if (summary.archived && unread.delete(summary.id)) keep('unread', unread);
+  // Side chat just promoted to a main chat: full redraw clears the former parent's rolled-up status immediately.
+  if (previous?.sideParent) { render(); return; }
   // Refresh this project's worktree cache and active tree row if the chat's working folder changed.
   const prevFolder = bare(previous?.checkout?.folder);
   const nextFolder = bare(summary?.checkout?.folder);
@@ -1304,33 +1473,76 @@ function toggleUnread(id) {
 }
 let routedOnce = false;
 let lastRouted = null;
-function onRoute({ projectId, chatId }) {
+function onRoute({ projectId, chatId, reveal = false } = {}) {
   markedOpen = null;
   const clearedUnread = Boolean(chatId && unread.delete(chatId));
   if (clearedUnread) keep('unread', unread);
   const left = lastRouted && lastRouted !== chatId ? shell.chatSummary(lastRouted) : null;
   lastRouted = chatId;
-  // Expand the project list when opening a chat past its 10-item cap so the row is visible and "Show less" works.
-  const routed = projectId && shell.projectById(projectId);
-  if (routed && chatId && projectChats(routed).findIndex(chat => chat.id === chatId) >= LIMIT) expanded.add(projectId);
-  // Opening a chat unfolds a folded project, except during initial window restore so persisted folds stay collapsed
-  // across reloads (on a fresh store with no saved folds yet, unfold the initial project).
-  const restoring = !routedOnce && foldsKept;
+  // On a brand-new store with no saved folds yet, unfold the initial project once on startup without scrolling.
+  const firstFresh = !routedOnce && !foldsKept;
   routedOnce = true;
-  // Scroll the active chat row into view without jumping if a duplicate row (e.g. in Pinned) is already visible.
+  const shouldReveal = Boolean(reveal);
+  const routed = projectId && shell.projectById(projectId);
+  const opened = chatId ? shell.chatSummary(chatId) : null;
+  const inPinnedList = Boolean(chatId && opened?.pinned && pinnedChats().some(chat => chat.id === chatId));
+  const shownInPinned = inPinnedList && (!pinnedFolded || filtering());
+  const onlyInPinned = inPinnedList && (group === 'list' ? !includePinnedInProject() : (!routed || !pinnedHere(routed)));
+  // Scroll the active row into view with `block: 'nearest'` ONLY on explicit jump navigation (`reveal: true`) and only
+  // when no matching row is already visible in the sidebar viewport.
   const showOpen = () => {
-    const selectedRows = [...list.querySelectorAll('.chat-row.selected')];
-    if (!selectedRows.length) return;
-    const active = selectedRows.find(row => row.contains(document.activeElement));
-    if (active) { active.scrollIntoView({ block: 'nearest' }); return; }
+    if (!shouldReveal) return;
     const box = list.getBoundingClientRect();
-    const visible = selectedRows.some(row => {
+    if (box.height <= 0) return;
+    const selectedRows = [...list.querySelectorAll('.chat-row.selected')];
+    const targets = selectedRows.length ? selectedRows
+      : (projectId ? [...list.querySelectorAll(`.project-row[data-project="${CSS.escape(projectId)}"]`)] : []);
+    if (!targets.length) return;
+    const visible = targets.some(row => {
       const rect = row.getBoundingClientRect();
       return rect.top >= box.top && rect.bottom <= box.bottom;
     });
-    if (!visible) selectedRows[0].scrollIntoView({ block: 'nearest' });
+    if (visible) return;
+    const active = targets.find(row => row.contains(document.activeElement));
+    (active || targets[0]).scrollIntoView({ block: 'nearest' });
   };
-  if (projectId && !restoring && !unfolded.has(projectId)) { unfolded.add(projectId); keep('unfolded', unfolded); render(); showOpen(); return; }
+  // Only expand past the 10-item cap or auto-unfold collapsed groups on explicit jump navigation (`reveal: true`),
+  // never on passive events (tab close, archive/delete neighbor, sidebar click, startup restore, or background updates).
+  if (shouldReveal && chatId && !shownInPinned) {
+    if (group === 'list') {
+      if (!onlyInPinned && allChats().findIndex(chat => chat.id === chatId) >= LIMIT) expanded.add(LIST);
+    } else if (routed && !onlyInPinned) {
+      if (byTrees(routed)) {
+        const folder = byFolder(routed).find(entry => entry.chats.findIndex(chat => chat.id === chatId) >= LIMIT);
+        if (folder) expanded.add(headKey(routed, folder));
+      } else if (sortedChats(routed).findIndex(chat => chat.id === chatId) >= LIMIT) {
+        expanded.add(projectId);
+      }
+    }
+  }
+  let unfoldedAny = false;
+  if (firstFresh && projectId && !unfolded.has(projectId)) {
+    unfolded.add(projectId);
+    keep('unfolded', unfolded);
+    unfoldedAny = true;
+  } else if (shouldReveal && !shownInPinned) {
+    if (onlyInPinned && pinnedFolded && !filtering()) {
+      pinnedFolded = false;
+      poly.store.set('pinned-folded', false);
+      unfoldedAny = true;
+    } else if (group !== 'list' && projectId && !onlyInPinned) {
+      if (group === 'connection' && routed) {
+        const machineKey = routed.connection || LOCAL;
+        if (foldedMachines.delete(machineKey)) { keep('machines-folded', foldedMachines); unfoldedAny = true; }
+      }
+      if (!unfolded.has(projectId)) {
+        unfolded.add(projectId);
+        keep('unfolded', unfolded);
+        unfoldedAny = true;
+      }
+    }
+  }
+  if (unfoldedAny) { render(); showOpen(); return; }
   for (const row of list.querySelectorAll('.chat-row.selected')) { row.classList.remove('selected'); row.setAttribute('aria-selected', 'false'); }
   for (const row of list.querySelectorAll('.project-row')) row.classList.toggle('current', row.dataset.project === projectId);
   // By worktree, the open chat's tree is the one selected (Orca's active worktree card).
@@ -1339,12 +1551,11 @@ function onRoute({ projectId, chatId }) {
   // Drop an empty chat that was just navigated away from, and insert the newly opened chat if not yet rendered.
   const keys = [...(drawn.has(PINNED) ? [PINNED] : []), ...(group === 'list' ? [LIST] : [...new Set([projectId, left?.project].filter(Boolean))])];
   const moved = keys.filter(key => stale(key) || (key !== LIST && key === left?.project && left.empty));
-  const opened = chatId ? shell.chatSummary(chatId) : null;
   const pinnedFoldedChanged = pinnedFolded && !filtering() && ((clearedUnread && opened?.pinned) || (left?.empty && left.pinned) || (opened?.empty && opened.pinned));
   if (moved.includes(PINNED) || pinnedFoldedChanged) { render(); renderHead(); drawActivity(); showOpen(); return; }
   for (const key of moved) redrawGroup(key);
   if (chatId) {
-    const summary = shell.chatSummary(chatId) || { id: chatId, project: projectId };
+    const summary = opened || { id: chatId, project: projectId };
     for (const row of list.querySelectorAll(`[data-chat="${CSS.escape(chatId)}"]`)) {
       if (row.classList.contains('selected')) continue;
       const inPinned = Boolean(row.closest('.pinned-group'));
@@ -1378,6 +1589,9 @@ let renderHead = () => {};
 // exposes `application/x-poly-chat` for pane drops. Keyboard reordering uses Space to pick up/drop, ↑/↓ to move, Esc to cancel.
 const SIDEBAR_TYPE = 'application/x-poly-sidebar';
 const CHAT_TYPE = 'application/x-poly-chat';
+// Nested side-chat rows cannot be reordered among main chats, but in Worktrees view they can be dragged onto another
+// worktree group of the same project to switch their worktree.
+const worktreeDraggable = row => Boolean(row?.dataset.chat && row.classList.contains('side-chat-row') && group === 'worktree');
 // A side chat's row moves only among the pins, as a pinned row: under its chat it keeps its place there.
 // Standalone General cannot be dragged in the main list, while grouped Pinned project headers reorder freely.
 const movable = row => Boolean(
@@ -1565,7 +1779,10 @@ function moveBy(delta) {
   const at = items.indexOf(picked);
   const to = at + delta;
   if (to < 0 || to >= items.length) return;
+  const units = items.map(unitOf);
+  const before = new Map(units.map(unit => [unit, unit.getBoundingClientRect().top]));
   placeBefore(picked, items[to], delta > 0);
+  startFlip(before, units);
   picked.focus({ preventScroll: true });
   say(`Moving ${nameOf(picked)} to position ${to + 1} of ${items.length}`);
 }
@@ -1576,67 +1793,233 @@ function drop(save) {
   if (save) { say(`${nameOf(row)} released`); commit(row).catch(shell.fail); }
   else { say('Reordering cancelled'); render(); }
 }
-// The drag in hand: the row, what it is, and where it would land now.
+// Subtle FLIP settle glide (140 ms) for reordered sidebar rows/groups; tracks active animations by stable key so an
+// intervening `render()` (e.g. `saveOrder` -> `index`) continues each unit's remaining glide smoothly without snapping.
+const prefersReducedMotion = () => Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+const activeFlips = new Map();
+const FLIP_MS = 140;
+function unitKey(node) {
+  if (!node?.dataset) return null;
+  if (node.dataset.pinnedProject) return `pp:${node.dataset.pinnedProject}`;
+  if (node.dataset.id) return `p:${node.dataset.id}`;
+  if (node.dataset.chat) return `${node.closest('.pinned-group') ? 'pin:' : 'c:'}${node.dataset.chat}`;
+  return null;
+}
+function findUnitByKey(key) {
+  if (key.startsWith('pp:')) return list.querySelector(`.pinned-project-group[data-pinned-project="${CSS.escape(key.slice(3))}"]`);
+  if (key.startsWith('p:')) return list.querySelector(`.project[data-id="${CSS.escape(key.slice(2))}"]`);
+  if (key.startsWith('pin:')) return list.querySelector(`.pinned-group .chat-row[data-chat="${CSS.escape(key.slice(4))}"]:not(.side-chat-row)`);
+  if (key.startsWith('c:')) return [...list.querySelectorAll(`.chat-row[data-chat="${CSS.escape(key.slice(2))}"]:not(.side-chat-row)`)].find(node => !node.closest('.pinned-group')) || null;
+  return null;
+}
+function applyFlip(unit, dy, duration) {
+  if (duration <= 0 || Math.abs(dy) < 0.5 || typeof unit?.animate !== 'function') return;
+  unit.animate([{ transform: `translateY(${dy}px)` }, { transform: 'translateY(0)' }], { duration, easing: 'cubic-bezier(0.2, 0, 0, 1)' });
+}
+function startFlip(beforeRects, units) {
+  if (prefersReducedMotion()) return;
+  const now = performance.now();
+  for (const unit of units) {
+    const key = unitKey(unit);
+    const prevTop = beforeRects.get(unit);
+    if (!key || prevTop === undefined) continue;
+    const dy = prevTop - unit.getBoundingClientRect().top;
+    if (Math.abs(dy) < 0.5) continue;
+    activeFlips.set(key, { dy, start: now, duration: FLIP_MS });
+    applyFlip(unit, dy, FLIP_MS);
+  }
+}
+function resumeFlips() {
+  if (!activeFlips.size || prefersReducedMotion()) { activeFlips.clear(); return; }
+  const now = performance.now();
+  for (const [key, entry] of [...activeFlips]) {
+    const dt = now - entry.start;
+    if (dt >= entry.duration) { activeFlips.delete(key); continue; }
+    const eased = 1 - Math.pow(1 - dt / entry.duration, 3);
+    const node = findUnitByKey(key);
+    if (node) applyFlip(node, entry.dy * (1 - eased), entry.duration - dt);
+  }
+}
+// Position a persistent `.drop-line` via `transform: translateY(...)`, snapping cleanly on first appearance so it never
+// streaks in from y=0, then gliding smoothly across slots.
+function positionDropLine(node, y, wasVisible) {
+  if (!node.isConnected) list.append(node);
+  const rounded = Math.round(y);
+  if (!wasVisible) {
+    node.style.transition = 'none';
+    node.style.transform = `translateY(${rounded}px)`;
+    void node.offsetHeight;
+    node.style.removeProperty('transition');
+    node.classList.add('visible');
+  } else {
+    node.style.transform = `translateY(${rounded}px)`;
+    node.classList.add('visible');
+  }
+}
+// Smooth rAF edge auto-scroll when dragging within 36 px of `#projects`'s top or bottom edge.
+const EDGE_ZONE = 36;
+const EDGE_MAX_SPEED = 14;
+let scrollRaf = 0;
+let dragClientY = null;
+function stopAutoScroll() {
+  dragClientY = null;
+  if (scrollRaf) { cancelAnimationFrame(scrollRaf); scrollRaf = 0; }
+}
+function tickAutoScroll() {
+  scrollRaf = 0;
+  if (!drag || dragClientY === null) return;
+  const box = list.getBoundingClientRect();
+  let delta = 0;
+  if (dragClientY < box.top + EDGE_ZONE) {
+    const ratio = Math.min(1, Math.max(0, (box.top + EDGE_ZONE - dragClientY) / EDGE_ZONE));
+    delta = -Math.ceil(ratio * ratio * EDGE_MAX_SPEED);
+  } else if (dragClientY > box.bottom - EDGE_ZONE) {
+    const ratio = Math.min(1, Math.max(0, (dragClientY - (box.bottom - EDGE_ZONE)) / EDGE_ZONE));
+    delta = Math.ceil(ratio * ratio * EDGE_MAX_SPEED);
+  }
+  if (delta === 0) return;
+  const before = list.scrollTop;
+  list.scrollTop = before + delta;
+  if (list.scrollTop !== before) {
+    if (drag.lastTarget?.line) {
+      if (isTargetConnected(drag.lastTarget)) showDrop(drag.lastTarget);
+      else { drag.lastTarget = null; drag.lineShown = false; drag.line?.classList.remove('visible'); }
+    }
+    scrollRaf = requestAnimationFrame(tickAutoScroll);
+  }
+}
+function updateAutoScroll(clientY) {
+  dragClientY = clientY;
+  const box = list.getBoundingClientRect();
+  const nearEdge = clientY < box.top + EDGE_ZONE || clientY > box.bottom - EDGE_ZONE;
+  if (!nearEdge) { if (scrollRaf) { cancelAnimationFrame(scrollRaf); scrollRaf = 0; } return; }
+  if (!scrollRaf) scrollRaf = requestAnimationFrame(tickAutoScroll);
+}
+let dragLeaveTimer = 0;
+const cancelDragLeave = () => { if (dragLeaveTimer) { clearTimeout(dragLeaveTimer); dragLeaveTimer = 0; } };
+// Re-attach an in-flight drag's row if a background `render()` rebuilt the sidebar DOM mid-drag.
+function findRowForDrag(state) {
+  const oldRow = state?.row;
+  if (!oldRow?.dataset) return null;
+  if (oldRow.dataset.pinnedProjectHead) return list.querySelector(`.pinned-project-label[data-pinned-project-head="${CSS.escape(oldRow.dataset.pinnedProjectHead)}"]`);
+  if (oldRow.dataset.project) return list.querySelector(`.project-row[data-project="${CSS.escape(oldRow.dataset.project)}"]`);
+  if (oldRow.dataset.chat) {
+    const selector = `.chat-row[data-chat="${CSS.escape(oldRow.dataset.chat)}"]`;
+    return [...list.querySelectorAll(selector)].find(node => Boolean(node.closest('.pinned-group')) === Boolean(state.inPinned)) || list.querySelector(selector);
+  }
+  return null;
+}
+function isTargetConnected(target) {
+  if (!target) return false;
+  if (target.noop) return true;
+  if (target.line) return Boolean(target.line.item?.isConnected);
+  if (target.into) return Boolean(target.into.isConnected);
+  if (target.intoTree) return Boolean(target.intoTree.isConnected);
+  return false;
+}
+// The drag in hand: the row, persistent drop line, visibility flag, and last resolved target.
 let drag = null;
 // Where a drop over `event` lands: { line: { item, after } } to reorder, { into: projectRow } to move a chat to another
-// project, { section } to put it in a section; null where nothing takes it.
+// project, { intoTree } to switch worktree, { noop: true } over its own unchanged slot (keeps drop accepted without
+// WebKit snap-back or redundant commit); null where nothing takes it. Resolves across horizontal padding and inter-row
+// gaps by bounding-box hit testing so drifting 1 px off a row never flickers or cancels the drag.
 function dropTarget(event) {
-  const over = event.target.closest?.('.side-row, .worktree-group, .project, .pinned-group, .one-list');
-  if (!over || !drag) return null;
+  if (!drag || !drag.row.isConnected) return null;
   const row = drag.row;
-  // Dragging a chat onto another worktree group within the same project switches its worktree directly.
-  if (row.dataset.chat && group === 'worktree') {
-    const treeGroup = over.closest('.worktree-group');
+  const listBox = list.getBoundingClientRect();
+  const inListX = event.clientX >= listBox.left && event.clientX <= listBox.right;
+  const inListY = event.clientY >= listBox.top && event.clientY <= listBox.bottom;
+  if (!inListX || !inListY) return null;
+  const over = event.target instanceof Element ? event.target.closest('.side-row, .worktree-group, .project, .pinned-group, .one-list') : null;
+  const isSideRow = Boolean(row.dataset.parent);
+  const pinnedGroupEl = row.closest('.pinned-group');
+  const inPinned = Boolean(pinnedGroupEl);
+  const inPinnedZone = Boolean(inPinned && event.clientY <= pinnedGroupEl.getBoundingClientRect().bottom + 12);
+  // Dragging a chat (including a side chat) onto another worktree group within the same project switches its worktree directly.
+  if (row.dataset.chat && group === 'worktree' && !inPinnedZone) {
+    const treeGroup = over?.closest('.worktree-group')
+      || [...list.querySelectorAll('.worktree-group')].find(node => { const r = node.getBoundingClientRect(); return event.clientY >= r.top && event.clientY <= r.bottom; });
     const targetTreeRow = treeGroup?.querySelector(':scope > .tree-row');
-    if (treeGroup && targetTreeRow && !treeGroup.contains(row)) {
-      const chat = shell.chatSummary(row.dataset.chat);
+    if (treeGroup && targetTreeRow) {
+      const chat = rowChat(row.dataset.chat);
       const targetProjectId = targetTreeRow.dataset.of;
       const targetRoot = targetTreeRow.dataset.root;
+      // The tree the chat is drawn under (`byFolder` keys groups by `treeOf`), not its folder: a chat in a sub-folder of
+      // its tree dropped on that same tree from Pinned is no move.
+      const chatProject = chat ? shell.projectById(chat.project) : null;
+      const currentRoot = chatProject ? bare(treeOf(chat, chatProject).root) : bare(chat?.checkout?.folder || '');
+      const sameTree = Boolean((currentRoot && bare(targetRoot) === currentRoot) || treeGroup.contains(row));
       if (chat && targetProjectId && targetRoot && chat.project === targetProjectId && chat.status !== 'running') {
-        return { intoTree: targetTreeRow, chatId: chat.id, projectId: targetProjectId, folder: targetRoot };
+        if (!sameTree) return { intoTree: targetTreeRow, chatId: chat.id, projectId: targetProjectId, folder: targetRoot };
+        if (row.classList.contains('side-chat-row') || inPinned) return { noop: true };
       }
     }
   }
-  // A chat over another project, its row or its chats, goes into it (Orca's card dropped on another group).
-  if (row.dataset.chat) {
-    const box = over.closest('.project[data-id]');
+  // Nested side chats can only switch worktree via drop — never move to another project or reorder among main chats.
+  if (row.classList.contains('side-chat-row')) return null;
+  // A chat over another project (including horizontal padding), its row or its chats, moves into it.
+  if (row.dataset.chat && !isSideRow && !inPinnedZone) {
+    const box = over?.closest('.project[data-id]')
+      || [...list.querySelectorAll('.project[data-id]')].find(node => { const r = node.getBoundingClientRect(); return event.clientY >= r.top && event.clientY <= r.bottom; });
     if (box && !box.contains(row)) {
       const chat = shell.chatSummary(row.dataset.chat);
       const target = shell.projectById(box.dataset.id);
       const from = shell.projectById(chat?.project);
       const projectRow = box.querySelector(':scope > .project-row');
       if (projectRow && target && chat && target.id !== chat.project && !target.standalone && (target.connection || null) === (from?.connection || null)) return { into: projectRow };
-      return null;
+      if (!inPinned) return null;
     }
   }
-  const items = peers(row).filter(item => item !== row);
-  const own = row.dataset.pinnedProjectHead
-    ? Boolean(row.closest('.pinned-group')?.contains(event.target))
-    : row.dataset.project
-      ? items.some(item => unitOf(item).contains(event.target)) || row.closest('.project')?.contains(event.target)
-      : row.parentElement.contains(event.target);
-  if (own && items.length) {
-    for (const item of items) {
-      const box = unitOf(item).getBoundingClientRect();
-      if (event.clientY < box.top + box.height / 2) return { line: { item, after: false } };
+  const peerList = peers(row);
+  if (peerList.length) {
+    const firstBox = unitOf(peerList[0]).getBoundingClientRect();
+    const lastBox = unitOf(peerList.at(-1)).getBoundingClientRect();
+    const container = row.dataset.pinnedProjectHead
+      ? row.closest('.pinned-group')
+      : row.dataset.project
+        ? (row.closest('.connection-group') || list)
+        : row.parentElement;
+    const inOwn = Boolean(container?.contains(event.target))
+      || (event.clientY >= firstBox.top - 12 && event.clientY <= lastBox.bottom + 12);
+    if (inOwn) {
+      const ownIndex = peerList.indexOf(row);
+      const others = peerList.filter(item => item !== row);
+      if (!others.length) return { noop: true };
+      let slot = others.length;
+      for (let i = 0; i < others.length; i += 1) {
+        const box = unitOf(others[i]).getBoundingClientRect();
+        if (event.clientY < box.top + box.height / 2) { slot = i; break; }
+      }
+      if (slot === ownIndex) return { noop: true };
+      return slot < others.length
+        ? { line: { item: others[slot], after: false } }
+        : { line: { item: others.at(-1), after: true } };
     }
-    return { line: { item: items.at(-1), after: true } };
   }
   return null;
 }
 function showDrop(target) {
-  for (const node of list.querySelectorAll('.drop-into')) node.classList.remove('drop-into');
-  if (!target?.line) { drag.line?.remove(); drag.line = null; }
+  if (!drag) return;
+  drag.lastTarget = target || null;
+  for (const node of list.querySelectorAll('.drop-into')) {
+    if (node !== target?.into && node !== target?.intoTree) node.classList.remove('drop-into');
+  }
   if (target?.into) target.into.classList.add('drop-into');
   if (target?.intoTree) target.intoTree.classList.add('drop-into');
   if (target?.line) {
     drag.line ||= list.appendChild(el('div', { class: 'drop-line' }));
     const box = unitOf(target.line.item).getBoundingClientRect();
     const top = (target.line.after ? box.bottom : box.top) - list.getBoundingClientRect().top + list.scrollTop - 1;
-    drag.line.style.setProperty('top', `${top}px`);
+    positionDropLine(drag.line, top, drag.lineShown);
+    drag.lineShown = true;
+  } else if (drag.line) {
+    drag.line.classList.remove('visible');
+    drag.lineShown = false;
   }
 }
 function endDrag() {
+  cancelDragLeave();
+  stopAutoScroll();
   if (!drag) return;
   drag.line?.remove();
   drag.row.classList.remove('dragging');
@@ -1644,9 +2027,16 @@ function endDrag() {
   for (const node of list.querySelectorAll('.drop-into')) node.classList.remove('drop-into');
   drag = null;
 }
-async function dropOn(target) {
-  const row = drag.row;
-  if (target.line) { placeBefore(row, target.line.item, target.line.after); await commit(row); return; }
+async function dropOn(row, target) {
+  if (!row?.isConnected || !isTargetConnected(target)) return;
+  if (target.line) {
+    const units = peers(row).map(unitOf);
+    const before = new Map(units.map(unit => [unit, unit.getBoundingClientRect().top]));
+    placeBefore(row, target.line.item, target.line.after);
+    startFlip(before, units);
+    await commit(row);
+    return;
+  }
   if (target.intoTree) {
     const summary = await shell.moveChatFolder(target.chatId, target.folder);
     if (!summary) return;
@@ -1675,7 +2065,7 @@ function stepChat(delta) {
   const ids = shownChats();
   if (!ids.length) return false;
   const at = ids.indexOf(poly.state.chatId);
-  poly.openChat(ids[at < 0 ? (delta > 0 ? 0 : ids.length - 1) : (at + delta + ids.length) % ids.length]);
+  poly.openChat(ids[at < 0 ? (delta > 0 ? 0 : ids.length - 1) : (at + delta + ids.length) % ids.length], { reveal: true });
   return true;
 }
 // Recently viewed chats (`poly.nav.recent()`, most recent first) for ⌥⌘1–⌥⌘6 and Previous/Next Recent Chat, excluding
@@ -1685,7 +2075,7 @@ const recentChats = () => [...new Set((poly.nav.recent() || []).map(item => (typ
 function openRecent(number) {
   const id = recentChats()[number - 1];
   if (!id) return false;
-  poly.openChat(id);
+  poly.openChat(id, { reveal: true });
   return true;
 }
 // Previous goes to the chat viewed before, and again to the one before that; Next back again: the list as it stood at
@@ -1697,11 +2087,17 @@ function stepRecent(delta) {
   const id = walk.ids[walk.at + delta];
   if (!id) return false;
   walk.at += delta;
-  poly.openChat(id);
+  poly.openChat(id, { reveal: true });
   return true;
 }
-// ⌥⌘A: jump to the next chat needing attention, falling back to the next unread chat, in sidebar order.
+// ⌥⌘A: jump to the next chat needing attention (including a waiting side chat of the open chat when nested rows are
+// hidden), falling back to the next unread chat, in sidebar order.
 function needsYou() {
+  const current = poly.state.chatId ? shell.chatSummary(poly.state.chatId) : null;
+  if (!showWorkingSides && current && !current.waitingFor) {
+    const hiddenWait = activeSidesOf(current).find(side => Boolean(side.waitingFor) && !sideShown(side));
+    if (hiddenWait) { openSide(hiddenWait, { reveal: true }); return true; }
+  }
   const seen = new Set();
   const all = [...pinnedChats(), ...(group === 'list' ? allChats() : shell.ordered(poly.state.projects).flatMap(projectChats))].filter(chat => {
     if (seen.has(chat.id)) return false;
@@ -1710,9 +2106,20 @@ function needsYou() {
   });
   const at = all.findIndex(chat => chat.id === poly.state.chatId);
   const after = [...all.slice(at + 1), ...all.slice(0, at + 1)];
-  const next = after.find(chat => chat.waitingFor && chat.id !== poly.state.chatId) || after.find(chat => unread.has(chat.id) && chat.id !== poly.state.chatId);
-  if (!next) return false;
-  poly.openChat(next.id);
+  const next = after.find(chat => chatWaits(chat) && chat.id !== poly.state.chatId) || after.find(chat => unread.has(chat.id) && chat.id !== poly.state.chatId);
+  if (!next) {
+    if (!showWorkingSides && current && !current.waitingFor) {
+      const anyWait = activeSidesOf(current).find(side => Boolean(side.waitingFor));
+      if (anyWait) { openSide(anyWait, { reveal: true }); return true; }
+    }
+    return false;
+  }
+  if (isSide(next)) openSide(next, { reveal: true });
+  else if (!showWorkingSides && !next.waitingFor && chatWaits(next)) {
+    const sideWait = activeSidesOf(next).find(side => Boolean(side.waitingFor));
+    if (sideWait) openSide(sideWait, { reveal: true });
+    else poly.openChat(next.id, { reveal: true });
+  } else poly.openChat(next.id, { reveal: true });
   return true;
 }
 // New chat opens a composer in the active (or first available) project, falling back to a standalone General (~) chat
@@ -1721,7 +2128,7 @@ function newChat() {
   const project = poly.state.project || shell.ordered(poly.state.projects).find(item => item.available !== false && !notConnected(item));
   if (!project) return poly.commands.run('chat.standalone');
   if (project.available === false || notConnected(project)) return poly.commands.run('chat.standalone');
-  return poly.newChat(project.id).catch(shell.fail);
+  return poly.newChat(project.id, { reveal: true }).catch(shell.fail);
 }
 
 // ---- Sidebar view switcher, sorting, and filtering -------------------------------------------------------------------
@@ -1894,13 +2301,28 @@ function untaggedCount() {
 function stateCounts() {
   const counts = { needs: 0, running: 0, unread: 0 };
   const seen = new Set();
+  const rolledUpNeeds = new Set();
+  const rolledUpRunning = new Set();
   for (const project of poly.state.projects || []) {
-    for (const chat of [...chatsFor(project), ...sidesFor(project).filter(side => !side.archived && (side.pinned || showWorkingSides))]) {
+    for (const chat of chatsFor(project)) {
       if (seen.has(chat.id) || !listed(chat)) continue;
       seen.add(chat.id);
-      if (STATE_TEST.needs(chat)) counts.needs += 1;
-      if (STATE_TEST.running(chat)) counts.running += 1;
+      if (STATE_TEST.needs(chat)) {
+        counts.needs += 1;
+        if (!showWorkingSides && !chat.waitingFor) for (const side of activeSidesOf(chat)) if (side.waitingFor) rolledUpNeeds.add(side.id);
+      }
+      if (STATE_TEST.running(chat)) {
+        counts.running += 1;
+        if (!showWorkingSides && !runs(chat)) for (const side of activeSidesOf(chat)) if (runs(side)) rolledUpRunning.add(side.id);
+      }
       if (STATE_TEST.unread(chat)) counts.unread += 1;
+    }
+    for (const side of sidesFor(project).filter(item => !item.archived && (item.pinned || showWorkingSides))) {
+      if (seen.has(side.id) || !listed(side)) continue;
+      seen.add(side.id);
+      if (STATE_TEST.needs(side) && !rolledUpNeeds.has(side.id)) counts.needs += 1;
+      if (STATE_TEST.running(side) && !rolledUpRunning.has(side.id)) counts.running += 1;
+      if (STATE_TEST.unread(side)) counts.unread += 1;
     }
   }
   return counts;
@@ -2623,7 +3045,7 @@ export function mount() {
       if (!project) return;
       const wasOpen = isOpen(project);
       setOpen(project.id, !wasOpen);
-      if (!wasOpen && event.target.closest('.project-label')) poly.openProject(project.id);
+      if (!wasOpen && event.target.closest('.project-label')) poly.openProject(project.id, { reveal: false });
     }
   });
   list.addEventListener('contextmenu', event => {
@@ -2677,18 +3099,20 @@ export function mount() {
   // Row drag-and-drop (the whole row acts as the drag handle; `dropTarget` resolves drop destinations).
   list.addEventListener('dragstart', event => {
     const row = event.target.closest?.('.chat-row, .project-row, .pinned-project-label');
-    if (!row || picked || !movable(row)) { if (row) event.preventDefault(); return; }
-    drag = { row, line: null };
+    if (!row || picked || (!movable(row) && !worktreeDraggable(row))) { if (row) event.preventDefault(); return; }
+    endDrag();
+    drag = { row, line: null, lineShown: false, lastTarget: null, inPinned: Boolean(row.closest('.pinned-group')) };
     const kind = row.dataset.pinnedProjectHead ? 'pinned-projects' : row.dataset.project ? 'projects' : 'chats';
     const id = row.dataset.pinnedProjectHead || row.dataset.project || row.dataset.chat;
     event.dataTransfer.setData(SIDEBAR_TYPE, JSON.stringify({ kind, id }));
-    if (row.dataset.chat) {
+    if (row.dataset.chat && !row.dataset.parent) {
       event.dataTransfer.setData(CHAT_TYPE, id);
       event.dataTransfer.setData('text/plain', row.title || id);
     }
     event.dataTransfer.effectAllowed = 'copyMove';
     // The drag image is the row as it stands; the row (or grouped pinned project) then dims in its place.
     requestAnimationFrame(() => {
+      if (drag?.row !== row) return;
       if (row.dataset.pinnedProjectHead) unitOf(row)?.classList.add('dragging');
       else row.classList.add('dragging');
     });
@@ -2696,24 +3120,38 @@ export function mount() {
   // Handle both `dragenter` and `dragover`: WebKit checks `dragenter` when entering a child element to decide drop validity.
   for (const type of ['dragenter', 'dragover']) list.addEventListener(type, event => {
     if (!drag || !event.dataTransfer.types.includes(SIDEBAR_TYPE)) return;
+    cancelDragLeave();
+    updateAutoScroll(event.clientY);
     const target = dropTarget(event);
     showDrop(target);
     if (!target) return;
     event.preventDefault();
     event.dataTransfer.dropEffect = 'move';
   });
-  list.addEventListener('dragleave', event => { if (drag && !list.contains(event.relatedTarget)) showDrop(null); });
+  list.addEventListener('dragleave', event => {
+    if (!drag) return;
+    if (event.relatedTarget && list.contains(event.relatedTarget)) return;
+    cancelDragLeave();
+    dragLeaveTimer = setTimeout(() => {
+      dragLeaveTimer = 0;
+      if (!drag) return;
+      stopAutoScroll();
+      showDrop(null);
+    }, 60);
+  });
   list.addEventListener('drop', event => {
     if (!drag || !event.dataTransfer.types.includes(SIDEBAR_TYPE)) return;
-    const target = dropTarget(event);
+    const row = drag.row;
+    const target = dropTarget(event) || (isTargetConnected(drag.lastTarget) ? drag.lastTarget : null);
     event.preventDefault();
     event.stopPropagation();
-    const dragged = drag;
-    if (target) dropOn(target).catch(shell.fail).finally(() => { if (drag === dragged) endDrag(); });
-    else endDrag();
+    // Clean up drag chrome immediately on release instead of freezing during async persistence.
+    endDrag();
+    if (row?.isConnected && target && !target.noop && isTargetConnected(target)) dropOn(row, target).catch(shell.fail);
   });
   list.addEventListener('dragend', () => endDrag());
 
+  let folderLineShown = false;
   for (const type of ['dragenter', 'dragover']) side.addEventListener(type, event => {
     if (!hasFiles(event)) return;
     event.preventDefault();
@@ -2722,9 +3160,10 @@ export function mount() {
     const groups = [...list.querySelectorAll('.project[data-id]')];
     const at = folderIndex(event.clientY);
     const edge = groups[at] ? groups[at].getBoundingClientRect().top : (groups.at(-1)?.getBoundingClientRect().bottom ?? list.getBoundingClientRect().top);
-    folderLine.style.setProperty('top', `${edge - list.getBoundingClientRect().top + list.scrollTop - 1}px`);
+    positionDropLine(folderLine, edge - list.getBoundingClientRect().top + list.scrollTop - 1, folderLineShown);
+    folderLineShown = true;
   });
-  const clearDrop = () => { side.classList.remove('dropping'); folderLine?.remove(); folderLine = null; };
+  const clearDrop = () => { side.classList.remove('dropping'); folderLine?.remove(); folderLine = null; folderLineShown = false; };
   side.addEventListener('dragleave', event => { if (!side.contains(event.relatedTarget)) clearDrop(); });
   side.addEventListener('drop', async event => {
     if (!hasFiles(event)) return;
@@ -2788,7 +3227,7 @@ export function mount() {
   poly.on('keys', drawKeys);
 
   commands.register('chat.new', { title: 'New Chat', key: '⌘N, ⇧⌘O', run: () => newChat() });
-  commands.register('chat.open', { run: id => (typeof id === 'string' && id ? shell.ready.then(() => poly.openChat(id)) : false) });
+  commands.register('chat.open', { run: id => (typeof id === 'string' && id ? shell.ready.then(() => poly.openChat(id, { reveal: true })) : false) });
   // The Codex app's `previousThread` and `nextThread`: one command each, with both its keys (its command registry,
   // "Command+Alt+[, Command+Alt+Left").
   commands.register('chat.prev', { title: 'Previous Chat', key: '⌥⌘[, ⌥⌘←', run: () => stepChat(-1) });
@@ -2825,7 +3264,7 @@ export function mount() {
       }
       const id = shownChats()[number - 1];
       if (!id) return false;
-      poly.openChat(id);
+      poly.openChat(id, { reveal: true });
       return true;
     });
   }

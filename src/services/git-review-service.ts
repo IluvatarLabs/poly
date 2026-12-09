@@ -73,12 +73,17 @@ export class GitReviewService {
   async attachPr(folder: WorkFolder, chatId: string, url: string | null): Promise<void> {
     const entry = this.host.entry(chatId);
     if (url !== null) await readChecks(folder, { refresh: true, url });
+    this.savePrLink(chatId, url);
+    this.host.markSummaryPending(entry);
+  }
+
+  /** Persists or clears a verified PR URL association for `chatId` in `pr-links.json`. */
+  savePrLink(chatId: string, url: string | null): void {
     this.prLink(chatId);
     const links = { ...this.prLinks };
     if (url === null) delete links[chatId]; else links[chatId] = url;
     writeJson(path.join(this.host.root, 'pr-links.json'), links);
     this.prLinks = links;
-    this.host.markSummaryPending(entry);
   }
 
   private prCleanup(): Record<string, { url: string; folder: string }> {

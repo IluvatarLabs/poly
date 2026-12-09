@@ -10,7 +10,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import type { SessionMessage } from '@anthropic-ai/claude-agent-sdk';
-import { antigravityTranscriptPath, readAntigravityTranscript } from './acp.ts';
+import { antigravityTranscriptPath, forkAcpSession, listAcpSessions, readAcpSession, readAntigravityTranscript } from './acp.ts';
 import { findCommand, resolveBinary, NATIVE_NAMES as NAMES } from './binaries.ts';
 import { CodexClient, forkThread } from './codex.ts';
 import { PolyError, type Agent, type CliSession, type ErrorCode, type FileChange, type ImportSources, type StepKind } from './contract.ts';
@@ -22,15 +22,30 @@ import { recordStamp } from './log.ts';
 import { claudeRecords, claudeText, codexRecords, threadItems, type CodexItem, type SessionRecord } from './session-records.ts';
 export type { SessionRecord } from './session-records.ts';
 
-// Fork a native Claude or Codex session in place. A Codex thread is forked by an app-server of its own, not the pooled one,
-// on the provider it runs on (`forkThread`).
-async function forkNative(agent: string, session: string, folder: string, target: string, anchor?: string, modelProvider: string | null = null): Promise<string> {
+export interface AcpLaunch { bin: string; args: string[] }
+
+// ACP binaries that validly initialized without `sessionCapabilities.list` + load/resume (skipped until `fresh: true`),
+// plus a 60 s negative cache for failed initializations or list errors so broken/unconfigured CLIs are not re-spawned on
+// every History open without permanently hiding newly configured ones.
+const ACP_FAIL_CACHE_MS = 60_000;
+const acpUnsupportedList = new Set<string>();
+const acpFailedList = new Map<string, { until: number; error: Error | null }>();
+const acpCacheKey = (agent: Agent, acp: AcpLaunch) => `${agent}\0${acp.bin}\0${acp.args.join('\0')}`;
+
+// Fork a native Claude, Codex, or ACP session in place. A Codex thread is forked by an app-server of its own, not the
+// pooled one, on the provider it runs on (`forkThread`). For ACP agents, returns the new session id when
+// `sessionCapabilities.fork` is advertised, or null when the agent does not expose native forking.
+async function forkNative(
+  agent: string, session: string, folder: string, target: string, anchor?: string, modelProvider: string | null = null, acp?: AcpLaunch | null,
+): Promise<string | null> {
   if (agent === 'claude') {
     const sdk = await import('@anthropic-ai/claude-agent-sdk');
     return (await sdk.forkSession(session, { dir: folder, ...(anchor ? { upToMessageId: anchor } : {}) })).sessionId;
   }
-  if (agent !== 'codex') throw new PolyError('invalid', 'This agent does not expose native forks.');
-  return forkThread(session, target, anchor, modelProvider);
+  if (agent === 'codex') return forkThread(session, target, anchor, modelProvider);
+  if (!acp?.bin) return null;
+  const result = await forkAcpSession(agent, acp.bin, acp.args, session, target);
+  return result.supported ? result.sessionId : null;
 }
 const DAY_MS = 86_400_000;
 
@@ -413,7 +428,7 @@ function readAntigravityTitle(id: string): string | null {
  * The legacy `scripted` option returns an empty list since all kinds are returned in one listing. Sessions without an
  * absolute folder are skipped. An uninstalled CLI returns []; read errors throw in the CLI's words.
  */
-export async function listAllSessions(agent: 'claude' | 'codex' | 'antigravity', options: { scripted: boolean }): Promise<ListedSession[]> {
+export async function listAllSessions(agent: Agent, options: { scripted: boolean; fresh?: boolean; acp?: AcpLaunch | null }): Promise<ListedSession[]> {
   const newest = <T extends CliSession>(sessions: T[]) => sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   const placed = (folder: string | undefined | null): folder is string => typeof folder === 'string' && path.isAbsolute(folder);
   if (options.scripted) return [];
@@ -425,6 +440,63 @@ export async function listAllSessions(agent: 'claude' | 'codex' | 'antigravity',
     }
     return tree.get(folder) ?? null;
   };
+  if (agent !== 'claude' && agent !== 'codex' && agent !== 'antigravity') {
+    const acp = options.acp;
+    if (!acp?.bin) return [];
+    const key = acpCacheKey(agent, acp);
+    if (!options.fresh) {
+      if (acpUnsupportedList.has(key)) return [];
+      const cachedFailure = acpFailedList.get(key);
+      if (cachedFailure) {
+        if (Date.now() < cachedFailure.until) {
+          if (cachedFailure.error) throw cachedFailure.error;
+          return [];
+        }
+        acpFailedList.delete(key);
+      }
+    }
+    let listed: Awaited<ReturnType<typeof listAcpSessions>>;
+    try {
+      listed = await listAcpSessions(agent, acp.bin, acp.args);
+    } catch (error) {
+      const failureError = error instanceof Error ? error : new Error(String(error));
+      acpFailedList.set(key, { until: Date.now() + ACP_FAIL_CACHE_MS, error: failureError });
+      throw failureError;
+    }
+    if (!listed.supported) {
+      if (listed.initFailed) {
+        acpUnsupportedList.delete(key);
+        acpFailedList.set(key, { until: Date.now() + ACP_FAIL_CACHE_MS, error: null });
+      } else {
+        acpFailedList.delete(key);
+        acpUnsupportedList.add(key);
+      }
+      return [];
+    }
+    acpUnsupportedList.delete(key);
+    acpFailedList.delete(key);
+    const mapped = listed.sessions
+      .filter(session => placed(session.folder))
+      .map((session): ListedSession => ({
+        agent,
+        id: session.id,
+        title: session.title,
+        folder: session.folder,
+        branch: null,
+        createdAt: null,
+        updatedAt: session.updatedAt,
+        size: null,
+        messages: null,
+        kind: 'terminal',
+        archived: false,
+        parent: null,
+        log: null,
+        model: null,
+        worktree: worktreeOf(session.folder),
+      }));
+    // Preserve native order for undated sessions (e.g. `dsh` returns newest-first without timestamps); sort dated ones descending.
+    return mapped.some(session => Boolean(session.updatedAt)) ? newest(mapped) : mapped;
+  }
   if (agent === 'antigravity') {
     const dbPath = antigravitySummaryDb();
     if (!fs.existsSync(dbPath)) return [];
@@ -528,7 +600,7 @@ export async function listAllSessions(agent: 'claude' | 'codex' | 'antigravity',
  * back to all projects); Codex's `thread/delete` (removing its rollout and spawned sub-agents); and Antigravity's
  * `agy conversations clean --yes <id>`.
  */
-async function deleteCliSession(agent: 'claude' | 'codex' | 'antigravity', id: string, folder: string, bin?: string | null): Promise<void> {
+async function deleteCliSession(agent: Agent, id: string, folder: string, bin?: string | null): Promise<void> {
   if (agent === 'claude') {
     const sdk = await import('@anthropic-ai/claude-agent-sdk');
     try { await sdk.deleteSession(id, path.isAbsolute(folder) ? { dir: folder } : {}); }
@@ -548,14 +620,14 @@ async function deleteCliSession(agent: 'claude' | 'codex' | 'antigravity', id: s
     });
     return;
   }
+  if (agent !== 'codex') throw new PolyError('invalid', `Poly cannot delete sessions for "${agent}". Delete them from that CLI directly.`);
   const done = await withCodex(os.homedir(), client => client.request('thread/delete', { threadId: id }));
   if (done === null) throw notInstalled('codex');
 }
 
-/** Archives or unarchives a Codex thread via `thread/archive` and `thread/unarchive`. Claude Code and Antigravity have no
- *  native archive. */
-async function archiveCliSession(agent: 'claude' | 'codex' | 'antigravity', id: string, archived: boolean): Promise<void> {
-  if (agent !== 'codex') throw new PolyError('invalid', `${agent === 'antigravity' ? 'Antigravity' : 'Claude Code'} has no archive for its sessions.`);
+/** Archives or unarchives a Codex thread via `thread/archive` and `thread/unarchive`. Other CLIs have no native archive. */
+async function archiveCliSession(agent: Agent, id: string, archived: boolean): Promise<void> {
+  if (agent !== 'codex') throw new PolyError('invalid', `${agent} has no archive for its sessions.`);
   const done = await withCodex(os.homedir(), client => client.request(archived ? 'thread/archive' : 'thread/unarchive', { threadId: id }));
   if (done === null) throw notInstalled('codex');
 }
@@ -565,6 +637,7 @@ import { execFile } from 'node:child_process';
 import { codexConfigUserAgent } from './codex.ts';
 import type { NativeConfigAction, NativeConfigLayer, NativeConfigResult, NativeModelProvider } from './contract.ts';
 import { askedFields, chosen, codexProviderNames, filled, makerListFile, makerListText, matchAddress, withoutKey } from './final-machines/provider-catalogue.ts';
+import { openExternal } from './platform/index.ts';
 interface ConfigRead {
   config: Record<string, unknown>;
   layers?: { name: { type: string; file?: string; dotCodexFolder?: string; profile?: string | null }; version: string; config: Record<string, unknown>; disabledReason?: string }[];
@@ -743,7 +816,7 @@ async function nativeConfig(cwd: string, action?: NativeConfigAction, bin?: stri
     if (!layer) throw new Error('The configuration layer changed. Refresh and try again.');
     if (action.operation === 'open') {
       if (!layer.file) throw new Error('This configuration layer has no file to open.');
-      await new Promise<void>((resolve, reject) => execFile('/usr/bin/open', ['-t', layer.file!], error => error ? reject(error) : resolve()));
+      await openExternal(layer.file, { textEditor: true });
       return view;
     }
     if (action.operation !== 'write' || !layer.editable || !layer.file) throw new Error(layer.reason || 'This configuration layer cannot be edited.');
@@ -809,7 +882,9 @@ async function nativeConfig(cwd: string, action?: NativeConfigAction, bin?: stri
  * `claudeRecords`; for Codex, its items via `threadItems` and `codexRecords`. Sub-agent messages and reasoning are
  * excluded, matching live turns.
  */
-export async function readSession(agent: Agent, id: string, folderPath: string): Promise<{ title: string | null; messages: { role: 'user' | 'assistant'; text: string; at: string | null }[]; records: SessionRecord[] }> {
+export async function readSession(
+  agent: Agent, id: string, folderPath: string, acp?: AcpLaunch | null,
+): Promise<{ title: string | null; messages: { role: 'user' | 'assistant'; text: string; at: string | null }[]; records: SessionRecord[] }> {
   const messagesOf = (records: SessionRecord[]) => records.flatMap(record => (record.type === 'message' ? [{ role: record.role, text: record.text, at: record.at }] : []));
   if (agent === 'claude') {
     const sdk = await import('@anthropic-ai/claude-agent-sdk');
@@ -827,7 +902,8 @@ export async function readSession(agent: Agent, id: string, folderPath: string):
     const [title, records] = await Promise.all([Promise.resolve(readAntigravityTitle(id)), readAntigravityTranscript(id, folderPath)]);
     return { title, messages: messagesOf(records), records };
   }
-  throw new PolyError('invalid', `Poly imports sessions of Claude Code, Codex and Antigravity only, not of "${agent}".`);
+  if (!acp?.bin) throw new PolyError('not-installed', `${agent} was not found. Install it, or set its program in Settings › Agents.`);
+  return readAcpSession(agent, acp.bin, acp.args, id, folderPath);
 }
 
 /**
@@ -1090,16 +1166,16 @@ const CALLS = {
   // A session's own messages and latest compaction timestamp, used to determine what a resumed session lacks.
   ownRecord,
   // History's listing along with folder metadata for each session's working directory.
-  history: async (agent: 'claude' | 'codex' | 'antigravity', options: { scripted: boolean }) => {
+  history: async (agent: Agent, options: { scripted: boolean; fresh?: boolean; acp?: AcpLaunch | null }) => {
     const sessions = await listAllSessions(agent, options);
     return { sessions, looks: await looks(sessions.map(session => session.folder)) };
   },
   // Resolves the folder and reads the session for Continue in Poly, checking real path and linked-worktree status
   // (skipping refused paths); read errors are returned for the engine to handle after its checks.
-  continueRead: async (agent: 'claude' | 'codex' | 'antigravity', id: string, folder: string) => {
+  continueRead: async (agent: Agent, id: string, folder: string, acp?: AcpLaunch | null) => {
     const real = await fs.promises.realpath(folder).catch(() => null);
     const [linked, read] = await Promise.all([
-      real !== null && !refusedPaths([folder, real]).length && isLinkedWorktreeAsync(real), readSession(agent, id, folder).catch(failure),
+      real !== null && !refusedPaths([folder, real]).length && isLinkedWorktreeAsync(real), readSession(agent, id, folder, acp).catch(failure),
     ]);
     // A linked worktree's main checkout, whose project the chat belongs to.
     return { real, linked, main: linked && real ? treeOf(real)?.main ?? null : null, read };

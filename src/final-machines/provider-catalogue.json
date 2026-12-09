@@ -1704,12 +1704,13 @@
           "page": "https://openrouter.ai/docs/cookbook/coding-agents/claude-code-integration.md",
           "read": "2026-12-06",
           "keyIn": "ANTHROPIC_AUTH_TOKEN",
-          "keyPage": "https://openrouter.ai/settings/keys",
+          "keyPage": "https://openrouter.ai/keys",
           "notes": [
             "The values are the page's project settings file with a static token, written into the user settings. The page writes ANTHROPIC_API_KEY empty; Poly writes the key there too, as in every option, so that no key /login saved fills x-api-key; OpenRouter receives its own key alone.",
             "The page's Step 3, /logout to clear a saved Anthropic login, is the person's own and left out: in a chat of Poly’s neither a saved Claude sign-in nor a key /login saved reaches OpenRouter beside this option, its key in both credential variables. In the person’s own terminal Claude Code asks once whether to use the key in ANTHROPIC_API_KEY, and on its recommended No sends a key /login saved beside OpenRouter’s own.",
             "The page's model overrides (Configuring Models) are optional and left out: Claude Code's own model names then go to OpenRouter's Anthropic models. The page says Claude Code with OpenRouter \"is only guaranteed to work with the Anthropic first-party provider\", which a preset named in a model override or the account's own provider settings ensure, both the person's own; and that its ~anthropic/*-latest aliases raise an unrecognized_model warning and run /fast at standard speed.",
-            "The page's fast mode (CLAUDE_CODE_SKIP_FAST_MODE_ORG_CHECK) and cost statusline are the person's own choices and left out."
+            "The page's fast mode (CLAUDE_CODE_SKIP_FAST_MODE_ORG_CHECK) and cost statusline are the person's own choices and left out.",
+            "The page links the key page as https://openrouter.ai/settings/keys; Poly names https://openrouter.ai/keys, the address OpenRouter's API reference gives \"the API keys page\" (api_reference/authentication.md, read 2026-12-08) and Codex's page links, so that both CLIs keep one list of OpenRouter's keys (keys.ts MOVED). Both addresses answer with the same redirect, to /workspace-redirect/keys (checked 2026-12-08)."
           ],
           "env": {
             "ANTHROPIC_BASE_URL": "https://openrouter.ai/api",

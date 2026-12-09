@@ -98,10 +98,15 @@ private struct PolyCommands: Commands {
             Button("Zoom Out") { bridge.zoom(-1) }.keyboardShortcut("-")
             Button("Actual Size") { bridge.zoom(0) }.keyboardShortcut("0")
             Divider()
+            item("Zoom Document In", "doc.zoom-in")
+            item("Zoom Document Out", "doc.zoom-out")
+            item("Reset Document Zoom", "doc.zoom-reset")
+            Divider()
         }
         CommandGroup(replacing: .help) {
             item("Keyboard Shortcuts", "shortcuts.open")
             Button("Show Logs") { NSWorkspace.shared.activateFileViewerSelecting([Engine.logFile]) }
+            Button("Copy Diagnostics") { delegate.copyDiagnostics() }
         }
     }
 
@@ -159,6 +164,9 @@ final class MenuKeys {
         "chat.next": KeyboardShortcut("]", modifiers: [.command, .option]),
         "palette.open": KeyboardShortcut("k"),
         "shortcuts.open": KeyboardShortcut("/"),
+        "doc.zoom-in": KeyboardShortcut("=", modifiers: .control),
+        "doc.zoom-out": KeyboardShortcut("-", modifiers: .control),
+        "doc.zoom-reset": KeyboardShortcut("0", modifiers: .control),
     ]
     private var keys = MenuKeys.table
     /// The commands whose items are disabled, as the page last said (`off`); none until it says.
@@ -256,10 +264,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     static weak var current: AppDelegate?
     var closePolicies: [ObjectIdentifier: ClosePolicy] = [:]
     var closingByShortcut = false
-    var statusItem: NSStatusItem?
+    var menuBar: MenuBar?
     var globalKeys: GlobalKeys?
     var searchKeyError: String?
     var notificationClaims: [String: String] = [:]
+
+    var isWindowVisible: Bool { window?.isVisible == true }
 
     func closeWindow() {
         closingByShortcut = true
@@ -291,11 +301,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         Self.current = self
-        updateMenuBar()
-        updateDockIcon()
-        // ⌥K from anywhere, held only when the user turned it on (Settings › General, `setSearchKey`); why it could not
-        // be held now is shown beside its choice, which stays on for the next launch to try again.
-        if UserDefaults.standard.bool(forKey: "searchKey") { setSearchKey(true) }
+        updates.onPendingUpdate = { [weak self] pending in
+            self?.notifyPendingUpdate(pending)
+        }
         // One window: the system's window tabs would open a second from their "+" button.
         NSWindow.allowsAutomaticWindowTabbing = false
         // What is typed in the page is kept as typed: smart quotes, smart dashes and spelling correction are off, since
@@ -304,11 +312,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         // Cocoa view (`isAutomaticTextReplacementEnabled`). WebKit reads each from these keys of the app's defaults,
         // and the system's setting only where the key is absent, once, before its first page. Registered, so written
         // nowhere; before the web view is made. Spelling is still marked where the page asks (`spellcheck`).
+        // Show in menu bar defaults on for fresh installs; an explicit off choice stays off.
         UserDefaults.standard.register(defaults: [
+            "menuBar": true,
             "WebAutomaticQuoteSubstitutionEnabled": false,
             "WebAutomaticDashSubstitutionEnabled": false,
             "WebAutomaticSpellingCorrectionEnabled": false,
         ])
+        updateMenuBar()
+        updateDockIcon()
+        // ⌥K from anywhere, held only when the user turned it on (Settings › General, `setSearchKey`); why it could not
+        // be held now is shown beside its choice, which stays on for the next launch to try again.
+        if UserDefaults.standard.bool(forKey: "searchKey") { setSearchKey(true) }
         // Before launch ends, so that a click on a notification that opened Poly reaches it as well.
         UNUserNotificationCenter.current().delegate = self
     }
@@ -359,14 +374,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         if folders.count > 1 { bridge.send("project.add", first) }
     }
 
+    /// Brings Poly reliably to the front without altering activation policy, so alerts or Sparkle dialogs shown
+    /// from menu-bar-only (.accessory) mode appear above other apps without stranding the Dock icon visible.
+    func activateApp() {
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
     /// Poly comes to the front with its window, opening it again where it was closed.
     func show() {
-        NSApp.activate()
+        ensureRegularPolicy()
+        activateApp()
         present()
+    }
+
+    func openChat(_ id: String) {
+        show()
+        bridge.send("chat.open", id)
+    }
+
+    func openSettings() {
+        show()
+        bridge.send("settings.open", "")
     }
 
     /// The window in front of Poly's, out of the Dock and opened again where it was closed.
     private func present() {
+        ensureRegularPolicy()
         let window = windowMade().window
         if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
@@ -379,7 +412,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         style.alignment = .center
         style.lineSpacing = 3
         let credits = NSAttributedString(
-            string: "Multi-agent coding IDE for Claude Code, Codex, and Antigravity.",
+            string: "Multi-agent coding IDE for Claude Code, Codex, Antigravity, and more.",
             attributes: [
                 .font: NSFont.systemFont(ofSize: 12),
                 .foregroundColor: NSColor.labelColor,
@@ -397,6 +430,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             options[.version] = build
         }
         NSApp.orderFrontStandardAboutPanel(options: options)
+    }
+
+    /// Pending downloaded update payload for the status bar (`mac.update` and `macAction("pendingUpdate")`).
+    func pendingUpdatePayload() -> [String: Any] {
+        guard let pending = updates.pendingUpdate else { return ["ready": false] }
+        return ["ready": true, "version": pending.version, "build": pending.build]
+    }
+
+    private func notifyPendingUpdate(_ pending: Updates.PendingUpdate?) {
+        let payload = pendingUpdatePayload()
+        guard let bytes = try? JSONSerialization.data(withJSONObject: payload),
+            let text = String(data: bytes, encoding: .utf8)
+        else { return }
+        bridge.command("mac.update", text)
+    }
+
+    /// Copies a strictly redacted diagnostics bundle to the pasteboard (`Help › Copy Diagnostics`).
+    func copyDiagnostics() {
+        Task {
+            _ = await copyDiagnosticsAsync()
+            bridge.command("mac.diagnostics-copied")
+        }
+    }
+
+    func copyDiagnosticsAsync() async -> Bool {
+        let report = await Diagnostics.build(engine: engine)
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        return pasteboard.setString(report, forType: .string)
     }
 
     // MARK: Find
@@ -458,6 +520,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             }
             let question = Self.question(await engine.running())
             if lost != nil || question != nil {
+                activateApp()
                 let alert = NSAlert()
                 alert.messageText = "Quit Poly?"
                 alert.informativeText = [lost, question].compactMap { $0 }.joined(separator: "\n\n")
@@ -490,10 +553,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         savesWaiting += 1
         let progress = Task {
             try? await Task.sleep(for: .milliseconds(800))
-            guard !Task.isCancelled, let window, window.attachedSheet == nil else { return }
+            guard !Task.isCancelled, let window, window.isVisible, window.attachedSheet == nil else { return }
             let count = await bridge.unsaved()?.count
             // Again after the count: another call's sheet, or any other, may have come up meanwhile.
-            guard !Task.isCancelled, count != 0, savingSheet == nil, window.attachedSheet == nil else { return }
+            guard !Task.isCancelled, count != 0, savingSheet == nil, window.isVisible, window.attachedSheet == nil
+            else { return }
             let sheet = Self.savingSheet(count)
             savingSheet = sheet
             window.beginSheet(sheet, completionHandler: nil)
@@ -528,6 +592,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         case .saveAsBefore:
             return .go(lost: Self.lostEdits(await savePage(), by: act), asked: false)
         case .ask(let message, let informative):
+            activateApp()
             let alert = NSAlert()
             alert.messageText = message
             alert.informativeText = informative

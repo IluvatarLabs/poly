@@ -17,6 +17,11 @@ import { promisify } from 'node:util';
 import { PolyError, type FindOptions } from '../src/contract.ts';
 import { gitExecutable } from '../src/binaries.ts';
 import { keepGit } from '../src/git.ts';
+import {
+  isCaseInsensitivePathPlatform,
+  moveToTrash as platformMoveToTrash,
+  supportsRecursiveWatch,
+} from '../src/platform/index.ts';
 
 // The preview's document carries the workspace's own scripts, stylesheets, pictures, fonts and media as `data:`, and
 // keeps the outside addresses it names (`final-files/html.ts`), as the Codex app's preview does. Its scripts run as the
@@ -152,7 +157,7 @@ export function cliFolders(): CliFolder[] {
  * run, and compared case-insensitively on macOS.
  */
 let stores: string[] | null = null;
-const folded = (value: string): string => (process.platform === 'darwin' ? value.toLowerCase() : value);
+const folded = (value: string): string => (isCaseInsensitivePathPlatform() ? value.toLowerCase() : value);
 function sessionStores(): string[] {
   if (!stores) {
     const named = [path.join(claudeHome(), 'projects'), path.join(codexHome(), 'sessions'), path.join(codexHome(), 'archived_sessions')];
@@ -175,8 +180,10 @@ export interface ExplorerFolder {
 export interface Listing {
   folderId: string;
   path: string;
+  /** Resolved absolute folder path when listing an absolute or `~/` directory outside the project root. */
+  folder?: string;
   /** `link`: a symbolic link, listed as what it leads to. */
-  entries: { name: string; path: string; kind: 'directory' | 'file'; link?: true }[];
+  entries: { name: string; path: string; kind: 'directory' | 'file'; link?: true; size?: number; mtime?: number }[];
   nextOffset: number | null;
 }
 export interface Match { path: string; line: number; column: number; text: string }
@@ -269,11 +276,45 @@ function resolveInside(folder: ExplorerFolder, relative: string, { missing = fal
   return target;
 }
 
+/**
+ * Verifies a path passed to local `/api/open` (Reveal in Finder or open in external app) in O(1) without scanning its
+ * parent directory: normalizes trailing slashes, checks existence, refuses CLI session stores (including via symlinks),
+ * and refuses hidden explorer entries (`.git`, `.DS_Store`). Returns the resolved path on disk.
+ */
+export function verifyOpenable(folder: ExplorerFolder, relative = ''): string {
+  const clean = !relative || relative === '/' || relative === '~' || relative === '~/'
+    ? relative
+    : relative.replace(/\/+$/, '');
+  const target = resolveInside(folder, clean);
+  let real: string | null = null;
+  try { real = fs.realpathSync(target); } catch { /* Dangling link or missing handled below. */ }
+  if (inSessionStore(target) || (real && inSessionStore(real))) fail(storeWords(relative || target));
+  if (clean && target !== '/' && (HIDDEN.has(path.basename(target)) || (real !== null && HIDDEN.has(path.basename(real))))) {
+    throw new PolyError('not-found', `Poly does not open ${relative}.`);
+  }
+  let stat: fs.Stats | null = null;
+  try { stat = fs.statSync(target); } catch {
+    // Match `listFolder`: a dangling symbolic link is still listed itself (for Finder reveal).
+    let dangling = false;
+    try { dangling = fs.lstatSync(target).isSymbolicLink(); } catch { /* Not there. */ }
+    if (!dangling) fail(`There is no ${relative || target}.`, 404);
+  }
+  if (stat && !stat.isDirectory() && !stat.isFile()) {
+    throw new PolyError('not-found', `Poly does not open ${relative || target}.`);
+  }
+  return target;
+}
+
 export async function listFolder(folder: ExplorerFolder, relative = '', offset = 0): Promise<Listing> {
   if (!Number.isSafeInteger(offset) || offset < 0) fail('Invalid directory offset.');
   const target = resolveInside(folder, relative);
+  let realTarget = target;
+  try { realTarget = fs.realpathSync(target); } catch { /* Handled by statSync below. */ }
+  if (inSessionStore(target) || inSessionStore(realTarget)) fail(storeWords(relative || target));
   if (!fs.statSync(target).isDirectory()) fail('Choose a directory.');
-  const join = (name: string) => (!relative ? name : relative.endsWith('/') ? `${relative}${name}` : `${relative}/${name}`);
+  const external = relative === '~' || relative.startsWith('~/') || relative.startsWith('/');
+  const base = external ? target : relative.replace(/\/+$/, '');
+  const join = (name: string) => (!base ? name : base === '/' ? `/${name}` : `${base}/${name}`);
   // Every name but those VS Code hides, a link listed as what it leads to (a link that leads nowhere as a file, which
   // then says so where it is opened), as Orca's tree lists one; nothing of a CLI's session store.
   const shown = fs.readdirSync(target, { withFileTypes: true }).flatMap(entry => {
@@ -283,19 +324,35 @@ export async function listFolder(folder: ExplorerFolder, relative = '', offset =
     if (entry.isSymbolicLink()) {
       let stat: fs.Stats | null = null;
       try { stat = fs.statSync(full); if (inSessionStore(fs.realpathSync(full))) return []; } catch { /* Leads nowhere. */ }
-      return [{ name: entry.name, directory: stat?.isDirectory() === true, link: true }];
+      return [{ name: entry.name, full, directory: stat?.isDirectory() === true, link: true, stat }];
     }
-    return entry.isDirectory() || entry.isFile() ? [{ name: entry.name, directory: entry.isDirectory(), link: false }] : [];
+    return entry.isDirectory() || entry.isFile()
+      ? [{ name: entry.name, full, directory: entry.isDirectory(), link: false, stat: null as fs.Stats | null }]
+      : [];
   })
     // Folders first, then names in natural order.
     .sort((a, b) => Number(b.directory) - Number(a.directory) || a.name.localeCompare(b.name, undefined, { numeric: true }));
-  const page = shown.slice(offset, offset + PAGE).map(entry => ({
-    name: entry.name,
-    path: join(entry.name),
-    kind: entry.directory ? 'directory' as const : 'file' as const,
-    ...(entry.link ? { link: true as const } : {}),
-  }));
-  return { folderId: folder.id, path: relative, entries: page, nextOffset: shown.length > offset + PAGE ? offset + PAGE : null };
+  const page = shown.slice(offset, offset + PAGE).map(entry => {
+    let stat = entry.stat;
+    if (!stat && !entry.link) {
+      try { stat = fs.statSync(entry.full); } catch { /* Entry disappeared between readdir and stat. */ }
+    }
+    return {
+      name: entry.name,
+      path: join(entry.name),
+      kind: entry.directory ? 'directory' as const : 'file' as const,
+      ...(entry.link ? { link: true as const } : {}),
+      ...(!entry.directory && stat ? { size: stat.size } : {}),
+      ...(stat ? { mtime: stat.mtimeMs } : {}),
+    };
+  });
+  return {
+    folderId: folder.id,
+    path: base,
+    ...(external ? { folder: target } : {}),
+    entries: page,
+    nextOffset: shown.length > offset + PAGE ? offset + PAGE : null,
+  };
 }
 
 function imageMime(bytes: Buffer): string | null {
@@ -419,7 +476,7 @@ async function indexOf(folder: ExplorerFolder): Promise<FileIndex> {
     const made: FileIndex = { entries: [], ignored: new Set(), truncated: false, builtAt: 0, dirty: true, building: null, watcher: null, idle: null };
     index = made;
     indexes.set(key, made);
-    if (process.platform === 'darwin') {
+    if (supportsRecursiveWatch()) {
       try {
         // A change to anything the walk lists marks the index; one to what it leaves out does not.
         made.watcher = fs.watch(base, { recursive: true, persistent: false }, (_event, name) => {
@@ -772,30 +829,12 @@ export async function importEntries(folder: ExplorerFolder, paths: string[], to 
   return { paths: made };
 }
 
-// The system's own Trash command, since macOS 15 (`man trash`): the move Finder makes, so that Put Back knows where each
-// file was, as Orca's and VS Code's Delete do through Electron's `shell.trashItem` (`filesystem-write-handlers.ts`).
-const TRASH = '/usr/bin/trash';
-/** Where a file of `target`'s disk goes without that command: the freedesktop Trash of the home folder (XDG Trash spec,
- *  "Home trash"), or on a Mac before 15 `~/.Trash`; null where the file is on another disk than that Trash. */
-function homeTrash(target: string): { files: string; info: string | null } | null {
-  const mac = process.platform === 'darwin';
-  const root = mac ? path.join(os.homedir(), '.Trash') : path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share'), 'Trash');
-  const files = mac ? root : path.join(root, 'files');
-  const info = mac ? null : path.join(root, 'info');
-  try {
-    fs.mkdirSync(files, { recursive: true, mode: 0o700 });
-    if (info) fs.mkdirSync(info, { recursive: true, mode: 0o700 });
-    if (fs.statSync(files).dev !== fs.lstatSync(target).dev) return null;
-  } catch { return null; }
-  return { files, info };
-}
-
 /**
- * Move to Trash, as every IDE's Delete does (Orca `FileExplorer.tsx`, VS Code "Move to Trash"): by the system's own
- * `trash` on a Mac that has it, else by a rename into the home folder's Trash (with the freedesktop `.trashinfo` on
- * another system). `{ trashed: false, reason }` where no Trash takes it (another disk, no Trash there), and the page asks,
- * as Orca asks, "Couldn't move '{name}' to the Trash. Delete it permanently?"; with `permanent`, it is deleted for good
- * (Orca's `deletePath({ permanent: true })`). A link goes itself, not what it leads to. The folder itself is refused.
+ * Move to Trash, as every IDE's Delete does (Orca `FileExplorer.tsx`, VS Code "Move to Trash"): delegates to
+ * `src/platform/index.ts` (`trash` on macOS, XDG Trash / `gio` on Linux, Recycle Bin on Windows). `{ trashed: false, reason }`
+ * where no Trash takes it (another disk, no Trash there), and the page asks, as Orca asks, "Couldn't move '{name}' to the
+ * Trash. Delete it permanently?"; with `permanent`, it is deleted for good (Orca's `deletePath({ permanent: true })`).
+ * A link goes itself, not what it leads to. The folder itself is refused.
  */
 export async function trashEntry(folder: ExplorerFolder, relative: string, permanent = false): Promise<{ trashed: boolean; reason?: string }> {
   if (!relative) fail('Choose what to move to the Trash.');
@@ -813,26 +852,8 @@ export async function trashEntry(folder: ExplorerFolder, relative: string, perma
  * (`src/worktree.ts`, `removeCheckout`), so that its folder, including gitignored files and any nested repositories,
  * stays recoverable from the Trash as deleted files are on macOS.
  */
-export async function moveToTrash(target: string): Promise<{ trashed: boolean; reason?: string }> {
-  if (process.platform === 'darwin' && fs.existsSync(TRASH)) {
-    const call = execFileAsync(TRASH, ['-s', target], { timeout: 60_000, encoding: 'utf8' });
-    keepGit(call.child);
-    try { await call; return { trashed: true }; } catch (error) {
-      // macOS's own words, where `trash` gives them inside what it logs ("“x” couldn’t be moved to the trash because …").
-      const said = (error as { stderr?: string }).stderr?.trim();
-      return { trashed: false, reason: /NSCocoaErrorDomain Code=\d+ "([^"]+)"/.exec(said ?? '')?.[1] ?? (said || (error as Error).message) };
-    }
-  }
-  const trash = homeTrash(target);
-  if (!trash) return { trashed: false, reason: 'It is on a disk with no Trash Poly can move it to.' };
-  const name = freeName(trash.files, path.basename(target), false, false);
-  if (trash.info) {
-    // The spec's `Path` is percent-encoded as a URL path is, and `DeletionDate` local time without a zone.
-    const stamp = new Date(Date.now() - new Date().getTimezoneOffset() * 60_000).toISOString().slice(0, 19);
-    fs.writeFileSync(path.join(trash.info, `${name}.trashinfo`), `[Trash Info]\nPath=${encodeURI(path.resolve(target))}\nDeletionDate=${stamp}\n`, { flag: 'wx', mode: 0o600 });
-  }
-  await fs.promises.rename(target, path.join(trash.files, name));
-  return { trashed: true };
+export function moveToTrash(target: string): Promise<{ trashed: boolean; reason?: string }> {
+  return platformMoveToTrash(target, { trackChild: keepGit });
 }
 
 // A read of Git, kept to the folder as `src/git.ts` keeps Review's: no hooks, fsmonitor, system or global config.

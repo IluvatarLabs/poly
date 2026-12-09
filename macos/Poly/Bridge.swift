@@ -196,11 +196,14 @@ final class Bridge: NSObject, WKURLSchemeHandler {
     }
 
     /// What a browser tab says (`Browser.swift`): the page's `browser.event` command, its argument the event as JSON.
-    func browserEvent(_ event: [String: Any]) {
+    func browserEvent(_ event: [String: Any], answered: ((Bool?) -> Void)? = nil) {
         guard let bytes = try? JSONSerialization.data(withJSONObject: event),
             let text = String(data: bytes, encoding: .utf8)
-        else { return }
-        command("browser.event", text)
+        else {
+            answered?(nil)
+            return
+        }
+        command("browser.event", text, answered: answered)
     }
 
     /// The page started loading, or has loaded and run its scripts.
@@ -221,10 +224,25 @@ final class Bridge: NSObject, WKURLSchemeHandler {
             answered?(nil)
             return
         }
-        // A command of the app's own (a menu item, the Dock's) acts in Poly's page, so the page takes the keys back from a
-        // browser tab's view that held them: what the command opens to type in (⌘K, a dialog) gets the typing.
-        if id != "browser.event", let window = view.window, window.firstResponder is BrowserPageView {
-            window.makeFirstResponder(view)
+        // Document zoom menu commands while a browser tab's view holds focus zoom that exact browser tab directly
+        // without stealing focus from the web page.
+        if let window = view.window, let browserView = window.firstResponder as? BrowserPageView {
+            let zoomKey: String? =
+                switch id {
+                case "doc.zoom-in": "zoom-in"
+                case "doc.zoom-out": "zoom-out"
+                case "doc.zoom-reset": "zoom-reset"
+                default: nil
+                }
+            if let zoomKey {
+                browserEvent(["kind": "key", "id": browserView.tab, "key": zoomKey], answered: answered)
+                return
+            }
+            // A command of the app's own (a menu item, the Dock's) acts in Poly's page, so the page takes the keys back from a
+            // browser tab's view that held them: what the command opens to type in (⌘K, a dialog) gets the typing.
+            if id != "browser.event" && id != "mac.update" {
+                window.makeFirstResponder(view)
+            }
         }
         var arguments: [String: Any] = ["id": id]
         if let arg { arguments["arg"] = arg }

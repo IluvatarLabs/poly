@@ -393,8 +393,11 @@ shell.chatTabs.use(makeChatTab);
 let sideParts = null;
 const loadSideParts = () => (sideParts ||= Promise.all([import('./final-conversation/side.js'), import('./marks.js').catch(() => null)])
   .then(([side, marks]) => (sideParts = { side, marks }), () => (sideParts = null)));
-// Target placement for new side chats: holding Option forces opening to the right; otherwise respects Settings.
-const sideWhere = where => (frame.classList.contains('alt-held') ? { place: 'right' } : where || null);
+// Target placement for new side chats: explicit pane/split targets (or lazy resolvers) always win; otherwise Option forces right and default respects Settings.
+const sideWhere = where => {
+  const resolved = typeof where === 'function' ? where() : where;
+  return resolved?.pane ? resolved : frame.classList.contains('alt-held') ? { place: 'right' } : resolved || null;
+};
 const sideItem = (chatId, where = null) => {
   const command = chatId === poly.state.chatId ? poly.commands.list().find(item => item.id === 'openSideChat') : null;
   if (!command) return [];

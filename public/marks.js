@@ -53,7 +53,7 @@ const PICTURES = {
 // The names Poly gives the agents it knows (`src/providers.ts`), for a mark's title and a tile's letter.
 const NAMES = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity', cursor: 'Cursor', kiro: 'Kiro CLI', opencode: 'OpenCode',
   'github-copilot-cli': 'GitHub Copilot CLI', 'pi-acp': 'Pi', kilo: 'Kilo', hermes: 'Hermes Agent', devin: 'Devin',
-  autohand: 'Autohand Code', junie: 'Junie', sigit: 'siGit Code' };
+  autohand: 'Autohand Code', junie: 'Junie', sigit: 'siGit Code', dsh: 'DeepSeek Harness' };
 // Each logo is an `svg.agent-logo` holding its agent's id, so Settings' choice of colour marks reaches it (`styles.css`).
 const svg = (box, size, agent) => {
   const node = document.createElementNS(NS, 'svg');

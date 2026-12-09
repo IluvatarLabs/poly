@@ -14,7 +14,7 @@
 .wb-preview-editing { display: flex; }
 .wb-preview-editing > .cm-editor, .wb-preview-editing > .wb-markdown { flex: 1 1 50%; min-width: 0; width: 50%; }
 .wb-preview-editing > .wb-markdown { border-left: 1px solid var(--border); }
-.wb-blaming > .cm-editor, .wb-blaming > .wb-markdown, .wb-blaming > .wb-html { display: none !important; }
+.wb-blaming > .cm-editor, .wb-blaming > .wb-markdown, .wb-blaming > .wb-html, .wb-blaming > .wb-svg-stage, .wb-blaming > .wb-csv-wrap { display: none !important; }
 .wb-blame { border-collapse: collapse; width: 100%; font: var(--code-size)/1.5 var(--mono); }
 .wb-blame td { border-bottom: 1px solid var(--border); padding: 0 6px; }
 .wb-blame-who { color: var(--fg-muted); white-space: nowrap; }
@@ -113,3 +113,73 @@
 .wb-lang-btn > .icon { flex: none; width: 12px; height: 12px; color: var(--fg-muted); }
 .wb-lang-btn:disabled { opacity: 0.5; }
 .wb-save-where { margin: 0; color: var(--fg-muted); font-size: var(--text-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---- Dual-mode document header (Markdown, SVG, CSV/TSV, HTML) -------------------------------------------------------- */
+.wb-doc-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex: none; min-height: 38px; padding: 4px 12px 4px 16px; border-bottom: 1px solid var(--border); background: var(--bg); }
+.wb-doc-head[hidden] { display: none; }
+.wb-doc-crumb { flex: 1 1 auto; min-width: 0; color: var(--fg-muted); font-size: var(--text-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
+.wb-doc-actions { display: inline-flex; align-items: center; gap: 6px; flex: none; }
+.wb-doc-seg { gap: 2px; padding: 2px; border: 1px solid var(--border); border-radius: var(--radius-md, 8px); background: var(--chip-bg); }
+.wb-doc-seg button { height: 24px; padding: 0 10px; border-radius: var(--radius-sm, 6px); font-size: var(--text-sm); cursor: default; }
+.wb-doc-seg button:hover { color: var(--fg); }
+.wb-doc-seg button[aria-pressed="true"] { background: var(--bg); color: var(--fg-strong); box-shadow: 0 0 0 1px var(--border); font-weight: var(--weight-medium); }
+.wb-head-btn { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; font-size: var(--text-sm); }
+.wb-head-btn > .icon { flex: none; width: 14px; height: 14px; color: var(--fg-muted); }
+
+/* ---- SVG preview, CSV/TSV table, PDF zoom, and per-document zoom ----------------------------------------------------- */
+.wb-svg-stage { height: 100%; background: repeating-conic-gradient(var(--chip-bg) 0 25%, transparent 0 50%) 0 0 / 16px 16px; }
+.wb-csv-wrap { width: 100%; height: 100%; overflow: auto; background: var(--bg); }
+.wb-csv-note { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 12px; border-bottom: 1px solid var(--border); background: var(--bg-raised); color: var(--fg-muted); font-size: var(--text-sm); }
+.wb-csv-table { border-collapse: separate; border-spacing: 0; min-width: 100%; font-family: var(--mono); font-size: var(--text-sm); line-height: 1.5; color: var(--fg); }
+.wb-csv-table th { position: sticky; top: 0; z-index: 1; padding: 6px 12px; border-bottom: 1px solid var(--border-strong); border-right: 1px solid var(--border); background: var(--bg-raised); color: var(--fg-strong); font-weight: var(--weight-medium); text-align: left; white-space: nowrap; user-select: text; }
+.wb-csv-table td { padding: 4px 12px; border-bottom: 1px solid var(--border); border-right: 1px solid var(--border); white-space: pre; vertical-align: top; user-select: text; }
+.wb-csv-table tbody tr:hover td { background: var(--hover); }
+.wb-csv-table .wb-csv-number { position: sticky; left: 0; z-index: 1; width: 1%; min-width: 36px; color: var(--fg-muted); text-align: right; font-variant-numeric: tabular-nums; background: var(--bg); user-select: none; }
+.wb-csv-table thead th.wb-csv-number { z-index: 2; background: var(--bg-raised); }
+.wb-pdf-stage { width: 100%; height: 100%; overflow: auto; background: var(--code-bg); }
+.wb-pdf-wrap { width: 100%; height: 100%; margin: 0 auto; }
+.wb-zoom-badge { font-variant-numeric: tabular-nums; }
+.wb-zoom-badge[hidden] { display: none; }
+.wb-doc-body.wb-doc-zoomed .cm-editor.wb-md-live { font-size: var(--text-doc-body); }
+.wb-doc-body.wb-doc-zoomed .cm-editor.wb-md-live .cm-scroller { line-height: 1.54; }
+.wb-doc-body.wb-doc-zoomed .cm-editor.wb-md-live .wb-md-h1 { font-size: var(--text-doc-h1); }
+.wb-doc-body.wb-doc-zoomed .cm-editor.wb-md-live .wb-md-h2 { font-size: var(--text-doc-h2); }
+.wb-doc-body.wb-doc-zoomed .wb-markdown { font-size: var(--text-base); line-height: 1.55; }
+
+/* ---- Tree reveal highlight pulse ------------------------------------------------------------------------------------- */
+@keyframes wb-row-flash {
+  0% { background: color-mix(in srgb, var(--accent) 26%, var(--list-active)); }
+  65% { background: var(--list-active); }
+  100% { background: transparent; }
+}
+.wb-row.wb-row-flash { animation: wb-row-flash 1.2s ease-out; }
+@media (prefers-reduced-motion: reduce) {
+  .wb-row.wb-row-flash { animation: none; background: var(--list-active); }
+}
+
+/* ---- Folder Browser tab ---------------------------------------------------------------------------------------------- */
+.wb-folder-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: none; min-height: 40px; padding: 6px 12px; border-bottom: 1px solid var(--border); background: var(--bg); }
+.wb-folder-nav { display: inline-flex; align-items: center; gap: 2px; flex: none; }
+.wb-crumbs { display: flex; align-items: center; flex: 1 1 200px; min-width: 0; gap: 2px; overflow: hidden; }
+.wb-crumb { flex: 0 1 auto; min-width: 0; max-width: 220px; height: 26px; padding: 0 6px; border: 0; border-radius: var(--radius-sm, 6px); background: none; color: var(--fg-muted); font: var(--weight) var(--text-sm) var(--font); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: default; }
+button.wb-crumb:hover { background: var(--hover); color: var(--fg); }
+.wb-crumb-current { display: inline-flex; align-items: center; color: var(--fg-strong); font-weight: var(--weight-medium); }
+.wb-crumb-more { flex: none; }
+.wb-crumb-sep { flex: none; color: var(--fg-faint); font-size: var(--text-sm); user-select: none; }
+.wb-folder-controls { display: inline-flex; align-items: center; gap: 6px; flex: 0 1 auto; }
+.wb-folder-filter { width: 148px; min-width: 96px; height: 28px; border-radius: var(--radius-md, 8px); font-size: var(--text-sm); }
+.wb-folder-stage { padding: 12px 16px 20px; }
+.wb-folder-list { display: flex; flex-direction: column; gap: 1px; }
+.wb-folder-item { height: auto; min-height: 30px; padding: 4px 10px; }
+.wb-folder-item > .wb-name { flex: 1 1 auto; }
+.wb-folder-size, .wb-folder-date { flex: none; color: var(--fg-muted); font-size: var(--text-sm); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.wb-folder-size { min-width: 64px; text-align: right; }
+.wb-folder-date { min-width: 84px; text-align: right; }
+.wb-folder-grid { --folder-card: calc(156px * var(--doc-zoom, 1)); display: grid; grid-template-columns: repeat(auto-fill, minmax(var(--folder-card), 1fr)); gap: 12px; }
+.wb-folder-tile { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-md, 8px); background: var(--bg); color: var(--fg); font: var(--weight) var(--text-sm)/1.4 var(--font); text-align: left; cursor: default; transition: background-color .15s ease, border-color .15s ease; }
+.wb-folder-tile:hover { background: var(--hover); border-color: var(--border-strong); }
+.wb-folder-thumb { display: grid; place-items: center; width: 100%; aspect-ratio: 4 / 3; overflow: hidden; border-radius: var(--radius-sm, 6px); background: var(--code-bg); }
+.wb-folder-thumb > .file-icon { width: 32px; height: 32px; color: var(--fg-muted); }
+.wb-folder-img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.wb-folder-label { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; font-size: var(--text-sm); color: var(--fg); }
+.wb-folder-more { display: block; margin: 16px auto 0; }

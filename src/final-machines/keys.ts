@@ -18,9 +18,10 @@
 //   integration's selection" (`credential.ts` `create`); the key it takes over from stays in the list.
 // - A key the CLI holds that this file does not is shown as the next key, in use, and
 //   copied here only on an action on the list, from the CLI's own file, never from `auth.json`, a keychain or a `.env`.
-// - When a turn is refused for the key in use (`src/engine.ts` `keyRefused`), the provider's next key in the order that
-//   its chain of turns has not tried is put where the CLI holds its key, and the same turn goes on by the engine's
-//   Continue. A key refused as invalid (401, 403) is out until the user uses or adds it again; one that ran out is out
+// - When a turn is refused for the key in use (`src/engine.ts` `keyRefused`, `keyFault` here), the provider's next key in
+//   the order that its chain of turns has not tried is put where the CLI holds its key, and the same turn goes on by the
+//   engine's Continue. A key refused as invalid (a 401, or a 403 its provider says is an authentication failure) is out
+//   until the user uses or adds it again; one that ran out is out
 //   until a turn goes through on it, the user uses it, or a later chain's fallback tries it. The key in use stays in use
 //   until it is refused or the user chooses another (OpenCode: the chat "then stays on" the new one). No timer runs,
 //   nothing is probed, nothing is retried in the background.
@@ -38,7 +39,7 @@ import { claudeKeyHeld, claudeProvider, swapClaudeKey } from './permissions.ts';
 import { chosen, filled, isGatewayGroup, keyGroup, matchAddress } from './provider-catalogue.ts';
 
 export type KeyCli = 'claude' | 'codex';
-/** A kept key. `out`: refused for it, a limit or an empty balance (`limit`) or the key itself (`refused`, a 401 or 403). */
+/** A kept key. `out`: refused for it, a limit or an empty balance (`limit`) or the key itself (`refused`, `keyFault`). */
 interface Kept { id: string; name: string; key: string; out?: { why: 'limit' | 'refused'; at: string } }
 interface KeysFile { groups: Record<string, Kept[]> }
 /** A key a CLI's own file holds now, and whose it is; Codex's with its table's id. */
@@ -68,6 +69,98 @@ function wellFormed(value: unknown): value is KeysFile {
     && text(each.id) && text(each.name) && text(each.key)
     && (each.out === undefined || (plain(each.out) && only(each.out, ['why', 'at']) && (each.out.why === 'limit' || each.out.why === 'refused') && typeof each.out.at === 'string'))));
 }
+/**
+ * Groups kept under a name Poly no longer gives, each with the group its keys belong to now. Until 2026-12-08 OpenRouter's
+ * Claude Code entry linked its key page as https://openrouter.ai/settings/keys and its Codex entry as
+ * https://openrouter.ai/keys, so its keys were kept in two lists and neither CLI's backed up the other's; both addresses
+ * redirect to the same page, and the catalogue names /keys for both (`provider-catalogue.json`).
+ */
+const MOVED = new Map([['openrouter https://openrouter.ai/settings/keys', 'openrouter https://openrouter.ai/keys']]);
+/**
+ * A file whose groups include one under a moved name (`MOVED`), with that group's keys put into the group they belong to
+ * now, nothing lost: the group that comes first in the file keeps its place, its keys and their names, and its keys come
+ * first, then the other's, each in its own order. A key both lists hold (one value) is kept once, as the first holds it,
+ * with the out state of the two that has the later `at` where either has one. A key moved in whose name another list's key
+ * has already takes the next free one, "Key n" as Poly names keys, else its own with a number ("Work 2"), so that no two
+ * rows of a dialog read alike; an id the list has already, a new one. Which key a CLI uses stays where it is, in that CLI's
+ * own setting (`claudeHeld`, `codexHeld`), which now names the one group. Null where no group has a moved name.
+ */
+function merged(data: KeysFile): KeysFile | null {
+  const names = Object.keys(data.groups);
+  if (!names.some(name => MOVED.has(name))) return null;
+  const groups: Record<string, Kept[]> = {};
+  const from = new Map<Kept, string>();
+  for (const name of names) {
+    const list = (groups[MOVED.get(name) ?? name] ??= []);
+    const own = data.groups[name].map(each => each.name);
+    for (const key of data.groups[name]) {
+      const same = list.find(each => each.key === key.key);
+      if (same) {
+        if (key.out && (!same.out || key.out.at > same.out.at)) same.out = key.out;
+        continue;
+      }
+      const kept: Kept = { ...key };
+      if (list.some(each => each.id === kept.id)) kept.id = newId();
+      if (list.some(each => each.name === kept.name && from.get(each) !== name)) kept.name = freeName(kept.name, [...list.map(each => each.name), ...own], list.length + 1);
+      list.push(kept);
+      from.set(kept, name);
+    }
+  }
+  return { groups };
+}
+/** A name none of `taken` has: for one of Poly's, "Key n" from its place in the list (`place`) on, as `nameAfter` names an
+ *  added key; else the name with the first free number, within the 60 characters a name may have. */
+function freeName(name: string, taken: string[], place: number): string {
+  if (/^Key \d+$/.test(name)) {
+    let n = place;
+    while (taken.includes(`Key ${n}`)) n += 1;
+    return `Key ${n}`;
+  }
+  for (let n = 2; ; n += 1) {
+    const candidate = `${name.slice(0, 60 - ` ${n}`.length).trimEnd()} ${n}`;
+    if (!taken.includes(candidate)) return candidate;
+  }
+}
+
+/**
+ * What a turn its key's provider refused says of that key (`src/engine.ts` `keyRefused`): `limit` where it ran out, by the
+ * turn's own reading (`category` `limit`); `refused` for a 401, or a CLI's own authentication fault with no status; null for
+ * anything else. A 403, which neither CLI tells the cause of (Claude Code reports every 403 as `authentication_failed`,
+ * "Failed to authenticate. API Error: 403 <the provider's message>", Codex as `httpConnectionFailed`, "unexpected status 403
+ * Forbidden: <the provider's message>, url: …": runs on a stand-in for OpenRouter, 2026-12-08), is read by the provider's
+ * words after its status, its address left out: a prompt blocked or flagged (OpenRouter's guardrail and moderation
+ * blocks, a content policy, a refusal) moves no key, since every key would meet it; a budget, limit, subscription or
+ * membership is `limit`, a key that can come back (OpenRouter's spent key, workspace and guardrail budgets, "$X of $Y
+ * used"; OpenCode Go's "subscription required"; Kimi Code's membership and subscription answers), tried again later and
+ * cleared by a turn that goes through; any other 403 is `refused`, the key itself (a key's restrictions, its permissions,
+ * an address not allowed, a bad key), as every 403 was before.
+ */
+export function keyFault(outcome: { http: number | null; error: { category: string; code?: string; message: string } | null }): 'limit' | 'refused' | null {
+  const { http, error } = outcome;
+  if (!error) return null;
+  if (http === 403) {
+    const at = error.message.search(/\b403\b/);
+    const words = (at >= 0 ? error.message.slice(at + 3) : error.message.replace(/Failed to authenticate\.?/gi, ''))
+      .replace(/,?\s*url:\s*\S+/gi, '').replace(/\bhttps?:\/\/\S+/gi, '');
+    if (BLOCKED.test(words)) return null;
+    return error.category === 'limit' || SPENT.test(words) ? 'limit' : 'refused';
+  }
+  if (error.category === 'limit') return 'limit';
+  if (http === 401) return 'refused';
+  return http === null && (error.code === 'authentication_failed' || error.code === 'unauthorized') ? 'refused' : null;
+}
+/** A provider's words for a prompt it would not take from any key: OpenRouter's "Request blocked: prompt injection patterns
+ *  detected" and "Your input was flagged", Cloudflare's "Prompt blocked due to security configurations", a moderation, a
+ *  guardrail, a content policy or filter, a refusal. */
+const BLOCKED = new RegExp([
+  String.raw`moderation|guardrail|content[ _-]?(?:policy|filter)|\bflagged\b|prompt injection|\bblocked (?:by|due to|for)\b`,
+  String.raw`\b(?:request|prompt|input|output|content|message|response)s? (?:was |were |is |has been )?blocked\b`,
+  String.raw`\brefusal\b|refused to respond|usage polic(?:y|ies)|\bsafety\b`,
+].join('|'), 'i');
+/** A provider's words for a key that ran out and can come back: a budget, a limit, a subscription, plan or membership
+ *  (Kimi Code's "Your current plan supports only k3 up to 256K context"), OpenRouter's "$52.00 of $50.00 used". */
+const SPENT = /\bbudget\b|\blimits?\b|\bquota\b|\bsubscription\b|\bplan\b|\bmembership\b|\$\d[\d,]*(?:\.\d+)? of \$\d[\d,]*(?:\.\d+)? used/i;
+
 /** A key as a person gives it: one line, at most 10,000 characters, its spaces trimmed; null where none was given. */
 export function keyText(value: unknown): string | null {
   if (value === undefined || value === null || value === '') return null;
@@ -99,7 +192,9 @@ export class ProviderKeys {
   listing(): boolean { return fs.existsSync(this.file); }
 
   /** The file as it is; none yet is no keys. One Poly cannot read, or not wholly the shape it writes, is refused whole; so
-   *  is a symlink at its path, dangling or not (`O_NOFOLLOW`), never followed and so never replaced by a write. */
+   *  is a symlink at its path, dangling or not (`O_NOFOLLOW`), never followed and so never replaced by a write. One with a
+   *  group under a moved name (`merged`) is written merged at once, before anything else reads it; where that write fails,
+   *  the merged list is still what is read, and the next write keeps it. */
   private read(): KeysFile {
     let raw: string;
     try {
@@ -111,7 +206,11 @@ export class ProviderKeys {
     }
     let parsed: unknown;
     try { parsed = JSON.parse(raw); } catch { return this.unreadable(); }
-    return wellFormed(parsed) ? parsed : this.unreadable();
+    if (!wellFormed(parsed)) return this.unreadable();
+    const moved = merged(parsed);
+    if (!moved) return parsed;
+    try { this.write(moved); } catch (error) { console.error(`Poly could not write ${this.file}:`, (error as Error).message); }
+    return moved;
   }
   private unreadable(): never {
     const message = `Poly's keys file can't be read: ${this.file}. Fix or remove it, then try again.`;

@@ -8,9 +8,8 @@ import os from 'node:os';
 import path from 'node:path';
 import type { CodexClient } from '../codex.ts';
 import type { HookInventory } from '../contract.ts';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 import { PolyError } from '../contract.ts';
+import { revealInFileManager } from '../platform/index.ts';
 import { claudeHome, codexHome } from '../../server/explorer.ts';
 import { removePolySkill, writePolySkill } from './prompts.ts';
 
@@ -401,8 +400,7 @@ export async function customize(cwd: string, client: CodexClient | null, input: 
   } else if (action === 'reveal') {
     const listedItem = listed.find(row => row.path === item.path);
     if (!listedItem) throw new PolyError('not-found', 'That file is no longer listed. Refresh the list.');
-    if (process.platform !== 'darwin') throw new PolyError('unavailable', 'Finder is available only on a Mac.');
-    await promisify(execFile)('/usr/bin/open', ['-R', listedItem.path]);
+    await revealInFileManager(listedItem.path);
   } else if (action === 'remove') {
     if (item.agent === 'antigravity') {
       if (item.kind !== 'skill' && item.kind !== 'agent') throw new PolyError('invalid', 'Only an Antigravity skill or sub-agent can be removed here.');

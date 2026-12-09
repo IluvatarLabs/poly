@@ -47,6 +47,7 @@ import { PassThrough, type Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { findCommand } from './binaries.ts';
 import { connectionArgs, type ConnectionOptions } from './final-machines/connections.ts';
+import { sshControlSocketSupport } from './platform/index.ts';
 import {
   PolyError, type Connection, type ConnectionState, type ConnectionStatus, type EngineEvent, type RelayReply, type Remotes,
   type SettingsPatch,
@@ -123,22 +124,6 @@ const CONTROL_TIME = 3_000;
  * it, the first 16 hex of the SHA-256 of its path before `%C`, as Herdr names each by its namespace, so that one Poly's
  * `ssh -O exit` never ends a master another Poly, on other data, still uses.
  */
-const CONTROL_BASE = '/tmp';
-function controlFolder(folder: string, uid: number): void {
-  const base = fs.lstatSync(fs.realpathSync(CONTROL_BASE));
-  if (!base.isDirectory() || base.uid !== 0 || !(base.mode & 0o1000)) {
-    throw new Error(`${CONTROL_BASE} is not the system’s shared temporary folder, so ssh’s control socket can’t go there.`);
-  }
-  try {
-    fs.mkdirSync(folder, { mode: 0o700 });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-  }
-  const own = fs.lstatSync(folder);
-  if (!own.isDirectory() || own.uid !== uid || (own.mode & 0o7777) !== 0o700) {
-    throw new Error(`${folder} is not a folder of this account’s alone (mode 700), so ssh’s control socket can’t go there.`);
-  }
-}
 const FIRST_RETRY = 500;
 const LAST_RETRY = 120_000;
 const HELD = 60_000;
@@ -257,7 +242,7 @@ interface Machine {
 // Answers that can name a chat or a terminal this engine has not heard of: the project list, a project's chats and a
 // new one, History's chats and a continue, search, and a chat's terminals (for `machineOf`). A chat's own records are
 // not read for it: the chat was routed there by its machine already.
-const NAMING = /^\/api\/(projects|history\/(chats|continue)|search|chats\/[^/]+\/terminals)(\/|$)/;
+const NAMING = /^\/api\/(projects|compare|history\/(chats|continue|open)|search|chats\/[^/]+\/terminals)(\/|$)/;
 
 /**
  * This engine's remote machines (`Remotes`, `src/contract.ts`). `dataDir` names the control sockets (`CONTROL_BASE`).
@@ -270,20 +255,25 @@ const NAMING = /^\/api\/(projects|history\/(chats|continue)|search|chats\/[^/]+\
  */
 import { eachLine } from './final-machines/lines.ts';
 export function openRemotes(options: { dataDir: string; remote: string | null }): Remotes {
-  const uid = process.geteuid!();
-  const sshDir = path.join(CONTROL_BASE, `poly-ssh-${uid}`);
+  const sshControl = sshControlSocketSupport();
+  const uid = process.geteuid ? process.geteuid() : 0;
+  const sshDir = sshControl.baseDir ? path.join(sshControl.baseDir, `poly-ssh-${uid}`) : null;
   // Hex, `-` and `%C` only: nothing `ssh` reads as a token or quotes.
-  const controlPath = `${sshDir}/${createHash('sha256').update(path.resolve(options.dataDir)).digest('hex').slice(0, 16)}-%C`;
+  const controlPath = sshDir ? `${sshDir}/${createHash('sha256').update(path.resolve(options.dataDir)).digest('hex').slice(0, 16)}-%C` : null;
   const OPTIONS = [
     '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4',
-    '-o', 'ControlMaster=auto', '-o', `ControlPath=${controlPath}`, '-o', 'ControlPersist=600',
+    ...(controlPath ? sshControl.controlOptions(controlPath) : []),
   ];
   // Every `ssh` Poly starts forwards no port, whatever the user's configuration says for that host:
   // OpenSSH's own option clears them. `scp` sets it by itself (`man ssh_config`, ClearAllForwardings), so it is not given there.
   const SSH_OPTIONS = [...OPTIONS, '-o', 'ClearAllForwardings=yes'];
   /** The command the user runs once in a terminal; its connection then serves Poly's next try. */
-  const signIn = (conn: Connection) =>
-    `ssh -f -N ${connectionArgs(conn).map(word => quote(word)).join(' ')} -o ControlMaster=auto -o ControlPersist=600 -o ControlPath='${controlPath.replace(/'/g, `'\\''`)}' -o ClearAllForwardings=yes -- ${quote(conn.host)}`;
+  const signIn = (conn: Connection) => {
+    const control = controlPath
+      ? ` -o ControlMaster=auto -o ControlPersist=600 -o ControlPath='${controlPath.replace(/'/g, `'\\''`)}'`
+      : '';
+    return `ssh -f -N ${connectionArgs(conn).map(word => quote(word)).join(' ')}${control} -o ClearAllForwardings=yes -- ${quote(conn.host)}`;
+  };
 
   const machines = new Map<string, Machine>();
   let order: string[] = [];
@@ -357,7 +347,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
   /** `ssh -O exit` on the machine's control master, once its engine has ended. */
   function exitMaster(m: Machine): Promise<void> {
     const ssh = findCommand('ssh');
-    if (!ssh || !m.mastered) return Promise.resolve();
+    if (!ssh || !m.mastered || !sshControl.supported) return Promise.resolve();
     m.mastered = false;
     return new Promise(resolve => {
       const child = spawn(ssh, [...connectionArgs(m.conn), ...SSH_OPTIONS, '-O', 'exit', '--', m.conn.host], { stdio: 'ignore' });
@@ -467,7 +457,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
         return;
       }
       // Made again at each connect: the system may clear `/tmp`, and OpenSSH cannot listen in a folder that is gone.
-      controlFolder(sshDir, uid);
+      if (sshDir) sshControl.validateDir(sshDir, uid);
       // Taken at the first connect, which for a connection kept on is the engine's start: so no Mac with no connection
       // reads its files for it, and the files copied are the ones the version names.
       version ??= engineVersion();

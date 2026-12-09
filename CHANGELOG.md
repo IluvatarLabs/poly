@@ -3,6 +3,32 @@
 All notable changes to Poly are documented in this file.
 Poly follows [Semantic Versioning](https://semver.org/).
 
+## [0.3.2] - 2026-12-09
+
+### Added
+- **Menu bar icon.** Poly's `P` in the menu bar shows what needs you and what is running; its menu jumps to any of those chats, recent chats, New Chat, Search, Usage, Settings and Check for Updates, and stops Computer Use. Launch at login and hiding the Dock icon while the window is closed are in Settings.
+- **Split on every pane.** The Split button shows on every pane, and splitting a one-tab pane offers a new chat, side chat, terminal, browser tab or file in the new pane.
+- **Side-by-side Compare.** Send one prompt to two or three agents or models at once, each in its own worktree or the shared folder, and keep the one you like.
+- **More agents and Git.** DeepSeek's `dsh` as an agent; History, resume and fork for ACP agents; `/compact` for Kilo; Clone repository; Start chat on a pull request; Update worktree from base.
+- **Folders you can open.** Folder paths in replies are links: a folder in the project opens in Files, any other in a Folder tab with breadcrumbs, filter, list or thumbnail grid.
+- **Viewers by file type.** Choose per type whether HTML, Markdown, SVG and CSV open as text, preview or in a browser; switch views from the file's header or with `⇧⌘V`.
+- **Zoom one document.** `⌃=`, `⌃-` and `⌃0` zoom the open file, image, PDF, folder or browser tab without zooming the app.
+- **Side chats.** Switch a side chat's worktree, move a side chat to a main chat, and see a running or waiting side chat on its parent's row.
+- **Restart to Update** once an update is downloaded, and **Help › Copy Diagnostics** for bug reports.
+
+### Changed
+- **Switching agents is quiet.** No line over the message box when you pick another agent; the Brief tab still shows what it will be given.
+- **The sidebar stays where you left it.** Stopping, finishing, archiving or closing a chat no longer scrolls or unfolds the sidebar, and archiving the open chat moves to the chat next to it.
+- **Smoother drag and drop** in the sidebar, with edge auto-scroll and no snap-back.
+- **Sources under This chat** show each file's name first.
+- **Long chats stay fast:** only recent turns are drawn until you scroll up, and a running turn is updated in place.
+
+### Fixed
+- **OpenCode and Kilo's local server now needs a password**, so other programs on your Mac can no longer read your stored provider keys through it.
+- **One OpenRouter key list** for both CLIs, and a provider's refusal is judged by its own words.
+- **A spent Antigravity pool** no longer marks the other pool's models "Usage limit reached".
+- **A pinned chat dropped on its own worktree** no longer moves its folder.
+
 ## [0.3.1] - 2026-12-08
 
 ### Added

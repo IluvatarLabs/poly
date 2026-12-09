@@ -13,7 +13,10 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { AgentSelector, ApprovalChoice, EndedSubagent, FileChange, StepKind, SubagentRecord } from './contract.ts';
+import { afterInitialize, startOf, type Start } from './agent-server.ts';
+import { childProcesses } from './platform/index.ts';
+import type { AgentCommand, AgentSelector, ApprovalChoice, EndedSubagent, FileChange, ServerAuth, StepKind, SubagentRecord } from './contract.ts';
+import { PolyError } from './contract.ts';
 import type { SessionRecord } from './session-records.ts';
 import { offered } from './providers.ts';
 import { POLY_VERSION } from './version.ts';
@@ -51,12 +54,36 @@ interface ConfigOption {
 }
 interface ModeState { currentModeId: string; availableModes: { id: string; name?: string; description?: string | null }[] }
 interface ModelState { currentModelId: string; availableModels: { modelId: string; name?: string; description?: string | null }[] }
+interface SessionCapabilities {
+  list?: unknown;
+  resume?: unknown;
+  fork?: unknown;
+  close?: unknown;
+  load?: unknown;
+  additionalDirectories?: unknown;
+}
 interface Initialized {
   protocolVersion?: unknown;
-  agentCapabilities?: { loadSession?: boolean; promptCapabilities?: { image?: boolean }; sessionCapabilities?: { additionalDirectories?: unknown } | null };
+  agentCapabilities?: {
+    loadSession?: boolean;
+    promptCapabilities?: { image?: boolean };
+    sessionCapabilities?: SessionCapabilities | null;
+    session_capabilities?: SessionCapabilities | null;
+  };
   authMethods?: { id?: string; name?: string; description?: string | null }[];
+  /** The agent's own name and version (`initialization.mdx`, `agentInfo`), which `src/agent-server.ts` reads. */
+  agentInfo?: { name?: unknown; version?: unknown } | null;
 }
 interface Opened { sessionId?: string; configOptions?: ConfigOption[]; modes?: ModeState | null; models?: ModelState | null }
+
+/** Merges camelCase and snake_case `sessionCapabilities` reported by ACP agents during `initialize`. */
+function sessionCaps(init: Initialized | null | undefined): SessionCapabilities {
+  const caps = init?.agentCapabilities;
+  return { ...(caps?.session_capabilities ?? {}), ...(caps?.sessionCapabilities ?? {}) };
+}
+
+/** Kilo intercepts `/compact` in `session/prompt` even though its `available_commands_update` omits it. */
+const KILO_COMPACT: AgentCommand = { name: 'compact', description: 'Compact conversation history', hint: '', aliases: [] };
 /** Human-readable detail carried in a JSON-RPC error's `data` field, including Google Cloud Code Assist error JSON. */
 function rpcErrorDetail(data: unknown): string {
   const raw = typeof data === 'string' ? data
@@ -506,7 +533,7 @@ export async function messageAntigravitySubagent(
   }) && !args.includes('--dangerously-skip-permissions')
     ? [...args, '--dangerously-skip-permissions']
     : args;
-  const client = new AcpClient(bin, launchArgs, cwd);
+  const client = new AcpClient('antigravity', bin, launchArgs, cwd);
   // A request for permission goes to the user as a live turn's does (`permit`), under the sub-agent's name;
   // the process ending answers nothing more. Every other client method is refused, as `runAcp` refuses it.
   // The card names the sub-agent as the chat lists it (`public/cards.js`, `asked`); this is its name where it does not.
@@ -525,11 +552,7 @@ export async function messageAntigravitySubagent(
     client.send({ id, error: { code: -32601, message: 'Method not found' } });
   });
   try {
-    const init = await client.request<Initialized>('initialize', {
-      protocolVersion: 1,
-      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-      clientInfo: CLIENT_INFO,
-    }, STARTUP_MS);
+    const init = await client.initialize(STARTUP_MS);
     if (init?.protocolVersion !== 1) {
       throw new Error(`The agent speaks version ${String(init?.protocolVersion)} of ACP, and Poly speaks version 1.`);
     }
@@ -573,9 +596,16 @@ export async function messageAntigravitySubagent(
 
 interface PermissionOption { optionId: string; name: string; kind: string; _meta?: Record<string, unknown> }
 
+/** What Poly sends in `initialize`, and as whom (`initialization.mdx`). */
+const ACP_INIT_PARAMS = {
+  protocolVersion: 1,
+  clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+  clientInfo: CLIENT_INFO,
+};
+
 /** The agent's process over stdio: JSON-RPC 2.0, one message a line, nothing else on stdout (`transports.mdx:14-24`). */
 class AcpClient extends EventEmitter {
-  child: ChildProcessWithoutNullStreams;
+  child!: ChildProcessWithoutNullStreams;
   pending = new Map<number, Pending>();
   counter = 0;
   closed = false;
@@ -583,17 +613,38 @@ class AcpClient extends EventEmitter {
   heard = '';
   /** Output not yet ended by a line feed: a question the agent waits on has none (`words`). */
   buffered = '';
+  /** The agent's command and the folder it starts in. */
+  private readonly command: { bin: string; args: string[]; cwd: string };
+  /** How this process started: its environment, and the local server password Poly gave it (`src/agent-server.ts`). */
+  private start: Start;
+  /** The process's own report of itself at `initialize`, as OpenCode or Kilo (`afterInitialize`); null for any other. */
+  server: ServerAuth | null = null;
+  /** The process being replaced at `initialize`, whose output and end are no longer heard while it is ended (`endTree`). */
+  private retiring: ChildProcessWithoutNullStreams | null = null;
 
-  constructor(bin: string, args: string[], cwd: string) {
+  constructor(agent: string, bin: string, args: string[], cwd: string) {
     super();
-    // The engine's environment unchanged: Poly adds no extra env vars for an ACP agent.
-    this.child = spawn(bin, args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], shell: false, env: { ...process.env } });
+    this.command = { bin, args, cwd };
+    this.start = startOf(agent, bin, args);
+    this.spawn();
+  }
+
+  /** Starts the process as `start` says, ending one it replaces; only the current one's output and end are heard. */
+  private spawn(): void {
+    const before = this.child as ChildProcessWithoutNullStreams | undefined;
+    if (before) this.stop(before);
+    this.heard = '';
+    this.buffered = '';
+    const { bin, args, cwd } = this.command;
+    const child = spawn(bin, args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], shell: false, env: this.start.env });
+    this.child = child;
+    const current = () => this.child === child && this.retiring !== child;
     // The last 16 KB, as Zed keeps an agent's stderr to show when its start fails (`crates/agent_servers/src/acp/transport.rs:120-136`).
     const hear = (text: string) => { this.heard = (this.heard + text).slice(-16_000); };
-    this.child.stderr.setEncoding('utf8');
-    this.child.stderr.on('data', (chunk: string) => hear(chunk));
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk: string) => { if (current()) hear(chunk); });
     const end = (error: Error) => {
-      if (this.closed) return;
+      if (this.closed || !current()) return;
       this.closed = true;
       for (const entry of this.pending.values()) {
         clearTimeout(entry.timer);
@@ -603,7 +654,7 @@ class AcpClient extends EventEmitter {
       this.emit('closed', error);
     };
     const receive = (line: string) => {
-      if (this.closed || !line.trim()) return;
+      if (this.closed || !current() || !line.trim()) return;
       let message: RpcMessage;
       try {
         message = JSON.parse(line);
@@ -631,24 +682,44 @@ class AcpClient extends EventEmitter {
       }
     };
     // Only LF ends a frame, as in Poly's Codex client: U+2028 and U+2029 are valid inside JSON strings.
-    this.child.stdout.setEncoding('utf8');
-    this.child.stdout.on('data', (chunk: string) => {
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+      if (!current()) return;
       this.buffered += chunk;
       let newline: number;
-      while (!this.closed && (newline = this.buffered.indexOf('\n')) !== -1) {
+      while (!this.closed && current() && (newline = this.buffered.indexOf('\n')) !== -1) {
         const line = this.buffered.slice(0, newline);
         this.buffered = this.buffered.slice(newline + 1);
         receive(line);
       }
     });
-    this.child.stdout.on('end', () => {
+    child.stdout.on('end', () => {
+      if (!current()) return;
       const rest = this.buffered;
       this.buffered = '';
       if (rest && !this.closed) receive(rest);
     });
-    this.child.on('error', end);
-    this.child.on('close', (code, signal) => end(new Error(this.words() || `The agent's process ended (${code ?? signal}).`)));
-    this.child.stdin.on('error', () => {});
+    child.on('error', end);
+    child.on('close', (code, signal) => end(new Error(this.words() || `The agent's process ended (${code ?? signal}).`)));
+    child.stdin.on('error', () => {});
+  }
+
+  /**
+   * The agent's `initialize`. Where what the process says of itself there wants its local server's password otherwise
+   * than it started with (`src/agent-server.ts`), it ends and the agent starts once more with what it wants, before any
+   * session request, and is asked again: its answer is the one returned. An `initialize` that fails is not tried again.
+   */
+  async initialize(timeout: number): Promise<Initialized> {
+    const init = await this.request<Initialized>('initialize', ACP_INIT_PARAMS, timeout);
+    const { report, again } = afterInitialize(init?.agentInfo, this.start);
+    this.server = report;
+    if (!again) return init;
+    this.start = again;
+    await this.endTree(this.child);
+    this.spawn();
+    const second = await this.request<Initialized>('initialize', ACP_INIT_PARAMS, timeout);
+    this.server = afterInitialize(second?.agentInfo, again).report;
+    return second;
   }
 
   /** The agent's own words: what it wrote that is not a protocol message, and output it left without a line feed. */
@@ -677,8 +748,268 @@ class AcpClient extends EventEmitter {
 
   close(): void {
     if (this.closed) return;
-    this.child.stdin.end();
-    this.child.kill('SIGTERM');
+    this.stop(this.child);
+  }
+
+  /**
+   * Ends the process being replaced at `initialize` at once, with every process under it. Behind a wrapper that does not
+   * `exec` (a script, npm's launcher) the CLI is a grandchild, which a signal to the direct child alone leaves running, its
+   * local server answering with no password until it sees its input close (`src/agent-server.ts`); the processes under it
+   * are listed before any is signalled, since one whose parent has ended is no longer found under it.
+   */
+  private async endTree(child: ChildProcessWithoutNullStreams): Promise<void> {
+    this.retiring = child;
+    const pid = child.pid;
+    if (!pid) return;
+    const below = await childProcesses(pid).catch(() => [] as number[]);
+    for (const each of [...below, pid]) {
+      try { process.kill(each, 'SIGKILL'); } catch { /* Already gone. */ }
+    }
+  }
+
+  /** Ends a process: its input closed, then SIGTERM, then SIGKILL after 1.5 s where it is still running. */
+  private stop(child: ChildProcessWithoutNullStreams): void {
+    child.stdin.end();
+    child.kill('SIGTERM');
+    setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        try { child.kill('SIGKILL'); } catch { /* Already exited. */ }
+      }
+    }, 1500).unref();
+  }
+}
+
+export interface AcpListedSession {
+  id: string;
+  title: string;
+  folder: string;
+  updatedAt: string;
+}
+
+function acpStepKind(kind: unknown): StepKind {
+  switch (kind) {
+    case 'execute': return 'command';
+    case 'edit':
+    case 'delete':
+    case 'move': return 'file-change';
+    case 'search': return 'search';
+    default: return 'tool';
+  }
+}
+
+function acpTextFromContent(content: unknown): string | null {
+  if (typeof content === 'string') return content || null;
+  if (!Array.isArray(content)) return null;
+  const parts: string[] = [];
+  for (const item of content as Record<string, unknown>[]) {
+    if (!item || typeof item !== 'object') continue;
+    if (item.type === 'content' && item.content && typeof item.content === 'object') {
+      const inner = item.content as { type?: unknown; text?: unknown };
+      if (inner.type === 'text' && typeof inner.text === 'string' && inner.text) parts.push(inner.text);
+    } else if (item.type === 'text' && typeof item.text === 'string' && item.text) {
+      parts.push(item.text);
+    }
+  }
+  return parts.length ? parts.join('\n') : null;
+}
+
+function acpFilesFromUpdate(update: Record<string, unknown>, cwd: string): FileChange[] {
+  const files: FileChange[] = [];
+  const seen = new Set<string>();
+  const add = (raw: unknown, kind: FileChange['kind']) => {
+    if (typeof raw !== 'string' || !raw) return;
+    const rel = relativeTo(cwd, raw);
+    if (seen.has(rel)) return;
+    seen.add(rel);
+    files.push({ path: rel, kind });
+  };
+  if (Array.isArray(update.content)) {
+    for (const item of update.content as Record<string, unknown>[]) {
+      if (item?.type === 'diff') add(item.path, item.oldText === null || item.oldText === undefined ? 'add' : 'update');
+    }
+  }
+  if (Array.isArray(update.locations)) {
+    const kind: FileChange['kind'] = update.kind === 'delete' ? 'delete' : 'update';
+    for (const loc of update.locations as { path?: unknown }[]) add(loc?.path, kind);
+  }
+  return files;
+}
+
+function rejectClientRequests(client: AcpClient): void {
+  client.on('request', (message: RpcMessage) => {
+    client.send({ id: message.id as number | string, error: { code: -32601, message: 'Method not found' } });
+  });
+}
+
+/**
+ * Lists sessions from an ACP agent that advertises `sessionCapabilities.list` alongside `loadSession` or
+ * `sessionCapabilities.resume`. Returns `{ supported: false, sessions: [] }` silently for ACP agents without session
+ * listing so History never blocks or shows errors for non-listing harnesses.
+ */
+export async function listAcpSessions(agent: string, bin: string, args: string[]): Promise<{ supported: boolean; sessions: AcpListedSession[]; initFailed?: boolean }> {
+  const client = new AcpClient(agent, bin, args, os.homedir());
+  rejectClientRequests(client);
+  try {
+    let init: Initialized;
+    try {
+      init = await client.initialize(10_000);
+    } catch {
+      return { supported: false, sessions: [], initFailed: true };
+    }
+    if (init?.protocolVersion !== 1) return { supported: false, sessions: [] };
+    const caps = sessionCaps(init);
+    const canList = Boolean(caps.list);
+    const canOpen = init.agentCapabilities?.loadSession === true || Boolean(caps.resume);
+    if (!canList || !canOpen) return { supported: false, sessions: [] };
+
+    const sessions: AcpListedSession[] = [];
+    const seenCursors = new Set<string>();
+    let cursor: string | undefined;
+    for (let page = 0; page < 20; page += 1) {
+      let result: { sessions?: unknown[]; nextCursor?: unknown } | null;
+      try {
+        result = await client.request<{ sessions?: unknown[]; nextCursor?: unknown } | null>(
+          'session/list', cursor ? { cursor } : {}, 15_000,
+        );
+      } catch (error) {
+        if ((error as { code?: unknown }).code === -32601) return { supported: false, sessions: [] };
+        throw error;
+      }
+      for (const raw of Array.isArray(result?.sessions) ? result.sessions : []) {
+        const entry = raw as { sessionId?: unknown; cwd?: unknown; title?: unknown; updatedAt?: unknown } | null;
+        if (typeof entry?.sessionId !== 'string' || !entry.sessionId) continue;
+        if (typeof entry.cwd !== 'string' || !path.isAbsolute(entry.cwd)) continue;
+        const parsedTime = typeof entry.updatedAt === 'string' && entry.updatedAt.trim() ? Date.parse(entry.updatedAt) : NaN;
+        sessions.push({
+          id: entry.sessionId,
+          title: typeof entry.title === 'string' ? entry.title.trim() : '',
+          folder: entry.cwd,
+          updatedAt: Number.isFinite(parsedTime) ? new Date(parsedTime).toISOString() : '',
+        });
+      }
+      const next = typeof result?.nextCursor === 'string' && result.nextCursor ? result.nextCursor : undefined;
+      if (!next || seenCursors.has(next)) break;
+      seenCursors.add(next);
+      cursor = next;
+    }
+    return { supported: true, sessions };
+  } finally {
+    client.close();
+  }
+}
+
+/**
+ * Reads an ACP session's conversation history by replaying `session/load`, or verifies the session via `session/resume`
+ * when the agent offers resume without replay (such as DeepSeek Harness `dsh`).
+ */
+export async function readAcpSession(
+  agent: string, bin: string, args: string[], sessionId: string, cwd: string,
+): Promise<{ title: string | null; messages: { role: 'user' | 'assistant'; text: string; at: string | null }[]; records: SessionRecord[] }> {
+  const launchCwd = fsSync.existsSync(cwd) ? cwd : os.homedir();
+  const client = new AcpClient(agent, bin, args, launchCwd);
+  rejectClientRequests(client);
+  let title: string | null = null;
+  const records: SessionRecord[] = [];
+  const stepsById = new Map<string, Extract<SessionRecord, { type: 'step' }>>();
+  let pendingRole: 'user' | 'assistant' | null = null;
+  let pendingText = '';
+  const flush = () => {
+    if (pendingRole && pendingText.trim()) records.push({ type: 'message', role: pendingRole, text: pendingText, at: null });
+    pendingRole = null;
+    pendingText = '';
+  };
+  client.on('notification', (message: RpcMessage) => {
+    if (message.method !== 'session/update' || !message.params || message.params.sessionId !== sessionId) return;
+    const update = message.params.update as Record<string, unknown> | undefined;
+    if (!update || typeof update !== 'object') return;
+    if (update.sessionUpdate === 'session_info_update' && typeof update.title === 'string' && update.title.trim()) {
+      title = update.title.trim();
+      return;
+    }
+    if (update.sessionUpdate === 'user_message_chunk' || update.sessionUpdate === 'agent_message_chunk') {
+      const role = update.sessionUpdate === 'user_message_chunk' ? 'user' : 'assistant';
+      const content = update.content as { type?: unknown; text?: unknown } | undefined;
+      if (content?.type !== 'text' || typeof content.text !== 'string') return;
+      if (pendingRole !== role) { flush(); pendingRole = role; }
+      pendingText += content.text;
+      return;
+    }
+    if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
+      flush();
+      const id = typeof update.toolCallId === 'string' && update.toolCallId ? update.toolCallId : '';
+      const existing = id ? stepsById.get(id) : undefined;
+      const status: 'ok' | 'failed' = update.status === 'failed' ? 'failed' : 'ok';
+      const output = acpTextFromContent(update.content) ?? (typeof update.rawOutput === 'string' ? update.rawOutput : null);
+      const files = acpFilesFromUpdate(update, cwd);
+      if (existing) {
+        if (typeof update.title === 'string' && update.title) existing.title = update.title;
+        if (update.kind !== undefined) existing.kind = acpStepKind(update.kind);
+        if (update.rawInput !== undefined) existing.input = update.rawInput;
+        if (output !== null) existing.output = output;
+        if (update.status === 'failed' || update.status === 'completed') existing.status = status;
+        if (files.length) existing.files = files;
+        return;
+      }
+      const step: Extract<SessionRecord, { type: 'step' }> = {
+        type: 'step',
+        ...(id ? { id } : {}),
+        kind: acpStepKind(update.kind),
+        title: typeof update.title === 'string' && update.title ? update.title : String(update.name ?? 'tool'),
+        input: update.rawInput ?? null,
+        output,
+        status,
+        exitCode: null,
+        files,
+      };
+      if (id) stepsById.set(id, step);
+      records.push(step);
+    }
+  });
+  try {
+    const init = await client.initialize(15_000);
+    if (init?.protocolVersion !== 1) throw new PolyError('unavailable', `The agent speaks ACP version ${String(init?.protocolVersion)}, and Poly speaks version 1.`);
+    const caps = sessionCaps(init);
+    const canLoad = init.agentCapabilities?.loadSession === true;
+    const canResume = Boolean(caps.resume);
+    if (!canLoad && !canResume) throw new PolyError('invalid', 'This agent cannot load or resume its earlier sessions.');
+    await client.request<Opened | null>(canLoad ? 'session/load' : 'session/resume', { sessionId, cwd, mcpServers: [] }, 30_000);
+    flush();
+    const messages = records.flatMap(record => (record.type === 'message' ? [{ role: record.role, text: record.text, at: record.at }] : []));
+    return { title, messages, records };
+  } finally {
+    client.close();
+  }
+}
+
+/**
+ * Forks an ACP session natively via `session/fork` when the agent advertises `sessionCapabilities.fork`. Returns
+ * `{ supported: false }` when the agent does not advertise fork so the caller can fall back cleanly to a switch note.
+ */
+export async function forkAcpSession(
+  agent: string, bin: string, args: string[], sessionId: string, cwd: string,
+): Promise<{ supported: true; sessionId: string } | { supported: false }> {
+  let launchCwd = os.homedir();
+  try {
+    if (fsSync.statSync(cwd).isDirectory()) launchCwd = cwd;
+  } catch { /* Fall back to home directory when cwd is missing or not a directory. */ }
+  const client = new AcpClient(agent, bin, args, launchCwd);
+  rejectClientRequests(client);
+  try {
+    const init = await client.initialize(15_000);
+    if (init?.protocolVersion !== 1) return { supported: false };
+    const caps = sessionCaps(init);
+    if (!caps.fork) return { supported: false };
+    let forked: Opened | null;
+    try {
+      forked = await client.request<Opened | null>('session/fork', { sessionId, cwd, mcpServers: [] }, 30_000);
+    } catch (error) {
+      if ((error as { code?: unknown }).code === -32601) return { supported: false };
+      throw error;
+    }
+    if (typeof forked?.sessionId !== 'string' || !forked.sessionId) throw new Error('The agent forked no session: it sent no session id.');
+    return { supported: true, sessionId: forked.sessionId };
+  } finally {
+    client.close();
   }
 }
 
@@ -784,6 +1115,15 @@ const noBackgroundWork = async (): Promise<never> => {
 export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): Promise<void> {
   const { event, approval, metadata, cancelled, turnEnded, selectors } = callbacks;
   const isAntigravity = config.provider === 'antigravity';
+  const isKilo = config.provider === 'kilo';
+  let sawCommands = false;
+  const emitCommands = (raw: AgentCommand[]) => {
+    sawCommands = true;
+    const withNative = isKilo && !raw.some(command => command.name.toLowerCase().replace(/^\//, '') === 'compact')
+      ? [...raw, KILO_COMPACT]
+      : raw;
+    callbacks.commands(offered(withNative, isAntigravity ? ['logout'] : []));
+  };
   // Antigravity has no full-access session mode; `--dangerously-skip-permissions` is its own CLI launch flag for the Full
   // access the person chose in Poly (`isAntigravityFull`); under the CLI's own settings `agy acp` applies them itself.
   const launchArgs = isAntigravity && isAntigravityFull(config)
@@ -791,7 +1131,7 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     ? [...config.args, '--dangerously-skip-permissions']
     : config.args;
   const skipPermissions = launchArgs.includes('--dangerously-skip-permissions');
-  const client = new AcpClient(config.bin, launchArgs, config.workspace);
+  const client = new AcpClient(config.provider, config.bin, launchArgs, config.workspace);
   metadata({ cliStartedAt: new Date().toISOString() });
   // The agent's process closing, or a message this adapter could not handle, ends the process.
   let die!: (error: Error) => void;
@@ -974,7 +1314,8 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     callbacks.steerable(inTurn && !cancelled() && pendingPermissions === 0 ? steerHandler : null);
   };
 
-  client.on('notification', (message: RpcMessage) => {
+  const earlyNotifications: RpcMessage[] = [];
+  const handleNotification = (message: RpcMessage) => {
     const params = message.params;
     const session = sessionId;
     if (message.method !== 'session/update' || !params || !session || params.sessionId !== session) return;
@@ -998,12 +1339,12 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     // (`AvailableCommand`, `{ name, description, input?: { hint } }`, the protocol's schema).
     // Antigravity's `/logout` clears the shared account across all chats on this host, so it is withheld (Orca `antigravity-dialect.ts`).
     if (update.sessionUpdate === 'available_commands_update' && Array.isArray(update.availableCommands)) {
-      callbacks.commands(offered((update.availableCommands as { name?: unknown; description?: unknown; input?: { hint?: unknown } | null }[])
+      emitCommands((update.availableCommands as { name?: unknown; description?: unknown; input?: { hint?: unknown } | null }[])
         .filter(command => typeof command?.name === 'string' && command.name)
         .map(command => ({
           name: String(command.name), description: typeof command.description === 'string' ? command.description : '',
           hint: typeof command.input?.hint === 'string' ? command.input.hint : '', aliases: [],
-        })), isAntigravity ? ['logout'] : []));
+        })));
     }
     if ((update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') && typeof update.toolCallId === 'string') {
       calls.set(update.toolCallId, { ...calls.get(update.toolCallId), ...update });
@@ -1099,6 +1440,13 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
       resetSegment = true;
       syncAgySubagents(false);
     }
+  };
+  client.on('notification', (message: RpcMessage) => {
+    if (!sessionId) {
+      if (earlyNotifications.length < 256) earlyNotifications.push(message);
+      return;
+    }
+    handleNotification(message);
   });
 
   // A request for permission goes to the user with the choices the agent sends, under the agent's own names; Poly
@@ -1175,30 +1523,32 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
   try {
     let init: Initialized;
     try {
-      init = await client.request<Initialized>('initialize', {
-        protocolVersion: 1,
-        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-        clientInfo: CLIENT_INFO,
-      }, STARTUP_MS);
+      init = await client.initialize(STARTUP_MS);
     } catch (error) {
       throw starting(error);
     }
+    // What the process said it is: Settings › Agents says where it is an OpenCode or Kilo too old to protect its stored keys.
+    callbacks.server(client.server);
     // A version Poly does not speak is said, and the connection closed (`initialization.mdx:95-101`).
     if (init?.protocolVersion !== 1) throw new Error(`The agent speaks version ${String(init?.protocolVersion)} of the Agent Client Protocol, and Poly speaks version 1.`);
     // The project's other folders, as the protocol's `additionalDirectories` on the session's start or its load, sent
     // only where the agent advertises `sessionCapabilities.additionalDirectories`, as a client must
     // (`docs/rfds/additional-directories.mdx:13-25`, `:112`, `:418`; stabilized, `docs/updates.mdx:190-194`); else the agent has the
     // chat's folder alone, and the engine says so.
-    const roots = config.folders?.length && init.agentCapabilities?.sessionCapabilities?.additionalDirectories
+    const caps = sessionCaps(init);
+    const roots = config.folders?.length && caps.additionalDirectories
       ? { additionalDirectories: [...config.folders] } : {};
     let opened: Opened | null;
     if (config.sessionId) {
-      // Only where the agent advertises it (`session-setup.mdx:89-106`). Coincide refuses the same (`provider_acp.rs:647`).
-      if (init.agentCapabilities?.loadSession !== true) throw new Error('This agent cannot load its earlier session: it does not offer session/load.');
+      // Load via `session/load` when advertised, or resume via `session/resume` for agents (such as `dsh`) that expose
+      // `sessionCapabilities.resume` without replay.
+      const canLoad = init.agentCapabilities?.loadSession === true;
+      const canResume = Boolean(caps.resume);
+      if (!canLoad && !canResume) throw new Error('This agent cannot resume its earlier session: it offers neither session/load nor session/resume.');
       sessionId = config.sessionId;
-      replaying = true;
+      replaying = canLoad;
       try {
-        opened = await client.request<Opened | null>('session/load', { sessionId, cwd: config.workspace, mcpServers: [], ...roots }, STARTUP_MS);
+        opened = await client.request<Opened | null>(canLoad ? 'session/load' : 'session/resume', { sessionId, cwd: config.workspace, mcpServers: [], ...roots }, STARTUP_MS);
       } catch (error) {
         throw withSignIn(starting(error), init.authMethods);
       } finally {
@@ -1226,6 +1576,9 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     if (Array.isArray(opened?.configOptions)) configOptions = opened.configOptions;
     if (opened?.modes && Array.isArray(opened.modes.availableModes)) modes = opened.modes;
     if (opened?.models && Array.isArray(opened.models.availableModels)) models = opened.models;
+    // Drain notifications received before `sessionId` was assigned (both new and resumed sessions) after `opened` state is populated.
+    for (const pending of earlyNotifications.splice(0)) handleNotification(pending);
+    if (isKilo && !sawCommands) emitCommands([]);
     report();
     // Initial CLI defaults reported by the fresh session, so returning to "Default model", "Default" effort, or
     // "CLI settings" restores them in place without restarting or sticking on an earlier pick.

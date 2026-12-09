@@ -1,0 +1,42 @@
+name: Feature request
+description: Suggest a new capability or workflow improvement for Poly
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem or workflow does this solve?
+      description: Describe the task you are trying to do and where Poly currently falls short.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe how you would expect this to work in Poly.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: surfaces
+    attributes:
+      label: Relevant areas
+      options:
+        - label: Harness switching & handoff briefs
+        - label: Chat, composer, or history
+        - label: Panes, tabs, terminals, or file editor
+        - label: Git, diffs, worktrees, or PR checks
+        - label: Settings, providers, MCP, or skills
+        - label: SSH remotes
+        - label: Computer & browser use
+        - label: Cross-platform (Linux / Windows)
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Additional context or alternatives
+      description: Screenshots, references to CLI behavior, or workarounds you currently use.
+    validations:
+      required: false

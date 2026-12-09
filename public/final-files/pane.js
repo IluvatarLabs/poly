@@ -4,11 +4,71 @@ import { within, otherFolders, fileIcon, autoSaveOn, UNTITLED_STORE, untitledKey
 import { shell, poly as page } from '../core.js';
 
 const IMAGE = /\.(?:png|jpe?g|gif|webp|bmp|ico|avif)$/i;
+const SVG = /\.svg$/i;
+const CSV = /\.(?:csv|tsv)$/i;
+const TSV = /\.tsv$/i;
 const PDF = /\.pdf$/i;
 const HTML = /\.html?$/i;
 const MEDIA = /\.(?:mp3|wav|ogg|oga|ogv|mp4|m4v|m4a|mov|webm)$/i;
-// Markdown files support rendered preview (`view`).
+// Markdown, SVG, and CSV/TSV files support dual-mode preview/source views (`view`).
 const MARKDOWN = /\.(?:md|markdown|mdx)$/i;
+const CSV_AUTO_BYTES = 2 * 1024 * 1024;
+const CSV_MAX_ROWS = 5000;
+const DOC_ZOOM_MIN = 50;
+const DOC_ZOOM_MAX = 300;
+const DOC_ZOOM_STEP = 10;
+
+// Encode SVG XML text safely as a base64 data: URL for <img> rendering (CSP & XSS safe; scripts cannot execute in <img>).
+function svgDataUrl(text) {
+  const bytes = new TextEncoder().encode(String(text || ''));
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return `data:image/svg+xml;base64,${btoa(binary)}`;
+}
+
+// RFC-4180 CSV/TSV parser supporting quoted fields, escaped `""`, embedded delimiters/newlines, and CRLF/LF endings.
+// Caps retained data rows at `maxRows` (+ 1 header row) so huge tables never freeze the UI.
+function parseDelimited(raw, delimiter = ',', maxRows = CSV_MAX_ROWS) {
+  const text = String(raw || '').replace(/^\ufeff/, '');
+  if (!text) return { rows: [], truncated: false, cols: 0 };
+  const rows = [];
+  let row = [];
+  let field = '';
+  let inQuotes = false;
+  let truncated = false;
+  const limit = maxRows + 1;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') { field += '"'; i += 1; }
+        else inQuotes = false;
+      } else {
+        field += ch;
+      }
+      continue;
+    }
+    if (ch === '"' && field.length === 0) { inQuotes = true; continue; }
+    if (ch === delimiter) { row.push(field); field = ''; continue; }
+    if (ch === '\r' || ch === '\n') {
+      if (ch === '\r' && text[i + 1] === '\n') i += 1;
+      row.push(field);
+      field = '';
+      if (rows.length >= limit) { truncated = true; row = []; break; }
+      rows.push(row);
+      row = [];
+      continue;
+    }
+    field += ch;
+  }
+  if (!truncated && (field.length > 0 || row.length > 0)) {
+    row.push(field);
+    if (rows.length >= limit) truncated = true;
+    else rows.push(row);
+  }
+  const cols = rows.reduce((max, item) => Math.max(max, item.length), 0);
+  return { rows, truncated, cols };
+}
 const extensionOf = path => {
   const name = String(path || '').split('/').pop().toLowerCase();
   const dot = name.lastIndexOf('.');
@@ -177,12 +237,28 @@ export function files(poly, kit, seen) {
   const outside = place => !place.folder && isAbsolute(place.path);
 
   // ---- Remote machine helpers -------------------------------------------------------------------------------------------
-  // Its connection's name, or null for this Mac's.
-  function machine() {
-    const id = poly.state.project?.connection;
+  // Connection display name for a connection id, or null for local.
+  function connectionName(id) {
     if (!id) return null;
     return (poly.state.connections || []).find(item => item.id === id)?.name || id;
   }
+  // Connection id for a chat, from an explicit override or by looking up the owning project in `poly.state.projects`.
+  function connectionOfChat(chatId, explicit = null) {
+    if (typeof explicit === 'string' && explicit) return explicit;
+    if (!chatId) return null;
+    const holder = (poly.state.projects || []).find(project => (project.chats || []).some(chat => chat.id === chatId) || (project.sides || []).some(side => side.id === chatId));
+    return holder?.connection || null;
+  }
+  // Connection id for a scope: foreign scopes carry their own connection; active scopes use the active project's.
+  function connectionFor(scope) {
+    if (scope?.foreign) return scope.connection || null;
+    return poly.state.project?.connection || null;
+  }
+  // Remote machine display name for a scope, or null when the scope lives on this Mac.
+  const remoteNameFor = scope => connectionName(connectionFor(scope));
+  // Active project's connection name, or null for this Mac's.
+  const machine = () => connectionName(poly.state.project?.connection || null);
+  const canOpenTerminalAt = scope => connectionFor(scope) === (poly.state.project?.connection || null);
   const chosenApp = () => String(poly.store.get('open-files-in', '') || '');
   // `POST /api/open` for a path in its folder: specific editor (`-a`), default app, Finder, or remote SSH editor URL
   // built by the engine (e.g., Zed / VS Code).
@@ -193,7 +269,7 @@ export function files(poly, kit, seen) {
   const remoteEditor = app => { const named = app.split('/').pop().replace(/\.app$/i, ''); return /^zed\b/i.test(named) || /^Visual Studio Code(?: - Insiders)?$/i.test(named); };
   function openIn(place, app = chosenApp()) {
     const label = app ? `Open in ${app.split('/').pop().replace(/\.app$/i, '')}` : 'Open in default app';
-    const name = place.scope?.foreign ? null : machine();
+    const name = remoteNameFor(place.scope);
     if (name && !remoteEditor(app)) return { label, disabled: true, title: `${app || 'The default app'} can't open files on ${name}` };
     return { label, run: () => openWith('editor', place, app).catch(say) };
   }
@@ -218,7 +294,7 @@ export function files(poly, kit, seen) {
   // detected editors directly. Failed queries show an inline error above the editor list.
   const offered = new Map();
   async function readOffered(place) {
-    if (!window.webkit?.messageHandlers?.mac || (!place.scope?.foreign && machine())) return;
+    if (!window.webkit?.messageHandlers?.mac || remoteNameFor(place.scope)) return;
     const whole = pathOf(place);
     try {
       const { mac } = await import('../final-mac/mac.js');
@@ -228,7 +304,7 @@ export function files(poly, kit, seen) {
   }
   const menuReady = place => Promise.all([readEditors(), readOffered(place)]);
   function openWithItem(place) {
-    const name = place.scope?.foreign ? null : machine();
+    const name = remoteNameFor(place.scope);
     // Checkmark whichever app is currently configured under "Open files in".
     const chosen = chosenApp();
     const choice = (label, app) => (name && !remoteEditor(app)
@@ -250,31 +326,108 @@ export function files(poly, kit, seen) {
   // An HTML file in a browser: Poly's browser tab (`browser.js`), its page reading in the project's folder that holds it,
   // or the default browser, the one macOS gives a web address (in the backup, the file's own app, by `open`). What is
   // being edited is saved first, as the page drawn is the file on disk.
+  let lastHtmlOpen = { key: '', at: 0 };
   async function openHtml(place, where) {
-    const doc = 'editor' in place ? place : open.find(item => item.ref === refOf(place) && !item.foreign);
+    const file = pathOf(place);
+    const dedupeKey = `${where}|${file}`;
+    const now = Date.now();
+    if (lastHtmlOpen.key === dedupeKey && now - lastHtmlOpen.at < 400) return;
+    lastHtmlOpen = { key: dedupeKey, at: now };
+    const doc = 'editor' in place ? place : open.find(item => (place.scope?.foreign
+      ? item.foreign && item.scope?.key === place.scope.key && item.path === place.path
+      : !item.foreign && item.ref === refOf(place)));
     if (doc?.dirty) await save(doc);
     if (doc?.dirty || doc?.conflict) { say(new Error('Save or resolve this file before opening it in a browser.')); return; }
-    const file = pathOf(place);
     try {
-      if (where === 'tab') await poly.browser.open({ file, root: place.folder || kit.scope()?.folder || null });
+      if (where === 'tab') await poly.browser.open({ file, root: place.folder || place.scope?.folder || kit.scope()?.folder || null });
       else if (poly.browser?.available) await poly.browser.external({ file });
       else await openWith('editor', place);
     } catch (error) { say(error); }
   }
+  function openTerminalAt(dir, scope = null) {
+    if (!canOpenTerminalAt(scope)) {
+      const targetName = remoteNameFor(scope) || 'this Mac';
+      const activeName = machine() || 'this Mac';
+      poly.ui.toast(`Can’t open a terminal on ${targetName} from a chat on ${activeName}.`);
+      return;
+    }
+    const clean = trim(dir) || (String(dir || '').startsWith('/') ? '/' : '');
+    if (!clean) return;
+    const activeFolder = kit.scope()?.folder || '';
+    poly.workbench.terminal(activeFolder && clean === activeFolder ? {} : { folder: clean });
+  }
+  function setDefaultViewer(ext, value, doc = null) {
+    const next = { ...viewers() };
+    if (value === undefined) delete next[ext];
+    else next[ext] = value;
+    poly.store.set('file-viewers', next);
+    shell.emit('prefs', { key: 'file-viewers' });
+    if (doc && 'editor' in doc && doc.editor && ['preview', 'split', 'source'].includes(value)) view(doc, value, { explicit: true });
+    poly.ui.toast(`Default viewer for .${ext} updated`);
+  }
+  function defaultViewerItem(place) {
+    const ext = extensionOf(place.path);
+    if (!ext) return null;
+    const current = viewerFor(place.path) || '';
+    const pick = (label, value, checked) => ({ label, checked, run: () => setDefaultViewer(ext, value, place) });
+    let choices;
+    if (HTML.test(place.path)) {
+      choices = [
+        pick('Text editor (Source)', '', !current || current === 'source'),
+        ...(poly.browser?.available ? [pick('Browser tab', 'browser', current === 'browser')] : []),
+        pick('Default browser', 'browser-external', current === 'browser-external'),
+      ];
+    } else if (MARKDOWN.test(place.path)) {
+      choices = [
+        pick('Last used', '', !current),
+        pick('Preview', 'preview', current === 'preview'),
+        pick('Side by side', 'split', current === 'split'),
+        pick('Source', 'source', current === 'source'),
+      ];
+    } else if (SVG.test(place.path)) {
+      choices = [
+        pick('Preview', 'preview', current === 'preview' || !current),
+        pick('Source', 'source', current === 'source'),
+      ];
+    } else if (CSV.test(place.path)) {
+      choices = [
+        pick('Table', 'preview', current === 'preview' || !current),
+        pick('Source', 'source', current === 'source'),
+      ];
+    } else {
+      choices = [pick('Built-in', '', !current)];
+    }
+    const items = [
+      ...choices,
+      '-',
+      pick('Default app', 'external:', current === 'external:'),
+      ...(current.startsWith('external:') && current.length > 9 ? [{ label: current.slice(9), checked: true, run: () => setDefaultViewer(ext, current, place) }] : []),
+      '-',
+      { label: 'Manage in Settings…', run: () => poly.settings.open('general', 'file-viewers') },
+    ];
+    return { label: `Default viewer (.${ext})`, items };
+  }
   // Remote machine path string as it appears on that host.
   const pathOf = place => (place.folder ? (place.path ? `${place.folder}/${place.path}` : place.folder) : isAbsolute(place.path) ? place.path : kit.absolute(place.path));
   const copyPath = place => navigator.clipboard.writeText(pathOf(place)).then(() => poly.ui.toast('Copied'), say);
-  // File/folder context menu: Open with, Reveal in Finder (`open -R`), Copy path, and (in the tree) New file, New
-  // folder, and Rename. Reveal in Finder is disabled for remote-machine files.
+  // File/folder context menu: Open with, Default viewer, Reveal in Finder (`open -R`), Copy path, and (in the tree)
+  // Browse in tab, Open terminal here, New file, New folder, and Rename. Reveal in Finder is disabled for remote files.
   function entryMenu(place, entry = null) {
-    const name = place.scope?.foreign ? null : machine();
+    const name = remoteNameFor(place.scope);
     const file = !entry || entry.kind === 'file';
+    const viewerSub = file ? defaultViewerItem(place) : null;
     // Grouped cleanly: open/reveal actions first, then copy actions.
     const opening = [
+      // Folders in the tree can open directly in a middle Folder Browser tab or terminal.
+      ...(!file ? [{ label: 'Browse in tab', run: () => openFolder(pathOf(place), { mode: 'tab' }) }] : []),
       // An HTML file of this Mac, in Poly's browser tab (the Mac app's), beside Open with's apps.
       ...(file && !name && HTML.test(place.path) && poly.browser?.available ? [{ label: 'Open in browser tab', run: () => openHtml(place, 'tab') }] : []),
       openWithItem(place),
+      ...(viewerSub ? [viewerSub] : []),
       name ? { label: 'Reveal in Finder', disabled: true, title: `On ${name}` } : { label: 'Reveal in Finder', run: () => openWith('finder', place).catch(say) },
+      ...(!file ? [canOpenTerminalAt(place.scope)
+        ? { label: 'Open terminal here', run: () => openTerminalAt(pathOf(place), place.scope) }
+        : { label: 'Open terminal here', disabled: true, title: `On ${name || 'another host'}` }] : []),
     ];
     if (file && !name) opening.push({ label: 'Open in terminal editor…', run: async () => {
       try {
@@ -758,25 +911,30 @@ export function files(poly, kit, seen) {
       list.append(more);
     }
   }
-  async function load(folder, path, offset = 0) {
+  function load(folder, path, offset = 0) {
     const key = tree.key;
     const at = listKey(folder, path);
-    const listing = tree.lists.get(at) || { entries: [], next: null, error: null, loading: false };
-    if (listing.loading) return;
+    const listing = tree.lists.get(at) || { entries: [], next: null, error: null, loading: false, promise: null };
+    if (listing.loading && listing.promise) return listing.promise;
     listing.loading = true;
     tree.lists.set(at, listing);
-    try {
-      const page = await poly.get(kit.api('/api/files', { path, offset: offset || undefined, folder: folder || undefined }));
-      if (key !== tree.key) return;
-      listing.entries = offset ? listing.entries.concat(page.entries) : page.entries;
-      listing.next = page.nextOffset;
-      listing.error = null;
-    } catch (error) {
-      if (key === tree.key) listing.error = error.message;
-    } finally {
-      listing.loading = false;
-      if (key === tree.key) render();
-    }
+    const run = (async () => {
+      try {
+        const page = await poly.get(kit.api('/api/files', { path, offset: offset || undefined, folder: folder || undefined }));
+        if (key !== tree.key) return;
+        listing.entries = offset ? listing.entries.concat(page.entries) : page.entries;
+        listing.next = page.nextOffset;
+        listing.error = null;
+      } catch (error) {
+        if (key === tree.key) listing.error = error.message;
+      } finally {
+        listing.loading = false;
+        listing.promise = null;
+        if (key === tree.key) render();
+      }
+    })();
+    listing.promise = run;
+    return run;
   }
   function row(entry, depth, folder, className) {
     const node = button(null, `wb-row ${className}`, null);
@@ -841,8 +999,7 @@ export function files(poly, kit, seen) {
     // Single click opens a preview tab in the pane; double-clicking or editing promotes it to a persistent tab.
     node.addEventListener('click', () => openFile(entry.path, { folder, preview: true }));
     node.addEventListener('dblclick', () => {
-      const handler = viewerFor(entry.path);
-      if (typeof handler === 'string' && handler.startsWith('external:')) return;
+      if (isRedirectViewer(entry.path, Boolean(machine()))) return;
       openFile(entry.path, { folder });
     });
     return node;
@@ -966,16 +1123,14 @@ export function files(poly, kit, seen) {
       if (extensionOf(oldPath) !== extensionOf(doc.path)) {
         doc.language = null;
         if (doc.editor) {
-          if (!MARKDOWN.test(doc.path) && (doc.view === 'preview' || doc.view === 'split')) {
-            doc.editor.preview(null);
-            doc.metadata?.remove();
-            doc.preview?.remove();
-            doc.body?.classList.remove('wb-preview-editing');
-            doc.view = undefined;
-          }
+          clearDualView(doc);
+          doc.view = undefined;
           doc.editor.setPath(doc.path);
+          syncHeader(doc);
           syncFooter(doc);
         }
+      } else if (doc.editor) {
+        syncHeader(doc);
       }
       const { title, tooltip } = tabOf(doc);
       if (poly.tabs.rename(was, doc.id)) poly.tabs.update(doc.id, { title, tooltip });
@@ -1252,6 +1407,7 @@ export function files(poly, kit, seen) {
     text, mtime: doc.mtime, hash: doc.hash ?? null, bom: Boolean(doc.bom), scope: doc.scope, folder: doc.folder, path: doc.path, ...(kept ? { kept: true } : {}),
   });
   const tabsKey = key => `workbench.files.${key}`;
+  let folderTabs = [];           // open middle Folder Browser tabs ({ id, path, scope, foreign, ctrl, leaving })
   const viewers = () => {
     const map = poly.store.get('file-viewers', {});
     return map && typeof map === 'object' && !Array.isArray(map) ? map : {};
@@ -1262,6 +1418,17 @@ export function files(poly, kit, seen) {
     const map = viewers();
     return Object.hasOwn(map, ext) ? map[ext] : undefined;
   };
+  const isRedirectViewer = (filePath, remote = false) => {
+    const handler = viewerFor(filePath);
+    if (typeof handler !== 'string') return false;
+    if (handler.startsWith('external:')) return true;
+    return !remote && HTML.test(filePath) && (handler === 'browser' || handler === 'browser-external');
+  };
+  function preferredView(filePath, handler) {
+    if (MARKDOWN.test(filePath) && ['source', 'preview', 'split'].includes(handler)) return handler;
+    if ((SVG.test(filePath) || CSV.test(filePath)) && ['source', 'preview'].includes(handler)) return handler;
+    return undefined;
+  }
   let lastExternal = { key: '', at: 0 };
   function openExternal(place, app) {
     const key = `${place.scope?.key || current || ''}|${refOf(place)}|${app}`;
@@ -1271,9 +1438,12 @@ export function files(poly, kit, seen) {
     openWith('editor', place, app).catch(say);
   }
   // Each tab by its place: a path of the chat's folder, or an absolute path for another folder's file; a file of a CLI's
-  // own folder with its folder, which no folder of the project holds to place it by when the tabs come back (`setScope`).
+  // own folder with its folder; and open Folder Browser tabs (`{ kind: 'folder', path }`).
   function saveTabs() {
-    if (current) poly.store.set(tabsKey(current), open.filter(doc => !doc.foreign && !doc.untitled).map(doc => (doc.folder && !ofProject(doc.folder) ? { folder: doc.folder, path: doc.path } : doc.ref)));
+    if (!current) return;
+    const files = open.filter(doc => !doc.foreign && !doc.untitled).map(doc => (doc.folder && !ofProject(doc.folder) ? { folder: doc.folder, path: doc.path } : doc.ref));
+    const dirs = folderTabs.filter(item => !item.foreign).map(item => ({ kind: 'folder', path: item.ctrl?.path() || item.path }));
+    poly.store.set(tabsKey(current), [...files, ...dirs]);
   }
   function docFor(place, scope) {
     // The tab's id is the chat's own: a chat on screen again opens its tabs while the chat before's are still going (a
@@ -1281,7 +1451,13 @@ export function files(poly, kit, seen) {
     // for the old one and go with it.
     const ref = refOf(place);
     const preferred = viewerFor(place.path);
-    return { id: `file:${scope.key}|${ref}`, path: place.path, folder: place.folder, ref, scope, key: `${scope.key}|${ref}`, view: ['source', 'preview'].includes(preferred) ? preferred : undefined, language: null, el: null, body: null, bar: null, foot: null, editor: null, mtime: null, saved: null, bytes: null, dirty: false, conflict: false, timer: null, saving: null, again: false, line: null, leaving: false, filled: false };
+    return {
+      id: `file:${scope.key}|${ref}`, path: place.path, folder: place.folder, ref, scope, key: `${scope.key}|${ref}`,
+      view: preferredView(place.path, preferred), language: null, el: null, head: null, body: null, bar: null, foot: null,
+      zoom: 100, zoomBtn: null, zoomControl: null, svgStage: null, svgZoom: null, svgImg: null, csvWrap: null, csvMeta: null,
+      pdfWrap: null, segButtons: null, editor: null, mtime: null, saved: null, bytes: null, dirty: false, conflict: false,
+      timer: null, saving: null, again: false, line: null, leaving: false, filled: false,
+    };
   }
   // New File's document (VS Code's untitled one): `untitled` its name, "Untitled-N", which is its title and the name its
   // Save As offers; no place on disk (`ref` null), so that nothing that acts on a file's path reaches it, and nothing
@@ -1305,7 +1481,7 @@ export function files(poly, kit, seen) {
     const doc = untitledDoc(takeUntitledName(), scope);
     doc.focusOnFill = true;
     open.push(doc);
-    poly.tabs.open({ ...tabOf(doc), ...(typeof pane === 'string' && pane ? { pane } : {}) });
+    poly.tabs.open({ ...tabOf(doc), ...(pane ? { pane } : {}) });
     backUp(doc);
     return doc.id;
   }
@@ -1336,31 +1512,44 @@ export function files(poly, kit, seen) {
     // ⇧⌘T reopens the closed file freshly loaded (preserving Markdown view mode) and returns its tab id; a closed
     // untitled document reopens as a fresh empty untitled tab.
     reopen: () => (doc.untitled ? newFile()
-      : openFile(doc.path, doc.foreign ? { folder: doc.scope.folder, chatId: doc.scope.param[1], view: doc.view } : { folder: doc.folder, view: doc.view })),
+      : openFile(doc.path, doc.foreign ? { folder: doc.scope.folder, chatId: doc.scope.param[1], connection: doc.scope.connection || null, view: doc.view } : { folder: doc.folder, view: doc.view })),
   });
   /**
    * Opens a file in a middle tab, optionally jumping to `line`, targeting `pane`, opening Markdown in `view`, or using
    * the pane's preview slot (`preview`). `input` may be relative to `folder`, relative to the chat's folder, or a full
    * path anywhere on disk. Returns the tab's id.
    */
-  function openFile(input, { line: lineAt, pane, folder, view: shownAs, preview = false, chatId = null } = {}) {
+  function openFile(input, { line: lineAt, pane, folder, view: shownAs, preview = false, chatId = null, connection = null } = {}) {
     // A file belonging to a specific chat (such as a History session tab's chat and folder) opens in that chat's scope
     // and machine regardless of which project is currently active.
-    if (typeof chatId === 'string' && chatId && chatId !== kit.scope()?.param?.[1]) return openForChat(input, { line: lineAt, pane, folder, view: shownAs, preview, chatId });
+    if (typeof chatId === 'string' && chatId && chatId !== kit.scope()?.param?.[1]) return openForChat(input, { line: lineAt, pane, folder, view: shownAs, preview, chatId, connection });
     const place = locate(input, folder || null);
-    if (!place) { poly.ui.toast(`${String(input || '').trim() || 'This path'} is not a file Poly can open`); return; }
+    if (!place) {
+      if (normalize(input).endsWith('/') && cleanDirPath(input, folder || null)) return openFolder(input, { mode: 'auto', pane, folder, chatId, connection });
+      poly.ui.toast(`${String(input || '').trim() || 'This path'} is not a file Poly can open`);
+      return;
+    }
     const scope = kit.scope();
     if (!scope) return;
     const handler = viewerFor(place.path);
-    if (!lineAt && !shownAs && typeof handler === 'string' && handler.startsWith('external:')) { openExternal(place, handler.slice(9)); return; }
+    const remote = Boolean(machine());
+    if (!lineAt && !shownAs) {
+      if (typeof handler === 'string' && handler.startsWith('external:')) { openExternal(place, handler.slice(9)); return; }
+      if (!remote && HTML.test(place.path) && handler === 'browser') { openHtml(place, poly.browser?.available ? 'tab' : 'default'); return; }
+      if (!remote && HTML.test(place.path) && handler === 'browser-external') { openHtml(place, 'default'); return; }
+    }
     if (current !== scope.key) setScope();
     const ref = refOf(place);
     let doc = open.find(item => !item.foreign && !item.untitled && item.ref === ref);
     if (!doc) {
       doc = docFor(place, scope);
-      if (shownAs || ['source', 'preview'].includes(handler)) doc.view = shownAs || handler;
+      const wanted = shownAs || preferredView(place.path, handler);
+      if (wanted) doc.view = wanted;
       open.push(doc);
       saveTabs();
+    } else if (shownAs && doc.view !== shownAs) {
+      if (doc.editor) view(doc, shownAs, { explicit: true });
+      else doc.view = shownAs;
     }
     goTo(doc, lineAt);
     poly.tabs.open({ ...tabOf(doc), pane, ...(preview ? { preview: true } : {}) });
@@ -1373,8 +1562,7 @@ export function files(poly, kit, seen) {
     const scope = kit.scope();
     const place = scope && current === scope.key ? locate(input, null) : null;
     if (!place) return null;
-    const handler = viewerFor(place.path);
-    if (typeof handler === 'string' && handler.startsWith('external:')) return null;
+    if (isRedirectViewer(place.path, Boolean(machine()))) return null;
     return open.find(item => !item.foreign && !item.untitled && item.ref === refOf(place))?.id ?? null;
   }
   function goTo(doc, lineAt) {
@@ -1390,27 +1578,37 @@ export function files(poly, kit, seen) {
   // kept with the chat on screen's tabs (`saveTabs`) and goes with them when another chat comes on screen (`setScope`).
   // A file of a chat of its own by its whole path, read against `folder` where it is relative, with that chat's scope; null
   // where it is no file Poly opens.
-  function chatPlace(input, folder, chatId) {
+  function chatPlace(input, folder, chatId, connection = null) {
     const root = trim(folder || '');
-    const scope = { key: `chat:${chatId}`, param: ['chatId', chatId], folder: root, name: kit.base(root) || '', foreign: true };
+    const conn = connectionOfChat(chatId, connection);
+    const scope = { key: `chat:${chatId}`, param: ['chatId', chatId], folder: root, name: kit.base(root) || '', foreign: true, connection: conn };
     let value = normalize(input);
     if (value && !isAbsolute(value)) value = root ? `${root}/${value.replace(/^\.\//, '')}` : '';
     value = value ? resolveDots(value) || '' : '';
     return cleanAbsolute(value) ? { scope, value } : null;
   }
-  function openForChat(input, { line: lineAt, pane, folder, view: shownAs, preview, chatId }) {
-    const found = chatPlace(input, folder, chatId);
+  function openForChat(input, { line: lineAt, pane, folder, view: shownAs, preview, chatId, connection = null }) {
+    const found = chatPlace(input, folder, chatId, connection);
     if (!found) { poly.ui.toast(`${String(input || '').trim() || 'This path'} is not a file Poly can open`); return null; }
     const { scope, value } = found;
     const handler = viewerFor(value);
-    if (!lineAt && !shownAs && typeof handler === 'string' && handler.startsWith('external:')) { openExternal({ folder: null, path: value, scope }, handler.slice(9)); return null; }
+    const remote = Boolean(remoteNameFor(scope));
+    if (!lineAt && !shownAs) {
+      if (typeof handler === 'string' && handler.startsWith('external:')) { openExternal({ folder: null, path: value, scope }, handler.slice(9)); return null; }
+      if (!remote && HTML.test(value) && handler === 'browser') { openHtml({ folder: null, path: value, scope }, poly.browser?.available ? 'tab' : 'default'); return null; }
+      if (!remote && HTML.test(value) && handler === 'browser-external') { openHtml({ folder: null, path: value, scope }, 'default'); return null; }
+    }
     const id = `file:${scope.key}|${value}`;
     let doc = open.find(item => item.id === id);
     if (!doc) {
       doc = docFor({ folder: null, path: value }, scope);
       doc.foreign = true;
-      if (shownAs || ['source', 'preview'].includes(handler)) doc.view = shownAs || handler;
+      const wanted = shownAs || preferredView(value, handler);
+      if (wanted) doc.view = wanted;
       open.push(doc);
+    } else if (shownAs && doc.view !== shownAs) {
+      if (doc.editor) view(doc, shownAs, { explicit: true });
+      else doc.view = shownAs;
     }
     goTo(doc, lineAt);
     poly.tabs.open({ ...tabOf(doc), pane, ...(preview ? { preview: true } : {}) });
@@ -1419,16 +1617,21 @@ export function files(poly, kit, seen) {
   function elementFor(doc) {
     if (doc.el) return doc.el;
     doc.el = make('div', 'wb-doc');
+    doc.head = make('div', 'wb-doc-head');
+    doc.head.hidden = true;
     doc.bar = make('div', 'wb-doc-bar');
     doc.bar.hidden = true;
     doc.body = make('div', 'wb-doc-body');
     doc.foot = make('div', 'wb-foot');
     doc.facts = make('span', 'wb-foot-facts');
     doc.facts.title = doc.untitled ? '' : doc.path;
+    doc.zoomBtn = button('', 'wb-link wb-zoom-badge', () => zoomDocTarget(doc, 0));
+    doc.zoomBtn.hidden = true;
+    doc.zoomBtn.title = 'Click to reset zoom (⌃0)';
     // No standalone ⋯ button here: file options and actions live in the pane's ⋯ menu (`core.js` `partsOf`) and tab
     // right-click menu.
-    doc.foot.append(doc.facts);
-    doc.el.append(doc.bar, doc.body, doc.foot);
+    doc.foot.append(doc.facts, doc.zoomBtn);
+    doc.el.append(doc.head, doc.bar, doc.body, doc.foot);
     // The file is read again when its tab comes in front, in case it changed meanwhile; a large file's edits are saved as
     // its tab leaves view (`edited`).
     new IntersectionObserver(entries => {
@@ -1450,6 +1653,7 @@ export function files(poly, kit, seen) {
     doc.filled = true;
     doc.body.replaceChildren();
     if (IMAGE.test(doc.path)) {
+      doc.head.hidden = true;
       const image = make('img', 'wb-image');
       image.alt = kit.base(doc.path);
       image.addEventListener('load', () => { doc.facts.textContent = `${image.naturalWidth} × ${image.naturalHeight}`; });
@@ -1458,7 +1662,8 @@ export function files(poly, kit, seen) {
       image.addEventListener('error', () => { if (!doc.leaving) doc.body.replaceChildren(line('This image can’t be shown')); });
       doc.body.replaceChildren(image);
       doc.body.classList.add('wb-doc-picture');
-      zoomable(doc.body, image);
+      doc.zoomControl = zoomable(doc.body, image, pct => updateZoomBadge(doc, pct));
+      doc.foot.replaceChildren(doc.facts, doc.zoomBtn);
       try {
         const blob = await (await poly.raw(query(doc, '/api/files/raw'))).blob();
         const address = await new Promise((resolve, reject) => {
@@ -1472,6 +1677,7 @@ export function files(poly, kit, seen) {
       return;
     }
     if (PDF.test(doc.path)) {
+      doc.head.hidden = true;
       // The engine serves PDF bytes with `frame-ancestors 'self'` so they embed directly in an iframe.
       const frame = make('iframe', 'wb-pdf');
       frame.title = kit.base(doc.path);
@@ -1485,10 +1691,20 @@ export function files(poly, kit, seen) {
         try { answer = JSON.parse(page.body?.textContent || ''); } catch { answer = null; }
         if (answer?.error) failed(doc, Object.assign(new Error(answer.error), { status: answer.status ?? (/very large/.test(answer.error) ? 413 : 400) }));
       });
-      doc.body.replaceChildren(frame);
+      const stage = make('div', 'wb-pdf-stage');
+      const wrap = make('div', 'wb-pdf-wrap');
+      wrap.append(frame);
+      stage.append(wrap);
+      doc.pdfWrap = wrap;
+      doc.body.replaceChildren(stage);
+      doc.facts.textContent = kit.base(doc.path);
+      const zoomOutBtn = iconButton('minus', 'Zoom out (⌃-)', () => zoomDocTarget(doc, -1));
+      const zoomInBtn = iconButton('plus', 'Zoom in (⌃=)', () => zoomDocTarget(doc, 1));
+      doc.foot.replaceChildren(doc.facts, zoomOutBtn, doc.zoomBtn, zoomInBtn);
       return;
     }
     if (MEDIA.test(doc.path)) {
+      doc.head.hidden = true;
       const media = make(/\.(?:mp3|wav|ogg|oga|m4a)$/i.test(doc.path) ? 'audio' : 'video', 'wb-media');
       media.controls = true; media.preload = 'metadata'; media.setAttribute('aria-label', kit.base(doc.path));
       // Media elements stream via HTTP range requests without buffering the entire file in memory. Because media error
@@ -1512,7 +1728,25 @@ export function files(poly, kit, seen) {
       return;
     }
     let file;
-    try { file = await readFile(query(doc, '/api/files/read')); file.text = await file.text(); } catch (error) { failed(doc, error); return; }
+    try { file = await readFile(query(doc, '/api/files/read')); file.text = await file.text(); } catch (error) {
+      if (!doc.leaving && /Only regular files can be opened|EISDIR|is a directory/i.test(error?.message || '')) {
+        const whole = pathOf(doc);
+        try {
+          await poly.get(kit.api('/api/files', { path: whole }, doc.scope));
+          if (doc.leaving) return;
+          const paneId = poly.tabs.list().find(tab => tab.id === doc.id)?.pane;
+          doc.leaving = true;
+          poly.tabs.close(doc.id, { forget: true });
+          open = open.filter(item => item !== doc);
+          saveTabs();
+          drop(doc);
+          await openFolder(whole, { mode: 'auto', pane: paneId, chatId: doc.foreign ? doc.scope.param[1] : null, connection: doc.foreign ? (doc.scope.connection || null) : null });
+          return;
+        } catch { /* Not a listable directory; show original read error below. */ }
+      }
+      if (!doc.leaving) failed(doc, error);
+      return;
+    }
     if (doc.leaving) return;
     const kept = unsaved.get(doc.key);
     unsaved.delete(doc.key);
@@ -1585,7 +1819,7 @@ export function files(poly, kit, seen) {
         run: () => {
           doc.language = item.id;
           langLabel.textContent = item.label;
-          if (doc.view === 'preview' && item.id !== 'md') view(doc, 'source');
+          if (doc.view === 'preview' && MARKDOWN.test(doc.path) && item.id !== 'md') view(doc, 'source');
           doc.editor?.setPath(item.id);
           if (doc.untitled) backUpSoon(doc);
         },
@@ -1641,36 +1875,201 @@ export function files(poly, kit, seen) {
       '-',
     ];
   }
-  function syncFooter(doc, { markdownInitial } = {}) {
+  function isDualMode(doc) {
+    if (!doc || doc.untitled) return false;
+    return MARKDOWN.test(doc.path) || SVG.test(doc.path) || CSV.test(doc.path) || (HTML.test(doc.path) && !remoteNameFor(doc.scope));
+  }
+  function clearDualView(doc) {
+    doc.editor?.preview(null);
+    doc.metadata?.remove();
+    doc.preview?.remove();
+    doc.svgStage?.remove();
+    doc.svgStage = null;
+    doc.svgZoom = null;
+    doc.svgImg = null;
+    doc.csvWrap?.remove();
+    doc.csvWrap = null;
+    doc.csvMeta = null;
+    doc.csvNote = null;
+    doc.body?.classList.remove('wb-preview-editing', 'wb-previewing');
+  }
+  function updateZoomBadge(doc, pct) {
+    if (!doc?.zoomBtn) return;
+    const rounded = Math.round(pct);
+    doc.zoomBtn.hidden = rounded === 100;
+    doc.zoomBtn.textContent = `${rounded}%`;
+  }
+  function syncZoomBadge(doc) {
+    if (!doc) return;
+    if (SVG.test(doc.path) && doc.view === 'preview' && doc.svgZoom) { updateZoomBadge(doc, doc.svgZoom.pct()); return; }
+    if (doc.zoomControl) { updateZoomBadge(doc, doc.zoomControl.pct()); return; }
+    updateZoomBadge(doc, doc.zoom ?? 100);
+  }
+  function applyTextZoom(doc) {
+    if (!doc?.body) return;
+    const pct = doc.zoom ?? 100;
+    if (pct === 100) {
+      doc.body.classList.remove('wb-doc-zoomed');
+      for (const prop of ['--doc-zoom', '--code-size', '--text-sm', '--text-base', '--text-lg', '--text-heading', '--text-doc-body', '--text-doc-h1', '--text-doc-h2']) {
+        doc.body.style.removeProperty(prop);
+      }
+    } else {
+      const scale = pct / 100;
+      const rootStyle = getComputedStyle(document.documentElement);
+      const baseCode = parseFloat(rootStyle.getPropertyValue('--code-size')) || 13;
+      const baseSm = parseFloat(rootStyle.getPropertyValue('--text-sm')) || 13;
+      const baseText = parseFloat(rootStyle.getPropertyValue('--text-base')) || 14;
+      const baseLg = parseFloat(rootStyle.getPropertyValue('--text-lg')) || 16;
+      const baseHeading = parseFloat(rootStyle.getPropertyValue('--text-heading')) || 18;
+      doc.body.classList.add('wb-doc-zoomed');
+      doc.body.style.setProperty('--doc-zoom', String(scale));
+      doc.body.style.setProperty('--code-size', `${+(baseCode * scale).toFixed(2)}px`);
+      doc.body.style.setProperty('--text-sm', `${+(baseSm * scale).toFixed(2)}px`);
+      doc.body.style.setProperty('--text-base', `${+(baseText * scale).toFixed(2)}px`);
+      doc.body.style.setProperty('--text-lg', `${+(baseLg * scale).toFixed(2)}px`);
+      doc.body.style.setProperty('--text-heading', `${+(baseHeading * scale).toFixed(2)}px`);
+      doc.body.style.setProperty('--text-doc-body', `${+(13 * scale).toFixed(2)}px`);
+      doc.body.style.setProperty('--text-doc-h1', `${+(18 * scale).toFixed(2)}px`);
+      doc.body.style.setProperty('--text-doc-h2', `${+(16 * scale).toFixed(2)}px`);
+    }
+    doc.editor?.remeasure?.();
+    syncZoomBadge(doc);
+  }
+  function applyPdfZoom(doc) {
+    if (!doc?.pdfWrap) return;
+    const pct = doc.zoom ?? 100;
+    if (pct === 100) {
+      doc.pdfWrap.style.removeProperty('width');
+      doc.pdfWrap.style.removeProperty('min-width');
+    } else {
+      doc.pdfWrap.style.width = `${pct}%`;
+      if (pct > 100) doc.pdfWrap.style.minWidth = `${pct}%`;
+      else doc.pdfWrap.style.removeProperty('min-width');
+    }
+    updateZoomBadge(doc, pct);
+  }
+  function zoomDocTarget(doc, step) {
+    if (!doc) return false;
+    if (IMAGE.test(doc.path) && doc.zoomControl) { doc.zoomControl.step(step); return true; }
+    if (SVG.test(doc.path) && doc.view === 'preview' && doc.svgZoom) { doc.svgZoom.step(step); return true; }
+    if (PDF.test(doc.path) && doc.pdfWrap) {
+      doc.zoom = step === 0 ? 100 : Math.min(DOC_ZOOM_MAX, Math.max(DOC_ZOOM_MIN, (doc.zoom ?? 100) + (step > 0 ? DOC_ZOOM_STEP : -DOC_ZOOM_STEP)));
+      applyPdfZoom(doc);
+      return true;
+    }
+    if (doc.editor) {
+      doc.zoom = step === 0 ? 100 : Math.min(DOC_ZOOM_MAX, Math.max(DOC_ZOOM_MIN, (doc.zoom ?? 100) + (step > 0 ? DOC_ZOOM_STEP : -DOC_ZOOM_STEP)));
+      applyTextZoom(doc);
+      return true;
+    }
+    return false;
+  }
+  function syncHeader(doc) {
+    if (!doc.head) return;
+    doc.segButtons = null;
+    if (!isDualMode(doc)) {
+      doc.head.hidden = true;
+      doc.head.replaceChildren();
+      return;
+    }
+    const rawCrumb = doc.folder ? doc.ref : doc.path;
+    const compactCrumb = rawCrumb.replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, '~');
+    const crumb = make('span', 'wb-doc-crumb', `\u200e${compactCrumb}\u200e`);
+    crumb.title = pathOf(doc);
+    const actions = make('div', 'wb-doc-actions');
+    const makeSeg = (label, items, onPick) => {
+      const seg = make('div', 'segmented wb-doc-seg');
+      seg.setAttribute('role', 'group');
+      seg.setAttribute('aria-label', label);
+      const map = new Map();
+      for (const [modeId, text, tip] of items) {
+        const btn = button(text, '', () => onPick(modeId));
+        if (tip) btn.title = tip;
+        btn.setAttribute('aria-pressed', String(doc.view === modeId));
+        seg.append(btn);
+        map.set(modeId, btn);
+      }
+      doc.segButtons = map;
+      return seg;
+    };
+    if (MARKDOWN.test(doc.path)) {
+      actions.append(
+        makeSeg('Markdown view', [
+          ['preview', 'Preview', 'Preview (⇧⌘V)'],
+          ['split', 'Split', 'Side by side'],
+          ['source', 'Source', 'Source (⇧⌘V)'],
+        ], next => {
+          markdownView = next;
+          poly.store.set('markdown-view', next);
+          view(doc, next, { explicit: true });
+          if (next === 'split' || next === 'source') doc.editor?.focus();
+        }),
+        iconButton('copy', 'Copy Markdown', () => navigator.clipboard.writeText(doc.editor?.text() || '').then(() => poly.ui.toast('Copied'), say)),
+      );
+    } else if (SVG.test(doc.path)) {
+      actions.append(
+        makeSeg('SVG view', [
+          ['preview', 'Preview', 'Preview (⇧⌘V)'],
+          ['source', 'Source', 'Source (⇧⌘V)'],
+        ], next => {
+          view(doc, next, { explicit: true });
+          if (next === 'source') doc.editor?.focus();
+        }),
+        iconButton('copy', 'Copy SVG', () => navigator.clipboard.writeText(doc.editor?.text() || '').then(() => poly.ui.toast('Copied'), say)),
+      );
+    } else if (CSV.test(doc.path)) {
+      actions.append(
+        makeSeg('Table view', [
+          ['preview', 'Table', 'Table (⇧⌘V)'],
+          ['source', 'Source', 'Source (⇧⌘V)'],
+        ], next => {
+          view(doc, next, { explicit: true });
+          if (next === 'source') doc.editor?.focus();
+        }),
+      );
+    } else if (HTML.test(doc.path)) {
+      const openBtn = button(null, 'btn wb-head-btn', () => openHtml(doc, poly.browser?.available ? 'tab' : 'default'));
+      openBtn.title = poly.browser?.available ? 'Open in Browser tab (⇧⌘V)' : 'Open in default browser (⇧⌘V)';
+      openBtn.append(kit.icon('globe'), make('span', null, 'Open in Browser'));
+      actions.append(openBtn);
+      if (poly.browser?.available) {
+        actions.append(iconButton('external', 'Open in default browser', () => openHtml(doc, 'default')));
+      }
+    }
+    doc.head.hidden = false;
+    doc.head.replaceChildren(crumb, actions);
+  }
+  function syncFooter(doc, { markdownInitial, initialView } = {}) {
     if (!doc.foot || !doc.editor) return;
-    doc.viewButton = null;
     doc.langButton = null;
     doc.facts.title = doc.untitled ? '' : doc.path;
     doc.foot.hidden = false;
-    doc.foot.replaceChildren(doc.facts);
+    doc.foot.replaceChildren(doc.facts, doc.zoomBtn);
     if (doc.untitled) {
+      syncHeader(doc);
       const saveButton = button('Save…', 'wb-link', () => { void saveAs(doc); });
       saveButton.title = 'Save file (⌘S)';
       doc.foot.append(buildLangButton(doc), saveButton);
       return;
     }
+    syncHeader(doc);
+    const startView = initialView ?? markdownInitial;
     if (MARKDOWN.test(doc.path)) {
-      doc.viewButton = button(null, 'wb-link', () => { markdownView = doc.view === 'source' ? 'preview' : 'source'; poly.store.set('markdown-view', markdownView); view(doc, markdownView); });
-      doc.foot.append(doc.viewButton);
-      // Markdown view mode menu (Preview, Side by side, Source) behind the chevron, plus icon-only Copy Markdown.
-      const choose = mode => { markdownView = mode; poly.store.set('markdown-view', markdownView); view(doc, markdownView); if (mode === 'split') doc.editor.focus(); };
-      const modes = iconButton('chevron-down', 'Choose file view', () => poly.ui.menu(modes, [['preview', 'Preview'], ['split', 'Side by side'], ['source', 'Source']]
-        .map(([mode, label]) => ({ label, checked: doc.view === mode, run: () => choose(mode) }))));
-      doc.foot.append(modes, iconButton('copy', 'Copy Markdown', () => navigator.clipboard.writeText(doc.editor.text()).catch(say)));
-      view(doc, markdownInitial ?? (doc.line || doc.editor.large() ? 'source' : doc.view || markdownView));
-    }
-    // An HTML file of this Mac: drawn in Poly's browser tab (the Mac app), or in the person's default browser, its edits
-    // saved first. A file of another machine has neither: neither browser here can read its folder.
-    if (HTML.test(doc.path) && !(doc.scope?.foreign ? null : machine())) {
-      if (poly.browser?.available) doc.foot.append(button('Open in browser tab', 'wb-link', () => openHtml(doc, 'tab')));
-      doc.foot.append(button('Open in default browser', 'wb-link', () => openHtml(doc, 'default')));
+      view(doc, startView ?? (doc.line || doc.editor.large() ? 'source' : doc.view || markdownView));
+    } else if (SVG.test(doc.path)) {
+      view(doc, startView ?? (doc.line || doc.editor.large() ? 'source' : doc.view || 'preview'));
+    } else if (CSV.test(doc.path)) {
+      if (startView === 'source' || doc.line || doc.editor.large()) view(doc, 'source');
+      else if (doc.view === 'source') view(doc, 'source');
+      else if (doc.view === 'preview') view(doc, 'preview', { explicit: true });
+      else if ((doc.bytes ?? 0) > CSV_AUTO_BYTES) {
+        doc.csvNote = 'size';
+        view(doc, 'source');
+        showBar(doc);
+      } else view(doc, 'preview', { explicit: false });
     }
     doc.foot.append(buildLangButton(doc));
+    if (doc.zoom !== 100) applyTextZoom(doc);
   }
   // What a text file's tab shows once its editor is made: its facts in its foot, its options in its menu, a Markdown
   // file's views, an HTML file's Open in default browser, and the syntax-mode picker in its foot.
@@ -1742,7 +2141,7 @@ export function files(poly, kit, seen) {
         const uncommitted = /^0+$/.test(row.hash);
         details.textContent = uncommitted ? 'Uncommitted' : `${row.author} · ${row.date.slice(0, 10)}`;
         details.title = `${row.hash}\n${row.author}\n${row.date}\n${row.summary}`;
-        const number = make('td'); number.append(button(String(row.line), 'wb-link', () => { hideBlame(doc); if (doc.viewButton) view(doc, 'source'); doc.editor.goto(row.line); }));
+        const number = make('td'); number.append(button(String(row.line), 'wb-link', () => { hideBlame(doc); if (doc.view && doc.view !== 'source') view(doc, 'source'); doc.editor.goto(row.line); }));
         const text = make('td', 'wb-blame-text', row.text);
         tr.append(details, number, text); table.append(tr);
       }
@@ -1755,13 +2154,128 @@ export function files(poly, kit, seen) {
     renderer.catch(() => { renderer = null; });
     return renderer;
   };
-  function view(doc, mode) {
+  function drawSvg(doc) {
+    if (!doc.editor || doc.view !== 'preview') return;
+    if (!doc.svgStage) {
+      doc.svgStage = make('div', 'wb-svg-stage wb-doc-picture');
+      const img = make('img', 'wb-image');
+      img.alt = kit.base(doc.path);
+      img.addEventListener('load', () => {
+        doc.svgSize = img.naturalWidth && img.naturalHeight ? `${img.naturalWidth} × ${img.naturalHeight}` : null;
+        facts(doc);
+      });
+      img.addEventListener('error', () => {
+        if (doc.leaving || doc.view !== 'preview') return;
+        doc.svgSize = null;
+        facts(doc);
+        const notice = make('div', 'wb-placeholder');
+        notice.append(make('p', 'wb-placeholder-words', 'This SVG can’t be previewed — check its XML syntax.'),
+          button('View source', 'btn', () => { view(doc, 'source', { explicit: true }); doc.editor?.focus(); }));
+        doc.svgStage.replaceChildren(notice);
+      });
+      doc.svgImg = img;
+      doc.svgStage.replaceChildren(img);
+      doc.svgZoom = zoomable(doc.svgStage, img, pct => { if (doc.view === 'preview') updateZoomBadge(doc, pct); });
+    } else if (!doc.svgImg.isConnected) {
+      doc.svgStage.replaceChildren(doc.svgImg);
+    }
+    if (!doc.svgStage.isConnected) doc.body.append(doc.svgStage);
+    doc.svgImg.src = svgDataUrl(doc.editor.text());
+  }
+  function drawCsv(doc, { explicit = false } = {}) {
+    if (!doc.editor || doc.view !== 'preview') return true;
+    const delimiter = TSV.test(doc.path) ? '\t' : ',';
+    const parsed = parseDelimited(doc.editor.text(), delimiter, CSV_MAX_ROWS);
+    if (!explicit && parsed.truncated) {
+      doc.csvNote = 'rows';
+      return false;
+    }
+    doc.csvNote = null;
+    doc.csvWrap ||= make('div', 'wb-csv-wrap');
+    if (!parsed.rows.length) {
+      doc.csvMeta = { rows: 0, cols: 0, truncated: false };
+      doc.csvWrap.replaceChildren(make('p', 'wb-held', 'This table is empty.'));
+    } else {
+      const [header, ...bodyRows] = parsed.rows;
+      const cols = Math.max(parsed.cols, header.length);
+      doc.csvMeta = { rows: bodyRows.length, cols, truncated: parsed.truncated };
+      const frag = document.createDocumentFragment();
+      if (parsed.truncated) {
+        const note = make('div', 'wb-csv-note', `Showing the first ${CSV_MAX_ROWS.toLocaleString()} rows.`);
+        note.append(button('View source', 'wb-link', () => { view(doc, 'source', { explicit: true }); doc.editor?.focus(); }));
+        frag.append(note);
+      }
+      const table = make('table', 'wb-csv-table');
+      table.setAttribute('aria-label', kit.base(doc.path));
+      const thead = make('thead');
+      const headTr = make('tr');
+      const numTh = make('th', 'wb-csv-number', '#');
+      numTh.scope = 'col';
+      headTr.append(numTh);
+      for (let c = 0; c < cols; c += 1) {
+        const th = make('th', '', header[c] ?? '');
+        th.scope = 'col';
+        headTr.append(th);
+      }
+      thead.append(headTr);
+      const tbody = make('tbody');
+      bodyRows.forEach((cells, idx) => {
+        const tr = make('tr');
+        tr.append(make('td', 'wb-csv-number', String(idx + 1)));
+        for (let c = 0; c < cols; c += 1) tr.append(make('td', '', cells[c] ?? ''));
+        tbody.append(tr);
+      });
+      table.append(thead, tbody);
+      frag.append(table);
+      doc.csvWrap.replaceChildren(frag);
+    }
+    if (!doc.csvWrap.isConnected) doc.body.append(doc.csvWrap);
+    return true;
+  }
+  function view(doc, mode, { explicit = false } = {}) {
     hideBlame(doc);
-    doc.view = mode;
-    if (doc.viewButton) doc.viewButton.textContent = mode === 'source' ? 'View preview' : 'View source';
-    doc.body.classList.toggle('wb-preview-editing', mode === 'split');
-    previewIn(doc, mode === 'preview');
-    if (mode === 'split') drawPreview(doc); else doc.preview?.remove();
+    if (MARKDOWN.test(doc.path)) {
+      doc.svgStage?.remove();
+      doc.csvWrap?.remove();
+      doc.body.classList.remove('wb-previewing');
+      doc.view = mode;
+      doc.body.classList.toggle('wb-preview-editing', mode === 'split');
+      previewIn(doc, mode === 'preview');
+      if (mode === 'split') drawPreview(doc); else doc.preview?.remove();
+    } else if (SVG.test(doc.path)) {
+      const next = mode === 'preview' ? 'preview' : 'source';
+      doc.view = next;
+      doc.body.classList.toggle('wb-previewing', next === 'preview');
+      if (next === 'preview') drawSvg(doc);
+      else doc.svgStage?.remove();
+    } else if (CSV.test(doc.path)) {
+      const next = mode === 'preview' ? 'preview' : 'source';
+      doc.view = next;
+      if (next === 'preview') {
+        const ok = drawCsv(doc, { explicit });
+        if (!ok) {
+          doc.view = 'source';
+          doc.body.classList.remove('wb-previewing');
+          doc.csvWrap?.remove();
+          showBar(doc);
+        } else {
+          doc.body.classList.add('wb-previewing');
+          showBar(doc);
+        }
+      } else {
+        doc.body.classList.remove('wb-previewing');
+        doc.csvWrap?.remove();
+        showBar(doc);
+      }
+    } else {
+      doc.view = mode;
+    }
+    if (doc.segButtons) {
+      for (const [key, btn] of doc.segButtons) btn.setAttribute('aria-pressed', String(doc.view === key));
+    }
+    facts(doc);
+    syncZoomBadge(doc);
+    if (doc.zoom !== 100) doc.editor?.remeasure?.();
   }
   // Preview mode applies `final-files/markdown-preview.js` (loaded lazily on first Markdown preview) directly over the
   // live editor buffer so typing edits the file in place; Source and Side by side keep standard editor styling.
@@ -1828,9 +2342,10 @@ export function files(poly, kit, seen) {
       return poly.url(kit.api('/api/files/raw', { path: within(root, absolute), folder: root === own ? undefined : root }, doc.scope));
     } };
   }
-  // Pinch-to-zoom toward the cursor and drag-to-pan for image tabs. Handles both Chromium/Firefox Ctrl+wheel pinch
-  // events and Safari/WebKit gesture events without double-handling.
-  function zoomable(box, image) {
+  // Pinch-to-zoom toward the cursor, keyboard zoom steps (`Ctrl+=`/`Ctrl+-`/`Ctrl+0`), and drag-to-pan for image and
+  // SVG preview tabs. Handles both Chromium/Firefox Ctrl+wheel pinch events and Safari/WebKit gesture events without
+  // double-handling. Scale 1 is fit-to-pane (100%); supports zooming from 50% up to 1600%.
+  function zoomable(box, image, onScale = null) {
     let scale = 1;
     let x = 0;
     let y = 0;
@@ -1841,17 +2356,18 @@ export function files(poly, kit, seen) {
     const apply = () => {
       image.style.transform = scale === 1 ? '' : `translate(${x}px, ${y}px) scale(${scale})`;
       box.classList.toggle('wb-zoomed', scale > 1);
+      onScale?.(Math.round(scale * 100));
     };
     const zoom = (wanted, clientX, clientY) => {
       const rect = box.getBoundingClientRect();
       const px = clientX - rect.left - rect.width / 2;
       const py = clientY - rect.top - rect.height / 2;
-      const next = Math.min(16, Math.max(1, wanted));
+      const next = Math.min(16, Math.max(0.5, wanted));
       const ratio = next / scale;
       x = px - (px - x) * ratio;
       y = py - (py - y) * ratio;
       scale = next;
-      if (scale === 1) { x = 0; y = 0; }
+      if (scale <= 1) { x = 0; y = 0; }
       apply();
     };
     box.addEventListener('wheel', event => {
@@ -1881,6 +2397,19 @@ export function files(poly, kit, seen) {
     };
     box.addEventListener('pointerup', end);
     box.addEventListener('pointercancel', end);
+    return {
+      step(dir) {
+        if (dir === 0) { scale = 1; x = 0; y = 0; apply(); return; }
+        const rect = box.getBoundingClientRect();
+        const cx = rect.left + rect.width / 2;
+        const cy = rect.top + rect.height / 2;
+        let target = dir > 0 ? scale * 1.25 : scale / 1.25;
+        if ((dir > 0 && scale < 1 && target > 0.96) || (dir < 0 && scale > 1 && target < 1.04)) target = 1;
+        zoom(target, cx, cy);
+      },
+      reset() { scale = 1; x = 0; y = 0; apply(); },
+      pct: () => Math.round(scale * 100),
+    };
   }
   const missing = error => error?.status === 404 || /ENOENT|no such file/i.test(error?.message || '');
   function failed(doc, error) {
@@ -1923,7 +2452,7 @@ export function files(poly, kit, seen) {
     saveTabs();
     drop(doc);
   }
-  // "{size} · {lines} lines"; untitled docs show line count alone until saved.
+  // "{size} · {lines} lines"; untitled docs show line count alone until saved; CSV Table & SVG Preview show table/dimensions.
   function facts(doc) {
     if (!doc.editor) return;
     const lines = doc.editor.lines();
@@ -1933,6 +2462,15 @@ export function files(poly, kit, seen) {
     }
     // The encoding where it is not plain UTF-8, as VS Code's status bar names it ("UTF-8 with BOM").
     const shown = doc.readOnly ? ` · ${doc.readOnly}, read-only` : doc.bom ? ' · UTF-8 with BOM' : '';
+    if (CSV.test(doc.path) && doc.view === 'preview' && doc.csvMeta) {
+      const { rows, cols, truncated } = doc.csvMeta;
+      doc.facts.textContent = `${size(doc.bytes ?? 0)} · ${rows.toLocaleString()}${truncated ? '+' : ''} ${rows === 1 ? 'row' : 'rows'} × ${cols} ${cols === 1 ? 'col' : 'cols'}${shown}`;
+      return;
+    }
+    if (SVG.test(doc.path) && doc.view === 'preview' && doc.svgSize) {
+      doc.facts.textContent = `${doc.svgSize} · ${size(doc.bytes ?? 0)}${shown}`;
+      return;
+    }
     doc.facts.textContent = `${size(doc.bytes ?? 0)} · ${lines} ${lines === 1 ? 'line' : 'lines'}${shown}`;
   }
 
@@ -2102,8 +2640,9 @@ export function files(poly, kit, seen) {
     if (poly.tabs.has(doc.id)) poly.tabs.update(doc.id, { warning: doc.conflict });
     if (!doc.bar) return;
     const working = !doc.conflict && doc.edits && workingHere(doc);
-    doc.bar.hidden = !doc.conflict && !working;
-    doc.bar.classList.toggle('wb-doc-bar-note', working);
+    const csvBanner = !doc.conflict && !working && doc.csvNote && doc.view === 'source';
+    doc.bar.hidden = !doc.conflict && !working && !csvBanner;
+    doc.bar.classList.toggle('wb-doc-bar-note', working || csvBanner);
     if (doc.conflict) {
       doc.bar.replaceChildren(
         make('span', 'wb-doc-bar-words', 'This file changed on disk.'),
@@ -2113,6 +2652,15 @@ export function files(poly, kit, seen) {
       );
     } else if (working) {
       doc.bar.replaceChildren(kit.icon('warning'), make('span', 'wb-doc-bar-words', 'An agent is working in this folder and may change this file too.'));
+    } else if (csvBanner) {
+      const words = doc.csvNote === 'rows'
+        ? `This table has over ${CSV_MAX_ROWS.toLocaleString()} rows — opened as Source.`
+        : 'This table is over 2 MB — opened as Source.';
+      const actionLabel = doc.csvNote === 'rows' ? `Show first ${CSV_MAX_ROWS.toLocaleString()} rows` : 'Open table';
+      doc.bar.replaceChildren(
+        make('span', 'wb-doc-bar-words', words),
+        button(actionLabel, 'btn', () => view(doc, 'preview', { explicit: true })),
+      );
     } else doc.bar.replaceChildren();
   }
   poly.on('chat', () => { for (const doc of open) if (doc.edits) showBar(doc); });
@@ -2160,6 +2708,11 @@ export function files(poly, kit, seen) {
     poly.tabs.close(id, { forget: true });
     poly.tabs.open({ id, kind: 'diff', title: `${kit.base(doc.path)} ↔ disk`, tooltip: `${doc.folder ? doc.ref : doc.path}\nOn disk and yours`, mount: draw });
   }
+  function refreshDualView(doc) {
+    if (doc.view === 'split' && MARKDOWN.test(doc.path)) drawPreview(doc);
+    else if (doc.view === 'preview' && SVG.test(doc.path)) drawSvg(doc);
+    else if (doc.view === 'preview' && CSV.test(doc.path)) { drawCsv(doc, { explicit: true }); facts(doc); }
+  }
   async function reload(doc) {
     try {
       const file = await readFile(query(doc, '/api/files/read'));
@@ -2172,7 +2725,7 @@ export function files(poly, kit, seen) {
       markTab(doc);
       showBar(doc);
       facts(doc);
-      if (doc.view === 'preview' || doc.view === 'split') drawPreview(doc);
+      refreshDualView(doc);
     } catch (error) {
       if (missing(error)) gone(doc); else say(error);
     }
@@ -2195,7 +2748,7 @@ export function files(poly, kit, seen) {
       Object.assign(doc, { mtime: file.mtime, hash: file.hash, saved: text, bytes: file.size, readOnly: readOnlyOf(file), bom: file.bom });
       doc.editor.readOnly(doc.readOnly);
       facts(doc);
-      if (doc.view === 'preview' || doc.view === 'split') drawPreview(doc);
+      refreshDualView(doc);
     } catch (error) {
       if (missing(error)) gone(doc);
     } finally {
@@ -2208,6 +2761,9 @@ export function files(poly, kit, seen) {
     doc.unfollow?.();
     clearTimeout(doc.timer);
     clearTimeout(doc.previewTimer);
+    clearDualView(doc);
+    doc.zoomControl = null;
+    doc.pdfWrap = null;
     doc.editor?.destroy();
     doc.editor = null;
     doc.el?.remove();
@@ -2301,7 +2857,7 @@ export function files(poly, kit, seen) {
   async function entryKind(scope, target) {
     const dir = dirOf(target.path);
     const wanted = kit.base(target.path);
-    const fold = value => (shell.isMac && !scope?.foreign && !machine() ? value.toLowerCase() : value);
+    const fold = value => (shell.isMac && !remoteNameFor(scope) ? value.toLowerCase() : value);
     const targetName = fold(wanted);
     let offset = 0;
     for (;;) {
@@ -2478,7 +3034,7 @@ export function files(poly, kit, seen) {
       markTab(duplicate);
       showBar(duplicate);
       facts(duplicate);
-      if (duplicate.view === 'split' && duplicate.editor) drawPreview(duplicate);
+      if (duplicate.editor) refreshDualView(duplicate);
       if (wasUntitled) {
         untitledNames.delete(doc.untitled);
         forgetUntitled(doc);
@@ -2515,13 +3071,8 @@ export function files(poly, kit, seen) {
     hideBlame(doc);
     if (doc.editor) {
       doc.editor.readOnly(false);
-      if (!MARKDOWN.test(doc.path) && (doc.view === 'preview' || doc.view === 'split')) {
-        doc.editor.preview(null);
-        doc.metadata?.remove();
-        doc.preview?.remove();
-        doc.body?.classList.remove('wb-preview-editing');
-        doc.view = undefined;
-      }
+      clearDualView(doc);
+      if (!isDualMode(doc)) doc.view = undefined;
       doc.editor.setPath(doc.path);
     }
     const { title, tooltip } = tabOf(doc);
@@ -2542,7 +3093,7 @@ export function files(poly, kit, seen) {
     }
     if (!closing) poly.tabs.keep?.(doc.id);
     if (doc.foot && doc.editor) {
-      syncFooter(doc, { markdownInitial: MARKDOWN.test(doc.path) && (wasUntitled || !doc.view) ? 'source' : undefined });
+      syncFooter(doc, { initialView: wasUntitled && !doc.view ? 'source' : undefined });
     }
     showBar(doc);
     facts(doc);
@@ -2563,16 +3114,331 @@ export function files(poly, kit, seen) {
     if (open.some(doc => doc.dirty && !doc.untitled && (doc.big || !autoSaveOn(poly))) || unsaved.size || untitledUnkept().length) event.preventDefault();
   });
 
+  // ---- Folder navigation & built-in Folder Browser tab -----------------------------------------------------------------
+  const folderIdFor = (scope, absPath) => `folder:${scope.key}|${absPath}`;
+  const folderLabel = absPath => {
+    const clean = absPath === '/' || absPath === '~' ? absPath : trim(absPath);
+    return clean === '/' || clean === '~' ? clean : clean.split('/').pop() || clean || 'Folder';
+  };
+  let folderTabModule = null;
+  const loadFolderTab = () => (folderTabModule ||= import('./folder-tab.js').catch(error => { folderTabModule = null; throw error; }));
+
+  function cleanDirPath(raw, baseFolder = null) {
+    let value = normalize(raw);
+    if (!value) return null;
+    if (value !== '/' && value !== '~') value = value.replace(/\/+$/, '');
+    if (value === '~' || value === '/') return value;
+    if (!isAbsolute(value)) {
+      const base = trim(baseFolder || kit.scope()?.folder || '');
+      if (!base) return null;
+      value = `${base}/${value.replace(/^\.\//, '')}`;
+    }
+    if (value.startsWith('~/') || value.startsWith('/')) {
+      const resolved = resolveDots(value);
+      if (!resolved) return null;
+      if (resolved === '~/' || resolved === '~') return '~';
+      return resolved === '/' ? '/' : resolved.replace(/\/+$/, '');
+    }
+    return null;
+  }
+
+  function locateFolder(input, folder = null, chatId = null, connection = null) {
+    const activeScope = kit.scope();
+    const foreign = typeof chatId === 'string' && chatId && chatId !== activeScope?.param?.[1];
+    const scope = foreign
+      ? { key: `chat:${chatId}`, param: ['chatId', chatId], folder: trim(folder || ''), name: kit.base(folder || '') || '', foreign: true, connection: connectionOfChat(chatId, connection) }
+      : activeScope;
+    if (!scope) return null;
+    const abs = cleanDirPath(input, folder || scope.folder);
+    if (!abs) return null;
+    if (!foreign && abs.startsWith('/')) {
+      const ownRoot = trim(scope.folder);
+      if (ownRoot && (abs === ownRoot || within(ownRoot, abs))) {
+        return { inTree: true, folder: null, rel: abs === ownRoot ? '' : within(ownRoot, abs), abs, scope, foreign: false, cli: false };
+      }
+      for (const other of otherFolders(poly, ownRoot)) {
+        const rootPath = trim(other.path);
+        if (rootPath && (abs === rootPath || within(rootPath, abs))) {
+          return { inTree: true, folder: rootPath, rel: abs === rootPath ? '' : within(rootPath, abs), abs, scope, foreign: false, cli: false };
+        }
+      }
+      for (const cliRoot of cliRoots()) {
+        const rootPath = trim(cliRoot);
+        if (rootPath && (abs === rootPath || within(rootPath, abs))) {
+          return { inTree: true, folder: cliRoot, rel: abs === rootPath ? '' : within(rootPath, abs), abs, scope, foreign: false, cli: true };
+        }
+      }
+    }
+    return { inTree: false, folder: null, rel: null, abs, scope, foreign, cli: false };
+  }
+
+  async function ensureTreeEntry(folder, parentRel, childRel) {
+    const key = listKey(folder, parentRel);
+    let listing = tree.lists.get(key);
+    if (!listing) {
+      await load(folder, parentRel);
+      listing = tree.lists.get(key);
+    } else if (listing.loading && listing.promise) {
+      await listing.promise;
+    }
+    // Load additional pages (capped) if the target child is beyond the first 200 entries.
+    let pages = 0;
+    while (childRel && listing && !listing.error && !listing.entries.some(entry => entry.path === childRel) && listing.next !== null && pages < 20) {
+      pages += 1;
+      await load(folder, parentRel, listing.next);
+      listing = tree.lists.get(key);
+    }
+  }
+
+  function flashRow(node) {
+    if (!node) return;
+    node.classList.remove('wb-row-flash');
+    void node.offsetWidth;
+    node.classList.add('wb-row-flash');
+    const clear = () => node.classList.remove('wb-row-flash');
+    node.addEventListener('animationend', clear, { once: true });
+    setTimeout(clear, 1400);
+  }
+
+  async function revealInTree(resolved, { fallbackToFile = false, pane = undefined } = {}) {
+    shown();
+    const parts = resolved.rel ? resolved.rel.split('/') : [];
+    const chain = [''];
+    for (let i = 0; i < parts.length; i += 1) chain.push(parts.slice(0, i + 1).join('/'));
+    let targetEntry = null;
+    if (resolved.rel) {
+      for (let i = 0; i < chain.length - 1; i += 1) {
+        await ensureTreeEntry(resolved.folder, chain[i], chain[i + 1]);
+      }
+      const parentRel = chain[chain.length - 2];
+      targetEntry = tree.lists.get(listKey(resolved.folder, parentRel))?.entries?.find(item => item.path === resolved.rel) || null;
+      if (targetEntry?.kind === 'file' && fallbackToFile) {
+        return openFile(resolved.folder ? resolved.rel : resolved.abs, { pane, folder: resolved.folder, ...(resolved.foreign ? { chatId: resolved.scope.param[1], connection: resolved.scope.connection || null } : {}) });
+      }
+    }
+    panel().open('files');
+    if (mode !== 'names') switchTo('names', false);
+    if (filtered || treeFilter.value) { filtered = null; filtering += 1; treeFilter.value = ''; }
+    if (resolved.cli && poly.store.get('files.agent-folders-open', false) !== true) {
+      poly.store.set('files.agent-folders-open', true);
+    }
+    if (resolved.folder) tree.open.add(listKey(resolved.folder, ''));
+    for (let i = 0; i < chain.length - 1; i += 1) tree.open.add(listKey(resolved.folder, chain[i]));
+    const isDir = !resolved.rel || targetEntry?.kind === 'directory';
+    if (isDir) tree.open.add(listKey(resolved.folder, resolved.rel));
+    render();
+    if (isDir) await ensureTreeEntry(resolved.folder, resolved.rel, null);
+    render();
+    requestAnimationFrame(() => {
+      const targetKey = listKey(resolved.folder, resolved.rel);
+      const targetNode = resolved.folder === null && resolved.rel === ''
+        ? body.querySelector('.wb-row')
+        : body.querySelector(`.wb-row[data-key="${CSS.escape(targetKey)}"]`);
+      if (targetNode) {
+        targetNode.scrollIntoView({ block: 'nearest' });
+        flashRow(targetNode);
+      } else if (resolved.folder === null && resolved.rel === '') {
+        body.scrollTop = 0;
+      }
+    });
+    return true;
+  }
+
+  function dropFolder(entry) {
+    entry.ctrl?.destroy();
+    entry.ctrl = null;
+    entry.el?.remove();
+    entry.el = null;
+  }
+
+  function folderTabSpec(entry) {
+    return {
+      id: entry.id,
+      kind: 'file',
+      title: folderLabel(entry.path),
+      tooltip: entry.path,
+      mount: host => {
+        const shellBox = make('div', 'wb-doc wb-folder-tab');
+        shellBox.append(make('p', 'wb-held', 'Loading…'));
+        entry.el = shellBox;
+        host.append(shellBox);
+        loadFolderTab().then(({ createFolderTab }) => {
+          if (entry.leaving || !shellBox.isConnected) return;
+          const isRemote = Boolean(remoteNameFor(entry.scope));
+          const foreignArgs = () => (entry.foreign ? { chatId: entry.scope.param[1], connection: entry.scope.connection || null } : {});
+          const ctrl = createFolderTab({
+            poly, kit, scopeOf: () => entry.scope, path: entry.path, isRemote, canOpenTerminal: canOpenTerminalAt(entry.scope),
+            onNavigate: nextPath => {
+              entry.path = nextPath;
+              const wantedId = folderIdFor(entry.scope, nextPath);
+              if (wantedId !== entry.id && !folderTabs.some(other => other !== entry && other.id === wantedId)) {
+                if (poly.tabs.rename(entry.id, wantedId)) entry.id = wantedId;
+              }
+              poly.tabs.update(entry.id, { title: folderLabel(nextPath), tooltip: nextPath });
+              saveTabs();
+            },
+            onNotDirectory: filePath => {
+              if (entry.leaving) return;
+              const paneId = poly.tabs.list().find(tab => tab.id === entry.id)?.pane;
+              entry.leaving = true;
+              poly.tabs.close(entry.id, { forget: true });
+              folderTabs = folderTabs.filter(item => item !== entry);
+              dropFolder(entry);
+              saveTabs();
+              openFile(filePath, { pane: paneId, ...foreignArgs() });
+            },
+            openFile: (filePath, opts = {}) => openFile(filePath, { ...opts, ...foreignArgs() }),
+            canPromote: filePath => !isRedirectViewer(filePath, isRemote),
+            fileMenu: filePath => fileMenu(filePath, foreignArgs()),
+            folderMenu: dirPath => folderMenu(dirPath, foreignArgs()),
+            revealInFinder: dirPath => openWith('finder', { folder: null, path: dirPath, scope: entry.scope }).catch(say),
+            openTerminal: dirPath => openTerminalAt(dirPath, entry.scope),
+          });
+          entry.ctrl = ctrl;
+          entry.el = ctrl.el;
+          shellBox.replaceWith(ctrl.el);
+        }, error => {
+          if (!entry.leaving && shellBox.isConnected) shellBox.replaceChildren(line(`The folder browser could not load: ${error.message}`));
+        });
+        return () => {
+          if (entry.leaving || !folderTabs.includes(entry)) return;
+          folderTabs = folderTabs.filter(item => item !== entry);
+          dropFolder(entry);
+          saveTabs();
+        };
+      },
+      focus: () => entry.ctrl?.focus(),
+      closing: () => {
+        if (entry.leaving) return true;
+        folderTabs = folderTabs.filter(item => item !== entry);
+        dropFolder(entry);
+        queueMicrotask(saveTabs);
+        return true;
+      },
+      menu: () => folderMenu(entry.ctrl?.path() || entry.path, { ...(entry.foreign ? { chatId: entry.scope.param[1], connection: entry.scope.connection || null } : {}), inTab: true }),
+      reopen: () => openFolder(entry.ctrl?.path() || entry.path, { mode: 'tab', ...(entry.foreign ? { chatId: entry.scope.param[1], connection: entry.scope.connection || null } : {}) }),
+    };
+  }
+
+  function openFolderTab(absPath, { pane = undefined, scope = kit.scope(), foreign = false, front = true } = {}) {
+    if (!scope) return null;
+    if (!foreign && current !== scope.key) setScope();
+    const existing = folderTabs.find(item => item.foreign === foreign && item.scope.key === scope.key && (item.ctrl?.path() || item.path) === absPath);
+    if (existing) {
+      poly.tabs.open({ ...folderTabSpec(existing), pane, front });
+      if (front) existing.ctrl?.refresh();
+      return existing.id;
+    }
+    let id = folderIdFor(scope, absPath);
+    if (folderTabs.some(item => item.id === id)) id = `${id}#${Date.now().toString(36)}`;
+    const entry = { id, path: absPath, scope, foreign, ctrl: null, el: null, leaving: false };
+    folderTabs.push(entry);
+    if (!foreign) saveTabs();
+    poly.tabs.open({ ...folderTabSpec(entry), pane, front });
+    return entry.id;
+  }
+
+  async function openFolder(input, { mode: openMode = 'auto', pane, folder = null, chatId = null, connection = null } = {}) {
+    const resolved = locateFolder(input, folder, chatId, connection);
+    if (!resolved) { poly.ui.toast(`${String(input || '').trim() || 'This path'} is not a folder Poly can open`); return null; }
+    if (openMode === 'tree' || (openMode === 'auto' && resolved.inTree)) {
+      if (resolved.inTree) return revealInTree(resolved, { fallbackToFile: openMode === 'auto', pane });
+    }
+    return openFolderTab(resolved.abs, { pane, scope: resolved.scope, foreign: resolved.foreign, front: true });
+  }
+
+  function folderMenu(input, { folder = null, chatId = null, connection = null, inTab = false } = {}) {
+    const resolved = locateFolder(input, folder, chatId, connection);
+    if (!resolved) return null;
+    const remoteName = remoteNameFor(resolved.scope);
+    const sameHost = canOpenTerminalAt(resolved.scope);
+    const openSection = [
+      ...(resolved.inTree ? [{ label: 'Reveal in Files', run: () => openFolder(resolved.abs, { mode: 'tree', folder, chatId, connection }) }] : []),
+      ...(!inTab ? [{ label: 'Browse in tab', run: () => openFolder(resolved.abs, { mode: 'tab', folder, chatId, connection }) }] : []),
+    ];
+    const items = [
+      ...openSection,
+      ...(openSection.length ? ['-'] : []),
+      remoteName
+        ? { label: 'Reveal in Finder', disabled: true, title: `On ${remoteName}` }
+        : { label: 'Reveal in Finder', run: () => openWith('finder', { folder: null, path: resolved.abs, scope: resolved.scope }).catch(say) },
+      sameHost
+        ? { label: 'Open terminal here', run: () => openTerminalAt(resolved.abs, resolved.scope) }
+        : { label: 'Open terminal here', disabled: true, title: `On ${remoteName || 'another host'}` },
+      '-',
+      { label: 'Copy path', run: () => navigator.clipboard.writeText(resolved.abs).then(() => poly.ui.toast('Copied'), say) },
+    ];
+    return Promise.resolve(items);
+  }
+
+  // ---- Toggle preview (⇧⌘V) & In-document zoom (⌃= / ⌃- / ⌃0) ---------------------------------------------------------
+  function togglePreview(focusedOnly = false) {
+    const focused = open.find(item => item.editor && item.el?.contains(document.activeElement));
+    const doc = focusedOnly ? focused : (focused || activeDoc());
+    if (!doc || doc.untitled || !poly.tabs.isShown(doc.id)) return false;
+    if (MARKDOWN.test(doc.path)) {
+      const next = doc.view === 'preview' ? 'source' : 'preview';
+      markdownView = next;
+      poly.store.set('markdown-view', next);
+      view(doc, next, { explicit: true });
+      if (next === 'source') doc.editor?.focus();
+      return true;
+    }
+    if (SVG.test(doc.path) || CSV.test(doc.path)) {
+      const next = doc.view === 'preview' ? 'source' : 'preview';
+      view(doc, next, { explicit: true });
+      if (next === 'source') doc.editor?.focus();
+      return true;
+    }
+    if (HTML.test(doc.path) && !remoteNameFor(doc.scope)) {
+      openHtml(doc, poly.browser?.available ? 'tab' : 'default');
+      return true;
+    }
+    return false;
+  }
+
+  function zoomDoc(step, { focusedOnly = false, tabId = null } = {}) {
+    const activeEl = document.activeElement;
+    const focusedDoc = activeEl ? open.find(item => item.el?.contains(activeEl)) : null;
+    if (focusedDoc && poly.tabs.isShown(focusedDoc.id)) return zoomDocTarget(focusedDoc, step);
+    const focusedFolder = activeEl ? folderTabs.find(item => item.el?.contains(activeEl)) : null;
+    if (focusedFolder?.ctrl && poly.tabs.isShown(focusedFolder.id)) return focusedFolder.ctrl.zoom(step);
+    if (focusedOnly) return false;
+    const wantedId = tabId || poly.tabs.active('file');
+    if (wantedId) {
+      const byDoc = open.find(item => item.id === wantedId);
+      if (byDoc && poly.tabs.isShown(byDoc.id)) return zoomDocTarget(byDoc, step);
+      const byFolder = folderTabs.find(item => item.id === wantedId);
+      if (byFolder?.ctrl && poly.tabs.isShown(byFolder.id)) return byFolder.ctrl.zoom(step);
+    }
+    if (tabId) return false;
+    const shownDoc = open.find(item => poly.tabs.isShown(item.id));
+    if (shownDoc) return zoomDocTarget(shownDoc, step);
+    const shownFolder = folderTabs.find(item => item.ctrl && poly.tabs.isShown(item.id));
+    if (shownFolder) return shownFolder.ctrl.zoom(step);
+    return false;
+  }
+
+  poly.on('prefs', event => {
+    if (event?.key !== 'code-font-size' && event?.key !== 'ui-font-size') return;
+    queueMicrotask(() => {
+      for (const doc of open) if (doc.editor && doc.zoom !== 100) applyTextZoom(doc);
+      for (const item of folderTabs) item.ctrl?.reapplyZoom?.();
+    });
+  });
+
   // ---- Switching chats: detach outgoing tabs and restore incoming chat's tabs in their saved slots ----------------------
   function setScope() {
     const scope = kit.scope();
     const key = scope?.key || null;
     if (key === current) return;
-    // Keep any file tabs promoted when a new project chat becomes a real chat (`poly.tabs`), updating their ids in place
-    // (`docFor`); close any unpromoted tabs.
+    // Keep any file/folder tabs promoted when a new project chat becomes a real chat (`poly.tabs`), updating their ids in
+    // place (`docFor`); close any unpromoted tabs.
     const listed = new Set(scope ? poly.tabs.list().map(tab => tab.id) : []);
     const staying = open.filter(doc => !doc.foreign && listed.has(doc.id) && poly.tabs.rename(doc.id, idIn(doc, scope)));
     open = open.filter(doc => !staying.includes(doc));
+    const stayingFolders = folderTabs.filter(item => !item.foreign && listed.has(item.id) && poly.tabs.rename(item.id, folderIdFor(scope, item.ctrl?.path() || item.path)));
+    folderTabs = folderTabs.filter(item => !stayingFolders.includes(item));
     if (current) saveTabs();
     for (const doc of open) {
       // An untitled document goes with its chat and comes back with it where it stood, its text as it was: never written
@@ -2592,7 +3458,12 @@ export function files(poly, kit, seen) {
       doc.leaving = true;
       if (poly.tabs.has(doc.id)) Promise.resolve(poly.tabs.close(doc.id, { forget: listed.has(doc.id) })).finally(() => drop(doc)); else drop(doc);
     }
+    for (const item of folderTabs) {
+      item.leaving = true;
+      if (poly.tabs.has(item.id)) Promise.resolve(poly.tabs.close(item.id, { forget: listed.has(item.id) })).finally(() => dropFolder(item)); else dropFolder(item);
+    }
     open = staying;
+    folderTabs = stayingFolders;
     current = key;
     if (!scope) return;
     for (const doc of staying) {
@@ -2601,7 +3472,17 @@ export function files(poly, kit, seen) {
       // An untitled document staying with a chat just made moves to that chat's key.
       if (doc.untitled && was !== scope.key) { forgetUntitled(doc, was); backUp(doc); }
     }
+    for (const item of stayingFolders) {
+      const curPath = item.ctrl?.path() || item.path;
+      Object.assign(item, { id: folderIdFor(scope, curPath), scope, path: curPath });
+    }
     for (const ref of poly.store.get(tabsKey(key), []) || []) {
+      if (ref && typeof ref === 'object' && ref.kind === 'folder' && typeof ref.path === 'string' && ref.path) {
+        const entry = { id: folderIdFor(scope, ref.path), path: ref.path, scope, foreign: false, ctrl: null, el: null, leaving: false };
+        folderTabs.push(entry);
+        poly.tabs.open({ ...folderTabSpec(entry), front: false });
+        continue;
+      }
       const place = typeof ref === 'string' ? (isAbsolute(ref) ? keptPlace(ref) || (cleanAbsolute(ref) ? { folder: null, path: ref } : null) : { folder: null, path: ref })
         : typeof ref?.folder === 'string' && typeof ref.path === 'string' && within(ref.folder, `${ref.folder}/${ref.path}`) ? { folder: ref.folder, path: ref.path } : null;
       if (!place) continue;
@@ -2632,7 +3513,7 @@ export function files(poly, kit, seen) {
       markTab(doc);
     }
     untitledKept.delete(key);
-    if (staying.length) saveTabs();
+    if (staying.length || stayingFolders.length) saveTabs();
   }
   const onRoute = () => {
     setScope();
@@ -2655,17 +3536,17 @@ export function files(poly, kit, seen) {
   // Context menu for files referenced outside the tree (changed files, diffs, chat links): Open in a tab first, then the
   // standard file menu. `input`, `folder`, and `chatId` match `openFile` (History session tabs pass their chat so actions
   // target that session's folder and machine). Returns a promise of menu items, or null if not an openable file.
-  function fileMenu(input, { line: lineAt, folder, chatId = null } = {}) {
+  function fileMenu(input, { line: lineAt, folder, chatId = null, connection = null } = {}) {
     let place;
     if (typeof chatId === 'string' && chatId && chatId !== kit.scope()?.param?.[1]) {
-      const found = chatPlace(input, folder, chatId);
+      const found = chatPlace(input, folder, chatId, connection);
       place = found ? { folder: null, path: found.value, scope: found.scope } : null;
     } else {
       const here = locate(input, folder || null);
       place = here && kit.scope() ? { ...here, scope: kit.scope() } : null;
     }
     if (!place) return null;
-    return menuReady(place).then(() => [{ label: 'Open', run: () => openFile(input, { line: lineAt, folder, chatId }) }, ...entryMenu(place)]);
+    return menuReady(place).then(() => [{ label: 'Open', run: () => openFile(input, { line: lineAt, folder, chatId, connection }) }, ...entryMenu(place)]);
   }
   return {
     // The panel's tab, listed by `files.js` where Changes put it before, is drawn here once this has arrived.
@@ -2677,6 +3558,7 @@ export function files(poly, kit, seen) {
     settleUnsaved,
     autoSaveChanged,
     openFile,
+    openFolder,
     openTabOf,
     newFile,
     saveAs(doc = null) {
@@ -2693,6 +3575,9 @@ export function files(poly, kit, seen) {
     },
     quickOpen,
     fileMenu,
+    folderMenu,
+    togglePreview,
+    zoomDoc,
     // ⇧⌘E toggles the Files tab (shows it, or hides the right panel if already active).
     show() {
       if (panel().isOpen() && panel().active() === 'files') panel().toggle();

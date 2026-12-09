@@ -9,7 +9,7 @@ import {
 import { classifyError } from '../providers.ts';
 import { createWorktree, notCopied } from '../worktree.ts';
 import {
-  IMAGE_NAME, invalid, type ChatEntry, type Meta, type Of, type Proc, type Run,
+  IMAGE_NAME, invalid, ofSession, type ChatEntry, type Meta, type Of, type Proc, type Run,
 } from './engine-types.ts';
 import { derive, shown, stateOf, withdrawnOf, type Derived } from './log-derive.ts';
 import { raised, type ReaderPool } from './reader-pool.ts';
@@ -44,6 +44,7 @@ export interface ChatBranchHost {
   stopRun: (entry: ChatEntry, run: Run) => void;
   retire: (proc: Proc) => void;
   touched: (entry: ChatEntry) => void;
+  index: () => void;
   writeIn: <T>(chatId: string | null, write: () => Promise<T> | T) => Promise<T>;
   deleteChat: (chatId: string, options?: { stop?: boolean }) => Promise<unknown>;
   discardChat: (id: string) => Promise<void>;
@@ -92,6 +93,50 @@ export class ChatBranchService {
     for (const proc of procs) this.host.retire(proc);
     await Promise.all(procs.map(proc => proc.done));
     await this.host.deleteChat(chatId, { stop: true });
+  }
+
+  /**
+   * Promotes a side chat into a standalone main chat in its project without stopping any running turn or copying its
+   * parent's log: clears `sideParent`/`sideNumber`, keeps `promotedFrom` (and `sideSeq`) so later harness switches and
+   * unforked first turns still read or fork the parent cleanly, locks in any inherited `followed` working tree so `cwd`
+   * stays identical after detaching, and records `forkedFrom` lineage.
+   */
+  async promoteSideChat(chatId: string): Promise<ChatSummary> {
+    const entry = this.host.entry(chatId);
+    const parentId = entry.meta.sideParent;
+    if (!parentId || ofSession(entry) || entry.meta.subagent) {
+      throw invalid('Only a side chat can be moved to a main chat.');
+    }
+    const parent = this.host.entries.get(parentId);
+    if (entry.meta.archived || parent?.meta.archived) {
+      throw invalid('Unarchive its parent chat before moving this side chat to a main chat.');
+    }
+    // Preserve the exact folder the side chat currently runs in (if it was inheriting its parent's `followed` tree).
+    const resolvedCwd = this.host.cwd(entry);
+    const ownFolder = entry.worktree?.path ?? entry.project;
+    const lockFollowed = entry.meta.followed === undefined && resolvedCwd !== ownFolder
+      ? { followed: { folder: resolvedCwd } }
+      : {};
+    // Leave `title` unset when empty so the first prompt sent in the promoted chat (or CLI auto-title) names it naturally.
+    const patch: Partial<Meta> = {
+      sideParent: undefined,
+      sideNumber: undefined,
+      promotedFrom: parentId,
+      ...(entry.meta.projectId === undefined && parent?.meta.projectId !== undefined ? { projectId: parent.meta.projectId } : {}),
+      ...(!entry.meta.forkedFrom ? {
+        forkedFrom: {
+          chat: parentId,
+          title: parent ? this.host.title(parent) : 'Main chat',
+          forked: Boolean(parent?.meta.forkedFrom),
+        },
+      } : {}),
+      ...lockFollowed,
+    };
+    this.host.setMeta(entry, patch);
+    this.host.touched(entry);
+    if (parent) this.host.touched(parent);
+    this.host.index();
+    return this.host.summary(entry);
   }
 
   async closeSidesOf(chatId: string): Promise<void> {
@@ -242,14 +287,20 @@ export class ChatBranchService {
     const entry = this.host.entry(chatId);
     const all = this.host.load(entry);
     const d = derive(all);
-    return d.turns.filter(t => t.end?.status === 'completed').map(t => ({
-      turn: t.rec.turn, agent: t.rec.agent,
-      native: !t.rewound && Boolean(t.end?.anchor || t === d.turns.at(-1)) && (t.rec.agent === 'claude' || t.rec.agent === 'codex'),
-      text: all.filter(r => r.type === 'message' && r.turn === t.rec.turn && r.role === 'assistant').map(r => (r as Of<'message'>).text).join('\n').slice(0, 300) || t.text || t.rec.at,
-    }));
+    return d.turns.filter(t => t.end?.status === 'completed').map(t => {
+      const isNativeAgent = t.rec.agent === 'claude' || t.rec.agent === 'codex';
+      const atTip = !t.rewound && t === d.turns.at(-1);
+      const native = isNativeAgent
+        ? !t.rewound && Boolean(t.end?.anchor || t === d.turns.at(-1))
+        : atTip && Boolean(stateOf(d, t.rec.agent).session);
+      return {
+        turn: t.rec.turn, agent: t.rec.agent, native,
+        text: all.filter(r => r.type === 'message' && r.turn === t.rec.turn && r.role === 'assistant').map(r => (r as Of<'message'>).text).join('\n').slice(0, 300) || t.text || t.rec.at,
+      };
+    });
   }
 
-  private async branchDestination(source: ChatEntry, worktree: boolean): Promise<ChatEntry> {
+  async branchDestination(source: ChatEntry, worktree: boolean): Promise<ChatEntry> {
     const id = randomUUID();
     if (!worktree) {
       const entry = this.host.newChat(source.project, source.worktree ? { ...source.worktree, owner: source.worktree.owner ?? source.id } : null, id);
@@ -266,9 +317,16 @@ export class ChatBranchService {
     return entry;
   }
 
-  private async forkUnarchived(agent: Agent, session: string, from: string, to: string, anchor: string | undefined, provider: string | null): Promise<string> {
+  private acpFor(agent: Agent): { bin: string; args: string[] } | null {
+    if (agent === 'claude' || agent === 'codex') return null;
+    const info = this.host.settings.infos.find(item => item.id === agent);
+    return info?.command ? { bin: info.command, args: [...info.args] } : null;
+  }
+
+  private async forkUnarchived(agent: Agent, session: string, from: string, to: string, anchor: string | undefined, provider: string | null): Promise<string | null> {
+    const acp = this.acpFor(agent);
     try {
-      return await this.host.reader.read('forkNative', agent as 'claude' | 'codex', session, from, to, anchor, provider);
+      return await this.host.reader.read('forkNative', agent, session, from, to, anchor, provider, acp);
     } catch (error) {
       if (agent !== 'codex' || classifyError((error as Error).message) !== 'session-archived') throw error;
       await this.host.reader.read('archiveSession', 'codex', session, false);
@@ -325,7 +383,7 @@ export class ChatBranchService {
       if (!session) throw invalid('That reply has no native session to fork.');
       const worktree = input.worktree === true;
       const early = worktree ? await this.branchDestination(source, true) : null;
-      let forked: string;
+      let forked: string | null;
       try {
         forked = await this.forkUnarchived(point.agent, session, this.host.cwd(source), early ? this.host.cwd(early) : this.host.cwd(source), end.anchor ?? undefined,
           point.agent === 'codex' ? threadProvider(d.lastTurn.codex) : null);
@@ -341,7 +399,11 @@ export class ChatBranchService {
           const { seq: _seq, at: _at, ...body } = record;
           this.host.append(entry, body);
         }
-        this.host.append(entry, { type: 'session', turn: point.turn, agent: point.agent, id: forked, ...(d.own[point.agent] ? { own: d.own[point.agent] } : {}) });
+        // Native fork succeeded (Claude, Codex, or ACP `session/fork`); when an ACP agent does not advertise
+        // `sessionCapabilities.fork`, `forked` is null so the first turn opens a new session with the switch note.
+        if (forked) {
+          this.host.append(entry, { type: 'session', turn: point.turn, agent: point.agent, id: forked, ...(d.own[point.agent] ? { own: d.own[point.agent] } : {}) });
+        }
         this.host.append(entry, { type: 'selection', ...this.host.pick(d, { agent: point.agent }) });
         this.host.setMeta(entry, this.forkedOf(source));
         return this.host.summary(entry);

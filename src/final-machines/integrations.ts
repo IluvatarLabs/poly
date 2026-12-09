@@ -2,11 +2,10 @@ import fs from 'node:fs/promises';
 import { realpathSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 import { CodexClient, codexHomeOf } from '../codex.ts';
 import { findCommand, namedProgram } from '../binaries.ts';
 import { PolyError } from '../contract.ts';
+import { revealInFileManager } from '../platform/index.ts';
 import { antigravityMcp, claudeMcp, mcp } from './mcp.ts';
 import { antigravityPlugins, claudePlugins, plugins } from './plugins.ts';
 import { chatsAction } from './chats.ts';
@@ -99,8 +98,8 @@ export async function integration(client: CodexClient, cwd: string, input: Integ
     }
     if (input.action === 'read') return { text: await fs.readFile(skill.path, 'utf8') };
     if (input.action === 'reveal') {
-      if (process.platform !== 'darwin') throw new PolyError('unavailable', 'Finder is available only on a Mac.');
-      await promisify(execFile)('/usr/bin/open', ['-R', skill.path]); return {};
+      await revealInFileManager(skill.path);
+      return {};
     }
   }
   return invalid('This integration action is not supported.');

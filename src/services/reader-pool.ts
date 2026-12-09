@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PolyError } from '../contract.ts';
 import type { Calls, Failure } from '../importer.ts';
+import { killProcessGroup } from '../platform/index.ts';
 
 const IMPORTER = fileURLToPath(new URL('../importer.ts', import.meta.url));
 
@@ -61,7 +62,7 @@ export const raised = ({ message, code, status }: Failure): Error =>
 /** Terminates a detached reader child's process group immediately. */
 export function endGroup(child: ChildProcess): void {
   if (!child.pid) return;
-  try { process.kill(-child.pid, 'SIGKILL'); } catch { /* Gone already. */ }
+  killProcessGroup(child.pid, 'SIGKILL');
 }
 
 export class ReaderPool {
@@ -89,7 +90,7 @@ export class ReaderPool {
     }
     const env: NodeJS.ProcessEnv = { ...process.env };
     if (!env.UV_THREADPOOL_SIZE) env.UV_THREADPOOL_SIZE = '64';
-    const child = fork(IMPORTER, [], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'], detached: true, execArgv: [], env });
+    const child = fork(IMPORTER, [], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'], detached: process.platform !== 'win32', execArgv: [], env });
     this.readerChild = child;
     this.readers.add(child);
     const failAll = (error: Error) => {
@@ -362,7 +363,7 @@ export class ReaderPool {
    * 1024 and exits once it answers; every other read reuses the warm reader (`ensureReader`).
    */
   private readAlone(call: keyof Calls, args: unknown[]): Promise<unknown> {
-    const child = fork(IMPORTER, [], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'], detached: true, execArgv: [], env: { ...process.env, UV_THREADPOOL_SIZE: '1024' } });
+    const child = fork(IMPORTER, [], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'], detached: process.platform !== 'win32', execArgv: [], env: { ...process.env, UV_THREADPOOL_SIZE: '1024' } });
     this.readers.add(child);
     return new Promise((resolve, reject) => {
       child.on('message', (reply: { id?: number; value?: unknown; error?: Failure }) => {

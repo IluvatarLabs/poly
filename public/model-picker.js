@@ -6,7 +6,8 @@
 // model's) supported effort levels and service tiers/fast mode; hidden for models without effort/speed options and for
 // generic ACP agents (which render their own selector chips).
 // Also provides `@` model mention completions, `/reasoning` & `/fast` helpers, and `createModelControl` for Settings.
-import { shell } from './core.js';
+import { settingsForHost, shell } from './core.js';
+import { agentMark } from './marks.js';
 import { makersOf } from './final-settings/provider-catalogue.js';
 
 // Display labels for reasoning effort levels.
@@ -16,7 +17,7 @@ export const effortWord = value => EFFORT_WORD[value] || String(value).charAt(0)
 // `composer` provides `selection()`, `selectModel`, `setEffort`, `setOption`, `locked()`, `off()` (e.g. disconnected
 // host), `focus()`, `node`, and optionally `setSpeed`. `heading` titles both popovers; `project: false` is used outside
 // a project (Settings); `only` restricts the picker to a single agent.
-export function createPicker(view, composer, { heading = null, project: inProject = true, only = null } = {}) {
+export function createPicker(view, composer, { heading = null, project: inProject = true, only = null, projectId: fixedProjectId = null } = {}) {
   const { poly, make, button, svg, enc } = view;
   const catalog = new Map();
   const fetching = new Set();
@@ -135,7 +136,7 @@ export function createPicker(view, composer, { heading = null, project: inProjec
   const isOpen = () => popup.matches(':popover-open');
   const idOf = row => row.id || row.model || row.value || '';
   const nameOf = row => row.displayName || row.name || idOf(row) || 'Default model';
-  const scopeKey = () => (inProject ? scope || poly.state.project?.id : '-');
+  const scopeKey = () => (inProject ? scope || poly.state.project?.id : fixedProjectId || (view.connection?.() ? `@${view.connection()}` : '-'));
   const keyOf = agent => `${scopeKey()}:${agent}`;
   const isAcp = id => view.isAcp(id);
   const hasModelList = id => !isAcp(id) || id === 'antigravity';
@@ -282,19 +283,30 @@ export function createPicker(view, composer, { heading = null, project: inProjec
   // ---- Plan usage limit detection ------------------------------------------------------------------------------------
   const exhausted = rows => rows.some(row => row.used >= 100 || row.status === 'rejected');
   const windows = (agent, model) => view.windowsFor(agent, model, view.connection());
-  // A model is at its limit when a window that counts for it is used up, or the chat's last turn on it hit its limit.
+  // A model is at its limit when a window that counts for it is used up, or the chat's last turn on it hit its limit. The
+  // last turn's limit marks the model chosen now and Default, never one the engine says that limit leaves free
+  // (`ChatState.limit.models`, `src/engine.ts` `limitOf`): Antigravity's Claude & GPT models when its Gemini pool ran out,
+  // or the other way round, whose own windows then decide. Default is the model the agent's list marks its default, if any.
   function reached(agent, model) {
-    const last = view.chat()?.last;
-    if (last?.agent === agent && last.error?.category === 'limit' && (!model || model === modelOf(agent))) return true;
+    const chat = view.chat();
+    const last = chat?.last;
+    const named = model || (catalog.get(keyOf(agent))?.models || []).find(row => row.isDefault === true)?.id;
+    const free = Boolean(named) && chat?.limit?.agent === agent && (chat.limit.models || []).includes(named);
+    if (last?.agent === agent && last.error?.category === 'limit' && (!model || model === modelOf(agent)) && !free) return true;
     return exhausted(windows(agent, model));
   }
   async function fetchModels(agent) {
-    const projectId = inProject ? scope || poly.state.project?.id : null;
-    if (inProject && !projectId) return;
-    const key = `${inProject ? projectId : '-'}:${agent}`;
+    const targetProject = inProject ? scope || poly.state.project?.id : fixedProjectId;
+    if (inProject && !targetProject) return;
+    const targetConnection = inProject ? null : view.connection?.() || null;
+    const key = keyOf(agent);
     fetching.add(agent);
     try {
-      const data = await poly.get(`/api/providers/${enc(agent)}/models${projectId ? `?projectId=${enc(projectId)}` : ''}`);
+      const params = new URLSearchParams();
+      if (targetProject) params.set('projectId', targetProject);
+      if (targetConnection) params.set('connection', targetConnection);
+      const query = params.toString();
+      const data = await poly.get(`/api/providers/${enc(agent)}/models${query ? `?${query}` : ''}`);
       catalog.set(key, { models: Array.isArray(data?.models) ? data.models : [] });
       failures.delete(agent);
     } catch (error) {
@@ -310,7 +322,8 @@ export function createPicker(view, composer, { heading = null, project: inProjec
   // Fetch each agent's model list once per project scope (cached by the engine; retried on menu open after failure).
   // Skip disconnected remote hosts (retrying on `connection`) and wait until remote host agents are listed (`agents`).
   function preload(retry = false) {
-    if (inProject && (!poly.state.project || view.away() || (view.connection() && !view.agents().length))) return;
+    if (inProject && !poly.state.project) return;
+    if (view.away?.() || (view.connection?.() && !view.agents().length)) return;
     for (const agent of agents()) {
       if (!hasModelList(agent.id) || catalog.has(keyOf(agent.id)) || fetching.has(agent.id) || (failures.has(agent.id) && !retry)) continue;
       fetchModels(agent.id);
@@ -706,16 +719,33 @@ export function createPicker(view, composer, { heading = null, project: inProjec
 // default); when `only` is set, restricts to that agent and hides effort while "Default model" is selected.
 export function createModelControl(view) {
   const { poly, make } = view;
-  const own = {
-    ...view,
-    chat: () => null,
-    connection: () => null,
-    agents: () => poly.state.agents || [],
-  };
-  own.agentName = id => view.nameIn(own.agents(), id);
-  own.isAcp = id => own.agents().find(agent => agent.id === id)?.kind === 'acp';
-  const normal = value => ({ agent: value?.agent || poly.state.settings?.order?.[0] || 'claude', model: value?.model ?? null, effort: value?.effort ?? null });
-  return function control(host, { value, heading = null, onChange, agent: only = null, cliDefaults = null } = {}) {
+  return function control(host, { value, heading = null, onChange, agent: only = null, cliDefaults = null, connection = null, projectId = null } = {}) {
+    const conn = connection || (projectId ? shell.projectById?.(projectId)?.connection || null : null);
+    const agentsFor = () => {
+      if (projectId && typeof poly.agentsOf === 'function') {
+        const list = poly.agentsOf(projectId);
+        if (Array.isArray(list) && list.length) return list;
+      }
+      if (conn) return poly.state.remoteAgents?.[conn] || [];
+      return poly.state.agents || [];
+    };
+    const own = {
+      ...view,
+      chat: () => null,
+      connection: () => conn,
+      agents: agentsFor,
+      away: () => {
+        if (!conn) return null;
+        const status = (poly.state.connections || []).find(item => item.id === conn) || null;
+        return status?.state === 'connected' ? null : { id: conn, name: status?.name || conn, status };
+      },
+      noAgent: () => false,
+    };
+    own.agentName = id => view.nameIn(own.agents(), id);
+    own.isAcp = id => own.agents().find(agent => agent.id === id)?.kind === 'acp';
+    own.mark = id => agentMark(id, own.agentName(id));
+    const hostOrder = (conn ? settingsForHost(conn)?.order : poly.state.settings?.order) || [];
+    const normal = next => ({ agent: next?.agent || hostOrder[0] || 'claude', model: next?.model ?? null, effort: next?.effort ?? null });
     const fixed = next => normal(only ? { ...next, agent: only } : next);
     let current = fixed(value);
     const node = make('div', 'model-control');
@@ -741,7 +771,7 @@ export function createModelControl(view) {
       setOption: () => Promise.resolve(),
       focus: () => picker.trigger.focus(),
     };
-    const picker = createPicker(own, self, { heading, project: false, only });
+    const picker = createPicker(own, self, { heading, project: false, only, projectId });
     node.append(picker.trigger, picker.effort);
     host.append(node);
     picker.update();
@@ -751,4 +781,3 @@ export function createModelControl(view) {
     };
   };
 }
-import { settingsForHost } from './core.js';

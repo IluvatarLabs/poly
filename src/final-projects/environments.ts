@@ -3,6 +3,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { PolyError, type ProjectAction } from '../contract.ts';
 import { writeJson } from '../log.ts';
+import { cleanupShell } from '../platform/index.ts';
 
 export interface Environment { name: string; setup: string; cleanup: string; actions: ProjectAction[] }
 const invalid = (message: string) => new PolyError('invalid', message);
@@ -72,8 +73,9 @@ export function selectEnvironment(folder: string, key: string): Environment {
 export async function cleanupEnvironment(folder: string, checkout: string): Promise<void> {
   const script = readEnvironment(folder)?.cleanup;
   if (!script?.trim()) return;
+  const shell = cleanupShell();
   await new Promise<void>((resolve, reject) => {
-    execFile('/bin/bash', ['-lc', script], { cwd: checkout, timeout: 300_000, maxBuffer: 1024 * 1024,
+    execFile(shell.program, shell.argsFor(script), { cwd: checkout, timeout: 300_000, maxBuffer: 1024 * 1024,
       env: { ...process.env, CODEX_SOURCE_TREE_PATH: folder, CODEX_WORKTREE_PATH: checkout } }, (error, stdout, stderr) => {
       // A refusal in words, as every other "worktree kept" is (409), not a fault of the engine's (500).
       if (error) reject(new PolyError('unavailable', `Cleanup failed; worktree kept. ${stderr || stdout || error.message}`));

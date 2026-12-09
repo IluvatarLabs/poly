@@ -40,6 +40,19 @@ function load() {
 // handler here so a single call saves every file with unsaved edits across all open chats (`saveAll`). A Files
 // instance whose module has not loaded yet has no open tabs and nothing to save.
 const savers = new Set();
+const panes = new Set();
+function acrossPanes(preferred, fn) {
+  if (preferred) {
+    const first = fn(preferred);
+    if (first) return first;
+  }
+  for (const handle of panes) {
+    if (handle === preferred) continue;
+    const result = fn(handle);
+    if (result) return result;
+  }
+  return false;
+}
 // `force`: saved whatever Auto save says, the person's Save at Quit; without it, with Auto save off, nothing is saved and
 // every file with edits is answered as not saved (`final-files/pane.js` `saveAll`).
 async function saveEverywhere(arg) {
@@ -85,6 +98,11 @@ export function files(poly, kit) {
     save: options => (pane ? pane.saveAll(options) : []), count: () => (pane ? pane.unsavedCount() : 0), list: () => (pane ? pane.unsavedList() : []),
     autoSave: on => pane?.autoSaveChanged(on),
   });
+  const ownHandle = {
+    togglePreview: focusedOnly => (pane ? pane.togglePreview(focusedOnly) : false),
+    zoomDoc: (step, options) => (pane ? pane.zoomDoc(step, options) : false),
+  };
+  panes.add(ownHandle);
   return {
     // Every file with unsaved edits, in every chat's Files, saved: `{ unsaved: [{ name, path, why }] }`, what is still
     // not on disk (the page's `files.save-all`, which the app sends at Quit and the window's close).
@@ -98,6 +116,7 @@ export function files(poly, kit) {
     unsavedFiles: () => (pane ? pane.unsavedFiles() : []),
     settleUnsaved: choice => (pane ? pane.settleUnsaved(choice) : true),
     openFile: (...args) => open().then(files => files.openFile(...args)).catch(say),
+    openFolder: (...args) => open().then(files => files.openFolder(...args)).catch(say),
     // The open tab a path let go on the panes brings there, or null (`final-files/pane.js` `openTabOf`); none before the
     // pane's code has come, when no file tab is open.
     openTabOf: path => (pane ? pane.openTabOf(path) : null),
@@ -106,12 +125,15 @@ export function files(poly, kit) {
     saveAs: (...args) => (pane ? pane.saveAs(...args) : false),
     saveActive: (...args) => (pane ? pane.saveActive(...args) : false),
     quickOpen: (...args) => open().then(files => files.quickOpen(...args)).catch(say),
-    // A file's menu where it is named elsewhere (a changed file, a link): a promise of its items, null where it is no file.
+    // A file's or folder's menu where it is named elsewhere (a changed file, a link): a promise of its items, null if invalid.
     fileMenu: (...args) => open().then(files => files.fileMenu(...args)),
+    folderMenu: (...args) => open().then(files => files.folderMenu(...args)),
     show: () => open().then(files => files.show()).catch(say),
     findInFiles: () => open().then(files => files.findInFiles()).catch(say),
     // ⌘L answers at once: with no file tab yet, it belongs to the composer.
     gotoLine: () => (pane ? pane.gotoLine() : false),
+    togglePreview: () => acrossPanes(ownHandle, handle => handle.togglePreview(true)) || acrossPanes(ownHandle, handle => handle.togglePreview(false)),
+    zoomDoc: (step, options = {}) => acrossPanes(ownHandle, handle => handle.zoomDoc(step, options)),
   };
 }
 

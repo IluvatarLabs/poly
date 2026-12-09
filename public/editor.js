@@ -422,6 +422,7 @@ export async function createEditor(parent, { text, path = '', nonce, onChange, o
     },
     gotoLine: () => cm.gotoLine(view),
     selection: () => selected(view),
+    remeasure: () => view.requestMeasure(),
     focus: () => view.focus(),
     destroy: () => { cancelAnimationFrame(jumpFrame); endSeq += 1; sized.disconnect(); view.destroy(); },
   };

@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Getting Started & Documentation
+    url: https://github.com/IluvatarLabs/poly/blob/main/docs/getting-started.md
+    about: Setup guide, CLI requirements, and feature walkthroughs
+  - name: Troubleshooting & Shortcuts
+    url: https://github.com/IluvatarLabs/poly/blob/main/docs/shortcuts-and-troubleshooting.md
+    about: Common fixes, keyboard shortcuts, and log locations

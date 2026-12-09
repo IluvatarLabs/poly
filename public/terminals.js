@@ -763,12 +763,9 @@ export function terminals(poly, kit) {
     }
     const { title, tooltip } = lookOf(tab);
     tab.title = title;
-    // ⇧⌘T opens a fresh shell in the same folder (chat's folder or secondary project folder) and returns the new tab id.
+    // ⇧⌘T opens a fresh shell in the same folder (chat's folder, secondary project folder, or custom folder) and returns the new tab id.
     const cwd = infos.get(tab.shell)?.cwd;
-    const reopen = () => {
-      const other = (poly.state.project?.folders || []).find(item => item.path === cwd && item.path !== poly.state.chat?.cwd);
-      return openShell(other ? { folder: other.path } : {}, true).then(shell => (shell ? `terminal:${shell}` : null));
-    };
+    const reopen = () => openShell(cwd && cwd !== poly.state.chat?.cwd ? { folder: cwd } : {}, true).then(shell => (shell ? `terminal:${shell}` : null));
     poly.tabs.open({
       id: tab.id, kind: 'terminal', title, tooltip, front, reopen, ...(pane ? { pane } : {}), ...(beside ? { beside } : {}),
       mount: body => { body.append(boxFor(tab)); return () => tab.box?.remove(); },
@@ -814,7 +811,7 @@ export function terminals(poly, kit) {
     const project = poly.state.project;
     if (!leaving || leaving !== poly.state.chatId || !project || project.chats?.some(item => item.id === leaving)) return;
     leaving = null;
-    poly.newChat(project.id).catch(error => poly.ui.toast(error.message));
+    poly.newChat(project.id, { reveal: false }).catch(error => poly.ui.toast(error.message));
   });
   function forget(tab) {
     tabs = tabs.filter(other => other !== tab);
@@ -922,7 +919,7 @@ export function terminals(poly, kit) {
     const id = await poly.ensureChat();
     // Track chats created solely for opening a terminal (a concurrent send will populate it with a message).
     if (id && !had) made.add(id);
-    if (id && id !== chatId) poly.openChat(id);
+    if (id && id !== chatId) poly.openChat(id, { reveal: false });
     return id;
   }
   // Opening a terminal first in a new worktree chat shows a placeholder tab immediately while the chat and worktree are

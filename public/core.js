@@ -1036,17 +1036,17 @@ function remember() {
   const own = scopes.length ? ownOf(scopes[0]) : state;
   store.set('route', { projectId: own.project?.id ?? null, chatId: own.chatId });
 }
-function announceRoute() {
+function announceRoute({ reveal = false } = {}) {
   remember();
   dismissToasts();
-  emit('route', { projectId: state.project?.id ?? null, chatId: state.chatId });
+  emit('route', { projectId: state.project?.id ?? null, chatId: state.chatId, reveal: Boolean(reveal) });
 }
-async function openChat(id) {
+async function openChat(id, { reveal = false } = {}) {
   if (!id) return;
   // A chat on screen in a tab beside the middle's own is not opened twice: its tab takes the focus. Any other chat opens
   // in the middle's own (`scopes[0]`), whose panes the middle shows, as a chat opened from the sidebar always did.
   const holder = activeScope && scopes.find(scope => scope.enabled && scope !== scopes[0] && ownOf(scope).chatId === id);
-  if (holder) { showScope(holder); return; }
+  if (holder) { showScope(holder, { reveal }); return; }
   if (activeScope && activeScope !== scopes[0]) focusScope(scopes[0]);
   // Clicking the already-open chat's row restores and focuses its Chat tab; switching to another chat restores that
   // chat's remembered active tab and focused pane (reopening Chat only if every tab in its saved layout was closed).
@@ -1064,14 +1064,14 @@ async function openChat(id) {
   // redundant full-list fetch on startup.
   if (listSeq < indexSeq) readProjects().catch(fail);
   // A chat the sidebar lists moves the screen at once; one it does not (archived, found by search) once it is read.
-  if (summary) { state.project = projectById(summary.project) || state.project; askRemoved(); announceRoute(); emit('chat', { replace: true }); }
+  if (summary) { state.project = projectById(summary.project) || state.project; askRemoved(); announceRoute({ reveal }); emit('chat', { replace: true }); }
   loading = true;
   try {
     const view = await get(`/api/chats/${enc(id)}`);
     if (version !== route) return;
     Object.assign(state, { chat: view.chat, records: view.records || [], more: Boolean(view.more) });
     const project = projectById(view.chat?.project);
-    if (!summary || (project && project !== state.project)) { state.project = project || state.project; askRemoved(); announceRoute(); }
+    if (!summary || (project && project !== state.project)) { state.project = project || state.project; askRemoved(); announceRoute({ reveal }); }
     else if (view.chat?.folderMissing) askRemoved();
     emit('chat', { replace: true });
     speak(`Opened ${view.chat?.title || 'New chat'}.`);
@@ -1081,7 +1081,7 @@ async function openChat(id) {
     if (version === route) {
       state.failedChat = id;
       if (summary) { state.failedReason = error.message; emit('chat', {}); }
-      else toast(error.message, { action: 'Retry', run: () => openChat(id) });
+      else toast(error.message, { action: 'Retry', run: () => openChat(id, { reveal }) });
     }
   } finally {
     if (version === route) {
@@ -1091,30 +1091,30 @@ async function openChat(id) {
   }
 }
 // A project opens at its most recent chat, or a new one, as today (`selectProject`, `public/app.js:1647` on `main`).
-function openProject(id) {
+function openProject(id, { reveal = false } = {}) {
   const project = projectById(id);
   if (!project) return undefined;
   const newest = [...(project.chats || [])].sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))[0];
-  return newest ? openChat(newest.id) : newChat(id);
+  return newest ? openChat(newest.id, { reveal }) : newChat(id, { reveal });
 }
 // A new chat is persisted on its first send or first terminal: New chat opens the composer, offering Local or Worktree
 // when the project is a Git repository. If the project already has an empty draft chat (created by an earlier terminal),
 // reuse that chat instead of creating a second one.
-async function newChat(projectId) {
+async function newChat(projectId, { reveal = false } = {}) {
   const project = projectById(projectId);
   if (!project) return;
   // A new chat opens in the middle's own chat, as any chat not on screen does (`openChat`).
   if (activeScope && activeScope !== scopes[0]) focusScope(scopes[0]);
   const empty = [...(project.chats || [])].filter(chat => chat.empty === true && !chat.worktree)
     .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))[0];
-  if (empty) { reopenChat(empty.id); await openChat(empty.id); bringFront('chat'); return; }
+  if (empty) { reopenChat(empty.id); await openChat(empty.id, { reveal }); bringFront('chat'); return; }
   reopenChat(`new:${project.id}`);
   ++route;
   loading = false;
   Object.assign(state, { project, chatId: null, chat: null, records: [], more: false });
   removed = null;
   askStart();
-  announceRoute();
+  announceRoute({ reveal });
   emit('chat', { replace: true });
 }
 // Materialize the on-screen new chat if it has not been created yet: coalesces concurrent callers into a single request
@@ -1388,10 +1388,18 @@ function applySummary(summary) {
   let previous = null;
   if (project) {
     // A side chat is kept in its project's `sides`, never its `chats` (`sidesApart`); one of a History session has no chat
-    // to stand under and is kept in neither. An archived one leaves either.
+    // to stand under and is kept in neither. An archived one leaves either. When a side chat is promoted (`!sideParent`),
+    // splice any stale entry out of `project.sides` so parent rows never keep ghost spinners before `readProjects()`.
     const list = summary.sideParent ? (project.sides ||= []) : (project.chats ||= []);
     const at = list.findIndex(chat => chat.id === summary.id);
     previous = at >= 0 ? list[at] : null;
+    if (!summary.sideParent && Array.isArray(project.sides)) {
+      const sideAt = project.sides.findIndex(chat => chat.id === summary.id);
+      if (sideAt >= 0) {
+        const removed = project.sides.splice(sideAt, 1)[0];
+        if (!previous) previous = removed;
+      }
+    }
     if (summary.archived || String(summary.sideParent || '').startsWith('session:')) { if (at >= 0) list.splice(at, 1); }
     else if (at >= 0) list[at] = summary;
     else list.push(summary);
@@ -1439,11 +1447,11 @@ async function takeProjects(projects) {
   if (home.project && !projectById(home.project.id)) {
     if (activeScope && activeScope !== scopes[0]) focusScope(scopes[0]);
     const next = ordered(state.projects)[0];
-    if (next) await openProject(next.id);
+    if (next) await openProject(next.id, { reveal: false });
     else {
       ++route;
       Object.assign(state, { project: null, chatId: null, chat: null, records: [], more: false });
-      announceRoute();
+      announceRoute({ reveal: false });
       emit('chat', { replace: true });
     }
   }
@@ -1535,7 +1543,7 @@ function takeConnection(status) {
   if (!needsProjects) return;
   readProjects().then(() => {
     if (!state.chatId || state.project?.connection !== status.id) return;
-    if (state.chat) scheduleRefresh(); else openChat(state.chatId);
+    if (state.chat) scheduleRefresh(); else openChat(state.chatId, { reveal: false });
   }, fail);
 }
 // Reconnection banner: "Reconnecting to Poly…" when the engine stream drops, or "Reconnecting to {name}…" when the open
@@ -1554,11 +1562,11 @@ on('index', renderOffline);
 // At startup restore the last open chat or project, otherwise the first project.
 async function firstRoute() {
   const last = store.get('route', null) || {};
-  if (last.chatId && chatSummary(last.chatId)) return openChat(last.chatId);
-  if (last.projectId && projectById(last.projectId)) return openProject(last.projectId);
+  if (last.chatId && chatSummary(last.chatId)) return openChat(last.chatId, { reveal: false });
+  if (last.projectId && projectById(last.projectId)) return openProject(last.projectId, { reveal: false });
   const first = ordered(state.projects)[0];
-  if (first) return openProject(first.id);
-  announceRoute();
+  if (first) return openProject(first.id, { reveal: false });
+  announceRoute({ reveal: false });
   emit('chat', { replace: true });
   return undefined;
 }
@@ -1943,7 +1951,7 @@ function drawItem(record) {
   if (description) record.item.setAttribute('aria-description', description); else record.item.removeAttribute('aria-description');
   const plain = !record.busy && !record.unread && !record.warning && !attention;
   mark.replaceChildren(record.busy ? el('span', { class: 'spinner' }) : attention ? el('span', { class: 'attention-dot' })
-    : record.unread ? el('span', { class: 'unread-dot' }) : icon(record.warning ? 'warning' : TAB_MARKS[record.kind]));
+    : record.unread ? el('span', { class: 'unread-dot' }) : icon(record.warning ? 'warning' : record.id?.startsWith('folder:') ? 'folder' : TAB_MARKS[record.kind]));
   // An agent session's logo; a terminal's where its program named its agent (OSC 7501's `app`).
   if (plain && (record.kind === 'agent' || record.kind === 'terminal') && record.agent) {
     const asked = record.agent;
@@ -2057,8 +2065,20 @@ function openTab(tab) {
     // Re-opening a preview tab permanently (double-click or edit) promotes it out of preview mode.
     if (known.preview && tab.preview !== true) known.preview = false;
     drawItem(known);
-    // Let go on a pane (a Files entry, `dropOpen`), an open tab goes there: one tab in one place (`placeTab`).
-    if (isTarget(tab.pane) && placeTab(known.id, tab.pane)) return known.id;
+    // Let go on a pane (a Files entry, `dropOpen`) or chosen from Split → Open file…: move open tab there (`placeTab`).
+    if (isTarget(tab.pane)) {
+      const layoutNow = currentLayout();
+      if (front && (tab.pane.type === 'edge' || tab.pane.type === 'root')) {
+        layoutNow.fullDefault = false;
+        if (layoutNow.view !== 'split') { layoutNow.view = 'split'; changed(); }
+      }
+      const from = paneHolding(layoutNow, known.id);
+      const dest = placeTab(known.id, tab.pane);
+      if (tab.pane.type === 'edge' && (dest === tab.pane.leaf || (!dest && from === tab.pane.leaf && liveIn(from).length >= 2))) {
+        toast('No room for a pane beside this one');
+      }
+      if (dest) return known.id;
+    }
     if (front) bringFront(known.id); else changed();
     return known.id;
   }
@@ -2094,17 +2114,29 @@ function openTab(tab) {
   const kept = paneHolding(layout, record.id);
   const named = typeof tab.pane === 'string' ? paneById(layout, tab.pane) : null;
   const asked = isTarget(tab.pane) ? tab.pane : named ? { type: 'into', leaf: named } : null;
+  const wantsSplit = Boolean(
+    (asked && (asked.type === 'edge' || asked.type === 'root'))
+    || (!asked && !kept && tab.beside && (tab.beside.side === 'right' || tab.beside.side === 'down'))
+  );
+  // Explicit splits exit maximize/chat-alone and clear default-full-view BEFORE `placeTab` measures `paneBoxes`.
+  if (wantsSplit && front) {
+    layout.fullDefault = false;
+    if (layout.view !== 'split') { layout.view = 'split'; changed(); }
+  }
   const opening = { entry, front, opening: true };
   let leaf = asked && !(asked.type === 'into' && asked.leaf === kept) ? placeTab(record.id, asked, opening) : null;
   const placed = Boolean(leaf);
+  if (placed && asked?.type === 'edge' && leaf === asked.leaf) toast('No room for a pane beside this one');
   leaf ||= kept;
-  // A tab opened in a new pane split from the pane of another tab, `beside: { tab, side }`: a terminal's Split, as VS
-  // Code's terminal split in the editor area opens the new shell as an editor of its own beside its parent's group
-  // (`terminalEditorService.ts` `splitInstance`), never inside the tab. Half the pane's room, the right panel giving way
-  // where it leaves none; where the pane has no room for two, a tab of it (`placeTab`).
+  // A tab opened in a new pane split from the pane of another tab, `beside: { tab, side }`: a terminal or browser tab's
+  // Split opens a new tab as a pane beside its parent's group, half the pane's room, collapsing the right panel if
+  // needed; where the pane has no room for two, it opens as a tab inside it (`placeTab`).
   if (!leaf && tab.beside && (tab.beside.side === 'right' || tab.beside.side === 'down')) {
     const from = paneHolding(layout, String(tab.beside.tab || ''));
-    if (from) leaf = placeTab(record.id, { type: 'edge', leaf: from, side: tab.beside.side, size: 'half', room: true }, opening);
+    if (from) {
+      leaf = placeTab(record.id, { type: 'edge', leaf: from, side: tab.beside.side, size: 'half', room: true }, opening);
+      if (leaf === from) toast('No room for a pane beside this one');
+    }
   }
   leaf ||= placeTab(record.id, placeFor(layout, record, owner, tab.place), opening);
   // Preview tabs (single-click in Files) replace any existing preview tab in the pane; permanent opens or edits keep it.
@@ -2416,6 +2448,7 @@ let chatRenameOf = null;
 const tabMenu = (event, id, options) => hand().then(module => module.tabMenu(event, id, options), fail);
 const renameInPlace = record => hand().then(module => module.renameInPlace(record), fail);
 const newTabMenu = (anchor, paneId) => { hand().then(module => module.newTabMenu(anchor, paneId), fail); };
+const splitMenu = (anchor, leaf, side) => { hand().then(module => module.splitMenu(anchor, leaf, side), fail); };
 // ---- Tab management: rename, pin, batch close, and reopen closed tab --------------------------------------------------
 // Pinned tabs stay grouped at the start of their pane in order.
 const pinnedCount = leaf => leaf.tabs.filter(entry => entry.pinned).length;
@@ -2553,10 +2586,16 @@ function partsOf(leaf) {
   titleOf(plus, 'New tab', 'tab.new');
   const restore = el('button', { type: 'button', class: 'icon-btn pane-restore', hidden: true, 'aria-label': 'Restore pane', onclick: () => restorePanes() }, icon('restore'));
   titleOf(restore, 'Restore pane', 'view.full');
-  // Split acts on this pane's active tab: a terminal opens a new shell beside it, and any other tab splits out into a
-  // sibling pane (`splitTab`); holding ⌥ splits down instead of right.
+  // Split acts on this pane's active tab: a terminal or browser tab opens a fresh sibling pane immediately, a multi-tab
+  // pane moves its front tab into a new sibling pane, and a 1-tab pane opens the Split picker menu. Holding ⌥ splits down.
   const split = el('button', { type: 'button', class: 'icon-btn pane-split', hidden: true, 'aria-label': 'Split right',
-    onclick: event => { const id = frontOf(leaf); if (id && canSplit(leaf)) splitTab(id, event.altKey ? 'down' : 'right'); } }, icon('split'));
+    onclick: event => {
+      const id = frontOf(leaf);
+      if (!id) return;
+      const side = event.altKey ? 'down' : 'right';
+      if (canMoveSplit(leaf)) splitTab(id, side);
+      else splitMenu(event.currentTarget, leaf, side);
+    } }, icon('split'));
   titleOf(split, 'Split right', 'tab.split-right');
   // Maximize pane (⋯, ⇧⌘F) and Restore expand a pane in place rather than hiding panes.
   const more = el('button', { type: 'button', class: 'icon-btn pane-more', 'aria-label': 'More actions', 'aria-haspopup': 'menu', onclick: event => {
@@ -2701,6 +2740,8 @@ function renderPanes() {
     parts.node.hidden = !visible;
     parts.row.hidden = !rows;
     parts.split.hidden = !canSplit(leaf);
+    if (canMoveSplit(leaf)) parts.split.removeAttribute('aria-haspopup');
+    else parts.split.setAttribute('aria-haspopup', 'menu');
     parts.restore.hidden = !(layout.view === 'full' && visible);
     // A closed chat tab stays laid out hidden underneath so its scroll and state survive reopening.
     for (const entry of leaf.tabs) if (entry.closed) tabRecords.get(entry.id)?.body.classList.add('behind');
@@ -3475,18 +3516,23 @@ function splitFront(side) {
   const leaf = keyPane();
   const id = leaf ? frontOf(leaf) : null;
   if (!id || !canSplit(leaf)) return false;
-  splitTab(id, side);
+  if (canMoveSplit(leaf)) { splitTab(id, side); return true; }
+  const parts = paneParts.get(leaf);
+  const anchor = parts?.split?.offsetParent ? parts.split : parts?.more?.offsetParent ? parts.more : tabRecords.get(id)?.item || parts?.row;
+  if (anchor) splitMenu(anchor, leaf, side);
   return true;
 }
-// A pane's Split acts where its tab in front splits itself (a terminal) or where another tab stays behind when it moves.
-const canSplit = leaf => { const id = frontOf(leaf); return Boolean(id && (tabRecords.get(id)?.split || liveIn(leaf).length > 1)); };
+// Every pane with a front tab offers Split; multi-tab panes and self-splitting tabs (terminals, browser) split directly,
+// while 1-tab panes open the Split picker menu.
+const canSplit = leaf => Boolean(frontOf(leaf));
+const canMoveSplit = leaf => { const id = frontOf(leaf); return Boolean(id && (tabRecords.get(id)?.split || liveIn(leaf).length > 1)); };
 function moveFrontAcross(delta) {
   const leaf = keyPane();
   const id = leaf ? frontOf(leaf) : null;
   if (!id) return false;
   const shown = leavesOf(currentLayout().root).filter(shownLeaf);
   const target = shown[shown.indexOf(leaf) + delta];
-  if (!target) return delta > 0 ? splitFront('right') : false;
+  if (!target) return delta > 0 && canMoveSplit(leaf) ? splitFront('right') : false;
   placeTab(id, { type: 'into', leaf: target });
   focusTab(id);
   return true;
@@ -3839,12 +3885,8 @@ poly.review = {
   reading(chatId) { throw new Error('not built'); },
 };
 
-// ---- Switch brief (`poly.brief`), populated by `brief.js` and used by the composer's agent selector -------------------
+// ---- Switch brief (`poly.brief`), populated by `brief.js` -----------------------------------------------------------
 poly.brief = {
-  // What a send to `agent` would carry now, read from the engine (`GET /api/chats/:id/brief?agent=`): null where the chat
-  // has no message yet; else { words, carries } — `words` the Brief tab's own sentence ("Codex starts a new session and is
-  // told what it missed."), `carries` whether a note goes with that send.
-  preview(agent) { throw new Error('not built'); },
   // Opens the right panel's Brief, the next note to the agent chosen readable and editable, the person's notes under it.
   open() { throw new Error('not built'); },
 };
@@ -3986,7 +4028,7 @@ function navGo(step) {
   const was = navigating;
   navigating = true;
   try {
-    const opened = entry.chatId ? openChat(entry.chatId) : newChat(entry.projectId);
+    const opened = entry.chatId ? openChat(entry.chatId, { reveal: true }) : newChat(entry.projectId, { reveal: true });
     Promise.resolve(opened).catch(fail);
   } finally { navigating = was; }
   tellNav();
@@ -4081,7 +4123,11 @@ function createScope({ panel = null } = {}) {
       scope.commands.set(id, command);
       if (!dispatched.has(id)) {
         dispatched.add(id);
-        commands.register(id, { ...command, run: arg => { const own = (activeScope || scopes[0])?.commands.get(id); return own ? own.run(arg) : false; } });
+        commands.register(id, {
+          ...command,
+          ...(command.enabled !== undefined ? { enabled: () => { const own = (activeScope || scopes[0])?.commands.get(id); return own ? (typeof own.enabled === 'function' ? own.enabled() : own.enabled !== false) : false; } } : {}),
+          run: arg => { const own = (activeScope || scopes[0])?.commands.get(id); return own ? own.run(arg) : false; },
+        });
       }
       return () => { if (scope.commands.get(id) === command) scope.commands.delete(id); };
     } } }),
@@ -4102,7 +4148,7 @@ function adopt(scope) {
 // The focus moves to another chat on screen: what the one leaving shows is kept as its own, with its count of navigations
 // and what it asked of its worktree; the other's becomes the page's, and the page's parts follow it. The chats' own parts
 // draw nothing again (`swapping`): each already shows its own chat.
-function focusScope(scope) {
+function focusScope(scope, { reveal = false } = {}) {
   if (!activeScope || !scope?.enabled || activeScope === scope) return false;
   const from = activeScope;
   for (const key of CHAT_FIELDS) from.own[key] = state[key];
@@ -4121,7 +4167,7 @@ function focusScope(scope) {
   askStart();
   askRemoved();
   swapping = true;
-  try { announceRoute(); emit('chat', {}); } finally { swapping = false; }
+  try { announceRoute({ reveal }); emit('chat', {}); } finally { swapping = false; }
   clearTimeout(refreshTimer);
   refreshTimer = 0;
   const wasStale = scope.stale;
@@ -4130,7 +4176,7 @@ function focusScope(scope) {
   refreshOther(from);
   return true;
 }
-const showScope = scope => { bringFront(scope.record.id); focusScope(scope); };
+const showScope = (scope, options) => { bringFront(scope.record.id); focusScope(scope, options); };
 
 // Whether a non-active chat tab, or any live companion tab of its chat (file, diff, sub-agent, command output;
 // side chats have their own events), is currently on screen.
@@ -4235,8 +4281,15 @@ function beginScopes() {
   if (activeScope || !scopes.length) return;
   activeScope = scopes[0];
   const take = event => {
-    const node = event.target instanceof Element ? event.target.closest('.pane-tab, .tab-body') : null;
-    const record = node && (node.classList.contains('pane-tab') ? tabRecords.get(node.dataset.tab) : [...tabRecords.values()].find(item => item.body === node));
+    const elTarget = event.target instanceof Element ? event.target : null;
+    const node = elTarget?.closest('.pane-tab, .tab-body') || null;
+    let record = node && (node.classList.contains('pane-tab') ? tabRecords.get(node.dataset.tab) : [...tabRecords.values()].find(item => item.body === node));
+    if (!record) {
+      const paneEl = elTarget?.closest('.pane[data-pane]');
+      const leaf = paneEl ? paneById(currentLayout(), paneEl.dataset.pane) : null;
+      const frontId = leaf ? frontOf(leaf) : null;
+      if (frontId) record = tabRecords.get(frontId) || null;
+    }
     const scope = record && scopes.find(each => each.enabled && (record.kind === 'chat' ? each.record === record : chatKeyOf(ownOf(each)) === record.chat));
     if (scope) focusScope(scope);
   };
@@ -4264,7 +4317,11 @@ function enableChatTab(id, chatId) {
 // Unmount a side-by-side chat when closed or navigated away, keeping its tab slots saved and pooling its scope for reuse.
 function disableChatTab(scope) {
   scope.enabled = false;
-  if (scope === activeScope) focusScope(scopes[0]);
+  if (scope === activeScope) {
+    const ownEntry = paneHolding(currentLayout(), 'chat')?.tabs.find(item => item.id === 'chat');
+    const fallback = (ownEntry?.closed && scopes.find((each, index) => index > 0 && each.enabled && each !== scope)) || scopes[0];
+    focusScope(fallback);
+  }
   clearTimeout(scope.timer);
   scope.timer = 0;
   scope.stale = false;
@@ -4388,16 +4445,76 @@ function openToSide(chatId, { side = 'right', focus = true, target = null } = {}
   const id = `chat:${chatId}`;
   const scope = enableChatTab(id, chatId);
   if (!scope) return false;
-  const at = target || { type: 'edge', leaf: keyPane() || chatPaneOf(currentLayout()), side, size: 'half' };
+  const layout = currentLayout();
+  const at = target || { type: 'edge', leaf: keyPane() || chatPaneOf(layout), side, size: 'half', room: true };
+  if (at.type === 'edge' || at.type === 'root') {
+    layout.fullDefault = false;
+    if (layout.view !== 'split') { layout.view = 'split'; changed(); }
+  }
   // Let go on its own pane's side where it is that pane's only tab, it moves nothing, and shows where it stood; a place
   // gone from the screen since the drag began leaves it nowhere, and it does not come.
-  if (!placeTab(id, at, { entry: { id, kind: 'chat' }, focus: false }) && !bringFront(id)) {
+  const placed = placeTab(id, at, { entry: { id, kind: 'chat' }, focus: false });
+  if (!placed && !bringFront(id)) {
     disableChatTab(scope);
     changed();
     return false;
   }
+  if (at.type === 'edge' && placed === at.leaf) toast('No room for a pane beside this one');
   if (focus) { focusScope(scope); scope.composer?.focus?.(); }
   return true;
+}
+// Create a brand-new chat in the current project (or General when none) and open it directly in a new split
+// pane beside `leaf`, leaving the current chat untouched. Checks room before creating so no orphan chat is left behind.
+async function newChatToSide(leaf, side = 'right') {
+  const project = state.project;
+  if (project && away(project)) {
+    toast('Connect this machine to start a new chat');
+    return false;
+  }
+  const layout = currentLayout();
+  const current = leaf && leavesOf(layout.root).includes(leaf) ? leaf : keyPane() || chatPaneOf(layout);
+  if (!current) return false;
+  const leafId = current.id;
+  layout.fullDefault = false;
+  if (layout.view !== 'split') { layout.view = 'split'; changed(); }
+  makeRoomBeside(current, side, CHAT_LEAST);
+  if (!roomBeside(current, side, CHAT_LEAST)) {
+    toast('No room for a pane beside this one');
+    return false;
+  }
+  const summary = project
+    ? await post(`/api/projects/${enc(project.id)}/chats`, {})
+    : await post('/api/standalone-chat', {});
+  applySummary(summary);
+  if (!chatSummary(summary.id)) await readProjects();
+  const liveLayout = currentLayout();
+  const dest = paneById(liveLayout, leafId) || keyPane() || chatPaneOf(liveLayout);
+  const target = dest ? { type: 'edge', leaf: dest, side, size: 'half', room: true } : null;
+  if (!openToSide(summary.id, { side, target })) {
+    toast('No room for a pane beside this one');
+    return false;
+  }
+  return true;
+}
+// Other non-archived, non-empty chats eligible to open side-by-side (excluding chats already open in a pane), current
+// project first then other projects, newest first.
+function openableChats(limit = 12) {
+  const openIds = new Set(scopes.filter(scope => scope.enabled).map(scope => ownOf(scope).chatId).filter(Boolean));
+  const currentProjectId = state.project?.id || null;
+  const list = [];
+  for (const project of state.projects || []) {
+    for (const chat of project.chats || []) {
+      if (chat.archived || chat.empty || chat.sideParent || openIds.has(chat.id)) continue;
+      list.push({ id: chat.id, title: chat.title || 'New chat', projectId: project.id, projectName: project.standalone ? '' : project.name || '', updatedAt: String(chat.updatedAt || '') });
+    }
+  }
+  list.sort((a, b) => {
+    const aSame = a.projectId === currentProjectId ? 0 : 1;
+    const bSame = b.projectId === currentProjectId ? 0 : 1;
+    if (aSame !== bSame) return aSame - bSame;
+    return b.updatedAt.localeCompare(a.updatedAt);
+  });
+  return list.slice(0, limit);
 }
 // A chat tab displays the chat's title directly in the tab strip, with its project and any missing-folder note on hover.
 function titleChatTabs() {
@@ -4625,4 +4742,4 @@ export const shell = {
 
 export { start };
 // Internal helpers passed to lazily loaded `final-frame/hand.js`.
-export { el, icon, keyLabel, place, state, commands, fail, chatOfTab, tabRecords, paneHolding, recordLayout, liveIn, splitTab, maximizePane, restorePanes, frontOf, closableIn, closeMany, chatMenuOf, chatRenameOf, keepTab, contentPins, toggleContentPin, closeByOwner, shownTitle, nameTab, drawItem, bringFront, currentLayout, leavesOf, placeTab, changed };
+export { el, icon, keyLabel, place, state, commands, fail, chatOfTab, tabRecords, paneHolding, recordLayout, liveIn, splitTab, maximizePane, restorePanes, frontOf, closableIn, closeMany, chatMenuOf, chatRenameOf, keepTab, contentPins, toggleContentPin, closeByOwner, shownTitle, nameTab, drawItem, bringFront, currentLayout, leavesOf, placeTab, changed, openToSide, newChatToSide, openableChats, toast };

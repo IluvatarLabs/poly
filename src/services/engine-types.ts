@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  AGENTS, PolyError, type Agent, type AgentCommand, type AgentSelector, type FollowUp, type HistoryAgent,
+  AGENTS, PolyError, type Agent, type AgentCommand, type AgentSelector, type CompareMeta, type FollowUp, type HistoryAgent,
   type LogRecord, type ProjectAction, type ProjectAppearance, type Selection, type Settings, type Worktree,
 } from '../contract.ts';
 import { imageSignature } from '../final-files/images.ts';
@@ -68,6 +68,7 @@ export type Meta = {
   sideParent?: string;
   sideNumber?: number;
   sideSeq?: number;
+  promotedFrom?: string;
   subagent?: { chat: string; id: string; type: string | null };
   title: { text: string; by: 'owner' | 'agent'; turn?: string } | null;
   /** The chat's name from its first message, kept once a withdrawal changed it (`src/engine.ts`, `named`). */
@@ -84,6 +85,7 @@ export type Meta = {
   remote?: { on: boolean; url: string | null; state: string | null } | null;
   /** The working tree the chat's CLI session moved to by itself (`contract.ts`, the meta record's `followed`); never Poly's to remove. */
   followed?: { folder: string } | null;
+  compare?: CompareMeta | null;
 };
 
 export type StoredProject = {
@@ -251,6 +253,6 @@ export const holdsWork = (proc: { tasks: TaskInfo[]; scheduled: number | null })
   proc.tasks.some(running) || proc.scheduled !== 0;
 
 export const sessionSide = (agent: Agent, id: string): string => `session:${agent}:${id}`;
-export const ofSession = (entry: { meta: { sideParent?: string } }): boolean => Boolean(entry.meta.sideParent?.startsWith('session:'));
+export const ofSession = (entry: { meta: { sideParent?: string | null } }): boolean => Boolean(entry.meta.sideParent?.startsWith('session:'));
 export const subagentSide = (chatId: string, subId: string): string => `session:subagent:${chatId}:${subId}`;
 export const isTranscript = (session: string | null): boolean => session !== null && path.isAbsolute(session);

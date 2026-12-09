@@ -1,12 +1,12 @@
-// 3-harness History service (Claude Code, Codex, Antigravity): session listing, preview,
-// open-in-tab, continue/import, delete, archive, reveal log, and resume command generation.
-import { spawn } from 'node:child_process';
+// Multi-harness History service (Claude Code, Codex, Antigravity, and ACP agents exposing `session/list`):
+// session listing, preview, open-in-tab, continue/import, delete, archive, reveal log, and resume command generation.
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { PolyError, type Agent, type ChatSummary, type HistorySession, type LogRecord, type RecordBody } from '../contract.ts';
-import type { Calls } from '../importer.ts';
+import type { AcpLaunch, Calls } from '../importer.ts';
 import { decodeLog } from '../log.ts';
+import { revealInFileManager } from '../platform/index.ts';
 import { shellWord } from '../remote.ts';
 import { refusedPaths } from '../../server/explorer.ts';
 import {
@@ -43,7 +43,17 @@ export interface HistoryHost {
   holdingWords: (entry: ChatEntry, agent?: Agent) => string | null;
   load: (entry: ChatEntry) => LogRecord[];
   program: (agent: Agent) => string | null;
+  agentLaunch: (agent: Agent) => { known: boolean; bin: string | null; args: string[] };
 }
+
+const CORE_HISTORY = new Set<Agent>(['claude', 'codex', 'antigravity']);
+const TERMINAL_RESUME: Record<string, string> = {
+  claude: 'claude --resume',
+  codex: 'codex resume',
+  antigravity: 'agy --resume',
+  opencode: 'opencode --session',
+  kilo: 'kilo --session',
+};
 
 export class HistoryService {
   private readonly host: HistoryHost;
@@ -56,12 +66,20 @@ export class HistoryService {
     this.host = host;
   }
 
+  private acpFor(agent: Agent): AcpLaunch | null {
+    if (CORE_HISTORY.has(agent)) return null;
+    const launch = this.host.agentLaunch(agent);
+    return launch.bin ? { bin: launch.bin, args: launch.args } : null;
+  }
+
+  canResumeInTerminal(agent: Agent): boolean {
+    return Object.hasOwn(TERMINAL_RESUME, agent);
+  }
+
   trackSession(id: string, chatId: string, agent: Agent, at: string): void {
     this.held?.set(id, chatId);
     this.heldFacts?.set(id, { agent, at });
-    if (agent === 'claude' || agent === 'codex' || agent === 'antigravity') {
-      this.host.reader.invalidateReadCache(`history:${agent}:`);
-    }
+    this.host.reader.invalidateReadCache(`history:${agent}:`);
   }
 
   invalidateHeld(): void {
@@ -105,8 +123,8 @@ export class HistoryService {
 
   checkSession(session: unknown): { agent: HistoryAgent; id: string; folder: string } {
     const given = session as { agent?: unknown; id?: unknown; folder?: unknown } | null;
-    if (!given || typeof given !== 'object' || (given.agent !== 'claude' && given.agent !== 'codex' && given.agent !== 'antigravity') || typeof given.id !== 'string' || !given.id || given.id.length > 200) {
-      throw invalid('Name a Claude Code, Codex, or Antigravity session.');
+    if (!given || typeof given !== 'object' || typeof given.agent !== 'string' || !this.host.agentLaunch(given.agent).known || typeof given.id !== 'string' || !given.id || given.id.length > 200) {
+      throw invalid('Name a known agent session.');
     }
     if (typeof given.folder !== 'string' || !path.isAbsolute(given.folder)) throw invalid('Give the session\'s folder as an absolute path.');
     return { agent: given.agent, id: given.id, folder: given.folder };
@@ -120,7 +138,10 @@ export class HistoryService {
   }
 
   async historySessions(agent: HistoryAgent, options: { scripted?: boolean; kept?: boolean; fresh?: boolean } = {}): Promise<HistorySession[]> {
-    if (agent !== 'claude' && agent !== 'codex' && agent !== 'antigravity') throw invalid('Name Claude Code, Codex or Antigravity.');
+    const launch = this.host.agentLaunch(agent);
+    if (!launch.known) throw invalid(`Unknown agent "${agent}".`);
+    const acp = this.acpFor(agent);
+    if (!CORE_HISTORY.has(agent) && !acp && options?.kept !== true) return [];
     const scripted = options?.scripted === true;
     const key = scripted ? `${agent}:scripted` : agent;
     let listing = this.listed.get(key) ?? this.listed.get(agent) ?? { sessions: [], looks: {} };
@@ -130,7 +151,7 @@ export class HistoryService {
       const cacheKey = `history:${agent}:${scripted ? '1' : '0'}`;
       [held, listing] = await Promise.all([
         this.heldSessions(),
-        this.host.reader.cachedRead(cacheKey, () => this.host.reader.read('history', agent, { scripted }), { fresh: options?.fresh === true }),
+        this.host.reader.cachedRead(cacheKey, () => this.host.reader.read('history', agent, { scripted, fresh: options?.fresh === true, acp }), { fresh: options?.fresh === true }),
       ]);
       this.listed.set(key, listing);
     }
@@ -172,6 +193,7 @@ export class HistoryService {
 
   async deleteSession(session: { agent: HistoryAgent; id: string; folder: string }): Promise<void> {
     const { agent, id, folder } = this.checkSession(session);
+    if (!CORE_HISTORY.has(agent)) throw invalid(`Poly cannot delete ${this.host.name(agent)} sessions. Delete them from ${this.host.name(agent)} directly.`);
     const live = new Set([...this.host.procs].filter(proc => proc.agent === agent && !proc.exiting).map(proc => proc.chat));
     const holders = [...this.host.entries.values()].filter(entry => (entry.run?.agent === agent || live.has(entry.id)) && stateOf(derive(this.host.load(entry)), agent).session === id);
     const runningEntry = holders.find(entry => entry.run?.agent === agent);
@@ -187,7 +209,7 @@ export class HistoryService {
 
   async archiveSession(session: { agent: HistoryAgent; id: string; folder: string }, archived: boolean): Promise<void> {
     const { agent, id } = this.checkSession(session);
-    if (agent !== 'codex') throw invalid(`${agent === 'antigravity' ? 'Antigravity' : 'Claude Code'} has no archive for its sessions.`);
+    if (agent !== 'codex') throw invalid(`${this.host.name(agent)} has no archive for its sessions.`);
     if (typeof archived !== 'boolean') throw invalid('A session is archived or not.');
     this.host.reader.invalidateReadCache('history:');
     await this.host.reader.read('archiveSession', agent, id, archived);
@@ -202,16 +224,16 @@ export class HistoryService {
     const { agent, id } = this.checkSession(session);
     const log = this.listedSession({ agent, id })?.log;
     if (typeof log !== 'string' || !path.isAbsolute(log) || !fs.existsSync(log)) throw new PolyError('not-found', "This session's file was not found. Refresh History.");
-    await new Promise<void>((resolve, reject) => {
-      const child = spawn('/usr/bin/open', ['-R', log], { stdio: 'ignore' });
-      child.once('error', reject);
-      child.once('exit', code => (code === 0 ? resolve() : reject(new PolyError('unavailable', 'Finder could not show the file.'))));
-    });
+    try {
+      await revealInFileManager(log);
+    } catch {
+      throw new PolyError('unavailable', 'Finder could not show the file.');
+    }
   }
 
   async historyPreview(session: { agent: HistoryAgent; id: string; folder: string }): Promise<{ lastMessage: string | null; lastReply: string | null }> {
     const { agent, id, folder } = this.checkSession(session);
-    const { messages } = await this.host.reader.read('readSession', agent, id, folder);
+    const { messages } = await this.host.reader.read('readSession', agent, id, folder, this.acpFor(agent));
     const lastReply = messages.findLast(message => message.role === 'assistant')?.text ?? null;
     return { lastMessage: messages.findLast(message => message.role === 'user')?.text ?? null, lastReply: lastReply === null ? null : lastReply.slice(0, 400) };
   }
@@ -227,7 +249,7 @@ export class HistoryService {
       return chat;
     };
     await sessionTab();
-    const { real, linked, read, ...more } = await this.host.reader.read('continueRead', agent, id, folder);
+    const { real, linked, read, ...more } = await this.host.reader.read('continueRead', agent, id, folder, this.acpFor(agent));
     if (real === null) throw new PolyError('unavailable', `There is no folder at ${folder}.`);
     const main = (more as { main?: string | null }).main ?? null;
     let holder = this.host.holderFor(real);
@@ -260,7 +282,8 @@ export class HistoryService {
       type: 'turn-end', turn, status: 'completed', error: null, usage: null, totals: null, context: null, cache: null, effectiveModel: null, effectiveEffort: null,
     });
     this.host.append(entry, { type: 'selection', agent, model: null, effort: null, access: 'edit', approval: 'cli' });
-    if (read.title?.trim()) this.host.setMeta(entry, { title: { text: read.title.trim().slice(0, 200), by: 'agent' } });
+    const title = read.title?.trim() || this.listedSession({ agent, id })?.title?.trim() || '';
+    if (title) this.host.setMeta(entry, { title: { text: title.slice(0, 200), by: 'agent' } });
     if (tab) await this.host.discardChat(tab.id);
     return this.host.summary(entry);
   }
@@ -276,7 +299,7 @@ export class HistoryService {
     };
     const found = opened() ?? await held();
     if (found) return this.host.summary(found);
-    const { real, read } = await this.host.reader.read('continueRead', agent, id, folder);
+    const { real, read } = await this.host.reader.read('continueRead', agent, id, folder, this.acpFor(agent));
     if (real === null) throw new PolyError('unavailable', `There is no folder at ${folder}.`);
     if ('error' in read) throw raised(read.error);
     const again = opened() ?? await held();
@@ -293,18 +316,24 @@ export class HistoryService {
       type: 'turn-end', turn, status: 'completed', error: null, usage: null, totals: null, context: null, cache: null, effectiveModel: null, effectiveEffort: null,
     });
     this.host.append(entry, { type: 'selection', agent, model: null, effort: null, access: 'edit', approval: 'cli' });
-    this.host.setMeta(entry, { sideParent: key, title: { text: read.title?.trim().slice(0, 200) || `${this.host.name(agent)} session`, by: 'agent' } });
+    const title = read.title?.trim() || this.listedSession({ agent, id })?.title?.trim() || '';
+    this.host.setMeta(entry, { sideParent: key, title: { text: title.slice(0, 200) || `${this.host.name(agent)} session`, by: 'agent' } });
     return this.host.summary(entry);
   }
 
   formatResumeCommand(agent: HistoryAgent, id: string, folder: string | null): string {
-    const cli = agent === 'claude' ? 'claude --resume' : agent === 'codex' ? 'codex resume' : 'agy --resume';
+    const cli = TERMINAL_RESUME[agent];
+    if (!cli) throw invalid(`${this.host.name(agent)} has no command-line resume command.`);
     const resume = `${cli} ${shellWord(id)}`;
     return folder === null ? resume : `cd ${quoted(folder)} && ${resume}`;
   }
 
   historyResumeCommand(session: { agent: HistoryAgent; id: string; folder: string }): { command: string } {
-    if (!['claude', 'codex', 'antigravity'].includes(session.agent) || !session.id || !session.folder) throw invalid('A CLI session and its folder are required');
+    if (!session.agent || !this.canResumeInTerminal(session.agent) || !session.id || !session.folder) {
+      throw invalid(session.agent && !this.canResumeInTerminal(session.agent)
+        ? `${this.host.name(session.agent)} has no command-line resume command.`
+        : 'A CLI session and its folder are required');
+    }
     return { command: this.formatResumeCommand(session.agent, session.id, session.folder) };
   }
 

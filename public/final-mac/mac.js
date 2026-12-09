@@ -25,7 +25,7 @@ poly.commands.register('mac.deeplink', { run: async value => {
   if (url.hostname === 'threads' && url.pathname !== '/new') {
     const id = decodeURIComponent(url.pathname.slice(1));
     if (!id || id.includes('/')) throw new Error('This link needs a chat ID.');
-    await poly.openChat(id);
+    await poly.openChat(id, { reveal: true });
     return;
   }
   if (!['threads', 'new'].includes(url.hostname)) throw new Error('Unsupported Poly link.');
@@ -40,7 +40,7 @@ poly.commands.register('mac.deeplink', { run: async value => {
     project = await poly.post('/api/projects', { path });
     await shell.readProjects();
   }
-  if (project) await poly.newChat(project.id);
+  if (project) await poly.newChat(project.id, { reveal: true });
   else await (await import('../projects.js')).newStandaloneChat();
   if (url.searchParams.has('prompt')) poly.composer.fill(url.searchParams.get('prompt'));
 } });

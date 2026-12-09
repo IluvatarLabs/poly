@@ -8,9 +8,42 @@ import { files } from './files.js';
 import { review } from './review.js';
 import { checks } from './checks.js';
 import { portsPanel } from './ports.js';
+import { mountCompare } from './final-conversation/compare.js';
+
+// Capture-phase Ctrl+=/Ctrl++/Ctrl+-/Ctrl+0 listener installed once for the window so in-document zoom works even
+// inside CodeMirror/inputs without double-firing across side-by-side chat tabs, while leaving terminals untouched.
+let zoomKeyBound = false;
+const ZOOM_KEYS = {
+  Equal: 'doc.zoom-in',
+  NumpadAdd: 'doc.zoom-in',
+  Minus: 'doc.zoom-out',
+  NumpadSubtract: 'doc.zoom-out',
+  Digit0: 'doc.zoom-reset',
+  Numpad0: 'doc.zoom-reset',
+};
+function bindDocZoomKeys(poly) {
+  if (zoomKeyBound) return;
+  zoomKeyBound = true;
+  document.addEventListener('keydown', event => {
+    if (event.defaultPrevented || event.isComposing) return;
+    if (!event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.shiftKey && event.code !== 'Equal' && event.code !== 'NumpadAdd') return;
+    const id = ZOOM_KEYS[event.code];
+    if (!id) return;
+    if (event.target?.closest?.('.wb-term, .xterm, [data-kind="terminal"]')) return;
+    for (const n of document.body.children) if (n.localName === 'dialog' && n.open) return;
+    const cmd = poly.commands.list().find(item => item.id === id);
+    if (cmd && cmd.key !== cmd.defaultKey) return;
+    if (poly.commands.run(id) !== false) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  }, true);
+}
 
 export function mount(poly) {
   const kit = toolkit(poly);
+  mountCompare(poly);
   const shells = terminals(poly, kit);
   // The panel's tabs in order: Changes, Files, Checks (Brief is added by the chat's mount, after this one).
   const changes = review(poly, kit);
@@ -34,9 +67,11 @@ export function mount(poly) {
   poly.on('chat', agentCount);
   poly.on('route', agentCount);
   kit.openFile = tree.openFile;
+  kit.openFolder = tree.openFolder;
   poly.workbench = {
     // `pane`: the pane whose + asked; `folder`: one of the project's folders; both passed on as given.
     openFile: (path, options = {}) => tree.openFile(path, options),
+    openFolder: (path, options = {}) => tree.openFolder(path, options),
     // The open tab a path from Files let go on the panes brings there, or null: what the drop's mark asks (core.js
     // `openRecordOf`, `dropTargetAt`).
     openTabOf: path => tree.openTabOf(path),
@@ -49,6 +84,7 @@ export function mount(poly) {
     // with, Reveal in Finder, Copy path, and the rest of Files' menu; returns a promise of the items, or null if the
     // path is not a file Poly opens. `options`: `{ line, folder }`, as `openFile` takes them.
     fileMenu: (path, options = {}) => tree.fileMenu(path, options),
+    folderMenu: (path, options = {}) => tree.folderMenu(path, options),
     // A chat beside the middle's closing asks about its unsaved files once (core.js `closeChatTab`).
     unsavedFiles: () => tree.unsavedFiles(),
     settleUnsaved: choice => tree.settleUnsaved(choice),
@@ -85,6 +121,30 @@ export function mount(poly) {
   // ⌘L is shared with the composer: in a focused editor CodeMirror takes it (`editor.js`); elsewhere in a front file tab
   // this handles it; anywhere else it returns false so the composer's command takes it.
   poly.commands.register('file.goto-line', { title: 'Go to Line', key: '⌘L', run: () => tree.gotoLine() });
+  // ⇧⌘V toggles preview/source for dual-mode files (Markdown, SVG, CSV/TSV) or opens local HTML in the browser.
+  poly.commands.register('file.toggle-preview', { title: 'Toggle File Preview', key: '⇧⌘V', run: () => tree.togglePreview() });
+  // In-document zoom (⌃= / ⌃- / ⌃0) scales only the active document/viewer/browser/folder tab without zooming app chrome.
+  function zoomActiveDoc(step) {
+    // When a native browser sub-WebView holds first responder (e.g. menu command while browsing), zoom it first.
+    if (!document.hasFocus() && poly.browser?.zoom?.(step)) return true;
+    const activeEl = document.activeElement;
+    if (activeEl?.closest?.('.wb-term, .xterm, [data-kind="terminal"]')) return false;
+    if (activeEl?.closest?.('.browser-page')) return Boolean(poly.browser?.zoom?.(step));
+    if (activeEl?.closest?.('.wb-doc')) return Boolean(tree.zoomDoc(step, { focusedOnly: true }));
+    if (activeEl?.closest?.('input, textarea, select, [contenteditable=""], [contenteditable="true"]')) return false;
+    const frontId = poly.tabs.active();
+    const frontTab = frontId ? poly.tabs.list().find(item => item.id === frontId && item.shown) : null;
+    if (frontTab?.kind === 'terminal') return false;
+    if (frontTab?.kind === 'browser') return Boolean(poly.browser?.zoom?.(step));
+    if (frontTab?.kind === 'file') return Boolean(tree.zoomDoc(step, { tabId: frontId }));
+    if (tree.zoomDoc(step)) return true;
+    if (poly.browser?.zoom?.(step)) return true;
+    return false;
+  }
+  poly.commands.register('doc.zoom-in', { title: 'Zoom Document In', key: '⌃=, ⌃⇧=', run: () => zoomActiveDoc(1) });
+  poly.commands.register('doc.zoom-out', { title: 'Zoom Document Out', key: '⌃-', run: () => zoomActiveDoc(-1) });
+  poly.commands.register('doc.zoom-reset', { title: 'Reset Document Zoom', key: '⌃0', run: () => zoomActiveDoc(0) });
+  bindDocZoomKeys(poly);
 
   // What the page's events mean here: another chat on screen; files on disk that a step of the chat changed; the end
   // of a turn; the window coming to the front. Review and the file tabs refresh only on these events.

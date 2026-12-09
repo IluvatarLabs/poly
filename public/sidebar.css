@@ -20,7 +20,7 @@
 
 /* ---- The list's place ------------------------------------------------------------------------------------------ */
 #sidebar .side-body { display: flex; flex-direction: column; flex: 1 1 0; min-height: calc(120px + var(--row) + var(--space-3)); container: sidebar / inline-size; }
-#sidebar .project-list { --nest: var(--space-6); }
+#sidebar .project-list { --nest: var(--space-6); overflow-anchor: none; }
 @container sidebar (width < 245px) {
   #sidebar .project-list { --nest: var(--space-4); }
 }
@@ -54,9 +54,14 @@
   position: relative; display: flex; align-items: center; gap: var(--space-2); width: 100%; height: var(--row); min-width: 0; padding: 0 var(--space-2);
   border: 0; border-radius: var(--radius-lg); background: transparent; color: var(--fg); font-size: var(--text-sm); line-height: 20px; text-align: left;
 }
-#sidebar button.lower-line:hover { background: var(--hover); }
-#sidebar .lower-line > .icon { color: var(--fg-muted); }
+#sidebar button.lower-line:hover:enabled { background: var(--hover); }
+#sidebar button.lower-line:disabled { opacity: .6; cursor: default; }
+#sidebar .lower-line > .icon { flex: none; color: var(--fg-muted); }
 #sidebar .lower-label { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Sources file row: filename first in strong ink, shortened parent path beside it eliding from the left before the name shrinks. */
+#sidebar .lower-file { display: flex; align-items: baseline; gap: var(--space-2); flex: 1 1 auto; min-width: 0; overflow: hidden; }
+#sidebar .lower-file-name { flex: 0 0 auto; max-width: 68%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-strong); font-weight: var(--weight-medium); }
+#sidebar .lower-file-dir { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; color: var(--fg-muted); font-size: var(--text-sm); }
 #sidebar .lower-end { display: flex; align-items: center; gap: 6px; flex: none; margin-left: auto; color: var(--fg-muted); font-size: var(--text-sm); line-height: 18px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 /* A count at a line's end at the caption size, as an age is; a word there (a machine, "Attached", what a file had done to
    it, a server's state) at the secondary size. */
@@ -96,10 +101,11 @@
 #sidebar .lower-mcp > .lower-reconnect { position: absolute; top: 50%; right: var(--space-1); width: 24px; height: 24px; transform: translateY(-50%); }
 /* The dropdown list over Sources, drawn as the page's menus are. */
 #sidebar .lower-pop {
-  position: fixed; inset: auto; margin: 0; max-height: 360px; overflow-y: auto; padding: var(--space-1);
+  position: fixed; inset: auto; margin: 0; max-height: min(60vh, 420px); overflow-y: auto; overscroll-behavior: contain; padding: var(--space-1);
   border: 1px solid var(--border-strong); border-radius: var(--radius-2xl); background: var(--overlay-bg); color: var(--fg); box-shadow: var(--shadow-lg);
 }
 #sidebar .lower-pop:popover-open { display: flex; flex-direction: column; }
+#sidebar .lower-pop > * { flex: none; }
 #sidebar .lower-pop .group-title { margin: var(--space-1) var(--space-2); }
 #sidebar .lower-query { margin: 0; padding: 0 var(--space-2) var(--space-1) calc(var(--space-2) + 16px + var(--space-2)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-muted); font-size: var(--text-sm); line-height: 18px; }
 

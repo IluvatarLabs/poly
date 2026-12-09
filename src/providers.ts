@@ -10,7 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { Options } from '@anthropic-ai/claude-agent-sdk';
-import { findCommand, namedProgram, resolveBinary, searchBinary, NATIVE_NAMES } from './binaries.ts';
+import { findCommand, namedProgram, onPath, resolveBinary, searchBinary, NATIVE_NAMES } from './binaries.ts';
 import { CODEX_COMPACT, CodexClient, codexCredits, codexUsageWindows, enabledSkills } from './codex.ts';
 import { AGENTS, PolyError, type Agent, type AgentInfo, type CustomAgent, type Diagnosis, type NativeAgent, type PlanUsage, type UsageAnswer } from './contract.ts';
 import { claudeProvider } from './final-machines/permissions.ts';
@@ -43,7 +43,8 @@ const antigravityBinary = (override?: string | null): string | null => {
  *
  * `connect`: for an agent that carries providers of its own, the command its own documentation names to connect a
  * provider, which Settings runs in a terminal tab at the user's click as it runs `install`; the agent keeps what it is
- * given, and Poly writes none of its files. `then`: what its documentation says to type once it runs. Omitted where the
+ * given, and Poly writes none of its files; its line starts with the program Poly runs for the agent in place of its own
+ * command (`connectLine`). `then`: what its documentation says to type once it runs. Omitted where the
  * agent's documentation names no command for connecting a provider (GitHub Copilot CLI uses `providers.json`,
  * `COPILOT_PROVIDER_*`, or `/model` inside a session; Junie uses `/account` inside a session, `--auth`, or environment
  * variables; siGit uses environment variables or `providers.toml` and ACP `authenticate`), and omitted for agents that
@@ -60,6 +61,8 @@ const HARNESSES: Harness[] = [
   { id: 'antigravity', name: 'Antigravity', commands: ['agy'], args: ['acp'], install: 'curl -fsSL https://antigravity.google/cli/install.sh | bash', freeAllowance: true },
   { id: 'opencode', name: 'OpenCode', commands: ['opencode'], args: ['acp'], install: 'curl -fsSL https://opencode.ai/install | bash', freeAllowance: true, freeModels: true,
     connect: { line: 'opencode auth login' } }, // https://opencode.ai/docs/cli/providers/
+  { id: 'dsh', name: 'DeepSeek Harness', commands: ['dsh'], args: ['--profile', 'acp'], install: 'npm install -g @deepseek-ai/dsh',
+    connect: { line: 'dsh web' } }, // https://github.com/deepseek-ai/dsh
   { id: 'github-copilot-cli', name: 'GitHub Copilot CLI', commands: ['copilot'], args: ['--acp'], install: 'curl -fsSL https://gh.io/copilot-install | bash', freeAllowance: true },
   { id: 'cursor', name: 'Cursor', commands: ['cursor-agent', 'agent'], args: ['acp'], install: 'curl https://cursor.com/install -fsS | bash', freeAllowance: true },
   { id: 'pi-acp', name: 'Pi', commands: ['pi-acp'], args: [], install: 'npm install -g @earendil-works/pi-coding-agent pi-acp',
@@ -83,6 +86,28 @@ const NATIVE_INSTALL: Record<string, string> = {
   codex: 'curl -fsSL https://chatgpt.com/codex/install.sh | sh',
 };
 
+/** Two paths to one program: the same, or the same file once links are followed. */
+const samePath = (a: string | null, b: string): boolean => {
+  if (a === null) return false;
+  if (a === b) return true;
+  try { return fs.realpathSync(a) === fs.realpathSync(b); } catch { return false; }
+};
+
+/**
+ * A connect line as it runs in the terminal tab. As its documentation writes it where the bare command on the login shell's
+ * `PATH` is the program Poly runs for the agent; else, where it starts with the agent's own command, that program in its
+ * place, so that the line runs it wherever it was found (DeepSeek Harness's `dsh`, found inside its desktop app, is on no
+ * `PATH` until the app links it: `binaries.ts` `installFolders`) or the one the user named for the agent; in single quotes
+ * where it is not all plain characters, as `remote.ts` `shellWord`. Never on Windows, whose terminals (PowerShell, cmd)
+ * would not run a quoted path as a command: there the line stays as written.
+ */
+function connectLine(line: string, commands: string[], program: string | null): string {
+  const first = line.split(' ', 1)[0];
+  if (!program || !commands.includes(first) || process.platform === 'win32' || samePath(onPath(first), program)) return line;
+  const word = /^[A-Za-z0-9@%_+=:,./-]+$/.test(program) ? program : `'${program.replace(/'/g, `'\\''`)}'`;
+  return `${word}${line.slice(first.length)}`;
+}
+
 /**
  * The agents Poly can run: Claude and Codex, installed or not; each offered agent, installed or not, one not found with
  * `installed` false and `command` null, for Settings › Agents to list; and the user's own, added by command in Settings,
@@ -100,7 +125,7 @@ export function agentInfos(custom: CustomAgent[]): AgentInfo[] {
     const command = namedProgram(harness.id) ?? found;
     return {
       id: harness.id, name: harness.name, kind: 'acp', installed: command !== null, command, args: [...harness.args], custom: false,
-      install: harness.install, connect: harness.connect ? { line: harness.connect.line, then: harness.connect.then ?? null } : null,
+      install: harness.install, connect: harness.connect ? { line: connectLine(harness.connect.line, harness.commands, command), then: harness.connect.then ?? null } : null,
       freeAllowance: harness.freeAllowance === true, freeModels: harness.freeModels === true, found,
     };
   });
@@ -115,7 +140,7 @@ export function agentInfos(custom: CustomAgent[]): AgentInfo[] {
 const ERROR_CATEGORIES: [string, RegExp][] = [
   // The CLI's own words that its session is gone, archived, or open in another client (following T3 Code and the Codex
   // TUI's `unarchive_prompt.rs`), read before "not found" names a missing install.
-  ['session-gone', /No conversation found with session ID|no rollout found for thread id|thread not found|Session not found:|Failed to rebuild agent:/i],
+  ['session-gone', /No conversation found with session ID|no rollout found for thread id|thread not found|Session not found:|Failed to rebuild agent:|session is not resumable:/i],
   ['session-archived', /session [^\n]{0,120}is archived|thread [^\n]{0,120}is archived/i],
   ['session-busy', /already has an active writer/i],
   // An empty pay-per-token balance is a limit too, matching each catalogue maker's documented error messages as well as
@@ -152,7 +177,7 @@ const DIAGNOSES: [Diagnosis, [RegExp, number][]][] = [
     [/approval required|missing approval|requires approval/i, 140],
   ]],
   ['auth', [
-    [/\b401\b|unauthori[sz]ed/i, 130], [/(?:expired|invalid)\s+(?:(?:access|refresh|id)\s+)?token|token\s+(?:has\s+)?expired|invalid_api_key/i, 140],
+    [/\b401\b|unauthori[sz]ed/i, 130], [/(?:expired|invalid)\s+(?:(?:access|refresh|id)\s+)?token|token\s+(?:has\s+)?expired|invalid_api_key|MISSING_CREDENTIAL|INVALID_CREDENTIAL/i, 140],
     [/failed refresh|refresh token|sign in/i, 120], [/account mismatch|wrong account/i, 120],
   ]],
   ['permissions', [

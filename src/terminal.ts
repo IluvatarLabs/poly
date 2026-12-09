@@ -4,15 +4,14 @@
 // anew shows it as it was; output goes out in small batches; and a closed tab's shell ends with every
 // process it started. The shells are the user's own, so no agent setting applies to them, and a chat
 // keeps as many terminals as the user opens.
-import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import os from 'node:os';
 import type * as Pty from 'node-pty';
 import { PolyError, type EngineEvent, type TerminalInfo, type Terminals } from './contract.ts';
 import { readJson, writeJson } from './log.ts';
+import { childProcesses, defaultLoginShell, killProcessGroup, loginShellArgs, openInTerminalApp, registeredShells } from './platform/index.ts';
 
 // Terminal tabs kept across a restart of Poly: each open shell's tab is saved by its id, chat, name, folder and shell
 // in `<data folder>/terminals.json`. After a restart, a chat's tabs are opened again with new shells in the same folders,
@@ -64,15 +63,17 @@ interface Shell {
 }
 
 let loaded: typeof Pty | null = null;
-// node-pty loads when a first terminal opens. npm installs its macOS helper without the execute bit, and no shell starts
-// without it, so it is set here.
+// node-pty loads when a first terminal opens. On POSIX, npm installs its helper without the execute bit, and no shell
+// starts without it, so it is set here. Windows ConPTY uses its native DLL/agent directly without `spawn-helper`.
 function ptys(): typeof Pty {
   if (!loaded) {
-    const helper = path.join(path.dirname(require.resolve('node-pty/package.json')), 'prebuilds', `${process.platform}-${process.arch}`, 'spawn-helper');
-    try {
-      fs.accessSync(helper, fs.constants.X_OK);
-    } catch {
-      try { fs.chmodSync(helper, 0o755); } catch { /* A missing helper fails at the start, in node-pty's own words. */ }
+    if (process.platform !== 'win32') {
+      const helper = path.join(path.dirname(require.resolve('node-pty/package.json')), 'prebuilds', `${process.platform}-${process.arch}`, 'spawn-helper');
+      try {
+        fs.accessSync(helper, fs.constants.X_OK);
+      } catch {
+        try { fs.chmodSync(helper, 0o755); } catch { /* A missing helper fails at the start, in node-pty's own words. */ }
+      }
     }
     loaded = require('node-pty') as typeof Pty;
   }
@@ -81,51 +82,28 @@ function ptys(): typeof Pty {
 
 // The user's login shell, from the environment the engine was given.
 function loginShell(): string {
-  const shell = process.env.SHELL;
-  return shell && path.isAbsolute(shell) && fs.existsSync(shell) ? shell : fs.existsSync('/bin/zsh') ? '/bin/zsh' : '/bin/sh';
+  return defaultLoginShell();
 }
 
 // The system's registered shells, never an arbitrary executable from a page request.
 export function terminalShells(): string[] {
-  const registered = fs.readFileSync('/etc/shells', 'utf8').split('\n').map(line => line.trim()).filter(line => line.startsWith('/'));
-  return [...new Set([loginShell(), ...registered])].filter(file => {
-    try { fs.accessSync(file, fs.constants.X_OK); return fs.statSync(file).isFile(); } catch { return false; }
-  });
+  return registeredShells();
 }
 
 export async function openEditorCommand(script: string, app: string): Promise<void> {
-  const paths: Record<string, string[]> = { Terminal: ['/System/Applications/Utilities/Terminal.app'], iTerm: ['/Applications/iTerm.app', '/Applications/iTerm2.app', path.join(os.homedir(), 'Applications/iTerm.app')] };
-  if (process.platform !== 'darwin' || !paths[app]?.some(file => fs.existsSync(file))) throw new PolyError('unavailable', 'Choose an installed Terminal or iTerm2 on this Mac.');
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'poly-editor-'));
-  const file = path.join(directory, 'Open.command');
   try {
-    fs.writeFileSync(file, '#!/bin/sh\nrm -f -- "$0"\nrmdir -- "$(dirname -- "$0")"\n' + script + '\n', { mode: 0o700 });
-    await new Promise<void>((resolve, reject) => execFile('/usr/bin/open', ['-a', app, file], { timeout: 10000 }, error => error ? reject(error) : resolve()));
-  } catch (error) { fs.rmSync(directory, { recursive: true, force: true }); throw error; }
+    await openInTerminalApp(script, app);
+  } catch (error) {
+    const message = (error as Error).message || String(error);
+    if (/Choose an installed|not found on PATH|not supported/i.test(message)) {
+      throw new PolyError('unavailable', message);
+    }
+    throw error;
+  }
 }
 
-// Every process a shell started, found before the shell ends, since its children are then adopted by launchd.
-function descendants(root: number): Promise<number[]> {
-  return new Promise(resolve => execFile('/bin/ps', ['-axo', 'pid=,ppid='], { maxBuffer: 4 * 1024 * 1024, timeout: 2000 }, (error, stdout) => {
-    if (error) return resolve([]);
-    const children = new Map<number, number[]>();
-    for (const line of String(stdout).trim().split('\n')) {
-      const [pid, ppid] = line.trim().split(/\s+/).map(Number);
-      if (pid && ppid) children.set(ppid, [...(children.get(ppid) ?? []), pid]);
-    }
-    const found = new Set<number>();
-    const queue = [...(children.get(root) ?? [])];
-    for (let next = 0; next < queue.length; next++) {
-      if (found.has(queue[next])) continue;
-      found.add(queue[next]);
-      queue.push(...(children.get(queue[next]) ?? []));
-    }
-    resolve([...found]);
-  }));
-}
-const signal = (pid: number, kind: NodeJS.Signals) => {
-  try { process.kill(pid, kind); } catch { /* It has gone already. */ }
-};
+// Every process a shell started, found before the shell ends, since its children are then adopted by launchd/init.
+const descendants = (root: number): Promise<number[]> => childProcesses(root);
 const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
 class ShellTerminals implements Terminals {
@@ -185,7 +163,7 @@ class ShellTerminals implements Terminals {
           if (!fs.statSync(folder).isDirectory() || this.shells.has(tab.id)) continue;
           const program = tab.shell && terminalShells().includes(tab.shell) ? tab.shell : loginShell();
           const shell: Shell = {
-            id: tab.id, chat: chatId, title: tab.title, cwd: folder, ...this.size(undefined, undefined), program, args: ['-l'], env: {}, pty: null,
+            id: tab.id, chat: chatId, title: tab.title, cwd: folder, ...this.size(undefined, undefined), program, args: loginShellArgs(program), env: {}, pty: null,
             exited: null, pieces: [], kept: 0, written: 0, pending: '', from: 0, timer: null, done: Promise.resolve(), settle: () => {}, open: true,
             chosen: tab.shell && program === tab.shell ? tab.shell : null, script: false,
           };
@@ -221,9 +199,10 @@ class ShellTerminals implements Terminals {
     try { folder = fs.realpathSync(cwd); } catch { throw new PolyError('unavailable', `There is no folder at ${cwd}.`); }
     if (!fs.statSync(folder).isDirectory()) throw new PolyError('unavailable', `${cwd} is not a folder.`);
     // A setup script runs via Bash with `set -xeo pipefail`, matching the Codex app and Orca's Setup runner.
+    const program = script === undefined ? chosen || loginShell() : 'bash';
     const shell: Shell = {
       id: randomUUID(), chat: chatId, title: title?.trim() || this.title(chatId), cwd: folder, ...this.size(cols, rows),
-      program: script === undefined ? chosen || loginShell() : 'bash', args: script === undefined ? ['-l'] : ['-c', `set -xeo pipefail\n${script}`],
+      program, args: script === undefined ? loginShellArgs(program) : ['-c', `set -xeo pipefail\n${script}`],
       env: { ...env }, pty: null, exited: null, pieces: [], kept: 0, written: 0, pending: '', from: 0, timer: null,
       done: Promise.resolve(), settle: () => {}, open: true, chosen: script === undefined && chosen ? chosen : null, script: script !== undefined,
     };
@@ -450,12 +429,13 @@ class ShellTerminals implements Terminals {
     const pty = shell.pty;
     if (!pty || shell.exited !== null) return;
     const started = await descendants(pty.pid);
-    pty.kill('SIGHUP');
-    for (const pid of started) { signal(-pid, 'SIGTERM'); signal(pid, 'SIGTERM'); }
+    if (process.platform === 'win32') pty.kill();
+    else pty.kill('SIGHUP');
+    for (const pid of started) killProcessGroup(pid, 'SIGTERM');
     const ended = await Promise.race([shell.done.then(() => true), wait(STOP_GRACE_MS).then(() => false)]);
     const left = ended ? [] : await descendants(pty.pid);
-    if (!ended) { signal(-pty.pid, 'SIGKILL'); signal(pty.pid, 'SIGKILL'); }
-    for (const pid of new Set([...started, ...left])) { signal(-pid, 'SIGKILL'); signal(pid, 'SIGKILL'); }
+    if (!ended) killProcessGroup(pty.pid, 'SIGKILL');
+    for (const pid of new Set([...started, ...left])) killProcessGroup(pid, 'SIGKILL');
     await Promise.race([shell.done, wait(STOP_GRACE_MS)]);
   }
 }

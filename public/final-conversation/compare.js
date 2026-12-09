@@ -1,0 +1,766 @@
+// Side-by-side agent output comparisons: Compare… dialog, split-pane layout placement via Poly's unified `placeTab`
+// (`shell.chatTabs.openToSide`), per-pane compare banner with live status/diff summary, and safe "Keep this one"
+// resolution (asking before archiving losing worktrees with uncommitted edits, new commits, or running turns).
+import { closeByOwner, el, icon, poly as page, settingsForHost, shell, tabRecords } from '../core.js';
+import { agentMark } from '../marks.js';
+
+const enc = encodeURIComponent;
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const COMPARE_ICON_PATH = 'M4 5.5A1.5 1.5 0 0 1 5.5 4h13A1.5 1.5 0 0 1 20 5.5v13a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 18.5zM12 4v16M7 9h2.5M14.5 9H17M7 13h2.5M14.5 13H17';
+
+let globalMounted = false;
+const banners = new Set();
+const groupStatusCache = new Map();
+const groupFetches = new Map();
+
+function compareIcon() {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('class', 'icon icon-compare');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS(SVG_NS, 'path');
+  path.setAttribute('d', COMPARE_ICON_PATH);
+  svg.append(path);
+  return svg;
+}
+
+function agentsForProject(project) {
+  if (project && typeof page.agentsOf === 'function') {
+    const list = page.agentsOf(project.id);
+    if (Array.isArray(list) && list.length) return list;
+    if (project.connection) return [];
+  }
+  return Array.isArray(page.state.agents) ? page.state.agents : [];
+}
+
+function agentNameOf(id, project = null) {
+  const list = agentsForProject(project);
+  return list.find(item => item.id === id)?.name || ({ claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity' }[id] ?? String(id || 'Agent'));
+}
+
+function cleanModel(model) {
+  if (!model) return '';
+  const at = String(model).lastIndexOf('@');
+  return (at > 0 ? String(model).slice(0, at) : String(model)).trim();
+}
+
+function labelForTarget(target, project = null) {
+  const name = agentNameOf(target.agent, project);
+  const model = cleanModel(target.model);
+  return model ? `${name} · ${model}` : name;
+}
+
+function projectForChat(chatId) {
+  if (!chatId) return page.state.project || null;
+  const summary = shell.chatSummary(chatId);
+  if (summary?.project) return shell.projectById(summary.project) || page.state.project || null;
+  if (page.state.chat?.id === chatId && page.state.project) return page.state.project;
+  return page.state.project || null;
+}
+
+function activeChatId() {
+  const activeBody = document.querySelector('.tab-body.tab-chat:not(.chat-away):not(.behind)');
+  if (activeBody?.dataset.chatId) return activeBody.dataset.chatId;
+  return page.state.chatId || null;
+}
+
+function activeComposerDraft() {
+  const field = document.querySelector('.tab-body.tab-chat:not(.chat-away):not(.behind) .composer textarea')
+    || document.querySelector('.composer textarea');
+  return typeof field?.value === 'string' ? field.value.trim() : '';
+}
+
+function clearActiveComposerIfMatches(promptText) {
+  const trimmed = String(promptText || '').trim();
+  if (!trimmed) return;
+  const field = document.querySelector('.tab-body.tab-chat:not(.chat-away):not(.behind) .composer textarea')
+    || document.querySelector('.composer textarea');
+  if (field && field.value.trim() === trimmed) {
+    if (typeof page.composer?.fill === 'function') {
+      page.composer.fill('');
+    } else {
+      field.value = '';
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+  }
+}
+
+function plural(n, singular, many = `${singular}s`) {
+  return `${n} ${n === 1 ? singular : many}`;
+}
+
+function describeLoserRisk(peer) {
+  const parts = [];
+  if (peer.running) parts.push('turn running');
+  if (typeof peer.dirtyFiles === 'number' && peer.dirtyFiles > 0) parts.push(`${plural(peer.dirtyFiles, 'uncommitted file')}`);
+  if (typeof peer.aheadCommits === 'number' && peer.aheadCommits > 0) parts.push(`${plural(peer.aheadCommits, 'new commit')}`);
+  if (peer.hasUnreviewedWork && (peer.dirtyFiles === null || peer.aheadCommits === null)) {
+    parts.push('git status unavailable');
+  }
+  return parts.length ? parts.join(' · ') : 'clean';
+}
+
+// ---- Shared Compare Group Status Sync -------------------------------------------------------------------------------
+
+function notifyBanners(group = null) {
+  for (const banner of banners) {
+    if (!group || banner.group() === group) banner.draw();
+  }
+}
+
+function refreshGroupStatus(group, connection = null, force = false) {
+  if (!group) return Promise.resolve(null);
+  const cached = groupStatusCache.get(group);
+  if (!force && cached && Date.now() - cached.at < 1500) return Promise.resolve(cached.data);
+  if (groupFetches.has(group)) return groupFetches.get(group);
+  const query = connection ? `?connection=${enc(connection)}` : '';
+  const pending = page.get(`/api/compare/${enc(group)}${query}`)
+    .then(data => {
+      groupStatusCache.set(group, { data, at: Date.now() });
+      notifyBanners(group);
+      return data;
+    })
+    .catch(() => null)
+    .finally(() => { groupFetches.delete(group); });
+  groupFetches.set(group, pending);
+  return pending;
+}
+
+// ---- Side-by-side Split Placement (via unified `placeTab` / `openToSide`) -------------------------------------------
+
+export async function openCompareLayout(chatIds, { group = null, connection = null } = {}) {
+  const ids = (chatIds || []).filter(Boolean);
+  if (!ids.length) return;
+  await shell.readProjects();
+
+  // If the right panel crowds a multi-pane compare, collapse it first so split panes keep full readability.
+  const panesEl = document.getElementById('panes');
+  const needed = ids.length * 320 + 24;
+  if (panesEl && panesEl.clientWidth < needed && shell.panelParts?.right?.api?.isOpen?.()) {
+    shell.panelParts.right.api.toggle();
+  }
+
+  await page.openChat(ids[0]);
+  await new Promise(resolve => requestAnimationFrame(resolve));
+
+  const gridWidth = Math.max(640, document.getElementById('panes')?.clientWidth || 1000);
+  // Placing peer i (1..N-1) at the root's right edge with size `gridWidth / (i + 1)` yields exact 1/N equal splits
+  // (50/50 for 2-way, 33/33/33 for 3-way) through `placeTab` + `placeNode` share persistence.
+  for (let i = 1; i < ids.length; i += 1) {
+    const slotWidth = Math.max(320, Math.round(gridWidth / (i + 1)));
+    shell.chatTabs.openToSide(ids[i], {
+      side: 'right',
+      focus: false,
+      target: { type: 'root', side: 'right', size: slotWidth },
+    });
+  }
+  if (group) void refreshGroupStatus(group, connection, true);
+}
+
+// ---- Resolution ("Keep this one") with Safe Dirty-Worktree Confirmation ---------------------------------------------
+
+async function confirmDirtyResolution(group, winnerId, result, connection, winnerLabel) {
+  let chosenDisposition = 'archive';
+  const rows = (result.riskyLosers || result.losers || []).map(peer => el('div', { class: 'compare-confirm-row' },
+    el('span', { class: 'compare-confirm-name' }, peer.label || peer.title || agentNameOf(peer.agent)),
+    el('span', { class: 'compare-confirm-detail' }, describeLoserRisk(peer)),
+  ));
+  const note = el('p', { class: 'compare-confirm-note' },
+    'Archived chats keep their transcript in History, and removed worktrees are snapshotted in Git and moved to Trash.');
+  const keepAllBtn = el('button', {
+    type: 'button',
+    class: 'btn',
+    onclick: event => {
+      chosenDisposition = 'keep-all';
+      const form = event.currentTarget.closest('form');
+      const primary = form?.querySelector('button[type="submit"]');
+      if (form && primary) form.requestSubmit(primary);
+    },
+  }, 'Keep all chats');
+
+  return shell.dialog({
+    title: 'Discard unreviewed work in other panes?',
+    className: 'dialog-wide',
+    body: [
+      el('p', { class: 'dialog-body' }, `Keeping ${winnerLabel} will stop and archive the other comparison chats:`),
+      el('div', { class: 'compare-confirm-list' }, ...rows),
+      note,
+    ],
+    extra: [keepAllBtn],
+    submit: 'Keep winner & archive others',
+    danger: true,
+    onSubmit: async () => {
+      const query = connection ? `?connection=${enc(connection)}` : '';
+      return page.post(`/api/compare/${enc(group)}/resolve${query}`, {
+        winnerId,
+        disposition: chosenDisposition,
+        force: true,
+      });
+    },
+  });
+}
+
+async function resolveCompare(group, winnerId, { disposition = 'archive', connection = null, winnerLabel = 'this chat' } = {}) {
+  const query = connection ? `?connection=${enc(connection)}` : '';
+  let res = await page.post(`/api/compare/${enc(group)}/resolve${query}`, { winnerId, disposition });
+  if (res?.needsConfirm) {
+    const confirmed = await confirmDirtyResolution(group, winnerId, res, connection, winnerLabel);
+    if (!confirmed) return false;
+    res = confirmed;
+  }
+  if (!res?.resolved) return false;
+
+  groupStatusCache.delete(group);
+  const closedIds = Array.isArray(res.closedIds) ? res.closedIds : [];
+  for (const id of closedIds) {
+    if (tabRecords.has(`chat:${id}`)) await closeByOwner(`chat:${id}`);
+  }
+  // Close the winner's side tab unconditionally when archiving losers: capture pointerdown on "Keep this one"
+  // already focused its scope (`page.state.chatId === winnerId`), so `'chat:' + winnerId` must close before
+  // `openChat(winnerId)` promotes it into `scopes[0]` and replaces any archived loser still in the main chat tab.
+  if (closedIds.length > 0 && tabRecords.has(`chat:${winnerId}`)) {
+    await closeByOwner(`chat:${winnerId}`);
+  }
+
+  await shell.readProjects();
+  if (closedIds.length > 0) {
+    await page.openChat(winnerId);
+  } else if (page.state.chatId === winnerId) {
+    await page.openChat(winnerId);
+  }
+  notifyBanners();
+  page.ui.toast(disposition === 'keep-all' || !closedIds.length ? 'Compare ended · all chats kept' : `Kept ${winnerLabel}`);
+  return true;
+}
+
+// ---- Compare Setup Dialog -------------------------------------------------------------------------------------------
+
+function defaultTargetsFor(project, sourceChatId) {
+  const host = settingsForHost(project?.connection || null);
+  const order = host?.order || ['claude', 'codex'];
+  const hidden = new Set(host?.hidden || []);
+  const installed = agentsForProject(project).filter(item => item.installed && !hidden.has(item.id));
+  const rank = id => (order.includes(id) ? order.indexOf(id) : order.length);
+  const sorted = [...installed].sort((a, b) => rank(a.id) - rank(b.id));
+  const fallback = sorted.length ? sorted.map(item => item.id) : ['claude', 'codex'];
+
+  const activeSel = sourceChatId && page.state.chat?.id === sourceChatId ? page.state.chat.selection : null;
+  const firstAgent = activeSel?.agent || host?.start?.agent || fallback[0] || 'claude';
+  const first = {
+    agent: firstAgent,
+    model: activeSel?.model ?? (host?.start?.agent === firstAgent ? host.start.model : null) ?? null,
+    effort: activeSel?.effort ?? (host?.start?.agent === firstAgent ? host.start.effort : null) ?? null,
+  };
+  const secondAgent = fallback.find(id => id !== firstAgent) || firstAgent;
+  const secondDef = host?.agentDefaults?.[secondAgent];
+  const second = {
+    agent: secondAgent,
+    model: secondDef?.model ?? null,
+    effort: secondDef?.effort ?? null,
+  };
+  return { targets: [first, second], orderedAgents: fallback, agentDefaults: host?.agentDefaults || {} };
+}
+
+export async function openCompareDialog(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const sourceChatId = typeof opts.chatId === 'string' ? opts.chatId : activeChatId();
+  const project = projectForChat(sourceChatId);
+  if (!project) {
+    page.ui.toast('Open a project to compare agents.');
+    return false;
+  }
+  const connection = project.connection || null;
+  const initialPrompt = typeof opts.prompt === 'string' && opts.prompt.trim()
+    ? opts.prompt.trim()
+    : activeComposerDraft();
+
+  const [worktreeStart, branchPoints] = await Promise.all([
+    project.standalone
+      ? Promise.resolve({ available: false, repository: null })
+      : page.get(`/api/projects/${enc(project.id)}/worktree`).catch(() => ({ available: false, repository: null })),
+    sourceChatId
+      ? page.post(`/api/chats/${enc(sourceChatId)}/branch-points`, {}).catch(() => [])
+      : Promise.resolve([]),
+  ]);
+
+  const worktreeAvailable = Boolean(!project.standalone && worktreeStart?.available);
+  const hasHistory = Array.isArray(branchPoints) && branchPoints.length > 0;
+  const latestPoint = hasHistory ? branchPoints[branchPoints.length - 1] : null;
+  const pickedPoint = opts.turn && hasHistory ? branchPoints.find(p => p.turn === opts.turn) || latestPoint : latestPoint;
+
+  const { targets: initialTargets, orderedAgents, agentDefaults } = defaultTargetsFor(project, sourceChatId);
+  const slots = initialTargets.map(target => ({ value: { ...target }, control: null }));
+
+  let contextMode = hasHistory ? 'fork' : 'fresh';
+  let isolationMode = worktreeAvailable ? 'worktree' : 'shared';
+
+  const slotsHost = el('div', { class: 'compare-slots' });
+  const addBtn = el('button', { type: 'button', class: 'compare-add-btn', onclick: () => addSlot() }, icon('plus'), 'Add 3rd agent');
+
+  function disposeControls() {
+    for (const slot of slots) {
+      slot.control?.dispose?.();
+      slot.control = null;
+    }
+  }
+
+  function renderSlots() {
+    disposeControls();
+    slotsHost.replaceChildren(...slots.map((slot, idx) => {
+      const pickerHost = el('div', { class: 'compare-slot-picker' });
+      const removeBtn = slots.length > 2
+        ? el('button', {
+          type: 'button',
+          class: 'icon-btn compare-slot-remove',
+          title: 'Remove agent',
+          'aria-label': `Remove agent ${idx + 1}`,
+          onclick: () => {
+            slots.splice(idx, 1);
+            renderSlots();
+          },
+        }, icon('close'))
+        : null;
+      const row = el('div', { class: 'compare-slot' },
+        el('span', { class: 'compare-slot-badge' }, String(idx + 1)),
+        pickerHost,
+        ...(removeBtn ? [removeBtn] : []),
+      );
+      if (typeof page.models?.control === 'function') {
+        slot.control = page.models.control(pickerHost, {
+          value: slot.value,
+          connection,
+          projectId: project.id,
+          onChange: next => { slot.value = { ...next }; },
+        });
+      } else {
+        pickerHost.textContent = agentNameOf(slot.value.agent, project);
+      }
+      return row;
+    }));
+    addBtn.hidden = slots.length >= 3;
+  }
+
+  function addSlot() {
+    if (slots.length >= 3) return;
+    const used = new Set(slots.map(s => s.value.agent));
+    const nextAgent = orderedAgents.find(id => !used.has(id)) || orderedAgents[0] || 'claude';
+    const def = agentDefaults?.[nextAgent];
+    slots.push({ value: { agent: nextAgent, model: def?.model ?? null, effort: def?.effort ?? null }, control: null });
+    renderSlots();
+  }
+
+  // Optional context toggle (Fork vs Fresh) shown only when starting from a chat with history.
+  const contextRadios = [];
+  let contextField = null;
+  const carryInput = el('input', { type: 'checkbox' });
+  const carryRow = el('label', { class: 'pick-row compare-carry-row', title: 'Copy uncommitted edits from the project folder into each new worktree' },
+    carryInput, el('span', { class: 'pick-name' }, 'Carry uncommitted local changes'));
+
+  function syncCarryVisibility() {
+    carryRow.hidden = !(isolationMode === 'worktree' && contextMode === 'fresh' && worktreeAvailable);
+  }
+
+  if (hasHistory) {
+    const makeCtx = (value, title, detail) => {
+      const radio = el('input', {
+        type: 'radio',
+        name: 'compare-context',
+        value,
+        checked: contextMode === value,
+        onchange: () => {
+          contextMode = value;
+          for (const item of contextRadios) item.card.classList.toggle('is-selected', item.value === contextMode);
+          syncCarryVisibility();
+        },
+      });
+      const card = el('label', { class: `compare-mode-card${contextMode === value ? ' is-selected' : ''}`, title: detail },
+        radio,
+        el('span', { class: 'compare-mode-copy' },
+          el('span', { class: 'compare-mode-title' }, title),
+          el('span', { class: 'compare-mode-desc' }, detail),
+        ),
+      );
+      contextRadios.push({ value, card });
+      return card;
+    };
+    const snippet = pickedPoint?.text ? `From “${pickedPoint.text.slice(0, 48).replace(/\s+/g, ' ')}”` : 'Branches from latest reply';
+    contextField = el('div', { class: 'field' },
+      el('span', null, 'Start from'),
+      el('div', { class: 'compare-mode-grid', role: 'radiogroup', 'aria-label': 'Start from' },
+        makeCtx('fork', 'Fork this chat', snippet),
+        makeCtx('fresh', 'Fresh chat', 'Clean context in this project'),
+      ),
+    );
+  }
+
+  // Workspace isolation selector (Isolated worktrees vs Shared folder).
+  const modeRadios = [];
+  const makeMode = (value, title, desc, disabled, tooltip) => {
+    const radio = el('input', {
+      type: 'radio',
+      name: 'compare-mode',
+      value,
+      checked: isolationMode === value,
+      disabled,
+      onchange: () => {
+        isolationMode = value;
+        for (const item of modeRadios) item.card.classList.toggle('is-selected', item.value === isolationMode);
+        syncCarryVisibility();
+      },
+    });
+    const card = el('label', {
+      class: `compare-mode-card${isolationMode === value ? ' is-selected' : ''}${disabled ? ' is-disabled' : ''}`,
+      title: tooltip,
+    },
+      radio,
+      el('span', { class: 'compare-mode-copy' },
+        el('span', { class: 'compare-mode-title' }, title),
+        el('span', { class: 'compare-mode-desc' }, desc),
+      ),
+    );
+    modeRadios.push({ value, card });
+    return card;
+  };
+  const modeField = el('div', { class: 'field' },
+    el('span', null, 'Workspace isolation'),
+    el('div', { class: 'compare-mode-grid', role: 'radiogroup', 'aria-label': 'Workspace isolation' },
+      makeMode(
+        'worktree',
+        'Isolated worktrees',
+        worktreeAvailable ? 'Dedicated worktree per agent' : 'Needs a Git repo with a commit',
+        !worktreeAvailable,
+        worktreeAvailable
+          ? 'Creates a separate Git worktree per agent so parallel edits never collide'
+          : 'Isolated worktrees require a Git repository with at least one commit',
+      ),
+      makeMode(
+        'shared',
+        'Shared folder',
+        'Read-only / Q&A in this folder',
+        false,
+        'Shares the current folder in Read only mode for safe parallel Q&A and planning',
+      ),
+    ),
+    carryRow,
+  );
+  syncCarryVisibility();
+
+  const promptInput = el('textarea', {
+    class: 'input compare-prompt',
+    rows: 3,
+    placeholder: 'Prompt to send to all selected agents simultaneously…',
+    'aria-label': 'Comparison prompt',
+  });
+  promptInput.value = initialPrompt;
+
+  const promptField = el('div', { class: 'field' }, el('span', null, 'Prompt'), promptInput);
+
+  return shell.dialog({
+    title: 'Compare agents',
+    className: 'dialog-wide compare-dialog',
+    body: [
+      el('div', { class: 'compare-dialog-stack' },
+        el('div', { class: 'field' }, el('span', null, 'Agents (2–3)'), slotsHost, addBtn),
+        ...(contextField ? [contextField] : []),
+        modeField,
+        promptField,
+      ),
+    ],
+    submit: 'Compare',
+    onOpen: () => {
+      renderSlots();
+      promptInput.focus();
+      promptInput.setSelectionRange(promptInput.value.length, promptInput.value.length);
+      promptInput.addEventListener('keydown', event => {
+        if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+          event.preventDefault();
+          const form = promptInput.closest('form');
+          const primary = form?.querySelector('button[type="submit"]');
+          if (form && primary) form.requestSubmit(primary);
+        }
+      });
+    },
+    onSubmit: async () => {
+      const prompt = promptInput.value.trim();
+      if (!prompt) {
+        promptInput.focus();
+        throw new Error('Enter a prompt to send to each agent.');
+      }
+      const targets = slots.map(slot => ({
+        agent: slot.value.agent,
+        model: slot.value.model ?? null,
+        effort: slot.value.effort ?? null,
+        access: isolationMode === 'shared' ? 'read' : 'edit',
+        label: labelForTarget(slot.value, project),
+      }));
+      const query = connection ? `?connection=${enc(connection)}` : '';
+      const created = await page.post(`/api/compare${query}`, {
+        projectId: project.id,
+        ...(contextMode === 'fork' && sourceChatId ? { sourceChatId, ...(pickedPoint?.turn ? { turn: pickedPoint.turn } : {}) } : {}),
+        targets,
+        mode: isolationMode,
+        prompt,
+        ...(isolationMode === 'worktree' && contextMode === 'fresh' && carryInput.checked ? { carry: true } : {}),
+      });
+      clearActiveComposerIfMatches(initialPrompt);
+      await openCompareLayout(created.chats.map(c => c.id), { group: created.group, connection });
+      const failed = Object.entries(created.sends || {}).filter(([, info]) => !info?.ok);
+      if (failed.length) {
+        const names = failed.map(([id, info]) => {
+          const c = created.chats.find(item => item.id === id);
+          return `${c?.compare?.label || c?.title || 'Agent'}: ${info.error || 'failed to send'}`;
+        }).join('; ');
+        page.ui.toast(`Compare started with warnings: ${names}`, { error: true });
+      }
+      return true;
+    },
+  }).finally(() => { disposeControls(); });
+}
+
+// ---- Global Entry Points (Header Button, Chat Menu, ⌘K Command) -----------------------------------------------------
+
+function installGlobalEntries() {
+  if (globalMounted) return;
+  globalMounted = true;
+
+  page.commands.register('chat.compare', {
+    title: 'Compare Agents…',
+    key: '⌥⇧⌘C',
+    run: arg => openCompareDialog(typeof arg === 'object' && arg ? arg : {}),
+  });
+
+  // Subtle Compare button in the top-right grid header controls (`.bar-end`), hidden when no project is open.
+  const barEnd = document.querySelector('.bar-end');
+  if (barEnd && !barEnd.querySelector('.bar-compare')) {
+    const keyHint = page.commands.keyLabel('chat.compare');
+    const compareBtn = el('button', {
+      type: 'button',
+      class: 'icon-btn bar-compare',
+      'aria-label': 'Compare agents',
+      title: keyHint ? `Compare agents… (${keyHint})` : 'Compare agents…',
+      onclick: () => openCompareDialog().catch(shell.fail),
+    }, compareIcon());
+    const syncBarButton = () => { compareBtn.hidden = !page.state.project; };
+    barEnd.prepend(compareBtn);
+    syncBarButton();
+    page.on('route', syncBarButton);
+    page.on('index', syncBarButton);
+  }
+
+  // Add "Compare agents…" to chat menus (chat tab `⋯` and sidebar right-click) via `shell.columns.items`.
+  const prevItems = shell.columns.items;
+  shell.columns.items = chatId => {
+    const base = typeof prevItems === 'function' ? prevItems(chatId) : [];
+    const summary = chatId ? shell.chatSummary(chatId) : null;
+    if (!summary || summary.sideParent || summary.archived) return base;
+    return [
+      ...base,
+      { label: 'Compare agents…', title: 'Run 2–3 agents side by side', run: () => openCompareDialog({ chatId }).catch(shell.fail) },
+    ];
+  };
+}
+
+// ---- Per-Pane Compare Banner ----------------------------------------------------------------------------------------
+
+export function mountCompare(scopePoly) {
+  installGlobalEntries();
+  const column = scopePoly.column;
+  if (!column || column.querySelector(':scope > .compare-banner')) return;
+
+  const markHost = el('span', { class: 'compare-banner-mark' });
+  const prefixNode = el('span', { class: 'compare-banner-prefix' }, 'Compare · ');
+  const nameNode = el('span', { class: 'compare-banner-name' });
+  const labelNode = el('span', { class: 'compare-banner-label' }, prefixNode, nameNode);
+  const modeBadge = el('span', { class: 'compare-badge' });
+  const statusHost = el('span', { class: 'compare-status' });
+  const keepFull = el('span', { class: 'compare-keep-full' }, 'Keep this one');
+  const keepShort = el('span', { class: 'compare-keep-short' }, 'Keep');
+  const keepBusy = el('span', { class: 'compare-keep-busy', hidden: true }, 'Keeping…');
+  const keepBtn = el('button', {
+    type: 'button',
+    class: 'compare-keep-btn',
+    'aria-label': 'Keep this one',
+    title: 'Keep this chat and archive the other comparison chats',
+  }, keepFull, keepShort, keepBusy);
+  const setKeepBusy = active => {
+    keepBtn.disabled = active;
+    keepFull.hidden = active;
+    keepShort.hidden = active;
+    keepBusy.hidden = !active;
+  };
+  const moreBtn = el('button', {
+    type: 'button',
+    class: 'icon-btn compare-more-btn',
+    'aria-label': 'Compare actions',
+    'aria-haspopup': 'menu',
+    title: 'Compare actions',
+  }, icon('more'));
+
+  const banner = el('div', { class: 'compare-banner', role: 'region', 'aria-label': 'Agent comparison', hidden: true },
+    el('div', { class: 'compare-banner-id' }, markHost, labelNode, modeBadge),
+    statusHost,
+    el('div', { class: 'compare-banner-actions' }, keepBtn, moreBtn),
+  );
+  column.prepend(banner);
+
+  let busy = false;
+  let lastGroup = null;
+  let wasRunning = false;
+
+  const currentChat = () => {
+    const id = scopePoly.state.chatId;
+    if (!id) return null;
+    const live = scopePoly.state.chat && scopePoly.state.chat.id === id ? scopePoly.state.chat : null;
+    const summary = shell.chatSummary(id);
+    if (!live && !summary) return null;
+    return {
+      id,
+      live,
+      summary,
+      compare: summary ? (summary.compare ?? null) : (live?.compare ?? null),
+      status: live?.status ?? summary?.status ?? 'idle',
+      last: summary?.last ?? live?.last?.status ?? null,
+      waitingFor: summary?.waitingFor ?? null,
+      agent: live?.turn?.agent ?? live?.selection?.agent ?? summary?.agent ?? null,
+      model: live?.turn?.model ?? live?.selection?.model ?? null,
+      project: scopePoly.state.project || projectForChat(id),
+    };
+  };
+
+  keepBtn.addEventListener('click', async () => {
+    const info = currentChat();
+    if (!info?.compare || busy) return;
+    busy = true;
+    setKeepBusy(true);
+    try {
+      const winnerLabel = info.compare.label || labelForTarget({ agent: info.agent, model: info.model }, info.project);
+      await resolveCompare(info.compare.group, info.id, {
+        disposition: 'archive',
+        connection: info.project?.connection || null,
+        winnerLabel,
+      });
+    } catch (error) {
+      shell.fail(error);
+    } finally {
+      busy = false;
+      setKeepBusy(false);
+    }
+  });
+
+  moreBtn.addEventListener('click', event => {
+    const info = currentChat();
+    if (!info?.compare) return;
+    const group = info.compare.group;
+    const connection = info.project?.connection || null;
+    const peers = (info.compare.peers || []).filter(id => shell.chatSummary(id) && !shell.chatSummary(id).archived);
+    const missingFromScreen = peers.filter(id => !shell.chatTabs.onScreen(id));
+    page.ui.menu(event.currentTarget, [
+      ...(missingFromScreen.length ? [{
+        label: 'Show all compare panes',
+        run: () => openCompareLayout(peers, { group, connection }).catch(shell.fail),
+      }] : []),
+      { label: 'Refresh status', run: () => { void refreshGroupStatus(group, connection, true); } },
+      '-',
+      {
+        label: 'End compare (keep all)',
+        run: () => resolveCompare(group, info.id, {
+          disposition: 'keep-all',
+          connection,
+          winnerLabel: info.compare.label || 'all chats',
+        }).catch(shell.fail),
+      },
+    ]);
+  });
+
+  function drawStatus(info, peerStatus) {
+    statusHost.replaceChildren();
+    if (info.status === 'running') {
+      const spinner = el('span', { class: 'compare-spinner', 'aria-hidden': 'true' });
+      const text = info.waitingFor === 'approval' ? 'Waiting for approval' : info.waitingFor === 'question' ? 'Needs answer' : 'Working…';
+      statusHost.append(spinner, el('span', null, text));
+      return;
+    }
+    if (info.compare.mode === 'worktree') {
+      const dirty = peerStatus?.dirtyFiles;
+      const ahead = peerStatus?.aheadCommits;
+      const parts = [];
+      if (typeof ahead === 'number' && ahead > 0) parts.push(plural(ahead, 'commit'));
+      if (typeof dirty === 'number' && dirty > 0) parts.push(plural(dirty, 'file'));
+      const hasEdits = parts.length > 0;
+      const gitUnknown = Boolean(peerStatus?.hasUnreviewedWork && (dirty === null || ahead === null) && !hasEdits);
+      const label = hasEdits ? parts.join(' · ') : info.last === 'failed' ? 'Failed' : gitUnknown ? 'Status unknown' : 'Clean';
+      const tone = info.last === 'failed' ? 'danger' : hasEdits ? 'ok' : gitUnknown ? 'warn' : '';
+      const tip = peerStatus?.changedPaths?.length
+        ? `Open Changes\n${peerStatus.changedPaths.join('\n')}`
+        : 'Open Changes for this worktree';
+      const btn = el('button', {
+        type: 'button',
+        class: 'compare-status-btn',
+        title: tip,
+        ...(tone ? { 'data-tone': tone } : {}),
+        onclick: () => { scopePoly.workbench?.review?.(); },
+      }, label);
+      statusHost.append(btn);
+      return;
+    }
+    const word = info.last === 'failed' ? 'Failed' : info.last === 'stopped' ? 'Stopped' : info.last === 'completed' ? 'Done' : 'Ready';
+    statusHost.append(el('span', { ...(info.last === 'failed' ? { style: 'color: var(--danger)' } : {}) }, word));
+  }
+
+  function draw() {
+    const info = currentChat();
+    if (!info?.compare) {
+      banner.hidden = true;
+      lastGroup = null;
+      wasRunning = false;
+      return;
+    }
+    banner.hidden = false;
+    const group = info.compare.group;
+    const connection = info.project?.connection || null;
+    const cached = groupStatusCache.get(group)?.data || null;
+    const peerStatus = cached?.peers?.find(p => p.id === info.id) || null;
+
+    if (lastGroup !== group) {
+      lastGroup = group;
+      void refreshGroupStatus(group, connection, !cached);
+    } else if (wasRunning && info.status !== 'running') {
+      void refreshGroupStatus(group, connection, true);
+    }
+    wasRunning = info.status === 'running';
+
+    const agentId = info.agent || peerStatus?.agent || 'claude';
+    const label = info.compare.label || labelForTarget({ agent: agentId, model: info.model }, info.project);
+    markHost.replaceChildren(agentMark(agentId, agentNameOf(agentId, info.project)));
+    nameNode.textContent = label;
+    labelNode.title = `Compare · ${label}`;
+
+    const isWorktree = info.compare.mode === 'worktree';
+    modeBadge.textContent = isWorktree ? 'Worktree' : 'Shared';
+    modeBadge.title = isWorktree
+      ? `Isolated worktree${peerStatus?.branch ? ` (${peerStatus.branch})` : ''}`
+      : 'Shared folder (Read-only)';
+
+    drawStatus(info, peerStatus);
+  }
+
+  const entry = {
+    group: () => currentChat()?.compare?.group || null,
+    draw,
+  };
+  banners.add(entry);
+
+  if (typeof ResizeObserver === 'function') {
+    new ResizeObserver(entries => {
+      const width = entries[0]?.contentRect?.width || 0;
+      column.classList.toggle('pane-body-narrow', width > 0 && width < 460);
+    }).observe(column);
+  }
+
+  scopePoly.on('chat', draw);
+  scopePoly.on('route', draw);
+  page.on('summary', summary => {
+    if (summary?.id && summary.id === scopePoly.state.chatId) draw();
+  });
+  draw();
+}

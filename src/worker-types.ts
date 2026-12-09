@@ -1,7 +1,7 @@
 // The worker protocol's shapes: the `start` config, what an adapter can call back, and the event vocabulary the engine
 // reads. Claude's SDK messages pass through unchanged, so their fields are listed here loosely.
 import type { Access, Agent, AgentCommand as Command, AgentSelector, Approval, ApprovalChoice, OwnSettings, PlanUsage, SubagentRecord } from './contract.ts';
-import type { ReviewTarget, SubagentProgress } from './contract.ts';
+import type { ReviewTarget, ServerAuth, SubagentProgress } from './contract.ts';
 
 import type { ComposeGoal, ComposeGoalInput } from './contract.ts';
 export interface WorkerConfig { nativeGoal?: Omit<ComposeGoalInput, 'action'> }
@@ -327,6 +327,11 @@ export interface WorkerCallbacks {
   /** Whether the agent took `folders` (an ACP agent without `sessionCapabilities.additionalDirectories` did not), once at its session's start. */
   folders(taken: boolean): void;
   /**
+   * An ACP agent's process, once at its start: OpenCode or Kilo as it said it is at `initialize` (`src/agent-server.ts`),
+   * else null.
+   */
+  server(report: ServerAuth | null): void;
+  /**
    * The folder the CLI's own session works in, each time it names it: Claude Code's `init` `cwd` each turn, and its
    * EnterWorktree's and ExitWorktree's results at once. Codex's and the ACP agents' adapters receive no report of a
    * session's folder changing, so they never call this.
@@ -461,6 +466,8 @@ export type ChildMessage =
   | { type: 'mcp'; list: McpStatus[] }
   /** As `WorkerCallbacks.folders`; `taken` false: the engine writes the notice "{agent} sees only {folder}". */
   | { type: 'folders'; taken: boolean }
+  /** As `WorkerCallbacks.server`, once at the process's start. */
+  | { type: 'server'; report: ServerAuth | null }
   /** As `WorkerCallbacks.folder`, whenever it comes: the chat follows its session there (`engine.ts` `follow`). */
   | { type: 'folder'; folder: string }
   /** Claude Code's Remote Control as it now stands, or the CLI's words where it could not be turned on or off. */

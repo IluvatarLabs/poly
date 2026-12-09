@@ -147,9 +147,15 @@ export interface ResolveOptions {
 }
 
 // The folders a program is looked for in after `PATH`: where installers and version managers put them, then the system's.
-function installFolders(command: string, env: Env, home: string, platform: string, systemBinDirs: string[]): string[] {
+// `dsh` is also the DeepSeek Harness desktop app's own command, which runs while the app is closed and is on `PATH` only
+// once the app's Manage dsh Command… links it (`apps/desktop/README.md`, "Bundled command runtime", "Terminal command");
+// looked for in both Applications folders, first, as Orca does (`dsh-acp-launch-spec.ts` `dshInstallDirectories`).
+function installFolders(command: string, env: Env, home: string, platform: string, systemBinDirs: string[], applicationRoots: string[]): string[] {
   const folders = [
     ...(command === 'codex' && env.CODEX_INSTALL_DIR ? [expandHome(env.CODEX_INSTALL_DIR, home)] : []),
+    ...(command === 'dsh' && platform === 'darwin'
+      ? applicationRoots.map(root => path.join(root, 'DeepSeek Harness.app/Contents/Resources/runtime/cli/bin'))
+      : []),
     path.join(home, '.local/bin'),
     path.join(home, 'bin'),
     path.join(home, '.npm-global/bin'),
@@ -186,13 +192,22 @@ function installFolders(command: string, env: Env, home: string, platform: strin
 export function findCommand(command: string, options: ResolveOptions = {}): string | null {
   const { env = process.env, home = os.homedir(), platform = process.platform, arch = process.arch } = options;
   const systemBinDirs = options.systemBinDirs ?? ['/opt/homebrew/bin', '/usr/local/bin'];
+  const applicationRoots = options.applicationRoots ?? ['/Applications', path.join(home, 'Applications')];
   const expanded = expandHome(command.trim(), home);
   if (!expanded) return null;
   if (path.isAbsolute(expanded)) return firstRunnable([expanded], platform, arch);
   if (/[/\\]/.test(expanded)) return null;
   const names = commandNames(expanded, platform);
-  const folders = [...searchPath(env, platform), ...installFolders(expanded, env, home, platform, systemBinDirs)];
+  const folders = [...searchPath(env, platform), ...installFolders(expanded, env, home, platform, systemBinDirs, applicationRoots)];
   return firstRunnable(folders.flatMap(folder => names.map(name => path.join(folder, name))), platform, arch);
+}
+
+/** The program a bare command names on the `PATH` alone, as a login shell finds it, never the install folders; else null. */
+export function onPath(command: string, options: ResolveOptions = {}): string | null {
+  const { env = process.env, platform = process.platform, arch = process.arch } = options;
+  if (!command || /[/\\]/.test(command)) return null;
+  const names = commandNames(command, platform);
+  return firstRunnable(searchPath(env, platform).flatMap(folder => names.map(name => path.join(folder, name))), platform, arch);
 }
 
 /** The programs configured by the user, by agent id; empty until set by the engine. */

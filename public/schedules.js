@@ -252,7 +252,7 @@ export function mountSchedules(host, leaveSettings) {
     try { await action(); await refreshSchedules(); }
     catch (error) { const line = row.querySelector('.setting-error'); line.textContent = error.message; line.hidden = false; }
   };
-  const openChat = id => { leaveSettings(); return poly.openChat(id); };
+  const openChat = id => { leaveSettings(); return poly.openChat(id, { reveal: true }); };
   function taskRow(task, runs) {
     const active = runs.find(running);
     const last = runs.find(run => !running(run)) || active;

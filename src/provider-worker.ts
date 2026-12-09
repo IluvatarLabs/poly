@@ -221,6 +221,7 @@ async function runProcess(config: WorkerConfig): Promise<void> {
     scheduled: count => send({ type: 'scheduled', count }),
     mcp: list => send({ type: 'mcp', list }),
     folders: taken => send({ type: 'folders', taken }),
+    server: report => send({ type: 'server', report }),
     folder: folder => send({ type: 'folder', folder }),
     remote: remote => send({ type: 'remote', remote }),
     waitTurn: () => {

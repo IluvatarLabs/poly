@@ -772,29 +772,6 @@ export function createComposer(view) {
   const footer = make('div', 'composer-footer');
   footer.append(whereChip, branchChip, remoteChip);
   footer.hidden = true;
-  // Switch-brief preview banner above the composer: when the selected agent will start a new or switched session, shows
-  // a one-line summary (`poly.brief.preview`) with the agent mark; clicking opens the Brief tab (`poly.brief.open()`) to
-  // inspect or edit. Fetched once per agent selection or turn end, never per render.
-  const switchLine = button('switch-note', '', () => poly.brief?.open?.());
-  switchLine.hidden = true;
-  let switchAsked = null;
-  function drawSwitch() {
-    const chat = view.chat();
-    const agent = sel?.agent;
-    const key = chat && agent && typeof poly.brief?.preview === 'function' ? JSON.stringify([chat.id, agent, chat.last?.turn || null, chat.status === 'running']) : null;
-    if (key === switchAsked) return;
-    switchAsked = key;
-    switchLine.hidden = true;
-    if (!key) return;
-    Promise.resolve(poly.brief.preview(agent)).then(preview => {
-      if (switchAsked !== key) return;
-      switchLine.hidden = !preview?.carries || typeof preview.words !== 'string';
-      if (!switchLine.hidden) {
-        switchLine.replaceChildren(view.mark(agent), make('span', 'switch-note-words', preview.words), svg('chevron-right'));
-        switchLine.title = 'Open what it will be told';
-      }
-    }, () => { if (switchAsked === key) switchLine.hidden = true; });
-  }
   // Missing-folder / restore banner directly above the composer.
   const worktreeBar = make('div', 'worktree-bar');
   worktreeBar.hidden = true;
@@ -822,7 +799,7 @@ export function createComposer(view) {
   function editFollowUp(...args) { return later('editFollowUp', args); }
   function deleteFollowUp(...args) { return later('deleteFollowUp', args); }
   function sendFollowUp(...args) { return later('sendFollowUp', args); }
-  node.append(plan, limitRow, worktreeBar, accessBar, followUpList, editBar, switchLine, form, footer);
+  node.append(plan, limitRow, worktreeBar, accessBar, followUpList, editBar, form, footer);
 
   // ---- Live task list (`ChatState.plan`): `createTaskList` -----------------------------------------------------------
   const drawPlan = () => tasks.draw();
@@ -1183,10 +1160,11 @@ export function createComposer(view) {
         for (const tree of trees) {
           const isPrimary = Boolean(tree.primary);
           const name = isPrimary ? 'Local (Primary)' : (tree.name || baseName(tree.top));
-          const detail = treeDetail(tree, name);
+          const detail = treeDetail(tree, name, trees);
           items.push({
             label: name,
             detail,
+            title: tree.top,
             checked: where.mode === 'local' && isPrimary,
             run: () => {
               if (isPrimary) chooseStart('local');
@@ -1232,11 +1210,12 @@ export function createComposer(view) {
       for (const tree of trees) {
         const isPrimary = Boolean(tree.primary);
         const name = isPrimary ? 'Local (Primary)' : (tree.name || baseName(tree.top));
-        const detail = treeDetail(tree, name);
+        const detail = treeDetail(tree, name, trees);
         const active = barePath(tree.top) === currentFolder;
         items.push({
           label: name,
           detail,
+          title: tree.top,
           checked: active,
           run: () => { if (!active) switchChatToFolder(chatId, project, tree.top, name); },
         });
@@ -1752,8 +1731,12 @@ export function createComposer(view) {
   function putBack(texts, items = []) {
     const head = texts.join('\n');
     if (head) {
+      const wasEmpty = !input.value;
       input.value = joined(head, input.value);
-      if (rich) rich.prepend(head); else input.setSelectionRange(head.length, head.length);
+      if (rich) {
+        if (wasEmpty) rich.setText(head, true);
+        else rich.prepend(head);
+      } else input.setSelectionRange(head.length, head.length);
     }
     if (items.length) { attachments = [...items, ...attachments]; drawAttachments(); }
     edited();
@@ -1883,6 +1866,7 @@ export function createComposer(view) {
     // Offered for ACP chats too: Fork chat's dialog lets the user pick the target agent, copying history and preparing a
     // switch brief when forking across agents (`src/engine.ts` `forkChat`).
     add('fork', 'Fork this conversation', () => poly.commands.run('chat.fork'), !made || stuck);
+    list.push({ name: 'compare', description: 'Compare 2–3 agents side by side', hint: '[prompt]', aliases: [], app: true, takesWords: true, disabled: !poly.state.project || away(), run: words => poly.commands.run('chat.compare', { prompt: words }) });
     return [...list, ...frameSideCommands()];
   }
   // `/side`: offered in every chat (explaining why when unavailable via `conversation.js` `openSideChat`). With multiple
@@ -1952,8 +1936,15 @@ export function createComposer(view) {
   // (`src/engine.ts`, `setCodexMemories`), and what Codex's screen writes after it, the chat shows.
   async function showMemories() {
     try {
-      const chatId = poly.state.chatId || await poly.ensureChat();
+      const startKey = chatKeyOf();
+      const made = poly.state.chatId ? null : await poly.ensureChat();
+      const chatId = poly.state.chatId || made;
       if (!chatId) return;
+      if (made && (chatKeyOf() === startKey || poly.state.chatId === made)) {
+        const kept = sel;
+        await Promise.resolve(poly.openChat(made)).catch(() => {});
+        if (poly.state.chatId === made) { sel = kept; update(); }
+      }
       const path = view.chatPath(chatId, 'memories');
       const now = await poly.get(path);
       if (!now.enabled) {
@@ -2409,23 +2400,35 @@ export function createComposer(view) {
     let made = null;
     let posted = null;
     let withdraw = null;
+    let activeKey = startKey;
     const WITHDRAWN = Symbol('withdrawn');
     const flightEntry = fromBox ? takeOff(startDraftKey) : null;
     const sendingEntry = text ? { text, after, chat: startChatId || null, taken: false, cancel: null, cancelling: false } : null;
     const pendingEntry = { kind: continuing ? 'continue' : 'send', cancel: null, cancelling: false };
-    // The send ended without reaching the agent: its text goes back in the box, and nothing else changed.
-    const dropped = () => {
+    const clearPending = () => {
+      if (pendingByChat.get(startKey) === pendingEntry) pendingByChat.delete(startKey);
+      if (activeKey !== startKey && pendingByChat.get(activeKey) === pendingEntry) pendingByChat.delete(activeKey);
+    };
+    // The send ended without reaching the agent: its text goes back in the box, and if a new chat was already created
+    // and remains on screen it is opened cleanly so `state.chat` is loaded for subsequent sends.
+    const dropped = async () => {
       if (settled) return;
       settled = true;
-      if (pendingByChat.get(startKey) === pendingEntry) pendingByChat.delete(startKey);
+      pendingEntry.cancel = null;
+      clearPending();
       if (sendingEntry) {
         view.deleteSending(startKey, sendingEntry);
         if (made) view.deleteSending(made, sendingEntry);
       }
-      if (flightEntry) giveBack(flightEntry, made, sending.filter(item => !item.refused));
       if (edits && editing?.turn === edits) editing = null;
       retry = null;
       view.announce('Cancelled.');
+      if (made && (chatKeyOf() === startKey || poly.state.chatId === made)) {
+        const kept = sel;
+        await Promise.resolve(poly.openChat(made)).catch(() => {});
+        if (poly.state.chatId === made) sel = kept;
+      }
+      if (flightEntry) giveBack(flightEntry, made, sending.filter(item => !item.refused));
       view.render();
       if (chatKeyOf() === startKey || (made && poly.state.chatId === made)) focus();
     };
@@ -2437,7 +2440,7 @@ export function createComposer(view) {
     };
     const cancelSend = async () => {
       if (settled || pendingEntry.cancelling) return;
-      if (!posted) { dropped(); return; }
+      if (!posted) { await dropped(); return; }
       cancelling(true);
       let outcome;
       try {
@@ -2447,7 +2450,7 @@ export function createComposer(view) {
         view.fail(`Couldn't cancel. ${error.message}`);
         return;
       }
-      if (outcome === 'withdrawn') { withdraw?.(); dropped(); return; }
+      if (outcome === 'withdrawn') { withdraw?.(); await dropped(); return; }
       cancelling(false);
       // Said where a person sees it, as the app's other short notices are (a toast, `role="status"`, so read out too):
       // Cancel came too late, and why nothing was taken back.
@@ -2455,8 +2458,8 @@ export function createComposer(view) {
     };
     pendingEntry.cancel = cancelSend;
     if (sendingEntry) sendingEntry.cancel = cancelSend;
-    pendingByChat.set(startKey, pendingEntry);
-    if (sendingEntry) view.setSending(startKey, sendingEntry);
+    pendingByChat.set(activeKey, pendingEntry);
+    if (sendingEntry) view.setSending(activeKey, sendingEntry);
     view.render();
     try {
       await saves.catch(() => {});
@@ -2464,8 +2467,43 @@ export function createComposer(view) {
       let chatId = startChatId;
       if (!chatId) {
         chatId = made = await poly.ensureChat();
-        if (settled) return;
+        if (settled) {
+          // Cancelled while `ensureChat` was in flight: open the created chat if the screen moved onto it, carrying
+          // back the restored draft and selection so the chat is never left unread for the next send.
+          if (made && (chatKeyOf() === startKey || poly.state.chatId === made)) {
+            const keptSel = sel;
+            const keptText = input.value;
+            const keptItems = attachments.slice();
+            if (keptText || keptItems.length) {
+              poly.store.set(startDraftKey, '');
+              poly.store.set(`${startDraftKey}:texts`, []);
+              poly.store.set(`${startDraftKey}:images`, undefined);
+            }
+            await Promise.resolve(poly.openChat(made)).catch(() => {});
+            if (poly.state.chatId === made) {
+              sel = keptSel;
+              if (keptText || keptItems.length) putBack(keptText ? [keptText] : [], keptItems);
+              view.render();
+              focus();
+            }
+          }
+          return;
+        }
         if (!chatId) throw new Error('This chat could not be made.');
+        // Re-key pending/sending tracking immediately from `new:<project>` to the created chat ID so Esc, Stop, and
+        // inline Cancel keep finding this in-flight send during upload and `POST /send`.
+        if (activeKey !== made) {
+          if (pendingByChat.get(activeKey) === pendingEntry) {
+            pendingByChat.delete(activeKey);
+            pendingByChat.set(made, pendingEntry);
+          }
+          if (sendingEntry) {
+            sendingEntry.chat = made;
+            view.rekeySending(activeKey, made);
+          }
+          activeKey = made;
+          view.render();
+        }
       }
       const images = sending.filter(item => typeof item.text !== 'string');
       if (images.length) {
@@ -2481,6 +2519,7 @@ export function createComposer(view) {
       ]);
       if (result === WITHDRAWN || settled) return;
       settled = true;
+      pendingEntry.cancel = null;
       if (sendingEntry) {
         sendingEntry.taken = true;
         sendingEntry.chat = chatId;
@@ -2489,7 +2528,7 @@ export function createComposer(view) {
         // the pending indicator).
         sendingEntry.turnless = !result?.steered && (!result?.turn || busyTurn);
         if (result?.message) sendingEntry.id = result.message;
-        if (startKey !== chatId) view.rekeySending(startKey, chatId);
+        if (activeKey !== chatId) view.rekeySending(activeKey, chatId);
       }
       if (result?.steered && result.message && text) setKept(chatId, [...keptOf(chatId), { id: result.message, text, turn: result.turn, after }]);
       if (flightEntry) landed(flightEntry);
@@ -2507,12 +2546,13 @@ export function createComposer(view) {
       }
     } catch (error) {
       if (settled) return;
-      if (error?.code === 'cancelled') { dropped(); return; }
+      if (error?.code === 'cancelled') { await dropped(); return; }
       settled = true;
+      pendingEntry.cancel = null;
       if (made && (chatKeyOf() === startKey || poly.state.chatId === made)) {
         const kept = sel;
         await Promise.resolve(poly.openChat(made)).catch(() => {});
-        sel = kept;
+        if (poly.state.chatId === made) sel = kept;
       }
       if (flightEntry) giveBack(flightEntry, made, sending.filter(item => !item.refused));
       if (error.code === 'unavailable' && poly.state.chatId) poly.worktree.check();
@@ -2521,7 +2561,8 @@ export function createComposer(view) {
         : view.fail(error.message, () => send({ continuing, offer, text: given, selection: chosen }));
     } finally {
       settled = true;
-      if (pendingByChat.get(startKey) === pendingEntry) pendingByChat.delete(startKey);
+      pendingEntry.cancel = null;
+      clearPending();
       if (sendingEntry && !sendingEntry.taken) {
         view.deleteSending(startKey, sendingEntry);
         if (made) view.deleteSending(made, sendingEntry);
@@ -2595,7 +2636,8 @@ export function createComposer(view) {
     if (!revKey || pendingByChat.has(revKey) || off() || !reviewOffered()) return;
     const delivery = poly.store.get('review-delivery', 'inline') === 'detached' ? 'detached' : 'inline';
     const entry = { kind: 'review' };
-    pendingByChat.set(revKey, entry);
+    let activeKey = revKey;
+    pendingByChat.set(activeKey, entry);
     update();
     let made = null;
     try {
@@ -2604,6 +2646,11 @@ export function createComposer(view) {
       if (!chatId) {
         chatId = made = await poly.ensureChat();
         if (!chatId) throw new Error('This chat could not be made.');
+        if (activeKey !== made && pendingByChat.get(activeKey) === entry) {
+          pendingByChat.delete(activeKey);
+          pendingByChat.set(made, entry);
+          activeKey = made;
+        }
       }
       const result = await poly.post(view.chatPath(chatId, 'review'), { ...selectionBody(), target, delivery });
       view.announce(`${view.agentName(sel.agent)} is working.`);
@@ -2614,6 +2661,7 @@ export function createComposer(view) {
       poly.ui.toast(`Failed to start code review. ${error.message}`, { error: true });
     } finally {
       if (pendingByChat.get(revKey) === entry) pendingByChat.delete(revKey);
+      if (activeKey !== revKey && pendingByChat.get(activeKey) === entry) pendingByChat.delete(activeKey);
       update();
     }
   }
@@ -3187,7 +3235,19 @@ export function createComposer(view) {
     }
   }
   // Progressively fold secondary toolbar labels to icons when the composer narrows (`fitBar`, shared with side chats).
-  function fit() { fitBar(bar, controls); }
+  // Skip redundant reflows during stream ticks when bar contents and visibility have not changed; resizes still trigger `fit`.
+  let lastFitSig = '';
+  const fitSignature = () => {
+    let flags = '';
+    for (const child of controls.children) flags += child.hidden ? '0' : '1';
+    for (const child of actions.children) flags += child.hidden ? '0' : '1';
+    return `${flags}:${bar.textContent}`;
+  };
+  function fit() {
+    if (!bar.isConnected || !bar.clientWidth) return;
+    fitBar(bar, controls);
+    lastFitSig = fitSignature();
+  }
   // The row's end too: plan usage's share coming or going beside its ring changes what the controls have.
   if (typeof ResizeObserver === 'function') { const watch = new ResizeObserver(fit); watch.observe(bar); watch.observe(actions); }
 
@@ -3272,7 +3332,6 @@ export function createComposer(view) {
     drawStart();
     drawWhere();
     drawRemote();
-    drawSwitch();
     footer.hidden = whereChip.hidden && branchChip.hidden && remoteChip.hidden;
     rich?.refresh();
     drawBar();
@@ -3285,7 +3344,7 @@ export function createComposer(view) {
     drawRing();
     drawAction();
     picker.update();
-    fit();
+    if (fitSignature() !== lastFitSig) fit();
   }
   // Re-evaluate missing/restored project folders when the project list refreshes.
   poly.on('index', () => update());
@@ -3320,7 +3379,7 @@ export function createComposer(view) {
   }
 
   return Object.assign(self, {
-    picker, update, syncSelection, route, send, stop, fill, insert, comment, dragOver, drop, dragEnd, edit, moveChat, take, restoreMessage, unrestoreMessage,
+    picker, update, syncSelection, route, send, stop, fill, insert, comment, dragOver, drop, dragEnd, edit, moveChat, take, restoreMessage, unrestoreMessage, resize,
     busy: () => Boolean(currentPending()),
     pending: () => pendingKind(),
     canCancelSend,

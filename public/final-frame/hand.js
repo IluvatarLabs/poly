@@ -1,6 +1,6 @@
 // Interactive overlays loaded lazily on first use (`core.js` `hand`): modal dialogs, context menus, tab menus
 // (rename, pin, close all), pane + menus, tab drag helpers, and the ⌘/ shortcut sheet (`keys.js`).
-import { poly, shell, el, icon, keyLabel, place, state, commands, fail, chatOfTab, tabRecords, paneHolding, recordLayout, liveIn, splitTab, maximizePane, restorePanes, frontOf, closableIn, closeMany, chatMenuOf, chatRenameOf, keepTab, contentPins, toggleContentPin, closeByOwner, shownTitle, nameTab, drawItem, bringFront, currentLayout, leavesOf, placeTab, changed } from '../core.js';
+import { poly, shell, el, icon, keyLabel, place, state, commands, fail, chatOfTab, tabRecords, paneHolding, recordLayout, liveIn, splitTab, maximizePane, restorePanes, frontOf, closableIn, closeMany, chatMenuOf, chatRenameOf, keepTab, contentPins, toggleContentPin, closeByOwner, shownTitle, nameTab, drawItem, bringFront, currentLayout, leavesOf, placeTab, changed, openToSide, newChatToSide, openableChats, toast } from '../core.js';
 
 // Its look comes first: the module is handed out once its sheet has come (`hand.css`), so nothing it draws shows unstyled.
 await new Promise((resolve, reject) => {
@@ -79,10 +79,35 @@ export function dialog({ title, body = [], submit = 'OK', cancel = 'Cancel', dan
     document.body.append(node);
     node.showModal();
     under?.classList.add('dialog-covered');
-    onOpen?.(node, finish);
-    const first = form.querySelector('input:not([type="checkbox"]), textarea, select');
-    if (first) { first.focus(); first.select?.(); }
-    else (focusCancel && dismiss ? dismiss : primary).focus();
+    // Track whether `onOpen` itself placed focus inside the form (`showModal()` automatically focuses the first
+    // focusable descendant, which may be an `extra` button or radio rather than the intended default control).
+    let openFocused = false;
+    if (onOpen) {
+      const prev = document.activeElement;
+      if (prev instanceof HTMLElement && form.contains(prev)) prev.blur();
+      onOpen(node, finish);
+      openFocused = Boolean(document.activeElement && document.activeElement !== node && form.contains(document.activeElement));
+    }
+    // Keep the active ("In use") key row visible when a scrollable multi-key provider list opens or switches provider/plan
+    // in a short window without stealing focus from the dialog's initial field.
+    const revealActiveKey = () => {
+      for (const list of form.querySelectorAll('.provider-key-list')) {
+        if (list.scrollTop > 0 || list.scrollHeight <= list.clientHeight) continue;
+        const active = [...list.querySelectorAll('.provider-key')].find(row => /^In use\b/i.test(row.querySelector('.provider-key-state')?.textContent?.trim() || ''));
+        active?.scrollIntoView({ block: 'nearest' });
+      }
+    };
+    if (node.classList.contains('settings-dialog')) {
+      requestAnimationFrame(revealActiveKey);
+      form.addEventListener('change', event => {
+        if (event.target?.tagName === 'SELECT') requestAnimationFrame(revealActiveKey);
+      });
+    }
+    if (!openFocused) {
+      const first = form.querySelector('input:not([type="checkbox"]), textarea, select');
+      if (first) { first.focus(); first.select?.(); }
+      else (focusCancel && dismiss ? dismiss : primary).focus();
+    }
   });
 }
 export const confirm = ({ title, body = '', confirm: label = 'OK', danger = false }) =>
@@ -244,6 +269,7 @@ export function menu(anchor, items) {
   const from = anchor instanceof Element ? anchor : anchor?.target instanceof Element ? anchor.target : null;
   let modal = null;
   try { modal = from?.closest('dialog:modal') || null; } catch { modal = from?.closest('dialog[open]') || null; }
+  if (openMenu?.isConnected) openMenu.hidePopover();
   (modal || document.body).append(node);
   node.showPopover();
   openMenu = node;
@@ -257,13 +283,18 @@ export function tabMenu(event, id, { pane = false } = {}) {
   const record = tabRecords.get(id);
   const leaf = record && paneHolding(recordLayout(record), id);
   if (!leaf) return;
-  // Split (⌘\, ⌥⌘\): splitting a terminal opens a new shell in a new pane beside it; any other tab moves beside its
-  // pane's others (`splitTab`).
-  const cannot = !(record.split || liveIn(leaf).length > 1);
-  const split = [
-    { label: 'Split right', key: commands.keyLabel('tab.split-right'), disabled: cannot, run: () => splitTab(record.id, 'right') },
-    { label: 'Split down', key: commands.keyLabel('tab.split-down'), disabled: cannot, run: () => splitTab(record.id, 'down') },
-  ];
+  // Split (⌘\, ⌥⌘\): splitting a terminal or browser tab opens a fresh sibling pane; a multi-tab pane moves the tab into
+  // a new pane; a 1-tab pane offers a submenu choosing what to open in the new split pane.
+  const direct = Boolean(record.split || liveIn(leaf).length > 1);
+  const split = direct
+    ? [
+      { label: 'Split right', key: commands.keyLabel('tab.split-right'), run: () => splitTab(record.id, 'right') },
+      { label: 'Split down', key: commands.keyLabel('tab.split-down'), run: () => splitTab(record.id, 'down') },
+    ]
+    : [
+      { label: 'Split right', key: commands.keyLabel('tab.split-right'), items: splitItems(leaf, 'right') },
+      { label: 'Split down', key: commands.keyLabel('tab.split-down'), items: splitItems(leaf, 'down') },
+    ];
   // The pane's ⋯ adds pane-level actions: Maximize or Restore (⇧⌘F), and its tabs by name when it holds more than one
   // so any scrolled-out tab is one click away.
   const full = currentLayout().view === 'full';
@@ -395,6 +426,85 @@ export function newTabMenu(anchor, paneId) {
   const here = { pane: paneId };
   if (side) items.push(...(shell.sideItem ? shell.sideItem(state.chatId, here) : [{ label: 'New side chat', key: commands.keyLabel('openSideChat'), disabled: !side.enabled, run: () => commands.run('openSideChat', { where: here }) }]));
   return menu(anchor, items);
+}
+
+// Items to open in a brand-new split pane (`right` or `down`) beside `leaf` when splitting a 1-tab pane.
+export function splitItems(leaf, side = 'right') {
+  const leafId = leaf?.id;
+  const resolveLeaf = () => leavesOf(currentLayout().root).find(item => item.id === leafId) || null;
+  const edgeTarget = () => {
+    const targetLeaf = resolveLeaf();
+    return targetLeaf ? { type: 'edge', leaf: targetLeaf, side, size: 'half', room: true } : null;
+  };
+  const project = state.project;
+  const items = [];
+  items.push({ label: 'New chat', run: () => Promise.resolve(newChatToSide(resolveLeaf(), side)).catch(fail) });
+  // Side chat in the new split pane (resolves target lazily on click so maximize/layout changes stay fresh).
+  const sideCmd = commands.list().find(item => item.id === 'openSideChat');
+  if (sideCmd && shell.sideItem) {
+    const built = shell.sideItem(state.chatId, () => {
+      const target = edgeTarget();
+      return target ? { pane: target } : null;
+    }).filter(entry => entry.label === 'New side chat');
+    if (built.length) items.push(...built);
+  }
+  const others = openableChats(12);
+  if (others.length) {
+    items.push({
+      label: 'Open chat',
+      items: others.map(chat => ({
+        label: chat.title,
+        detail: chat.projectId !== project?.id && chat.projectName ? chat.projectName : undefined,
+        run: () => {
+          const target = edgeTarget();
+          if (target) openToSide(chat.id, { side, target });
+        },
+      })),
+    });
+  }
+  if (project) {
+    items.push('-');
+    items.push({ label: 'New terminal', key: commands.keyLabel('terminal.new'), run: () => {
+      const target = edgeTarget();
+      if (target) poly.workbench?.terminal({ pane: target });
+    } });
+    const folders = Array.isArray(project.folders) ? project.folders : [];
+    if (folders.length > 1) {
+      const own = String((state.chat && state.chat.id === state.chatId ? state.chat.cwd : null) || project.path || '').replace(/\/+$/, '');
+      const name = path => path.split('/').filter(Boolean).pop() || path;
+      items.push({
+        label: 'New terminal in',
+        items: [
+          { label: folders.find(folder => folder.path.replace(/\/+$/, '') === own)?.name || name(own), title: own, run: () => { const target = edgeTarget(); if (target) poly.workbench?.terminal({ pane: target }); } },
+          ...folders.filter(folder => folder.path.replace(/\/+$/, '') !== own).map(folder => ({
+            label: folder.name || name(folder.path), title: folder.path, disabled: folder.available === false,
+            run: () => { const target = edgeTarget(); if (target) poly.workbench?.terminal({ pane: target, folder: folder.path }); },
+          })),
+        ],
+      });
+    }
+    if (poly.browser?.available) {
+      items.push({ label: 'New browser tab', key: commands.keyLabel('tab.new'), run: () => {
+        const target = edgeTarget();
+        if (target) Promise.resolve(poly.browser.open({ pane: target })).catch(fail);
+      } });
+    }
+    if (commands.list().some(item => item.id === 'file.new')) {
+      items.push({ label: 'New file', key: commands.keyLabel('file.new'), run: () => {
+        const target = edgeTarget();
+        if (target) commands.run('file.new', { pane: target });
+      } });
+    }
+    items.push({ label: 'Open file…', key: commands.keyLabel('file.find'), run: () => {
+      const target = edgeTarget();
+      if (target) poly.workbench?.quickOpen?.({ pane: target });
+    } });
+  }
+  return items;
+}
+
+export function splitMenu(anchor, leaf, side = 'right') {
+  return menu(anchor, splitItems(leaf, side));
 }
 
 function pinTab(record, pinned) {

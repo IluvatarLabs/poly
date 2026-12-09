@@ -22,6 +22,13 @@ import WebKit
 @MainActor
 final class BrowserPageView: WKWebView {
     var tab = ""
+    var onFocus: (() -> Void)?
+
+    override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        if accepted { onFocus?() }
+        return accepted
+    }
 }
 
 @MainActor
@@ -48,6 +55,8 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
         var downloads = 0
         var quietDialogs = false
         var quietDownloads = false
+        /// Per-tab document zoom multiplier (`0.5...3.0`, default `1.0`), composed with `parent.pageZoom`.
+        var tabZoom: CGFloat = 1.0
         /// A save panel of this tab's is showing: a second download waits for none.
         var saving = false
         init(view: BrowserPageView, surface: NSView) {
@@ -150,6 +159,10 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
             changed(tab)
         case "stop": view.stopLoading()
         case "focus": view.window?.makeFirstResponder(view)
+        case "zoom":
+            let percent = min(300, max(50, (input["percent"] as? NSNumber)?.doubleValue ?? 100))
+            tab.tabZoom = CGFloat(percent) / 100
+            view.pageZoom = parent.pageZoom * tab.tabZoom
         case "layout": try layout(tab, input, parent: parent)
         case "freeze":
             // A still picture of the page, which the page shows in the view's place while something is drawn over it.
@@ -181,10 +194,14 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
         // project's `.env` and send it out; the page itself still opens and shows.
         let view = BrowserPageView(frame: .zero, configuration: config)
         view.tab = id
+        view.pageZoom = parent.pageZoom
         view.isInspectable = true
         view.allowsBackForwardNavigationGestures = true
         view.navigationDelegate = self
         view.uiDelegate = self
+        view.onFocus = { [weak self] in
+            self?.emit?(["kind": "focus", "id": id])
+        }
         let surface = NSView(frame: .zero)
         surface.wantsLayer = true
         surface.layer?.masksToBounds = true
@@ -220,7 +237,7 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
     }
 
     /// The view over the tab's stage: the page gives the stage's place in its own units, which the window's zoom
-    /// scales (`Bridge.zoom`), and the page inside is drawn at the same zoom.
+    /// scales (`Bridge.zoom`), and the page inside is drawn at `parent.pageZoom * tab.tabZoom`.
     private func layout(_ tab: Tab, _ input: [String: Any], parent: WKWebView) throws {
         tab.surface.isHidden = input["visible"] as? Bool != true
         guard !tab.surface.isHidden else {
@@ -238,8 +255,9 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
         tab.surface.frame = NSRect(
             x: x, y: parent.isFlipped ? y : parent.bounds.height - y - frame.height, width: frame.width,
             height: frame.height)
-        tab.surface.setBoundsSize(NSSize(width: width, height: height))
+        tab.surface.setBoundsSize(frame)
         tab.view.frame = tab.surface.bounds
+        tab.view.pageZoom = zoom * tab.tabZoom
     }
 
     private func close(_ id: String) {
@@ -281,36 +299,54 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
 
     /// ⌘R, ⌘. , ⌘[ and ⌘] act on the page in the view that holds the focus, before the menu bar's own items (Back and
     /// Forward there go through the chats); ⌘L, ⌘F, ⌘T and ⌘W go to the page's tab (its address, its find, a new tab
-    /// beside it, its close), with the focus given back to Poly's page. A local monitor sees the key before any view or
-    /// menu does, and only while a browser view is the window's first responder.
+    /// beside it, its close), with the focus given back to Poly's page; ⌃=, ⌃+, ⌃- and ⌃0 zoom the focused browser tab
+    /// alone without moving focus. A local monitor sees the key before any view or menu does, and only while a browser
+    /// view is the window's first responder.
     private func watchKeys() {
         guard keyMonitor == nil else { return }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
-                let key = event.charactersIgnoringModifiers?.lowercased()
-            else { return event }
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                .subtracting([.numericPad, .function])
+            guard let key = event.charactersIgnoringModifiers?.lowercased() else { return event }
             let number = event.windowNumber
-            let took = MainActor.assumeIsolated { self?.key(key, window: number) ?? false }
+            let took = MainActor.assumeIsolated { self?.key(key, modifiers: flags, window: number) ?? false }
             return took ? nil : event
         }
     }
 
     /// Whether the key went to the browser view that holds the window's focus.
-    private func key(_ key: String, window number: Int) -> Bool {
+    private func key(_ key: String, modifiers: NSEvent.ModifierFlags, window number: Int) -> Bool {
         guard let window = NSApp.window(withWindowNumber: number),
             let view = window.firstResponder as? BrowserPageView, let tab = tabs[view.tab], tab.view === view
         else { return false }
-        switch key {
-        case "r": view.reload()
-        case ".": view.stopLoading()
-        case "[": view.goBack()
-        case "]": view.goForward()
-        case "l", "f", "t", "w":
-            if let parent { window.makeFirstResponder(parent) }
-            emit?(["kind": "key", "id": view.tab, "key": key])
-        default: return false
+        if modifiers == .command {
+            switch key {
+            case "r": view.reload()
+            case ".": view.stopLoading()
+            case "[": view.goBack()
+            case "]": view.goForward()
+            case "l", "f", "t", "w":
+                if let parent { window.makeFirstResponder(parent) }
+                emit?(["kind": "key", "id": view.tab, "key": key])
+            default: return false
+            }
+            return true
         }
-        return true
+        if modifiers == .control || modifiers == [.control, .shift] {
+            switch key {
+            case "=", "+":
+                emit?(["kind": "key", "id": view.tab, "key": "zoom-in"])
+                return true
+            case "-" where modifiers == .control:
+                emit?(["kind": "key", "id": view.tab, "key": "zoom-out"])
+                return true
+            case "0" where modifiers == .control:
+                emit?(["kind": "key", "id": view.tab, "key": "zoom-reset"])
+                return true
+            default: return false
+            }
+        }
+        return false
     }
 
     // MARK: What the page is told.

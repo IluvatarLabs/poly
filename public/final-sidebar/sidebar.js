@@ -1,7 +1,7 @@
-// Lazy-loaded sidebar actions for multi-selection (selection bar, Remove from project, Archive) and ⇧Esc Clear all
+// Lazy-loaded sidebar actions for multi-selection (selection bar, bulk Tag, Remove from project) and ⇧Esc Clear all
 // unreads. Loaded by `sidebar.js` on first use.
 import { poly, shell } from '../core.js';
-import { editTags, historySummaries, holdsWork, isSideChat, manyArchiveWords, newTagOn, summaryOf, tagDot } from '../projects.js';
+import { editTags, historySummaries, isSideChat, newTagOn, summaryOf, tagDot } from '../projects.js';
 import { anyUnread, markAllRead } from '../sidebar.js';
 
 const { el, icon } = poly.ui;
@@ -112,34 +112,6 @@ export async function removeSelectedFromProjects({ selection, render }) {
     error: result.errors.length > 0, ...(entry ? { action: 'Undo', run: () => Promise.resolve(entry.undo()).catch(shell.fail) } : {}),
   });
   render();
-}
-export async function archiveMany(ids) {
-  const chats = ids.map(id => shell.chatSummary(id) || historySummaries.get(id)).filter(chat => chat && !chat.archived);
-  if (!chats.length) return;
-  // Confirm via the engine's holdsWork check, naming any scheduled tasks that would be removed with the chats.
-  const running = chats.some(holdsWork);
-  if (!await poly.ui.confirm(await manyArchiveWords(chats, running))) return;
-  const change = async (targets, archived, stop = false) => {
-    const results = await Promise.allSettled(targets.map(async id => {
-      const summary = await poly.post(`/api/chats/${encodeURIComponent(id)}/update`, { archived, stop });
-      shell.applySummary(summary); return id;
-    }));
-    const failures = results.filter(result => result.status === 'rejected');
-    if (failures.length) poly.ui.toast(failures.map(result => result.reason.message).join('; '), { error: true });
-    return results.filter(result => result.status === 'fulfilled').map(result => result.value);
-  };
-  const done = await change(chats.map(chat => chat.id), true, running);
-  // The window leaves an archived open chat first, as Archive of one does (`projects.js` `archiveChat`), so that the
-  // notice with its Undo, which opening another chat takes away, is not taken away at once.
-  if (poly.state.chatId && done.includes(poly.state.chatId) && poly.state.project) await poly.openProject(poly.state.project.id);
-  if (done.length) {
-    const restore = async value => {
-      const changed = await change(done, value);
-      if (changed.length !== done.length) throw new Error('Some chats could not be restored. See the reported errors.');
-    };
-    const entry = poly.undo.push({ location: { chatId: done[0] }, label: 'Archived chats restored', undo: () => restore(false), redo: () => restore(true) });
-    if (done.length === chats.length) poly.ui.toast(`Archived ${done.length} chats`, { action: 'Undo', run: () => Promise.resolve(entry.undo()).catch(shell.fail) });
-  }
 }
 // ⇧Esc (Clear all unreads): confirms once with a "Don’t ask me again" checkbox stored under `clear-unreads-ask`.
 // Returns false when no chat is unread so the key propagates normally (`keys.js`).

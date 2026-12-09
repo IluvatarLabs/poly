@@ -328,7 +328,13 @@ export function checks(poly, kit, host, repos = new Map()) {
     // Not where the reading was refused (gh not signed in, not there), nor where it found no Git remote: an attached
     // request would be refused alike.
     if (scope && !now?.error && reading?.remote !== false) {
-      more.push(...(more.length ? ['-'] : []), { label: reading?.pr ? `Attach another ${hostOf(reading).noun}…` : `Attach ${hostOf(reading || {}).noun}…`, run: () => attachExisting().catch(say) });
+      const prItems = [
+        { label: reading?.pr ? `Attach another ${hostOf(reading).noun}…` : `Attach ${hostOf(reading || {}).noun}…`, run: () => attachExisting().catch(say) },
+      ];
+      if (poly.state.project && !poly.state.project.standalone && hostOf(reading || {}).name === 'GitHub') {
+        prItems.push({ label: 'Start chat on PR…', run: () => import('../projects.js').then(module => module.startPrChat(poly.state.project.id)).catch(say) });
+      }
+      more.push(...(more.length ? ['-'] : []), ...prItems);
     }
     if (more.length) {
       const menuButton = iconButton('more', 'More', () => poly.ui.menu(menuButton, more));
@@ -609,8 +615,10 @@ export function checks(poly, kit, host, repos = new Map()) {
     const input = poly.ui.el('input', { class: 'input', placeholder: 'Paste a pull request or merge request link', 'aria-label': 'Link' });
     await shell.dialog({ title: 'Attach pull or merge request', body: [input], submit: 'Attach', onSubmit: async () => {
       if (poly.state.project?.id !== project) throw new Error('The project changed. Open Attach again.');
+      const hadChat = Boolean(poly.state.chatId);
       const id = await poly.ensureChat();
       if (!id) throw new Error('No chat is available.');
+      if (!hadChat && poly.state.chatId === id) await poly.openChat(id);
       await poly.post(kit.api('/api/checks/attach'), { url: input.value.trim() });
       await read(true);
       return true;

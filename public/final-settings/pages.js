@@ -117,7 +117,7 @@ function rowNode(spec) {
   const tip = spec.tip || null;
   const node = el('div', { class: `setting${body ? ' has-body' : ''}`, dataset: { keywords: [spec.keywords, tip].filter(Boolean).join(' '), row: spec.id } },
     el('div', { class: 'setting-text' }, el('span', { class: `setting-name${spec.untitled ? ' sr-only' : ''}`, title: tip }, spec.title),
-      hint ? el('span', { class: 'setting-hint' }, hint) : null, error),
+      hint ? el('span', { class: 'setting-hint' }, hint) : null, spec.warning ? el('span', { class: 'setting-error' }, spec.warning) : null, error),
     el('div', { class: 'setting-control' }, ...[spec.controls ? spec.controls() : null].flat().filter(Boolean)),
     body ? el('div', { class: 'setting-body' }, body) : null);
   node.showError = (text, ...extra) => { error.replaceChildren(text || '', ...extra); error.hidden = !text; };
@@ -331,7 +331,7 @@ function general() {
   };
   const viewerChoices = readViewers();
   const activeTypes = Object.keys(viewerChoices).sort();
-  const commonTypes = ['md', 'html', 'json', 'pdf', 'png', 'txt', 'ts', 'js'];
+  const commonTypes = ['html', 'md', 'svg', 'csv', 'json', 'pdf', 'png', 'txt', 'ts', 'js'];
   const externalApps = (editors || []).filter(app => app.kind !== 'terminal').map(app => [`external:${app.app}`, app.name]);
   const addViewer = ext => {
     const clean = String(ext || '').trim().replace(/^\.+/, '').toLowerCase();
@@ -342,9 +342,60 @@ function general() {
     draw('general');
     rowOf('file-viewers')?.querySelector(`[data-ext="${CSS.escape(clean)}"] select`)?.focus();
   };
+  const viewerOptionsFor = ext => {
+    if (/^(?:html|htm)$/.test(ext)) {
+      return [
+        ['', 'Text editor (Source)'],
+        ...(poly.browser?.available ? [['browser', 'Browser tab']] : []),
+        ['browser-external', 'Default browser'],
+        ['external:', 'Default app'],
+        ...externalApps,
+      ];
+    }
+    if (/^(?:md|markdown|mdx)$/.test(ext)) {
+      return [
+        ['', 'Built-in (Last used)'],
+        ['preview', 'Preview'],
+        ['split', 'Side by side'],
+        ['source', 'Source'],
+        ['external:', 'Default app'],
+        ...externalApps,
+      ];
+    }
+    if (ext === 'svg') {
+      return [
+        ['', 'Built-in'],
+        ['preview', 'Preview (Image)'],
+        ['source', 'Source (XML)'],
+        ['external:', 'Default app'],
+        ...externalApps,
+      ];
+    }
+    if (/^(?:csv|tsv)$/.test(ext)) {
+      return [
+        ['', 'Built-in'],
+        ['preview', 'Table'],
+        ['source', 'Source (Raw text)'],
+        ['external:', 'Default app'],
+        ...externalApps,
+      ];
+    }
+    return [
+      ['', 'Built-in'],
+      ['external:', 'Default app'],
+      ...externalApps,
+    ];
+  };
+  const fallbackViewerLabel = value => ({
+    browser: 'Browser tab',
+    'browser-external': 'Default browser',
+    split: 'Side by side',
+    preview: 'Preview',
+    source: 'Source',
+  }[value] || value.replace(/^external:/, '') || 'Default app');
   const fileViewers = {
     id: 'file-viewers', title: 'File viewers by type',
-    keywords: 'file viewers viewer type extension md markdown html json pdf png source preview open external app',
+    keywords: 'file viewers viewer type extension md markdown html htm svg csv tsv json pdf png source preview split table browser render open external app',
     controls: () => {
       const addBtn = el('button', {
         type: 'button', class: 'btn', title: 'Override how specific file extensions open', 'aria-haspopup': 'menu',
@@ -366,13 +417,8 @@ function general() {
     ...(activeTypes.length ? {
       body: () => el('div', { class: 'settings-viewers' }, ...activeTypes.map(ext => {
         const value = Object.hasOwn(viewerChoices, ext) ? String(viewerChoices[ext] || '') : '';
-        const options = [
-          ['', 'Built-in'],
-          ...(/^(?:md|markdown|mdx)$/.test(ext) ? [['preview', 'Preview'], ['source', 'Source']] : []),
-          ['external:', 'Default app'],
-          ...externalApps,
-        ];
-        if (value && !options.some(([key]) => key === value)) options.push([value, value.replace(/^external:/, '') || 'Default app']);
+        const options = viewerOptionsFor(ext);
+        if (value && !options.some(([key]) => key === value)) options.push([value, fallbackViewerLabel(value)]);
         options.push(['\u0000other', 'Other…']);
         const picker = select(options, value, async (next, node) => {
           if (next === '\u0000other') {
@@ -1145,6 +1191,7 @@ function agents() {
     const added = (settings.agents || []).find(item => item.id === agent.id);
     const program = agent.custom ? {
       id: `agent:${agent.id}`, title: 'Command', label: agent.name, hint: [added?.command || agent.command || '', ...(added?.args || agent.args || [])].join(' ').trim(),
+      warning: oldServerWords(agent),
       keywords: `agent acp custom ${agent.name} ${added?.command || ''}`,
       controls: () => button('Remove', () => saveEngine(rowOf(`agent:${agent.id}`), { agents: (settings.agents || []).filter(item => item.id !== agent.id) })
         .then(ok => ok && shell.readAgents().catch(shell.fail))),
@@ -1152,7 +1199,8 @@ function agents() {
       // Resolved executable path or "not found" state with one-click install button.
       id: `agent:${agent.id}`, title: 'Program', label: agent.name,
       hint: () => (agent.installed && agent.command ? cutPath(agent.command) : 'Not found on this host'),
-      keywords: `agent program executable path binary install ${agent.name} ${agent.command || ''}`,
+      warning: oldServerWords(agent),
+      keywords: `agent program executable path binary install ${agent.id} ${agent.name} ${agent.command || ''}`,
       controls: () => [!agent.installed ? installButton(agent) : null, button('Change…', () => changeProgram(agent))],
     };
     const listed = hasModelCatalog(agent) ? models.get(agent.id) : null;
@@ -1201,7 +1249,7 @@ function agents() {
     heading: 'Available to install',
     rows: missing.map(agent => ({
       id: `agent:${agent.id}`, title: named(agent), label: agent.name,
-      keywords: `agent acp offered not installed install set up program path ${agent.freeAllowance ? 'free allowance ' : ''}${agent.name}`,
+      keywords: `agent acp offered not installed install set up program path ${agent.freeAllowance ? 'free allowance ' : ''}${agent.id} ${agent.name}`,
       controls: () => [installButton(agent), button('Choose program…', () => changeProgram(agent))],
     })),
   }] : [];
@@ -1211,6 +1259,14 @@ function agents() {
   };
   return [{ heading: 'New chats start with', rows: [start, ...natives] }, { rows: [...switching, permissions(), ...composeAgentRows().rows, ...(settingsHost ? [] : [historyRow(settings)])] },
     ...groups, ...offered, { rows: [add] }];
+}
+
+// An OpenCode or Kilo whose last process said a version too old for Poly to give its local server a password
+// (`AgentInfo.oldServer`, `src/agent-server.ts`): while a chat runs, any program on the computer can read the provider
+// keys stored with it, which updating ends. Nothing is said until a process of the agent has said its version.
+function oldServerWords(agent) {
+  const old = agent.oldServer;
+  return old ? `${old.name} ${old.version} lets any program on this computer read its stored provider keys while a chat runs. Update to ${old.minimum} or later to protect them.` : '';
 }
 
 // Run an agent's official installer (`AgentInfo.install`) in a visible terminal tab (`poly.workbench.terminal`) after
@@ -1342,7 +1398,7 @@ function managedWorktreeRows() {
             // Managed worktree row: primary chat title (click opens, extras under "N more chats"), branch and
             // left-truncated path (full path on hover), plus New chat in this worktree and Delete controls.
             const title = chat => `${chat.title || 'New chat'}${chat.pinned ? ' · Pinned' : ''}${chat.archived ? ' · Archived' : ''}`;
-            const open = chat => () => { close(); poly.openChat(chat.id); };
+            const open = chat => () => { close(); poly.openChat(chat.id, { reveal: true }); };
             const [first, ...others] = row.chats;
             const where = cutPath(row.path);
             const name = el('span', { class: 'setting-name' }, first ? el('button', { type: 'button', class: 'settings-link', title: 'Open chat', onclick: open(first) }, title(first))
@@ -1354,7 +1410,7 @@ function managedWorktreeRows() {
               el('span', { class: 'setting-hint settings-agent-line' }, el('span', { class: 'settings-runs-on' }, `${row.branch || 'Detached HEAD'} · `), where)), controls);
             if (row.error) { node.querySelector('.setting-text').append(el('p', { role: 'alert' }, row.error)); body.append(node); continue; }
             controls.append(el('button', { type: 'button', class: 'icon-btn', title: 'New chat in this worktree', 'aria-label': 'New chat in this worktree', onclick: async () => {
-              try { const chat = await poly.post(`/api/review/worktrees/chat${suffix}`, { id: row.id }); close(); await poly.openChat(chat.id); }
+              try { const chat = await poly.post(`/api/review/worktrees/chat${suffix}`, { id: row.id }); close(); await poly.openChat(chat.id, { reveal: true }); }
               catch (error) { tell(error.message); }
             } }, icon('plus')));
             controls.append(button('Delete', async () => {
@@ -2067,6 +2123,7 @@ function sidebarRows() {
       value => writeSidebarPref('row-worktree', value), 'Worktree line'),
   }, {
     id: 'sidebar-working-sides', title: 'Working side chats',
+    tip: 'Off: rolls active or waiting side chats onto their parent row; on: shows nested rows',
     keywords: 'sidebar working side chats sub-agents running nested',
     controls: () => toggle(poly.store.get('sidebar-working-sides', false) === true, 'Working side chats',
       value => writeSidebarPref('sidebar-working-sides', value)),
@@ -2812,8 +2869,13 @@ function macRows() {
   const onOff = (key, label) => () => nativeChoice(read, key, [['off', 'Off'], ['on', 'On']], {}, false, label);
   return [{ id: 'mac-close', title: 'Confirm before closing a window', keywords: 'window close confirmation shortcut',
     controls: choice('confirmClose', [['always', 'Always'], ['shortcut', 'Close shortcut only'], ['never', 'Never']]) },
-  { id: 'mac-menu-bar', title: 'Show in menu bar', keywords: 'mac menu bar tray',
+  { id: 'mac-menu-bar', title: 'Show in menu bar', keywords: 'mac menu bar tray status',
     controls: onOff('menuBar', 'Show in menu bar') },
+  { id: 'mac-hide-dock', title: 'Hide Dock icon when window is closed', keywords: 'mac dock icon menu bar accessory background',
+    tip: 'Keeps Poly in the menu bar when you close the window; requires Show in menu bar.',
+    controls: onOff('hideDockWhenClosed', 'Hide Dock icon when window is closed') },
+  { id: 'mac-launch-login', title: 'Launch at login', keywords: 'mac startup login items autostart boot',
+    controls: onOff('launchAtLogin', 'Launch at login') },
   { id: 'mac-dock', title: 'Dock icon', keywords: 'mac appearance dock icon',
     controls: choice('dockIcon', [['default', 'Poly'], ['light', 'Light'], ['dark', 'Dark']]) },
   // Global ⌥K quick search shortcut (off by default); only registers the global hotkey once enabled (`setSearchKey`),

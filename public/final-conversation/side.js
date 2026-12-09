@@ -17,7 +17,7 @@
 // Open in SITREP). Direct messaging uses each CLI's native path: Codex messages the sub-agent thread directly (`POST
 // …/subagents/:sub/message`), while Claude Code continues from the transcript in its own session (`POST
 // …/subagents/:sub/session`, `src/engine.ts` `subagentSession`), queuing messages sent while active.
-import { settingsForHost } from '../core.js';
+import { poly as rootPoly, settingsForHost, shell } from '../core.js';
 import { createCards } from '../cards.js';
 import { createContextRing, createIntake, createTaskList, fitBar, followUpMode, followUpRows, sendsBy, wentBack } from '../composer.js';
 import { chatViews, copySelection, createRail, createSteps, createTurns, pageView, placeIn, placeTop, sendsNow } from '../conversation.js';
@@ -26,6 +26,11 @@ import { createPicker } from '../model-picker.js';
 
 /** The `seq` where a side chat's own records begin: its first `selection` (`draw`). */
 const ownFrom = records => records.find(r => r.type === 'selection')?.seq ?? Infinity;
+const barePath = value => String(value || '').replace(/\/+$/, '');
+const baseNameOf = value => {
+  const clean = barePath(value);
+  return clean.slice(clean.lastIndexOf('/') + 1) || clean;
+};
 const AGENT_NAMES = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity' };
 const TERMINAL_AGENTS = new Set(['claude', 'codex', 'antigravity']);
 const PERMISSION = { cli: 'CLI settings', ask: 'Ask for approval', auto: 'Approve for me', full: 'Full access' };
@@ -71,6 +76,18 @@ function keepTab(poly, parent, entry) {
 function forgetTab(poly, parent, id) {
   const kept = (poly.store.get(keptKey(parent), []) || []).filter(item => item?.id && item.id !== id);
   poly.store.set(keptKey(parent), kept.length ? kept : undefined);
+}
+// Close any open side-chat tab and clear its saved `side-tabs.<parent>` entry whenever a side chat is promoted to a
+// main chat (whether triggered from the side chat footer, the tab menu, the sidebar, or the Agents panel).
+rootPoly.on('side-promoted', data => {
+  if (!data?.id) return;
+  if (data.parentId) forgetTab(rootPoly, data.parentId, data.id);
+  for (const open of [...panes.values()]) if (open.id === data.id) open.close();
+});
+// Shared helper for promoting a side chat to a standalone main chat (`projects.js` `promoteSideChat`).
+export async function promoteSideChat(chatId, parentId = null) {
+  const { promoteSideChat: promote } = await import('../projects.js');
+  return promote(chatId, parentId);
 }
 // The chat on screen's kept side chats opened again behind its own tab, each in the place it had (`core.js` keeps a tab's
 // place by its id); one its chat no longer lists (`ChatState.sides`) is forgotten. `conversation.js` calls it as the chat
@@ -126,6 +143,7 @@ export async function openSideIn(view, { send = null, images = [], take = null, 
     if (open) { poly.tabs.front(open.tab); open.focus(); return open; }
   }
   const summary = id ? { id, agent, title: named } : await poly.post(view.chatPath(parent, 'side-conversation'), agent ? { agent } : {});
+  if (!id && summary?.id) shell.applySummary(summary);
   const count = poly.tabs.list().filter(tab => tab.id.startsWith(`side:${parent}:`)).length + 1;
   const title = String(send ?? '').trim() ? String(send).trim().split('\n')[0].slice(0, 80) : summary.title || named || (count === 1 ? 'Side chat' : `Side chat ${count}`);
   // Use the requested agent, or the side chat's own `selection.agent` (never the parent's), for its tab, heading, and box.
@@ -160,7 +178,7 @@ export async function reopenSideChat(poly, { parentId = null, sideId, agent = nu
   if (open && poly.tabs.has(open.tab)) { poly.tabs.front(open.tab); open.focus(); return open; }
   if (parentId) {
     if (poly.state.chatId !== parentId) {
-      try { await poly.openChat(parentId); } catch { /* fall through to standalone session tab */ }
+      try { await poly.openChat(parentId, { reveal: true }); } catch { /* fall through to standalone session tab */ }
     }
     let view = [...chatViews].find(item => item.alive() && item.poly.state.chatId === parentId);
     if (!view) {
@@ -1074,6 +1092,8 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
   const { poly, make, button, svg } = view;
   const tab = parent ? `side:${parent}:${first}` : `side:session:${first}`;
   let id = first, currentAgent = agent, chat = null, records = [], pending = false, ended = false, asked = kept, unread = false;
+  let switchingFolder = null, promoting = false;
+  const isRealSide = Boolean(parent && !String(parent).startsWith('session:'));
   // The cards and the turns read the side chat, not the chat on screen: each over the page's own.
   const state = over(poly.state, { chatId: id, records, chat: null });
   const sideView = over(view, {
@@ -1101,20 +1121,158 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
       }
     } catch (error) { poly.ui.toast(error.message); }
   }
-  // Place the side chat's footer ("Side chat of …" with a link back to the parent) beneath the composer, aligned with the
-  // main chat's Local/branch footer so side-by-side composers line up at the same height. History sessions keep their
-  // header above the conversation.
+  // Place the side chat's footer (worktree/folder switcher, "Side chat of …" parent link, and actions) beneath the
+  // composer, aligned with the main chat's Local/branch footer so side-by-side composers line up at the same height.
+  // History sessions keep their header above the conversation.
   const head = make('div', parent ? 'composer-footer side-foot' : 'session-head');
+  const currentSummary = () => summaryOf(poly, id) || (summary?.id === id ? summary : null);
+  const projectOfSide = () => {
+    const live = currentSummary();
+    const pid = live?.project || chat?.project || poly.state.project?.id || null;
+    return (pid ? shell.projectById(pid) : null) || poly.state.project || null;
+  };
+  const whereInfo = () => {
+    if (!isRealSide) return null;
+    const project = projectOfSide();
+    if (!project || project.connection) return null;
+    const live = currentSummary();
+    const checkout = live?.checkout || null;
+    const folder = String(checkout?.folder || chat?.cwd || view.folder?.() || '').trim();
+    const isRepo = Boolean(project.repo && !project.standalone);
+    const isWorktree = Boolean(checkout ? (checkout.kind === 'worktree' || checkout.tree?.primary === false) : chat?.worktree);
+    if (switchingFolder) return { icon: isWorktree ? 'branch' : 'folder', label: switchingFolder, folder, isRepo, project };
+    if (checkout) {
+      const treeName = checkout.tree?.name || checkout.branch || (folder ? baseNameOf(folder) : '');
+      if (isRepo) {
+        if (isWorktree) return { icon: 'branch', label: treeName ? `Worktree · ${treeName}` : 'Worktree', folder, isRepo, project };
+        if (checkout.tree?.primary === true || (folder && barePath(folder) === barePath(project.path))) return { icon: 'folder', label: 'Local', folder, isRepo, project };
+        return { icon: 'folder', label: baseNameOf(folder) || 'Local', folder, isRepo, project };
+      }
+      return { icon: 'folder', label: baseNameOf(folder) || 'Folder', folder, isRepo, project };
+    }
+    if (chat?.worktree) {
+      const treeName = chat.worktree.branch || (folder ? baseNameOf(folder) : '');
+      return { icon: 'branch', label: treeName ? `Worktree · ${treeName}` : 'Worktree', folder, isRepo, project };
+    }
+    if (isRepo) return { icon: 'folder', label: 'Local', folder: folder || project.path || '', isRepo, project };
+    if (folder) return { icon: 'folder', label: baseNameOf(folder), folder, isRepo, project };
+    return null;
+  };
+  async function switchFolder(folder, label) {
+    if (!folder || switchingFolder || ended) return;
+    const project = projectOfSide();
+    switchingFolder = 'Switching…';
+    drawSessionHead();
+    try {
+      const updated = await shell.moveChatFolder(id, folder);
+      if (!updated || ended) return;
+      summary = updated;
+      shell.applySummary(updated);
+      if (project?.id) shell.emit('trees-changed', { projectId: project.id, chatId: id });
+      await refresh();
+      poly.ui.toast(`Switched to ${label}`);
+    } catch (error) {
+      poly.ui.toast(`Couldn’t switch worktree: ${error.message}`, { error: true });
+    } finally {
+      switchingFolder = null;
+      if (!ended) drawSessionHead();
+    }
+  }
+  async function openWhereMenu(anchor) {
+    if (switchingFolder || running() || pending || ended) return;
+    const info = whereInfo();
+    if (!info) return;
+    const { project, isRepo } = info;
+    const currentFolder = barePath(info.folder);
+    let trees = [];
+    if (isRepo) {
+      try {
+        const answer = await poly.get(`/api/projects/${view.enc(project.id)}/trees`);
+        if (Array.isArray(answer)) trees = answer;
+      } catch { /* fall back to Choose folder */ }
+    }
+    if (!anchor.isConnected || ended) return;
+    const { treeDetail, chooseChatFolder } = await import('../projects.js');
+    if (!anchor.isConnected || ended) return;
+    const items = [];
+    if (trees.length) {
+      items.push({ heading: 'Worktrees' });
+      for (const tree of trees) {
+        const isPrimary = Boolean(tree.primary);
+        const name = isPrimary ? 'Local (Primary)' : (tree.name || baseNameOf(tree.top));
+        const detail = treeDetail(tree, name, trees);
+        const active = barePath(tree.top) === currentFolder;
+        items.push({
+          label: name,
+          detail,
+          title: tree.top,
+          checked: active,
+          run: () => { if (!active) switchFolder(tree.top, name); },
+        });
+      }
+      items.push('-');
+    } else if (currentFolder) {
+      items.push(
+        { heading: 'Folder' },
+        { label: baseNameOf(currentFolder), detail: currentFolder.replace(/^\/(?:Users|home)\/[^/]+/, '~'), title: currentFolder, checked: true, run: () => {} },
+        '-',
+      );
+    }
+    items.push({
+      label: 'Choose folder…',
+      run: async () => {
+        try {
+          const chosen = await chooseChatFolder(id, currentFolder);
+          if (!chosen || barePath(chosen) === currentFolder) return;
+          await switchFolder(chosen, baseNameOf(chosen));
+        } catch (error) { view.fail(error); }
+      },
+    });
+    poly.ui.menu(anchor, items);
+  }
+  const whereChip = button('composer-chip where side-where', '', () => openWhereMenu(whereChip));
+  whereChip.setAttribute('aria-haspopup', 'menu');
+  let whereDrawn = '';
+  async function promoteSide() {
+    if (promoting || !isRealSide || ended) return;
+    promoting = true;
+    drawSessionHead();
+    try {
+      await promoteSideChat(id, parent);
+    } catch (error) {
+      promoting = false;
+      if (!ended) drawSessionHead();
+      poly.ui.toast(error.message, { error: true });
+    }
+  }
   function drawSessionHead() {
     const shownTitle = chat?.title || title;
     const label = agentLabelOf();
+    const where = whereInfo();
+    let whereNode = null;
+    if (where) {
+      const key = `${where.icon}:${where.label}`;
+      if (key !== whereDrawn) {
+        whereDrawn = key;
+        whereChip.replaceChildren(svg(where.icon), make('span', 'where-word', where.label), svg('chevron-down'));
+      }
+      const busy = Boolean(switchingFolder) || running() || pending;
+      whereChip.disabled = busy;
+      whereChip.title = switchingFolder || (running()
+        ? 'Stop the turn before switching worktree'
+        : `${where.label}${where.folder ? `\n${where.folder}` : ''}\nClick to switch ${where.isRepo ? 'worktree or folder' : 'folder'}`);
+      whereChip.setAttribute('aria-label', `${where.isRepo ? 'Worktree' : 'Folder'}: ${where.label}`);
+      whereNode = whereChip;
+    } else {
+      whereDrawn = '';
+    }
     const who = make('span', 'session-who');
     if (currentAgent) who.append(view.mark(currentAgent));
-    const folder = String(chat?.cwd || view.folder?.() || '').trim();
+    const folder = String(where?.folder || chat?.cwd || view.folder?.() || '').trim();
     const shortFolder = folder.replace(/^\/Users\/[^/]+/, '~');
     let context = null;
     if (parent) {
-      // The tab already displays the side chat's title, so the footer only links back to its parent chat.
+      // The tab already displays the side chat's title, so the footer links back to its parent chat.
       const parentTitle = view.chat()?.title || 'Main chat';
       const back = button('session-parent', parentTitle, () => poly.tabs.front('chat'));
       back.title = `Go to ${parentTitle}`;
@@ -1127,12 +1285,20 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
       who.append(name);
     }
     if (!parent && shortFolder) {
-      const where = make('span', 'session-task', shortFolder);
-      where.title = folder;
-      who.append(where);
+      const whereTask = make('span', 'session-task', shortFolder);
+      whereTask.title = folder;
+      who.append(whereTask);
     }
     const tools = make('span', 'session-tools');
-    // Compact icon buttons with tooltips so the parent link keeps room at narrow side-by-side widths.
+    // Compact icon buttons with tooltips so the worktree chip and parent link keep room at narrow side-by-side widths.
+    if (isRealSide && !chat?.archived) {
+      const promoteBtn = button('icon-btn', '', promoteSide);
+      promoteBtn.append(svg('external'));
+      promoteBtn.disabled = promoting;
+      promoteBtn.title = promoting ? 'Moving to main chat…' : 'Move to main chat — turn this side chat into a standalone chat in the sidebar';
+      promoteBtn.setAttribute('aria-label', 'Move to main chat');
+      tools.append(promoteBtn);
+    }
     if (poly.tabs.inChatPane?.(tab)) {
       const splitBtn = button('icon-btn', '', () => poly.tabs.split(tab, 'right'));
       splitBtn.append(svg('split'));
@@ -1148,7 +1314,7 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
       open.setAttribute('aria-label', 'Open in terminal');
       tools.append(open);
     }
-    head.replaceChildren(...[who, context, tools].filter(Boolean));
+    head.replaceChildren(...[whereNode, who, context, tools].filter(Boolean));
   }
   // Empty side chat state: show only the agent heading without redundant explanatory subcopy.
   const emptyTitle = make('h3', 'side-empty-title', agentLabelOf() ? `Side chat with ${agentLabelOf()}` : 'Side chat');
@@ -1236,13 +1402,14 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
     // `/side` in a side chat is refused, as the app refuses it (`composer.sideSlashCommand.unavailableInSideChat`).
     if (parent && /^\/side(\s|$)/.test(words.trim())) throw new Error('/side works only in the main chat');
     pending = true;
+    drawSessionHead();
     try {
       const answer = await sendTo(view, id, words, items, upload, queue, flight);
       asked = true;
       conversation.toEnd();
       await refresh();
       return answer;
-    } finally { pending = false; composer.drawAction(); }
+    } finally { pending = false; if (!ended) drawSessionHead(); composer.drawAction(); }
   }
   // A side chat's turns, those after its first `selection`, written as it was made: before it, its `import` turn, where it
   // forks the main chat's session, or, in an older one made on another agent, the main chat's history copied
@@ -1323,6 +1490,8 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
   const offLayout = poly.on('layout', onVisibility);
   const offSummary = poly.on('summary', next => {
     if (next?.id !== id || ended) return;
+    // Promoted to a main chat (e.g. from another window or before the local event): close this side-chat tab cleanly.
+    if (isRealSide && !next.sideParent) { pane.close(); return; }
     summary = next;
     summaryCount += 1;
     if (pane.held) return;

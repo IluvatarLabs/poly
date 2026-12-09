@@ -16,6 +16,11 @@ const { el } = poly.ui;
 const native = window.webkit?.messageHandlers?.browser || null;
 const call = (action, fields = {}) => native.postMessage({ action, ...fields });
 const tabs = new Map();
+const ZOOM_MIN = 50;
+const ZOOM_MAX = 300;
+const ZOOM_STEP = 10;
+const clampZoom = value => Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Math.round(Number(value) || 100)));
+let lastFocusedId = null;
 
 // ---- Addresses ----------------------------------------------------------------------------------------------------------
 // What the address field takes, by Orca's rules (`browser-url.ts`, `normalizeBrowserNavigationUrl`): a dev server
@@ -73,7 +78,12 @@ let current = null;
 function save(key = current) {
   if (!key) return;
   const list = [...tabs.values()].filter(tab => tab.key === key && !tab.gone && shown(tab))
-    .map(tab => ({ id: tab.id, ...(tab.file ? { file: tab.file, root: tab.root || null } : { url: tab.url }), title: tab.title || '' }));
+    .map(tab => ({
+      id: tab.id,
+      ...(tab.file ? { file: tab.file, root: tab.root || null } : { url: tab.url }),
+      title: tab.title || '',
+      ...(tab.zoom && tab.zoom !== 100 ? { zoom: tab.zoom } : {}),
+    }));
   poly.store.set(storeKey(key), list);
 }
 
@@ -118,9 +128,22 @@ function mount(tab, host) {
   tab.reload = iconButton('refresh', 'Reload', () => reload(tab));
   tab.back.disabled = true;
   tab.forward.disabled = true;
+  tab.zoomBadge = el('button', {
+    class: 'browser-zoom-badge', type: 'button', hidden: true,
+    title: 'Reset document zoom (⌃0)', 'aria-label': 'Reset document zoom',
+    onclick: () => zoomTab(tab, 0),
+  });
+  tab.editSource = el('button', {
+    class: 'browser-edit-source', type: 'button', hidden: !tab.file,
+    title: 'Edit source', 'aria-label': 'Edit source',
+    onclick: () => {
+      if (tab.file) Promise.resolve(poly.workbench?.openFile?.(tab.file, { view: 'source' })).catch(shell.fail);
+    },
+  }, poly.ui.icon('code'), el('span', null, 'Edit source'));
   const outside = iconButton('external', 'Open in default browser', () => (shown(tab) ? external(where(tab)) : null));
   const toolbar = el('div', { class: 'browser-toolbar', role: 'toolbar', 'aria-label': 'Browser' },
-    tab.back, tab.forward, tab.reload, el('div', { class: 'browser-address-box' }, tab.address, tab.progress), outside);
+    tab.back, tab.forward, tab.reload, el('div', { class: 'browser-address-box' }, tab.address, tab.progress),
+    tab.zoomBadge, tab.editSource, outside);
   tab.outside = outside;
   // Find in page (⌘F), in the look of the chat's own find bar.
   tab.find = el('input', { class: 'browser-find-input', type: 'text', 'aria-label': 'Find in page', placeholder: 'Find in page' });
@@ -154,6 +177,7 @@ function mount(tab, host) {
     tab.page = null;
     if (tab.opened) call('close', { id: tab.id }).catch(() => {});
     tab.opened = false;
+    if (lastFocusedId === tab.id) lastFocusedId = null;
     tabs.delete(tab.id);
     if (!tab.leaving) save(tab.key);
     watch();
@@ -167,6 +191,7 @@ function start(tab) {
     tab.opened = true;
     tab.geometry = null;
     if (!tab.page) { call('close', { id: tab.id }).catch(() => {}); tab.opened = false; return; }
+    if (tab.zoom && tab.zoom !== 100) call('zoom', { id: tab.id, percent: tab.zoom }).catch(() => {});
     schedule();
   }, error => { tab.failure = { text: error.message, url: shown(tab) }; draw(tab); });
 }
@@ -247,12 +272,30 @@ function failureWords(tab) {
   return { title: host ? `Can’t reach ${host}` : 'Can’t load this page', text: error.text, url };
 }
 
+function updateZoomBadge(tab) {
+  if (!tab.zoomBadge) return;
+  const percent = clampZoom(tab.zoom);
+  tab.zoomBadge.textContent = `${percent}%`;
+  tab.zoomBadge.hidden = percent === 100;
+}
+function zoomTab(tab, step) {
+  if (!tab) return false;
+  const next = step === 0 ? 100 : clampZoom((tab.zoom || 100) + ZOOM_STEP * Math.sign(step));
+  tab.zoom = next;
+  updateZoomBadge(tab);
+  if (tab.opened) call('zoom', { id: tab.id, percent: next }).catch(shell.fail);
+  save(tab.key);
+  return true;
+}
+
 function draw(tab) {
   if (!tab.page) return;
   tab.back.disabled = !tab.canBack;
   tab.forward.disabled = !tab.canForward;
   setIcon(tab.reload, tab.loading ? 'close' : 'refresh', tab.loading ? 'Stop' : 'Reload');
   tab.outside.disabled = !shown(tab);
+  if (tab.editSource) tab.editSource.hidden = !tab.file;
+  updateZoomBadge(tab);
   if (document.activeElement !== tab.address) tab.address.value = shown(tab);
   // Orca's line along the address's foot: nothing for a load quicker than 200 ms (a local file, most dev servers).
   clearTimeout(tab.progressTimer);
@@ -283,6 +326,7 @@ function heard(raw) {
   if (event.kind === 'open') { const from = tabs.get(event.from); return openBrowser({ ...(event.file ? { file: event.file, root: event.root } : { url: event.url }), beside: from?.id }); }
   const tab = tabs.get(event.id);
   if (!tab) return;
+  if (event.kind === 'focus') { lastFocusedId = tab.id; return; }
   if (event.kind === 'key') return keyed(tab, event.key);
   const url = String(event.url || '');
   if (url.startsWith('file:')) {
@@ -300,6 +344,9 @@ function keyed(tab, key) {
   else if (key === 'f') showFind(tab);
   else if (key === 't') openBrowser({ beside: tab.id }).catch(shell.fail);
   else if (key === 'w') { poly.tabs.front(tab.id); tab.address?.focus(); poly.commands.run('tab.close'); }
+  else if (key === 'zoom-in') zoomTab(tab, 1);
+  else if (key === 'zoom-out') zoomTab(tab, -1);
+  else if (key === 'zoom-reset') zoomTab(tab, 0);
 }
 
 // ---- The view over the stage --------------------------------------------------------------------------------------------
@@ -391,18 +438,30 @@ export async function openBrowser({ url = null, file = null, root = null, pane =
   const key = scopeKey();
   if (!key) { if (url || file) await external(url ? { url } : { file }); return null; }
   if (current !== key) setScope();
-  if (!pane && beside) pane = poly.tabs.list().find(item => item.id === beside)?.pane || null;
-  const tab = kept ? { ...kept, key } : {
+  if (file && !kept && !beside) {
+    const normalized = trimmed(file);
+    const existing = normalized ? [...tabs.values()].find(item => item.key === key && !item.gone && item.file && trimmed(item.file) === normalized) : null;
+    if (existing) {
+      const wasMounted = Boolean(existing.page);
+      if (front) poly.tabs.front(existing.id);
+      if (wasMounted && !existing.loading && (existing.opened || existing.failure)) reload(existing).catch(shell.fail);
+      return existing.id;
+    }
+  }
+  if (!pane && typeof beside === 'string' && beside) pane = poly.tabs.list().find(item => item.id === beside)?.pane || null;
+  const splitBeside = beside && typeof beside === 'object' ? beside : null;
+  const tab = kept ? { ...kept, key, zoom: clampZoom(kept.zoom) } : {
     id: `browser-${crypto.randomUUID()}`, key, url: file ? '' : url ? (target(url)?.url || url) : '', file: file || null,
-    root: file ? root || rootFor(file) : null, title: '',
+    root: file ? root || rootFor(file) : null, title: '', zoom: 100,
   };
   tabs.set(tab.id, tab);
   poly.tabs.open({
-    id: tab.id, kind: 'browser', title: titleOf(tab), tooltip: shown(tab) || 'New tab', pane, front,
+    id: tab.id, kind: 'browser', title: titleOf(tab), tooltip: shown(tab) || 'New tab', pane, ...(splitBeside ? { beside: splitBeside } : {}), front,
     mount: host => mount(tab, host),
     closing: () => { tab.gone = true; return true; },
     reopen: () => openBrowser(tab.file ? { file: tab.file, root: tab.root } : tab.url ? { url: tab.url } : {}),
     focus: () => { if (tab.opened && !tab.error && !tab.failure) call('focus', { id: tab.id }).catch(shell.fail); else tab.address?.focus(); },
+    split: side => openBrowser({ beside: { tab: tab.id, side } }),
   });
   if (shown(tab)) save(key);
   return tab.id;
@@ -426,7 +485,7 @@ function setScope() {
   if (!key) return;
   for (const kept of poly.store.get(storeKey(key), []) || []) {
     if (!kept?.id || tabs.has(kept.id) || !(kept.url || kept.file)) continue;
-    openBrowser({ kept: { id: kept.id, url: kept.url || '', file: kept.file || null, root: kept.root || null, title: kept.title || '' }, front: false }).catch(shell.fail);
+    openBrowser({ kept: { id: kept.id, url: kept.url || '', file: kept.file || null, root: kept.root || null, title: kept.title || '', zoom: clampZoom(kept.zoom) }, front: false }).catch(shell.fail);
   }
   save(key);
 }
@@ -438,11 +497,31 @@ poly.on('route', () => setScope());
 // back and forward, ⌘F find, as in any Mac browser; elsewhere each answers false and the key goes on (the composer's
 // ⌘L, the chats' ⌘[ and ⌘], the chat's ⌘F; `keys.js` tries a browser's first in its tab). While the page's own view
 // has the focus the app takes them (`Browser.swift`, `key`).
+document.addEventListener('focusin', event => {
+  const page = event.target?.closest?.('.browser-page');
+  lastFocusedId = page ? page.dataset.tab || null : null;
+}, true);
 const here = () => {
   const node = document.activeElement?.closest?.('.browser-page');
   return node ? tabs.get(node.dataset.tab) || null : null;
 };
 const inFront = () => { const id = poly.tabs.active(); return tabs.has(id) && poly.tabs.isShown(id) ? tabs.get(id) : null; };
+function activeBrowserTab() {
+  const focused = here();
+  if (focused && poly.tabs.isShown(focused.id)) return focused;
+  const last = lastFocusedId ? tabs.get(lastFocusedId) || null : null;
+  const lastVisible = last && last.page?.isConnected && poly.tabs.isShown(last.id) ? last : null;
+  if (!document.hasFocus() && lastVisible) return lastVisible;
+  const front = inFront();
+  if (front) return front;
+  return lastVisible;
+}
+export function zoom(step) {
+  const tab = activeBrowserTab();
+  if (!tab) return false;
+  return zoomTab(tab, step);
+}
+if (poly.browser) poly.browser.zoom = zoom;
 poly.commands.register('browser.address', { key: '⌘L', run: () => { const tab = here(); if (!tab) return false; tab.address.focus(); tab.address.select(); return true; } });
 poly.commands.register('browser.reload', { key: '⌘R', run: () => { const tab = here() || inFront(); if (!tab) return false; reload(tab).catch(shell.fail); return true; } });
 poly.commands.register('browser.back', { key: '⌘[', run: () => { const tab = here(); if (!tab?.opened) return false; call('back', { id: tab.id }).catch(shell.fail); return true; } });

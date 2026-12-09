@@ -126,9 +126,11 @@ Type `/` in the composer to access Poly's built-in commands alongside each CLI's
 
 ## Troubleshooting
 
-### Inspect engine logs
+### Inspect engine logs and copy diagnostics
 
 Choose **Help › Show Logs** to reveal `~/Library/Logs/Poly/engine.log` in Finder. Startup errors, engine exits, SSH connection stderr, and agent launch failures are appended there.
+
+To share troubleshooting details in a bug report, choose **Help › Copy Diagnostics** (or `⌘K` → **Copy Diagnostics**). Poly copies your Poly version, macOS version and architecture, installed CLI versions, and the last 60 lines of `engine.log` with home paths, usernames, emails, private IPs, and API keys/tokens automatically redacted — never chat transcripts or credentials. Review the pasted text before posting.
 
 ### An installed coding agent is not detected
 

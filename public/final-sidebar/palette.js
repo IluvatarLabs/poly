@@ -164,7 +164,7 @@ export function open() {
     return item({
       mark: chatMark(chat, true, unread), label: chat.title || 'New chat', detail: [connectionMark(project?.connection), detail],
       end: [tagDots(chat.tags, 3), state, key ? el('kbd', { class: 'menu-key' }, key) : null],
-      run: () => poly.openChat(chat.id),
+      run: () => poly.openChat(chat.id, { reveal: true }),
     });
   }
   const tabItem = tab => item({ mark: icon((KINDS[tab.kind] || ['file'])[0]), label: tab.title, title: tab.tooltip, run: () => poly.tabs.front(tab.id) });
@@ -173,20 +173,20 @@ export function open() {
   const hitItem = hit => item({
     mark: hit.agent ? agentMark(hit.agent) : icon('search'), label: hit.snippet, className: 'palette-hit',
     detail: `${hit.title || 'New chat'}${hit.archived ? ' · Archived' : ''}`, end: ageOf(hit.at),
-    run: async () => { await poly.openChat(hit.chat); poly.conversation?.reveal?.(hit.chat, hit.seq, hit.query); },
+    run: async () => { await poly.openChat(hit.chat, { reveal: true }); poly.conversation?.reveal?.(hit.chat, hit.seq, hit.query); },
   });
   const archivedItem = ({ chat }) => {
     const project = shell.projectById(chat.project);
     return chatItem({ chat, project }, { detail: [projectLabel(project), 'Archived'].filter(Boolean).join(' · ') });
   };
-  const projectItem = project => item({ mark: project.standalone ? icon('chat') : projectMark(project), label: project.name, detail: [connectionMark(project.connection), onMachine(project.connection, project.path)], run: () => poly.openProject(project.id) });
+  const projectItem = project => item({ mark: project.standalone ? icon('chat') : projectMark(project), label: project.name, detail: [connectionMark(project.connection), onMachine(project.connection, project.path)], run: () => poly.openProject(project.id, { reveal: true }) });
   const keyOf = spec => String(spec || '').split(/,\s+/).map(shell.keyLabel).filter(Boolean)[0] || '';
   const actionItem = command => item({ mark: icon('keyboard'), label: command.title, end: keyOf(command.key) ? el('kbd', { class: 'menu-key' }, keyOf(command.key)) : null, run: () => poly.commands.run(command.id) });
   // Settings row with "Settings › {page}" context label, opening directly to that setting.
   const settingItem = setting => item({ mark: icon('settings'), label: setting.title, end: el('span', { class: 'palette-place' }, `Settings › ${setting.pageTitle}`), run: () => poly.settings.open(setting.page, setting.row) });
   const fileItem = hit => item({ mark: icon('file'), label: hit.path, detail: hit.project.name, run: async () => {
-    if (hit.chatId) await poly.openChat(hit.chatId);
-    else await poly.newChat(hit.project.id);
+    if (hit.chatId) await poly.openChat(hit.chatId, { reveal: true });
+    else await poly.newChat(hit.project.id, { reveal: true });
     poly.workbench.openFile(hit.path, { folder: hit.folder });
   } });
   const actions = () => poly.commands.list().filter(command => command.title).sort((a, b) => a.title.localeCompare(b.title));

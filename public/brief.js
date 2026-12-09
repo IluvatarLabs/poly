@@ -281,17 +281,8 @@ export function createBrief(view) {
     draw();
   }
   function route() { turnShown = null; preview = null; key = null; }
-  // Summary for the composer when a harness switch is selected: describes what a send to `agent` would carry and offers
-  // a one-click jump to this tab.
+  // Opens the Brief tab on the next note (the status bar's context item, `status-bar.js` `openBrief`).
   Object.assign(poly.brief, {
-    async preview(agent) {
-      const chatId = poly.state.chatId;
-      if (!chatId || !started()) return null;
-      const chat = view.chat();
-      if (chat?.status === 'running' && chat.turn?.agent === agent) return { words: `${view.agentName(agent)} takes it in its running turn; nothing is added.`, carries: false };
-      const next = await poly.get(`${view.chatPath(chatId, 'brief')}?agent=${enc(agent)}`);
-      return { words: sentenceOf(next, agent), carries: next?.brief !== 'none' && typeof next?.text === 'string' };
-    },
     open() { turnShown = null; poly.panels.right.open('brief'); },
   });
   return { update, route, showTurn };

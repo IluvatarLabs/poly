@@ -3,30 +3,29 @@
 // A request is a method, a path with its query, and (for POST) a JSON object; the reply is a status, content type,
 // and body. The event stream (`/api/events`) belongs to each transport. Requests targeting a remote machine's project,
 // chat, or terminal are forwarded to that machine's engine unless handled locally.
-import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
 import { findCommand } from '../src/binaries.ts';
 import { checkLog, readChecks } from '../src/checks.ts';
 import { readImageFile } from '../src/engine.ts';
+import { openExternal, revealInFileManager } from '../src/platform/index.ts';
 import { destination, shellWord } from '../src/remote.ts';
 import { isVSCode, remoteEditorAddress } from '../src/final-machines/editors.ts';
 import {
   gitAbort, gitBranch, gitBranches, gitDiff, gitDiffBase, gitForcePush, gitIn, gitPr, gitPull, gitRevert, gitStage, gitUnstage,
-  workspaceGit,
+  gitUpdateFromBase, workspaceGit,
 } from '../src/git.ts';
 import { PolyError, listModels, providerUsage } from '../src/index.ts';
 import type {
-  Agent, Answer, ChatState, ChatSummary, CuaControlInput, Editor, Engine, ErrorCode, HistoryAgent, Project, ProjectFolder, RelayReply,
+  Agent, Answer, ChatState, ChatSummary, CloneRepoInput, CuaControlInput, Editor, Engine, ErrorCode, HistoryAgent, Project, ProjectFolder, RelayReply,
   SearchHit, Selection, SendInput, SettingsPatch, Terminals,
 } from '../src/index.ts';
 import type { CodexMemoriesInput, EditInput, FindOptions, FollowUpInput, GitPatchSource, GitView, HandoffInput, HunkInput, KeyAction, ReviewInput } from '../src/index.ts';
 import type { Readable } from 'node:stream';
-import { cliFolders, createFile, findInFiles, listFolder, makeFolder, openMedia, readRaw, readText, refusedPaths, renameEntry, writeText } from './explorer.ts';
+import { cliFolders, createFile, findInFiles, listFolder, makeFolder, openMedia, readRaw, readText, refusedPaths, renameEntry, verifyOpenable, writeText } from './explorer.ts';
 import * as explorerModule from './explorer.ts';
 import * as gitModule from '../src/git.ts';
 import * as checksModule from '../src/checks.ts';
@@ -76,6 +75,7 @@ const STATIC: Record<string, [string, string]> = Object.fromEntries(FILES.map(fi
 STATIC['/final-sidebar/shared.js'] = ['final-sidebar/shared.js', TYPES['.js']];
 for (const file of ['final-sidebar/palette.js', 'final-sidebar/history.js', 'final-sidebar/lower.js', 'final-sidebar/sidebar.js']) STATIC[`/${file}`] = [file, TYPES['.js']];
 STATIC['/final-files/pane.js'] = ['final-files/pane.js', TYPES['.js']];
+STATIC['/final-files/folder-tab.js'] = ['final-files/folder-tab.js', TYPES['.js']];
 STATIC['/final-files/markdown-preview.js'] = ['final-files/markdown-preview.js', TYPES['.js']];
 STATIC['/final-files/files.css'] = ['final-files/files.css', TYPES['.css']];
 STATIC['/final-review/pane.js'] = ['final-review/pane.js', TYPES['.js']];
@@ -103,6 +103,8 @@ const routeHandler = <T extends (...args: never[]) => unknown>(module: object, n
 };
 STATIC['/final-conversation/later.js'] = ['final-conversation/later.js', TYPES['.js']];
 STATIC['/final-conversation/later.css'] = ['final-conversation/later.css', TYPES['.css']];
+STATIC['/final-conversation/compare.js'] = ['final-conversation/compare.js', TYPES['.js']];
+STATIC['/final-conversation/compare.css'] = ['final-conversation/compare.css', TYPES['.css']];
 STATIC['/final-conversation/session.css'] = ['final-conversation/session.css', TYPES['.css']];
 STATIC['/final-conversation/diagram-frame.html'] = ['final-conversation/diagram-frame.html', 'text/html; charset=utf-8'];
 STATIC['/final-conversation/diagram-frame.js'] = ['final-conversation/diagram-frame.js', TYPES['.js']];
@@ -302,6 +304,29 @@ function place(poly: Engine, chatId: string | null, projectId: string | null, as
 const folderOf = (poly: Engine, url: URL): Place => place(poly, url.searchParams.get('chatId'), url.searchParams.get('projectId'), url.searchParams.get('folder'),
   /^\/api\/(?:files(?:\/|$)|open$)/.test(url.pathname));
 
+// For `/api/files`, `/api/files/read`, `/api/files/raw`, and `/api/files/media`: when `path` is an explicit absolute
+// or `~/` path and no project/chat scope is provided (or the chat/project folder is unavailable), synthesize a local
+// folder handle so browsing/opening outside-project paths still works cleanly while `explorer.ts` enforces session-store
+// and existence checks.
+function fileRequestFolder(poly: Engine, url: URL): Place {
+  const query = url.searchParams;
+  const rawPath = query.get('path') || '';
+  const isExternal = rawPath === '~' || rawPath.startsWith('~/') || rawPath.startsWith('/');
+  const scoped = Boolean(query.get('chatId') || query.get('projectId'));
+  if (scoped) {
+    try { return folderOf(poly, url); }
+    catch (error) {
+      if (!isExternal || !(error instanceof PolyError && error.code === 'unavailable')) throw error;
+    }
+  }
+  if (isExternal) {
+    const expanded = path.resolve(homeExpanded(rawPath) as string);
+    const base = url.pathname === '/api/files' ? expanded : path.dirname(expanded);
+    return { where: { id: base, name: path.basename(base) || '/', path: base }, others: () => [] };
+  }
+  return folderOf(poly, url);
+}
+
 // Mutating Git operations (branch switch, pull, sync, abort) require no turn to be running in the target folder:
 // the chat's worktree, or the project folder shared by non-worktree chats.
 function idleIn(poly: Engine, url: URL): void {
@@ -313,11 +338,11 @@ function idleIn(poly: Engine, url: URL): void {
     : poly.chats(chat ? chat.project : url.searchParams.get('projectId') ?? '').some(item => !item.worktree && item.status === 'running');
   if (running) throw new PolyError('running', 'A turn is running in this folder.');
 }
-const IDLE_ONLY = new Set(['/api/git/branch', '/api/git/pull', '/api/git/abort', '/api/git/continue']);
+const IDLE_ONLY = new Set(['/api/git/branch', '/api/git/pull', '/api/git/abort', '/api/git/continue', '/api/git/update-base']);
 
 // Verify that a path passed to `open` is visible in the explorer's listing (`listFolder`, locally or remotely) so
 // session-store and hidden-path restrictions are enforced consistently.
-type Lister = (parent: string, offset: number) => Promise<{ entries: { path: string }[]; nextOffset: number | null }>;
+type Lister = (parent: string, offset: number) => Promise<{ path?: string; folder?: string; entries: { path: string }[]; nextOffset: number | null }>;
 async function shown(list: Lister, relative: string): Promise<void> {
   if (!relative) return;
   const cut = relative.lastIndexOf('/');
@@ -340,49 +365,53 @@ function sessionFolder(folder: string): string {
   return folder;
 }
 
-const execute = promisify(execFile);
-// Runs macOS `/usr/bin/open`: a web URL in the default browser; a file in the user's configured editor (`-a`) or
-// system default app; or `-R` to reveal a file or session folder in Finder. An empty path opens the folder itself.
-// Remote machine files open only in Zed or VS Code over SSH.
+// Opens a web URL in the default browser, a file in the user's configured editor or default app, or reveals a file or
+// session folder in the system file manager (`src/platform/index.ts`). Remote machine files open only in Zed or VS Code over SSH.
 async function open(poly: Engine, url: URL, body: Body): Promise<Reply> {
-  let args: string[];
   const relative = typeof body.path === 'string' ? body.path : '';
   if (body.target === 'browser') {
     let address: URL | null = null;
     try { address = new URL(String(body.url)); } catch { /* refused below */ }
     if (address?.protocol !== 'http:' && address?.protocol !== 'https:') throw invalid('Only a web address opens in the browser.');
-    args = [address.href];
+    await openExternal(address.href);
   } else if (body.target === 'editor' || body.target === 'finder') {
-    const app = body.target === 'editor' && typeof body.app === 'string' && body.app ? body.app : null;
+    const requestedApp = body.target === 'editor' && typeof body.app === 'string' && body.app ? body.app : null;
+    let app = requestedApp;
+    let appIsTerminal = Boolean(app && TERMINALS.has(app));
+    if (requestedApp && process.platform !== 'darwin') {
+      const matched = availableEditors().find(entry => entry.app === requestedApp || entry.name === requestedApp || path.basename(entry.app) === requestedApp);
+      if (!matched) throw invalid(`"${requestedApp}" is not a detected editor on this machine.`);
+      app = matched.app;
+      appIsTerminal = matched.kind === 'terminal';
+    }
     const machine = machineFor(poly, url);
     const query = url.searchParams;
     if (machine) {
       const address = await zedAddress(poly, machine, url, body.target, app, relative);
-      args = isVSCode(app) ? ['-a', app!, '--args', relative ? '--file-uri' : '--folder-uri', address] : [address];
+      if (isVSCode(app)) await openExternal(address, { app: app!, args: [relative ? '--file-uri' : '--folder-uri'] });
+      else await openExternal(address);
     } else {
       let target: string;
       if (body.target === 'finder' && !relative && !query.get('chatId') && !query.get('projectId') && query.has('folder')) {
-        target = sessionFolder(query.get('folder') as string);
+        const rawFolder = homeExpanded(query.get('folder') as string) as string;
+        target = sessionFolder(path.isAbsolute(rawFolder) ? path.resolve(rawFolder) : rawFolder);
       } else {
-        // Absolute or `~/` paths resolve directly; when no chat or project is specified, list within the path's parent folder.
+        // Absolute or `~/` paths resolve directly in O(1) via `verifyOpenable` (supporting trailing slashes, root `/`,
+        // and parent folders with >200 siblings while strictly refusing CLI session stores and hidden entries).
         const given = homeExpanded(relative) as string;
         const whole = given && path.isAbsolute(given) ? path.resolve(given) : null;
-        const scoped = query.get('chatId') || query.get('projectId');
-        const { where } = scoped || !whole ? folderOf(poly, url) : { where: { id: 'file', name: path.basename(path.dirname(whole)) || '/', path: path.dirname(whole) } as Folder };
-        await shown((parent, offset) => listFolder(where, parent, offset), whole ?? relative);
-        target = whole ?? (relative ? path.join(where.path, relative) : where.path);
+        const where: Folder = whole
+          ? { id: 'file', name: path.basename(path.dirname(whole)) || '/', path: path.dirname(whole) }
+          : folderOf(poly, url).where;
+        target = verifyOpenable(where, whole ?? relative);
         // Terminal apps open the file's containing directory rather than the file itself.
-        if (app && TERMINALS.has(app) && !isDirectory(target)) target = path.dirname(target);
+        if (app && appIsTerminal && !isDirectory(target)) target = path.dirname(target);
       }
-      args = body.target === 'finder' ? ['-R', target] : [...(app ? ['-a', app] : []), target];
+      if (body.target === 'finder') await revealInFileManager(target);
+      else await openExternal(target, { app });
     }
   } else {
     throw invalid('Open in the browser, the editor or Finder.');
-  }
-  try {
-    await execute('/usr/bin/open', args);
-  } catch (error) {
-    throw new Error(String((error as { stderr?: unknown }).stderr ?? '').trim() || (error as Error).message);
   }
   return json(200, {});
 }
@@ -409,13 +438,30 @@ async function zedAddress(poly: Engine, machine: string, url: URL, target: 'edit
     return ask(poly, machine, `/api/files?${asked}`);
   };
   // The listing of the folder itself is that machine's refusal of a folder it does not take, where no file is named.
-  if (relative) await shown(list, relative);
-  else await list('', 0);
-  const chatId = query.get('chatId');
-  const root = query.get('folder')
-    || (chatId ? (await ask<{ chat: ChatState }>(poly, machine, `/api/chats/${encodeURIComponent(chatId)}?limit=1`)).chat.cwd
-      : projectById(poly, query.get('projectId')).path);
-  const full = relative ? path.posix.join(root, relative) : root;
+  const cleanRelative = relative && relative !== '/' ? relative.replace(/\/+$/, '') : relative;
+  let expandedRelative = cleanRelative;
+  let verified = false;
+  if (cleanRelative === '~' || cleanRelative.startsWith('~/')) {
+    const homeListing = await list('~', 0);
+    const home = homeListing.folder || homeListing.path;
+    if (!home || !path.posix.isAbsolute(home)) throw new PolyError('unavailable', `Could not resolve home folder on ${name}.`);
+    expandedRelative = cleanRelative === '~' ? home : path.posix.resolve(home, cleanRelative.slice(2));
+    verified = expandedRelative === home;
+  }
+  if (!verified) {
+    if (expandedRelative && expandedRelative !== '/') await shown(list, expandedRelative);
+    else await list(expandedRelative || '', 0);
+  }
+  let full: string;
+  if (expandedRelative && path.posix.isAbsolute(expandedRelative)) {
+    full = path.posix.resolve(expandedRelative);
+  } else {
+    const chatId = query.get('chatId');
+    const root = query.get('folder')
+      || (chatId ? (await ask<{ chat: ChatState }>(poly, machine, `/api/chats/${encodeURIComponent(chatId)}?limit=1`)).chat.cwd
+        : projectById(poly, query.get('projectId')).path);
+    full = expandedRelative ? path.posix.join(root, expandedRelative) : root;
+  }
   return remoteEditorAddress(connection, full, isVSCode(app));
 }
 
@@ -676,8 +722,42 @@ function toolboxBundles(): string[] {
   return below(path.join(os.homedir(), 'Library/Application Support/JetBrains/Toolbox/apps'))
     .flatMap(below).flatMap(below).flatMap(below).filter(item => item.toLowerCase().endsWith('.app'));
 }
-/** Detects installed editors and terminals on this Mac without spawning subprocesses. `app` is passed to `open -a`. */
-function editors(): Editor[] {
+/** Known CLI/GUI editor and terminal executables probed on PATH on non-macOS hosts. */
+const NON_DARWIN_EDITORS: { name: string; commands: string[]; kind?: 'terminal' }[] = [
+  { name: 'VS Code', commands: ['code'] },
+  { name: 'VS Code Insiders', commands: ['code-insiders'] },
+  { name: 'Cursor', commands: ['cursor'] },
+  { name: 'Zed', commands: ['zed', 'zeditor'] },
+  { name: 'Windsurf', commands: ['windsurf'] },
+  { name: 'Antigravity', commands: ['antigravity'] },
+  { name: 'Sublime Text', commands: ['subl', 'sublime_text'] },
+  { name: 'Emacs', commands: ['emacs'] },
+  { name: 'Android Studio', commands: ['studio'] },
+  { name: 'IntelliJ IDEA', commands: ['idea'] },
+  { name: 'Rider', commands: ['rider'] },
+  { name: 'GoLand', commands: ['goland'] },
+  { name: 'RustRover', commands: ['rustrover'] },
+  { name: 'PyCharm', commands: ['pycharm'] },
+  { name: 'WebStorm', commands: ['webstorm'] },
+  { name: 'PhpStorm', commands: ['phpstorm'] },
+  { name: 'Kitty', commands: ['kitty'], kind: 'terminal' },
+  { name: 'Alacritty', commands: ['alacritty'], kind: 'terminal' },
+  { name: 'Ghostty', commands: ['ghostty'], kind: 'terminal' },
+  { name: 'GNOME Terminal', commands: ['gnome-terminal'], kind: 'terminal' },
+  { name: 'Konsole', commands: ['konsole'], kind: 'terminal' },
+  { name: 'Xfce Terminal', commands: ['xfce4-terminal'], kind: 'terminal' },
+];
+/** Detects installed editors and terminals on this machine without spawning subprocesses. */
+function availableEditors(): Editor[] {
+  if (process.platform !== 'darwin') {
+    return NON_DARWIN_EDITORS.flatMap((editor): Editor[] => {
+      for (const cmd of editor.commands) {
+        const bin = findCommand(cmd);
+        if (bin) return [{ name: editor.name, app: bin, ...(editor.kind ? { kind: editor.kind } : {}) }];
+      }
+      return [];
+    });
+  }
   const roots = ['/Applications', path.join(os.homedir(), 'Applications')];
   const listed = new Map<string, string[]>();
   const names = (root: string) => {
@@ -820,6 +900,10 @@ const WRITES: Record<string, (where: Folder, body: Body) => unknown> = {
     if (body.kind !== 'merge' && body.kind !== 'rebase') throw invalid('Abort a merge or a rebase.');
     return done(gitAbort(where, body.kind));
   },
+  '/api/git/update-base': (where, body) => {
+    const base = typeof body.base === 'string' && body.base.trim() ? body.base.trim() : undefined;
+    return gitUpdateFromBase(where, base);
+  },
   '/api/git/branch': (where, body) => done(gitBranch(where, body.name as string, body.create as boolean | undefined)),
   // Creates a pull request (supporting `draft` and optional `base` branch) and triggers an async Checks refresh so the
   // chat row picks up the new PR.
@@ -838,9 +922,9 @@ const WRITES: Record<string, (where: Folder, body: Body) => unknown> = {
   '/api/files/rename': (where, body) => done(renameEntry(where, body.path as string, body.to as string)),
 };
 
-// Validates a History session reference (`agent`, `id`, `folder`).
-function sessionOf(value: { agent: unknown; id: unknown; folder: unknown }): { agent: HistoryAgent; id: string; folder: string } {
-  if (value.agent !== 'claude' && value.agent !== 'codex' && value.agent !== 'antigravity') throw invalid('Name claude, codex or antigravity.');
+// Validates a History session reference (`agent`, `id`, `folder`) against any agent known to the engine.
+function sessionOf(poly: Engine, value: { agent: unknown; id: unknown; folder: unknown }): { agent: HistoryAgent; id: string; folder: string } {
+  if (typeof value.agent !== 'string' || !poly.agents().some(item => item.id === value.agent)) throw invalid('Name a known agent.');
   if (typeof value.id !== 'string' || !value.id || typeof value.folder !== 'string' || !value.folder) throw invalid('Name the session and its folder.');
   return { agent: value.agent, id: value.id, folder: value.folder };
 }
@@ -899,17 +983,17 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}): Promise<Re
   if (where === '/api/running') return machine ? carried(poly, machine, url).catch(unlessGone(json(200, { chats: 0, background: 0, terminals: 0 }))) : json(200, await running(poly));
   // Merges search hits across local and connected remote machines; `projectId` queries only its owning machine.
   if (where === '/api/search') return search(poly, url);
-  // `Editor[]`: installed editors and terminals on this Mac.
-  if (where === '/api/editors') return json(200, editors());
+  // `Editor[]`: installed editors and terminals on this machine.
+  if (where === '/api/editors') return json(200, availableEditors());
   // `ConnectionStatus[]`: configured remote SSH connections.
   if (where === '/api/connections') return json(200, poly.remotes.list());
   // `ChatSummary[]`: chats for the History view.
   if (where === '/api/history/chats') return json(200, machine ? await theirChats(poly, machine) : poly.historyChats());
-  // `?agent=claude|codex|antigravity[&scripted=1][&kept=1][&fresh=1]`: `HistorySession[]`.
+  // `?agent=<id>[&scripted=1][&kept=1][&fresh=1]`: `HistorySession[]`.
   if (where === '/api/history/sessions') {
     if (machine) return carried(poly, machine, url);
     const agent = query.get('agent');
-    if (agent !== 'claude' && agent !== 'codex' && agent !== 'antigravity') throw invalid('Name claude, codex or antigravity.');
+    if (typeof agent !== 'string' || !poly.agents().some(item => item.id === agent)) throw invalid('Name a known agent.');
     return json(200, await poly.historySessions(agent, {
       scripted: query.get('scripted') === '1',
       kept: query.get('kept') === '1',
@@ -919,7 +1003,11 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}): Promise<Re
   // `?agent=&id=&folder=`: `{ lastMessage, lastReply }`.
   if (where === '/api/history/preview') {
     if (machine) return carried(poly, machine, url);
-    return json(200, await poly.historyPreview(sessionOf({ agent: query.get('agent'), id: query.get('id'), folder: query.get('folder') })));
+    return json(200, await poly.historyPreview(sessionOf(poly, { agent: query.get('agent'), id: query.get('id'), folder: query.get('folder') })));
+  }
+  if (where === '/api/git/github-repos') {
+    if (machine) return carried(poly, machine, url);
+    return json(200, await poly.listGithubRepos(query.has('limit') ? Number(query.get('limit')) : undefined));
   }
   if (where === '/api/integrations') {
     const host = machine || machineFor(poly, url);
@@ -955,7 +1043,7 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}): Promise<Re
     return json(200, await poly.integrations({ kind: 'permissions', agent, action: 'list' } as unknown as Parameters<Engine['integrations']>[0], projectId));
   }
   // Forward all remaining project-, chat-, and terminal-scoped GET requests to their owning remote machine.
-  const there = machineFor(poly, url);
+  const there = machineFor(poly, url) || (machine && (where === '/api/files' || OPENED.has(where)) ? machine : null);
   if (there) return carried(poly, there, url, undefined, asked);
   // `{ reading: ChecksReading | null }`; `&refresh=1` refreshes via the user's `gh` or `glab` CLI.
   if (where === '/api/checks') return json(200, { reading: await poly.checksReading(folderOf(poly, url).where, query.get('chatId'), query.get('refresh') === '1') });
@@ -963,13 +1051,13 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}): Promise<Re
   if (hooks) return json(200, await poly.reviewHooks(segment(hooks[1])));
   // Returns raw file bytes directly with metadata headers (`X-Poly-Mtime`, `X-Poly-Hash`, `X-Poly-Encoding`).
   if (where === '/api/files/read') {
-    const file = await (readText as Opening<typeof readText>)(folderOf(poly, url).where, query.get('path') || '', opening(query));
+    const file = await (readText as Opening<typeof readText>)(fileRequestFolder(poly, url).where, query.get('path') || '', opening(query));
     return { status: 200, type: 'application/octet-stream', body: file.bytes, headers: {
       'Content-Length': String(file.size), 'X-Poly-Mtime': String(file.mtime), 'X-Poly-Hash': file.hash, 'X-Poly-Encoding': file.encoding,
     } };
   }
   if (Object.hasOwn(READS, where)) {
-    const { where: folder, others } = folderOf(poly, url);
+    const { where: folder, others } = where === '/api/files' ? fileRequestFolder(poly, url) : folderOf(poly, url);
     return json(200, await READS[where](folder, query, others));
   }
   // `?chatId=&source=unstaged|staged|base|commit|turn[&ref=...]`: `GitPatch`.
@@ -1004,12 +1092,12 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}): Promise<Re
   if (where === '/api/checks/bases') return json(200, await poly.prBases(folderOf(poly, url).where));
   if (where === '/api/checks/instructions') return json(200, { text: poly.reviewInstructions() });
   if (where === '/api/files/raw') {
-    const file = await (readRaw as Opening<typeof readRaw>)(folderOf(poly, url).where, query.get('path') || '', opening(query));
+    const file = await (readRaw as Opening<typeof readRaw>)(fileRequestFolder(poly, url).where, query.get('path') || '', opening(query));
     return file.type === 'application/pdf' ? { ...bytes(file), headers: PDF_HEADERS } : bytes(file);
   }
   // Session listing and preview live under `/api/history/*`, scoped by the session's folder.
   if (where === '/api/files/cli-folders') return json(200, cliFolders());
-  if (where === '/api/files/media') return media(await (openMedia as Opening<typeof openMedia>)(folderOf(poly, url).where, query.get('path') || '', opening(query)), asked.range);
+  if (where === '/api/files/media') return media(await (openMedia as Opening<typeof openMedia>)(fileRequestFolder(poly, url).where, query.get('path') || '', opening(query)), asked.range);
   if (where === '/api/files/blame') return json(200, await poly.fileBlame(folderOf(poly, url).where, query.get('path') || ''));
   if (where === '/api/files/github') return json(200, { url: await poly.fileGithub(folderOf(poly, url).where, query.get('path') || '') });
   if (where === '/api/files/repository-path') return json(200, { path: await poly.fileRepositoryPath(folderOf(poly, url).where, query.get('path') || '') });
@@ -1019,6 +1107,8 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}): Promise<Re
   // `WorktreeStart`: whether a new chat in this project can start in a worktree.
   const start = /^\/api\/projects\/([^/]+)\/worktree$/.exec(where);
   if (start) return json(200, await poly.worktreeStart(segment(start[1])));
+  const projectPrs = /^\/api\/projects\/([^/]+)\/prs$/.exec(where);
+  if (projectPrs) return json(200, await poly.listProjectPrs(segment(projectPrs[1]), query.get('query') || ''));
   // `?agent=`: `CommandsAnswer` for a project before a chat exists.
   const listed = /^\/api\/projects\/([^/]+)\/commands$/.exec(where);
   if (listed) return json(200, await poly.projectCommands(segment(listed[1]), query.get('agent') as Agent));
@@ -1037,14 +1127,16 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}): Promise<Re
   const locations = /^\/api\/chats\/([^/]+)\/locations$/.exec(where);
   if (locations) return json(200, poly.chatLocations(segment(locations[1])));
   if (where === '/api/history/resume-command') {
-    const asked = sessionOf({ agent: query.get('agent'), id: query.get('id'), folder: query.get('folder') });
-    const result = machine ? poly.historyResumeCommand(asked) : await poly.historyResume(asked);
     if (machine) {
       const connection = poly.remotes.list().find(item => item.id === machine);
       if (!connection) throw new PolyError('not-found', 'Connection not found');
-      result.command = `ssh -t -- ${shellWord(connection.host)} ${shellWord(result.command)}`;
+      const reply = await carried(poly, machine, url);
+      if (reply.status >= 300) return reply;
+      const result = answerOf<{ command: string }>(reply);
+      return json(200, { ...result, command: `ssh -t -- ${shellWord(connection.host)} ${shellWord(result.command)}`, terminalCommand: result.command });
     }
-    return json(200, result);
+    const asked = sessionOf(poly, { agent: query.get('agent'), id: query.get('id'), folder: query.get('folder') });
+    return json(200, await poly.historyResume(asked));
   }
   if (where === '/api/issue' || where === '/api/git/reference') {
     const ref = where === '/api/issue' ? query.get('ref') || '' : `${query.get('kind') === 'merge' ? '!' : '#'}${query.get('number') || ''}`;
@@ -1092,6 +1184,8 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}): Promise<Re
   }
   // Models and usage probes; ACP agents expose models from their session so their list here is empty. `first=1` skips
   // re-reading if already cached this run.
+  const compareGet = /^\/api\/compare\/([^/]+)$/.exec(where);
+  if (compareGet) return machine ? carried(poly, machine, url) : json(200, await poly.compareStatus(segment(compareGet[1])));
   const navigation = /^\/api\/chats\/([^/]+)\/navigation$/.exec(where);
   if (navigation) return json(200, poly.conversationNavigation(segment(navigation[1])));
   async function conversationUsage(agent: Agent, options: Parameters<typeof providerUsage>[1]) {
@@ -1145,6 +1239,25 @@ export async function post(poly: Engine, url: URL, body: Body): Promise<Reply> {
     return json(200, await poly.moveChatProject(segment(moveProject[1]), body.project as string | null, body.folders as string[] | undefined));
   }
   if (where === '/api/standalone-chat') return json(201, poly.createStandaloneChat());
+  if (where === '/api/compare') {
+    const projectId = typeof body.projectId === 'string' ? body.projectId.trim() : '';
+    const sourceChatId = typeof body.sourceChatId === 'string' ? body.sourceChatId.trim() : '';
+    const remote = url.searchParams.get('connection')
+      || (projectId ? poly.projects().find(p => p.id === projectId)?.connection ?? null : null)
+      || (sourceChatId ? poly.remotes.machineOf({ chat: sourceChatId }) : null)
+      || machineFor(poly, url);
+    if (remote) return carried(poly, remote, url, body);
+    return json(201, await poly.createCompare(body as unknown as Parameters<Engine['createCompare']>[0]));
+  }
+  const compareResolve = /^\/api\/compare\/([^/]+)\/resolve$/.exec(where);
+  if (compareResolve) {
+    const winnerId = typeof body.winnerId === 'string' ? body.winnerId.trim() : '';
+    const remote = url.searchParams.get('connection')
+      || machineFor(poly, url)
+      || (winnerId ? poly.remotes.machineOf({ chat: winnerId }) : null);
+    if (remote) return carried(poly, remote, url, body);
+    return json(200, await poly.resolveCompare(segment(compareResolve[1]), body as unknown as Parameters<Engine['resolveCompare']>[1]));
+  }
   const branch = /^\/api\/chats\/([^/]+)\/(fork|branch-points|continue-chat)$/.exec(where);
   if (branch) {
     const machine = machineFor(poly, url);
@@ -1169,6 +1282,12 @@ export async function post(poly: Engine, url: URL, body: Body): Promise<Reply> {
     const machine = poly.projects().find(p => p.id === id)?.connection;
     if (machine) return carried(poly, machine, url, body);
     return json(200, await poly.writeIn(null, () => poly.projectEnvironment(id, body.value)));
+  }
+  if (where === '/api/projects/clone') {
+    if (body.connection !== undefined) return addThere(poly, url, body);
+    const input = pick(body, ['source', 'repository', 'url', 'destination', 'branch']) as unknown as CloneRepoInput;
+    if (typeof input.destination === 'string') input.destination = homeExpanded(input.destination) as string;
+    return json(201, await poly.cloneProject(input));
   }
   if (where === '/api/projects') {
     if (body.restore !== undefined) {
@@ -1219,13 +1338,13 @@ export async function post(poly: Engine, url: URL, body: Body): Promise<Reply> {
   // `{ agent, id, folder }`: continues an external CLI session as a Poly chat (`ChatSummary`, 201), mirroring any
   // newly created remote project locally.
   if (where === '/api/history/continue') {
-    const session = sessionOf({ agent: body.agent, id: body.id, folder: body.folder });
     if (body.connection !== undefined) return continueThere(poly, url, body);
+    const session = sessionOf(poly, { agent: body.agent, id: body.id, folder: body.folder });
     return json(201, await poly.continueSession(session));
   }
   if (where === '/api/history/open') {
-    const session = sessionOf({ agent: body.agent, id: body.id, folder: body.folder });
     if (body.connection !== undefined) return carried(poly, connectionIn(body), url, body);
+    const session = sessionOf(poly, { agent: body.agent, id: body.id, folder: body.folder });
     return json(201, await poly.openSession(session));
   }
   const history = /^\/api\/history\/(delete|archive|reveal-log)$/.exec(where);
@@ -1234,7 +1353,7 @@ export async function post(poly: Engine, url: URL, body: Body): Promise<Reply> {
       if (history[1] === 'reveal-log') throw invalid("Finder can't show a file on another machine.");
       return carried(poly, connectionIn(body), url, body);
     }
-    const session = sessionOf({ agent: body.agent, id: body.id, folder: body.folder });
+    const session = sessionOf(poly, { agent: body.agent, id: body.id, folder: body.folder });
     if (history[1] === 'delete') await poly.deleteSession(session);
     else if (history[1] === 'archive') await poly.archiveSession(session, body.archived as boolean);
     else await poly.revealSessionLog(session);
@@ -1276,7 +1395,7 @@ export async function post(poly: Engine, url: URL, body: Body): Promise<Reply> {
   // Forward remaining remote project, chat, and terminal POST requests to their owning engine (except project update,
   // project remove, local image uploads by path, and SSH-wrapped resume commands).
   const there = machineFor(poly, url);
-  const project = /^\/api\/projects\/([^/]+)\/(update|remove|chats)$/.exec(where);
+  const project = /^\/api\/projects\/([^/]+)\/(update|remove|chats|pr-chat)$/.exec(where);
   if (there && project?.[2] !== 'update' && project?.[2] !== 'remove') {
     const chat = /^\/api\/chats\/([^/]+)\/(images|resume-command)$/.exec(where);
     if (chat?.[2] === 'images' && body.path !== undefined) return carried(poly, there, url, await readImageFile(body.path as string));
@@ -1285,6 +1404,10 @@ export async function post(poly: Engine, url: URL, body: Body): Promise<Reply> {
     if (project?.[2] === 'chats') {
       const { setup } = projectById(poly, segment(project[1]));
       return carried(poly, there, url, { ...pick(body, ['worktree', 'branch', 'carry', 'noSetup']), ...(setup ? { setup } : {}) });
+    }
+    if (project?.[2] === 'pr-chat') {
+      const { setup } = projectById(poly, segment(project[1]));
+      return carried(poly, there, url, { ...pick(body, ['pr', 'noSetup']), ...(setup ? { setup } : {}) });
     }
     return carried(poly, there, url, body);
   }
@@ -1309,6 +1432,8 @@ export async function post(poly: Engine, url: URL, body: Body): Promise<Reply> {
   if (side) return json(201, await poly.createSideConversation(segment(side[1]), body.agent === undefined ? undefined : body.agent as Agent));
   const closeSide = /^\/api\/chats\/([^/]+)\/close-side-conversation$/.exec(where);
   if (closeSide) { await poly.closeSideConversation(segment(closeSide[1])); return json(200, {}); }
+  const promoteSide = /^\/api\/chats\/([^/]+)\/promote$/.exec(where);
+  if (promoteSide) return json(200, await poly.promoteSideChat(segment(promoteSide[1])));
   // Mutating folder operations run inside `writeIn` so they are refused during worktree removal/restore and awaited
   // before removal begins.
   if (where === '/api/review/worktrees/chat' || where === '/api/review/worktrees/delete') {
@@ -1379,6 +1504,11 @@ export async function post(poly: Engine, url: URL, body: Body): Promise<Reply> {
         const opts = pick(body, ['worktree', 'folder', 'setup', 'branch', 'carry', 'noSetup']) as Parameters<Engine['createChat']>[1];
         if (opts && typeof opts.folder === 'string') opts.folder = homeExpanded(opts.folder) as string;
         return json(201, await poly.createChat(id, opts));
+      }
+      // Checks out a pull request into a dedicated worktree and opens a chat in it.
+      case 'pr-chat': {
+        if (typeof body.pr !== 'string' || !body.pr.trim()) throw invalid('Enter a pull request number or link.');
+        return json(201, await poly.createPrChat(id, body.pr.trim(), pick(body, ['setup', 'noSetup']) as { setup?: string; noSetup?: boolean }));
       }
       default: {
         // Remove a remote project on its machine as well when connected, recording it in `takenOut` for Undo.
@@ -1507,11 +1637,19 @@ export async function post(poly: Engine, url: URL, body: Body): Promise<Reply> {
       const image = pick(body, body.path !== undefined ? ['path'] : ['name', 'type', 'data']) as Parameters<Engine['saveImage']>[1];
       return json(201, { file: await poly.saveImage(id, image) });
     }
-    // Opens a shell in the chat's folder (worktree if present) or in a specified `folder` of the project.
+    // Opens a shell in the chat's folder (worktree if present) or in any existing non-session-store directory via `cwd`/`folder`.
     case 'terminals': {
-      if (body.folder !== undefined && typeof body.folder !== 'string') throw invalid('Name the folder by its path.');
-      const into = place(poly, id, null, (body.folder as string | undefined) ?? null).where;
-      const options = { ...pick(body, ['cols', 'rows', 'command', 'shell']), cwd: into.path } as Parameters<Terminals['open']>[1];
+      const requested = body.cwd !== undefined ? body.cwd : body.folder;
+      if (requested !== undefined && typeof requested !== 'string') throw invalid('Name the folder by its path.');
+      let cwd: string;
+      if (typeof requested === 'string' && requested.trim()) {
+        const chat = poly.chat(id);
+        const expanded = homeExpanded(requested.trim()) as string;
+        cwd = sessionFolder(path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(chat.cwd, expanded));
+      } else {
+        cwd = place(poly, id, null, null).where.path;
+      }
+      const options = { ...pick(body, ['cols', 'rows', 'command', 'shell']), cwd } as Parameters<Terminals['open']>[1];
       return json(201, poly.terminals.open(id, options));
     }
     // Returns `{ command }` to resume the chat's CLI session in an external terminal.

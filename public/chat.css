@@ -73,7 +73,7 @@
   & .chat-column { max-width: var(--chat-width, 768px); margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
   & .chat-log { display: flex; flex-direction: column; gap: 16px; }
   /* Loading spinner. */
-  & .chat-loading { width: 16px; height: 16px; margin: 0 auto; border: 1.5px solid var(--border-strong); border-top-color: var(--link); border-radius: 9999px; animation: chat-spin 2s steps(60, end) infinite; }
+  & .chat-loading { width: 16px; height: 16px; margin: 0 auto; border: 1.5px solid var(--border-strong); border-top-color: var(--link); border-radius: 9999px; animation: chat-spin 2s linear infinite; }
   /* Empty chat state: heading directly above the composer, vertically centered in the pane with equal space above the
      heading and below the composer (`.conversation.is-empty + .composer-place`); in short panes, top space yields first
      so the heading stays visible above the composer. */
@@ -191,10 +191,10 @@
      weight, and body font (underlined on hover/focus) so they read clearly as clickable files rather than errors or
      plain text. */
   & .md-link { color: var(--link); cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
-  & .md-link.md-file { color: var(--link); font-weight: 500; text-decoration: none; white-space: normal; }
-  & code.md-file { cursor: pointer; }
-  & .md-file:is(:hover, :focus-visible) { text-decoration: underline; text-underline-offset: 2px; }
-  & .md-file > .icon-file { width: 1em; height: 1em; margin-right: 3px; vertical-align: -0.125em; }
+  & .md-link.md-file, & .md-link.md-folder { color: var(--link); font-weight: 500; text-decoration: none; white-space: normal; }
+  & code.md-file, & code.md-folder { cursor: pointer; }
+  & :is(.md-file, .md-folder):is(:hover, :focus-visible) { text-decoration: underline; text-underline-offset: 2px; }
+  & .md-file > .icon-file, & .md-folder > .icon-folder { width: 1em; height: 1em; margin-right: 3px; vertical-align: -0.125em; }
   & .code-block { margin: 8px 0; border-radius: var(--radius-md); background: var(--code-bg); border: 1px solid var(--border); overflow: hidden; }
   & .code-head { display: flex; align-items: center; justify-content: space-between; height: 28px; padding: 0 4px 0 12px; font-size: var(--text-sm); color: var(--fg-muted); }
   & .code-head .copy-btn { opacity: 0; transition: opacity 150ms ease; }
@@ -434,7 +434,7 @@
   & .plan-step.done { color: var(--fg-muted); text-decoration: line-through; }
   & .plan-step.done .plan-mark { border-color: var(--success); background: var(--success); color: var(--bg); }
   & .plan-step.active { font-weight: 500; color: var(--fg-strong); }
-  & .plan-step.active .plan-mark { border-color: var(--link); border-right-color: transparent; animation: chat-spin 2s steps(60, end) infinite; }
+  & .plan-step.active .plan-mark { border-color: var(--link); border-right-color: transparent; animation: chat-spin 2s linear infinite; }
   & :is(.chat-plan:not([data-running="true"]), .step-tasks) .plan-step.active .plan-mark { border-right-color: var(--link); animation: none; }
   /* A turn's list in its fold: under its line, at the step output's inset. */
   & .step-tasks { margin: 2px 0 6px 22px; padding: 0; }
@@ -450,12 +450,6 @@
   & :is(.worktree-bar, .trust-bar, .access-bar) { container-type: inline-size; }
   & .notice-body { flex: none; color: var(--fg-muted); }
   & .notice-error .notice-body { color: inherit; }
-  /* C7: the switch's note, one line over the box where the next agent will be told what it missed: its mark and the
-     Brief's sentence, the whole line opening the Brief, its words and mark on the box's text edge. */
-  & .switch-note { display: flex; align-items: center; gap: var(--space-2); width: 100%; min-height: 28px; padding: 0 var(--space-2) 0 calc(var(--space-3) + 1px); border: 0; border-radius: var(--radius-lg); background: none; color: var(--fg); font-size: var(--text-sm); text-align: left; }
-  & .switch-note:hover { background: var(--hover); }
-  & .switch-note-words { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  & .switch-note > .icon { flex: none; width: 14px; height: 14px; margin-left: auto; color: var(--fg-muted); }
   /* Footer row beneath the composer: project chip (with ellipsised name), Local/Worktree segmented toggle, branch chip,
      or hand-off control in an existing chat. */
   & .composer-footer { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-top: 4px; padding-left: 4px; }
@@ -758,7 +752,7 @@
 @media (prefers-reduced-motion: reduce) {
   :where(.conversation, .composer-place, .brief-tab, .item-tab) * { animation: none !important; transition: none !important; }
   :where(.conversation, .composer-place) .shine { display: none; }
-  :where(.conversation) .chat-loading { animation: chat-spin 2s steps(60, end) infinite !important; }
+  :where(.conversation) .chat-loading { animation: chat-spin 2s linear infinite !important; }
   :where(.conversation) .message.writing .message-text :last-child::after { animation: none !important; }
 }
 /* The plan's tools at the right of its head (`cards.js` `planActions`). */

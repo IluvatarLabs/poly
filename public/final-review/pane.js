@@ -374,10 +374,15 @@ export function review(poly, kit) {
     prBtn.append(kit.icon('pull-request'), make('span', '', existingPr ? 'Open PR' : 'Create PR'));
 
     const tip = words => (none ? 'Push first' : up ? words(up) : null);
+    const baseRef = chosen.get(folder()) || repo.base?.ref || null;
     const moreBtn = iconButton('more', 'More remote actions', () => poly.ui.menu(moreBtn, [
       { label: 'Pull', disabled: none, title: tip(({ behind }) => (behind === 1 ? 'Pull 1 commit' : `Pull ${behind} commits`)), run: () => remote('pull', 'Pulled', true) },
       { label: none ? 'Publish branch' : 'Push', disabled: none && detached, title: tip(({ ahead }) => (ahead === 1 ? 'Push 1 commit' : `Push ${ahead} commits`)), run: () => remote('push', 'Pushed') },
       { label: 'Sync', disabled: none, title: tip(({ behind, ahead }) => `Pull ${behind}, push ${ahead}`), run: () => remote('sync', 'Synced', true) },
+      '-',
+      { label: baseRef ? `Update from ${baseRef}` : 'Update from base', disabled: !baseRef || Boolean(repo.operation),
+        title: repo.operation ? 'Finish or abort the current merge or rebase first' : !baseRef ? 'No base branch detected' : `Fetch and merge ${baseRef} into this checkout`,
+        run: () => updateFromBase(baseRef) },
       '-',
       { label: 'Force push (with lease)', disabled: none, title: tip(({ name }) => `Force push with lease to ${name}`), run: () => remote('force-push', 'Force pushed') },
     ]));
@@ -400,6 +405,12 @@ export function review(poly, kit) {
         // "→ main" indicates commits since the base branch rather than the checked-out branch (which may be detached).
         base.append(make('span', 'wb-base-ref', `→ ${repo.base.ref}`), ...(repo.base.added || repo.base.removed ? [counts(repo.base.added, repo.base.removed)] : []));
         row.append(base);
+        if (!repo.operation) {
+          const updateBtn = button('Update', 'btn btn-small', () => updateFromBase(chosen.get(folder()) || repo.base.ref));
+          updateBtn.disabled = busy;
+          updateBtn.title = `Fetch and merge ${repo.base.ref} into this checkout`;
+          row.append(updateBtn);
+        }
       }
       if (detached) row.append(button('Create branch', 'btn btn-small', () => newBranch()));
       parts.push(row);
@@ -780,6 +791,20 @@ export function review(poly, kit) {
     drawPrimary();
     if (done.pushError) say(`Committed, but push failed: ${done.pushError}`);
     else poly.ui.toast(amend ? 'Amended' : done.pushed ? 'Committed and pushed' : 'Committed');
+  }
+  // Pure native Git update from base: fetch remote base (when present) and merge it into the current checkout,
+  // handing any merge conflicts directly to the existing Conflicts UI without sending anything to an agent.
+  async function updateFromBase(baseRef) {
+    const result = await act(() => poly.post(kit.api('/api/git/update-base'), baseRef ? { base: baseRef } : {}));
+    if (!result) return;
+    kit.emit('disk');
+    if (result.status === 'conflicts') {
+      poly.ui.toast(`Merge conflicts with ${result.base}${result.conflicts ? ` (${result.conflicts} ${result.conflicts === 1 ? 'file' : 'files'})` : ''}. Resolve in Changes or abort.`);
+    } else if (result.status === 'up-to-date') {
+      poly.ui.toast(`Already up to date with ${result.base}`);
+    } else {
+      poly.ui.toast(`Updated from ${result.base}`);
+    }
   }
   // Fetch, Push (setting upstream if unset), Pull, Sync, and Force push, each with a status toast; Pull and Sync
   // refresh open file tabs since they update working-tree files.

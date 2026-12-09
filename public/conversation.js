@@ -66,6 +66,37 @@ export const sendsNow = (chat, live = chat?.status === 'running' ? chat.turn : n
 // at paragraph 5 in a narrower pane and at 24 in a wider one. T3 Code keeps a row and a pixel offset within it
 // (`MessagesTimeline.tsx` `rememberPosition`), which a row that wraps again does not hold.
 const wordsOf = message => message.querySelector('.message-text') || message;
+const nodeLength = node => {
+  if (node.nodeType === Node.TEXT_NODE) return node.length;
+  if (node.nodeType !== Node.ELEMENT_NODE) return 0;
+  if (node.childNodes.length === 1 && node.firstChild.nodeType === Node.TEXT_NODE) return node.firstChild.length;
+  return node.textContent.length;
+};
+const childBox = (range, node) => {
+  if (node.nodeType === Node.TEXT_NODE) { range.selectNodeContents(node); return range.getBoundingClientRect(); }
+  if (node.nodeType === Node.ELEMENT_NODE) return node.getBoundingClientRect();
+  return null;
+};
+// Cached cumulative character offsets for static containers with many children (e.g. syntax-highlighted code blocks)
+// so scroll-anchor capture (`textPlace`) and restore (`textTop`) run in O(log N) rect reads and O(1) offset lookups.
+const OFFSET_THRESHOLD = 32;
+const offsetCache = new WeakMap();
+function childOffsets(parent, cacheable) {
+  const children = parent.childNodes;
+  const count = children.length;
+  if (cacheable) {
+    const kept = offsetCache.get(parent);
+    if (kept && kept.count === count && kept.first === children[0] && kept.last === children[count - 1]) return kept.offsets;
+  }
+  const offsets = new Uint32Array(count + 1);
+  let total = 0;
+  for (let i = 0; i < count; i += 1) {
+    total += nodeLength(children[i]);
+    offsets[i + 1] = total;
+  }
+  if (cacheable) offsetCache.set(parent, { count, first: children[0], last: children[count - 1], offsets });
+  return offsets;
+}
 // The first character of a text node from `from` on that has a box (a run of spaces folded into one has none), and its box.
 function charBox(range, node, from) {
   for (let at = from; at < node.length; at += 1) {
@@ -82,32 +113,67 @@ function charBox(range, node, from) {
 function textPlace(message, frame) {
   const words = wordsOf(message);
   const range = document.createRange();
+  const cacheable = !message.closest('.turn-live');
   let before = 0;
-  const find = parent => {
-    for (let node = parent.firstChild; node; node = node.nextSibling) {
-      if (node.nodeType === Node.TEXT_NODE) {
-        range.selectNodeContents(node);
-        const box = range.getBoundingClientRect();
-        if ((box.width || box.height) && box.bottom > frame) {
-          // One text node's lines go down in order: the first character on a line reaching below the top, by halves.
-          let low = 0;
-          let high = node.length;
-          while (low < high) {
-            const middle = (low + high) >> 1;
-            const hit = charBox(range, node, middle);
-            if (!hit || hit.box.bottom > frame) high = middle; else low = middle + 1;
-          }
-          const hit = charBox(range, node, low);
-          if (hit) return { char: before + hit.at, top: hit.box.top };
+  const checkNode = node => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      range.selectNodeContents(node);
+      const box = range.getBoundingClientRect();
+      if ((box.width || box.height) && box.bottom > frame) {
+        // One text node's lines go down in order: the first character on a line reaching below the top, by halves.
+        let low = 0;
+        let high = node.length;
+        while (low < high) {
+          const middle = (low + high) >> 1;
+          const hit = charBox(range, node, middle);
+          if (!hit || hit.box.bottom > frame) high = middle; else low = middle + 1;
         }
-        before += node.length;
-      } else if (node.nodeType === Node.ELEMENT_NODE) {
-        // What lies wholly above the top is counted, not walked.
-        const box = node.getBoundingClientRect();
-        if ((box.width || box.height) && box.bottom <= frame) { before += node.textContent.length; continue; }
-        const found = find(node);
+        const hit = charBox(range, node, low);
+        if (hit) return { char: before + hit.at, top: hit.box.top };
+      }
+      before += node.length;
+    } else if (node.nodeType === Node.ELEMENT_NODE) {
+      // What lies wholly above the top is counted, not walked.
+      const box = node.getBoundingClientRect();
+      if ((box.width || box.height) && box.bottom <= frame) { before += nodeLength(node); return null; }
+      const found = find(node);
+      if (found) return found;
+    }
+    return null;
+  };
+  const find = parent => {
+    const children = parent.childNodes;
+    const count = children.length;
+    if (count < OFFSET_THRESHOLD) {
+      for (let node = parent.firstChild; node; node = node.nextSibling) {
+        const found = checkNode(node);
         if (found) return found;
       }
+      return null;
+    }
+    // Binary-search document-ordered children for the first non-zero box reaching below `frame`.
+    let low = 0;
+    let high = count;
+    let firstBelow = count;
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      let probe = mid;
+      let box = null;
+      while (probe < high) {
+        const candidate = childBox(range, children[probe]);
+        if (candidate && (candidate.width || candidate.height)) { box = candidate; break; }
+        probe += 1;
+      }
+      if (!box) { high = mid; continue; }
+      if (box.bottom > frame) { firstBelow = probe; high = mid; }
+      else low = probe + 1;
+    }
+    const offsets = childOffsets(parent, cacheable);
+    if (firstBelow >= count) { before += offsets[count]; return null; }
+    before += offsets[firstBelow];
+    for (let i = firstBelow; i < count; i += 1) {
+      const found = checkNode(children[i]);
+      if (found) return found;
     }
     return null;
   };
@@ -119,14 +185,34 @@ function textPlace(message, frame) {
 function textTop(message, char) {
   const words = wordsOf(message);
   const range = document.createRange();
+  const cacheable = !message.closest('.turn-live');
   let before = 0;
   const find = parent => {
+    const children = parent.childNodes;
+    const count = children.length;
+    if (count >= OFFSET_THRESHOLD) {
+      const offsets = childOffsets(parent, cacheable);
+      const total = offsets[count];
+      if (char >= before + total) { before += total; return null; }
+      const target = char - before;
+      let low = 0;
+      let high = count - 1;
+      while (low < high) {
+        const mid = (low + high) >> 1;
+        if (offsets[mid + 1] > target) high = mid; else low = mid + 1;
+      }
+      before += offsets[low];
+      const node = children[low];
+      if (node.nodeType === Node.TEXT_NODE) return charBox(range, node, char - before)?.box.top ?? null;
+      if (node.nodeType === Node.ELEMENT_NODE) return find(node);
+      return null;
+    }
     for (let node = parent.firstChild; node; node = node.nextSibling) {
       if (node.nodeType === Node.TEXT_NODE) {
         if (char < before + node.length) return charBox(range, node, char - before)?.box.top ?? null;
         before += node.length;
       } else if (node.nodeType === Node.ELEMENT_NODE) {
-        const length = node.textContent.length;
+        const length = nodeLength(node);
         if (char < before + length) return find(node);
         before += length;
       }
@@ -296,8 +382,15 @@ function codeElement(text, language) {
   return code;
 }
 
-const FILE_EXTENSIONS = new Set('js mjs cjs jsx ts tsx json jsonc md mdx txt css scss less html htm xml svg vue svelte py rb go rs java c h cc cpp hpp cs swift kt dart php sh bash zsh yml yaml toml ini cfg conf sql graphql prisma proto lock png jpg jpeg gif webp ico bmp avif pdf wasm'.split(' '));
+const FILE_EXTENSIONS = new Set('js mjs cjs jsx ts tsx json jsonc jsonl ndjson md mdx markdown txt csv tsv css scss less html htm xml svg vue svelte py rb go rs java c h cc cpp hpp cs swift kt dart php sh bash zsh yml yaml toml ini cfg conf plist sql graphql prisma proto lock png jpg jpeg gif webp ico bmp avif pdf wasm mp3 wav ogg oga ogv mp4 m4v m4a mov webm'.split(' '));
+// Additional file extensions recognized only on explicit OS absolute (`/...`) or `~/` paths (never on bare words like `console.log` or `arr.map`).
+const PLAIN_FILE_EXT = new Set('log diff patch zip gz tar tgz bz2 xz 7z rar dmg pkg sqlite db parquet map pem crt key pub p12 rtf heic tiff tif ttf otf woff woff2 doc docx xls xlsx ppt pptx'.split(' '));
 const FILE_NAMES = new Set(['dockerfile', 'makefile', '.gitignore', '.env']);
+const ABS_FILE_NAMES = new Set(['hosts', 'passwd', 'fstab', 'license', 'readme', 'gemfile', 'rakefile', 'procfile', 'justfile']);
+const OS_ABS_ROOT = /^\/(?:Users|Volumes|tmp|var|opt|etc|home|mnt|private|Applications)(?:\/|$)/;
+const PLAIN_PATH_RE = /(?:\/(?:Users|Volumes|tmp|var|opt|etc|home|mnt|private|Applications)\/[^\s<>"'`()[\]{}]*|~\/[^\s<>"'`()[\]{}]+)/g;
+const PATH_BOUNDARY_BEFORE = /[\s(\[{"'<:=,;]/;
+const PATH_TRAILING_PUNCT = /[.,;:!?'")\]}>]+$/;
 function withLines(input) {
   let path = String(input || '').trim();
   let line = null;
@@ -327,14 +420,48 @@ function parseTarget(raw) {
 }
 function looksLikeFile(value) {
   const parsed = parseTarget(value);
-  if (parsed?.kind !== 'file' || !parsed.path) return false;
+  if (parsed?.kind !== 'file' || !parsed.path || parsed.path.endsWith('/')) return false;
   const path = parsed.path;
   const odd = /[<>"'`|?*;$&()[\]{}=]/.test(path) || path.startsWith('-') || path.includes('..') || path.includes('//');
   if (odd || (/\s/.test(path) && !path.includes('/') && !/^file:/i.test(String(value)))) return false;
+  const isAbsOrHome = OS_ABS_ROOT.test(path) || path.startsWith('~/');
+  if (/\s/.test(path) && /\s-/.test(path)) return false;
   const base = (path.split('/').pop() || '').toLowerCase();
-  if (FILE_NAMES.has(base)) return true;
+  if (FILE_NAMES.has(base) || (isAbsOrHome && ABS_FILE_NAMES.has(base))) return true;
   const dot = base.lastIndexOf('.');
-  return dot > 0 && FILE_EXTENSIONS.has(base.slice(dot + 1));
+  if (dot <= 0) return false;
+  const ext = base.slice(dot + 1);
+  return FILE_EXTENSIONS.has(ext) || (isAbsOrHome && PLAIN_FILE_EXT.has(ext));
+}
+function looksLikeFolder(value) {
+  const text = String(value || '').trim();
+  if (!text) return false;
+  const parsed = parseTarget(text);
+  if (parsed?.kind !== 'file' || !parsed.path || parsed.line !== null) return false;
+  const p = parsed.path;
+  if (/[<>"'`|?*;$&()[\]{}=]/.test(p) || p.startsWith('-') || p.includes('..') || p.includes('//')) return false;
+  if (p === '/' || p === '.' || p === './' || p === '~') return false;
+  const isAbsOs = OS_ABS_ROOT.test(p);
+  const isHome = p.startsWith('~/');
+  if (/\s/.test(p) && (!(isAbsOs || isHome) || /\s-/.test(p))) return false;
+  const clean = trimSlashes(p);
+  if (!clean) return false;
+  if (p.endsWith('/')) {
+    if (isAbsOs || isHome) return true;
+    // Ignore non-OS leading-slash strings (e.g. regex `/foo/` or API paths `/api/files/`).
+    if (p.startsWith('/')) return false;
+    const rel = clean.replace(/^(?:\.\/)+/, '');
+    return Boolean(rel) && /[A-Za-z]/.test(rel) && rel.split('/').every(part => /^[A-Za-z0-9._@+-]+$/.test(part) && part !== '.' && part !== '..');
+  }
+  if (!isAbsOs && !isHome) return false;
+  const base = (clean.split('/').pop() || '').toLowerCase();
+  if (!base || base === '~' || FILE_NAMES.has(base) || ABS_FILE_NAMES.has(base)) return false;
+  const dot = base.lastIndexOf('.');
+  if (dot > 0) {
+    const ext = base.slice(dot + 1);
+    if (FILE_EXTENSIONS.has(ext) || PLAIN_FILE_EXT.has(ext)) return false;
+  }
+  return true;
 }
 const trimSlashes = value => String(value || '').replace(/\/+$/, '');
 // The pictures the raw-file route serves as images (`files.js`, `IMAGE`).
@@ -356,10 +483,12 @@ function joinPath(base, path) {
 // Markdown previews.
 function createText(view, base = '', place = null) {
   const { poly } = view;
-  // Files' `openFile`, or the view's own where it opens files in a folder of its own (`pageView`, a History session's tab).
+  // Files' `openFile`/`openFolder`, or the view's own where it opens in a folder of its own (`pageView`, a History session's tab).
   const openFile = (path, options) => (view.openFile ? view.openFile(path, options) : poly.workbench?.openFile(path, options));
-  // Open a file according to Settings' "Open files in" (`open-files-in`: empty for a Poly tab, or an external app name).
-  // Files in secondary project folders pass their absolute path to tabs, or their relative path + `folder` to external apps.
+  const openFolder = (path, options) => (view.openFolder ? view.openFolder(path, options) : poly.workbench?.openFolder?.(path, options));
+  // Open a file according to per-extension `file-viewers` overrides first, then Settings' "Open files in" (`open-files-in`).
+  // Built-in modes (`''`, `'source'`, `'preview'`, `'split'`, `'browser'`, `'browser-external'`) delegate uniformly to
+  // `openFile` (and explicit line jumps open in the text editor at that line).
   const extOf = filePath => {
     const name = String(filePath || '').split('/').pop().toLowerCase();
     const dot = name.lastIndexOf('.');
@@ -370,7 +499,7 @@ function createText(view, base = '', place = null) {
     const ext = extOf(path);
     if (ext && viewers && typeof viewers === 'object' && !Array.isArray(viewers) && Object.hasOwn(viewers, ext)) {
       const handler = viewers[ext];
-      if (typeof handler === 'string' && handler.startsWith('external:')) {
+      if (!line && typeof handler === 'string' && handler.startsWith('external:')) {
         const app = handler.slice('external:'.length);
         const body = { target: 'editor', path, ...(app ? { app } : {}) };
         if (other) Promise.resolve(poly.post(`/api/open?${view.scope()}&folder=${enc(other.folder)}`, body)).catch(error => view.fail(error));
@@ -422,37 +551,71 @@ function createText(view, base = '', place = null) {
     return { kind: 'exact', relative };
   }
   // Do not treat a project on a disconnected machine as missing (the engine hasn't checked it).
-  // Files outside project folders still open via `openFile` (supporting absolute and `~/` paths); only missing projects
-  // or directory links report an error. Relative "../x" paths resolve against the chat's folder.
+  // Files outside project folders still open via `openPath` (supporting absolute and `~/` paths); relative "../x" paths
+  // resolve against the chat's folder.
   function absolute(path) {
-    if (path.startsWith('/') || path.startsWith('~/')) return path;
+    if (path.startsWith('/') || path.startsWith('~/') || path === '~') return path;
+    const root = trimSlashes(view.folder?.() || '');
     const parts = [];
-    for (const part of `${trimSlashes(view.folder())}/${path}`.split('/')) {
+    for (const part of `${root}/${path}`.split('/')) {
       if (part === '..') parts.pop(); else if (part && part !== '.') parts.push(part);
     }
     return `/${parts.join('/')}`;
   }
+  // Resolve a folder link (`raw`, `file://...`, `~/...`, absolute, or relative to `base`/chat folder) into a clean path
+  // for `poly.workbench.openFolder` and `poly.workbench.folderMenu`.
+  function folderPathOf(raw) {
+    const parsed = parseTarget(String(raw || '').trim());
+    if (!parsed || parsed.kind !== 'file') return null;
+    const value = joinPath(base, String(parsed.path || '').trim());
+    if (!value) return null;
+    if (value === '~' || value === '~/') return '~';
+    if (value.startsWith('~/')) return trimSlashes(value) || '~';
+    if (value.startsWith('/')) return trimSlashes(value) || '/';
+    const clean = trimSlashes(value.replace(/^(?:\.\/)+/, ''));
+    const root = trimSlashes(view.folder?.() || '');
+    if (!clean) return root || null;
+    if (!root) return clean;
+    const parts = clean.split('/');
+    const own = root.split('/').pop() || '';
+    const project = poly.state.project;
+    if (parts.length === 1 && [own, project?.name].filter(Boolean).some(name => name.toLowerCase() === clean.toLowerCase())) return root;
+    if (parts.length > 1 && own && parts[0] === own) return absolute(parts.slice(1).join('/'));
+    return absolute(clean);
+  }
+  function openFolderReference(raw) {
+    const resolved = folderPathOf(raw);
+    if (!resolved) { view.fail('That folder link can’t be opened.'); return; }
+    const off = view.away();
+    if (!resolved.startsWith('/') && !resolved.startsWith('~') && poly.state.project?.available === false) {
+      view.fail(off ? `${off.name} is not connected.` : 'This project folder was deleted or moved');
+      return;
+    }
+    if (!view.openFolder && !poly.workbench?.openFolder) { view.fail('Folder navigation is unavailable.'); return; }
+    Promise.resolve(openFolder(resolved, { mode: 'auto' })).catch(error => view.fail(error));
+  }
   function explain(where) {
-    if (where.kind === 'outside') { openFile(absolute(where.path), where.line ? { line: where.line } : {}); return; }
+    if (where.kind === 'outside') { openPath(absolute(where.path), where.line); return; }
+    if (where.kind === 'directory' && where.raw) { openFolderReference(where.raw); return; }
     const off = view.away();
     const message = {
       unavailable: off ? `${off.name} is not connected.` : 'This project folder was deleted or moved',
-      directory: 'That link points to a folder, not a file.',
+      directory: 'That folder link can’t be opened.',
     }[where.kind];
     if (message) view.fail(message);
   }
-  // A link to a folder: none named, one ending in "/", or one the chat knows as a folder (its own, a project's). Any other
-  // path is a file, with or without an extension (`/etc/hosts`, `LICENSE`).
+  // A link to a folder: none named, one ending in "/", one the chat knows as a folder (its own, a project's), or an
+  // extensionless OS absolute / `~/` path (`looksLikeFolder`).
   function isFolderLink(raw) {
     const parsed = parseTarget(String(raw || '').trim());
     if (!parsed) return true;
     if (parsed.kind !== 'file') return false;
     const clean = trimSlashes(parsed.path);
-    return !clean || clean !== parsed.path || locate(clean).kind === 'directory';
+    return !clean || clean !== parsed.path || locate(clean).kind === 'directory' || (parsed.line === null && looksLikeFolder(parsed.path));
   }
-  // Web links open in the user's browser; file links open per Settings ("Open files in").
+  // Web links open in the user's browser; folder links navigate via `openFolder`; file links open per `file-viewers` / "Open files in".
   function openReference(raw) {
-    if (isFolderLink(raw)) { view.fail('That link points to a folder, not a file.'); return; }
+    if (isFolderLink(raw)) { openFolderReference(raw); return; }
     const target = parseTarget(raw);
     if (!target || target.kind === 'invalid' || target.kind === 'unsupported') { view.fail('That link can’t be opened'); return; }
     if (target.kind === 'conversation') {
@@ -467,11 +630,11 @@ function createText(view, base = '', place = null) {
     if (where.kind === 'exact') openPath(where.relative, target.line);
     else if (where.kind === 'other') openPath(where.relative, target.line, where);
     else if (where.kind === 'file') openFile(where.path, target.line ? { line: target.line } : {});
-    else explain({ ...where, line: target.line });
+    else explain({ ...where, line: target.line, raw });
   }
   // Context menu for links across conversation text (replies, step files, sub-agent tabs, Markdown previews): web URLs
-  // offer Open in browser tab (Mac app), Open in default browser, and Copy link; file links delegate to the Files pane's
-  // `poly.workbench.fileMenu` (or `pageView`'s session-scoped `fileMenu` in History session tabs).
+  // offer Open in browser tab (Mac app), Open in default browser, and Copy link; folder links delegate to
+  // `poly.workbench.folderMenu`; file links delegate to `poly.workbench.fileMenu`.
   const copied = text => navigator.clipboard.writeText(text).then(() => poly.ui.toast('Copied'), error => view.fail(error));
   // A file link's file as Files' `openFile` takes it (`openReference`): its path in the chat's folder, its whole path
   // in another of the project's folders or outside them; none for a folder, a project gone, or no file.
@@ -486,7 +649,7 @@ function createText(view, base = '', place = null) {
     if (where.kind === 'outside') return { path: absolute(where.path), ...line };
     return null;
   }
-  function linkMenu(event, raw) {
+  function linkMenu(event, raw, { folder = false } = {}) {
     const clean = String(raw || '').trim();
     const target = parseTarget(clean);
     const fail = error => view.fail(error);
@@ -499,6 +662,24 @@ function createText(view, base = '', place = null) {
         '-',
         { label: 'Copy link', run: () => copied(target.url) },
       ]);
+      return;
+    }
+    if (folder || (target?.kind === 'file' && isFolderLink(clean))) {
+      const resolved = folderPathOf(clean);
+      if (!resolved) return;
+      const at = { clientX: event.clientX, clientY: event.clientY };
+      const menuFn = view.folderMenu || poly.workbench?.folderMenu;
+      event.preventDefault();
+      event.stopPropagation();
+      if (menuFn) {
+        Promise.resolve(menuFn(resolved)).then(items => { if (items?.length) poly.ui.menu(at, items); }, fail);
+      } else {
+        const remote = Boolean(view.connection?.() || poly.state.project?.connection);
+        poly.ui.menu(at, [
+          ...(!remote ? [{ label: 'Reveal in Finder', run: () => Promise.resolve(poly.open('finder', { path: resolved })).catch(fail) }] : []),
+          { label: 'Copy path', run: () => copied(resolved) },
+        ]);
+      }
       return;
     }
     const menuOf = view.fileMenu || poly.workbench?.fileMenu;
@@ -522,23 +703,67 @@ function createText(view, base = '', place = null) {
       action();
     });
   }
+  function inlineFolderIcon() {
+    const svg = poly.ui.icon('folder');
+    svg.style.width = '1em';
+    svg.style.height = '1em';
+    svg.style.marginRight = '3px';
+    svg.style.verticalAlign = '-0.125em';
+    return svg;
+  }
   function appendLink(parent, label, target) {
     const clean = String(target || '').trim();
-    const web = parseTarget(clean)?.kind === 'web';
-    // A link with no target stays text; one to a folder is a link that says so when clicked.
-    const folderOnly = !clean;
-    const node = folderOnly ? make('span') : make(web ? 'a' : 'span', web ? 'md-link' : 'md-link md-file');
+    const parsed = parseTarget(clean);
+    const web = parsed?.kind === 'web';
+    const empty = !clean;
+    const folder = !empty && !web && parsed?.kind === 'file' && isFolderLink(clean);
+    const node = empty ? make('span') : make(web ? 'a' : 'span', web ? 'md-link' : folder ? 'md-link md-folder' : 'md-link md-file');
     node.title = clean;
-    // Style file links distinctly with a file icon, accent color, medium weight, and hover underline.
-    if (!web && !folderOnly) node.append(poly.ui.icon('file'));
+    // Style file and folder links distinctly with their leading icon, accent color, and hover feedback.
+    if (!web && !empty) node.append(folder ? inlineFolderIcon() : poly.ui.icon('file'));
     if (web) {
       node.href = clean;
       node.rel = 'noopener noreferrer';
       node.addEventListener('click', event => { event.preventDefault(); openReference(clean); });
-    } else if (!folderOnly) clickable(node, () => openReference(clean));
-    if (!folderOnly) node.addEventListener('contextmenu', event => linkMenu(event, clean));
+    } else if (!empty) clickable(node, () => (folder ? openFolderReference(clean) : openReference(clean)));
+    if (!empty) node.addEventListener('contextmenu', event => linkMenu(event, clean, { folder }));
     appendInline(node, label, true);
     parent.append(node);
+  }
+  // Scan plain-text prose for explicit OS absolute paths (home folders, mounted volumes, `/tmp/...`, etc.) and `~/...` paths,
+  // turning folder paths into `md-link md-folder` links and file paths into `md-link md-file` links without false positives.
+  function appendPlainText(parent, text, insideLink) {
+    if (insideLink || !text || !text.includes('/')) { parent.append(text); return; }
+    PLAIN_PATH_RE.lastIndex = 0;
+    let last = 0;
+    let match;
+    while ((match = PLAIN_PATH_RE.exec(text)) !== null) {
+      if (match.index > 0 && !PATH_BOUNDARY_BEFORE.test(text[match.index - 1])) continue;
+      const raw = match[0].replace(PATH_TRAILING_PUNCT, '');
+      if (!raw || raw === '~/' || raw.includes('..') || raw.includes('//')) continue;
+      const parsed = parseTarget(raw);
+      if (!parsed || parsed.kind !== 'file' || !parsed.path) continue;
+      if (match.index > last) parent.append(text.slice(last, match.index));
+      const p = parsed.path;
+      let isFolder = false;
+      if (parsed.line === null) {
+        if (p.endsWith('/')) isFolder = true;
+        else {
+          const base = (trimSlashes(p).split('/').pop() || '').toLowerCase();
+          const dot = base.lastIndexOf('.');
+          const ext = dot > 0 ? base.slice(dot + 1) : '';
+          isFolder = !(FILE_NAMES.has(base) || ABS_FILE_NAMES.has(base) || (ext && (FILE_EXTENSIONS.has(ext) || PLAIN_FILE_EXT.has(ext))));
+        }
+      }
+      const node = make('span', isFolder ? 'md-link md-folder' : 'md-link md-file');
+      node.title = raw;
+      node.append(isFolder ? inlineFolderIcon() : poly.ui.icon('file'), raw);
+      clickable(node, () => (isFolder ? openFolderReference(raw) : openReference(raw)));
+      node.addEventListener('contextmenu', event => linkMenu(event, raw, { folder: isFolder }));
+      parent.append(node);
+      last = match.index + raw.length;
+    }
+    if (last < text.length) parent.append(text.slice(last));
   }
   // Resolve Markdown images safely under our CSP (`img-src 'self' data:`): `data:` images render directly; project files
   // load through the engine's raw-file route (`files.js`); remote URLs and broken images fall back to clickable links
@@ -606,10 +831,17 @@ function createText(view, base = '', place = null) {
       } else if (token.type === 'codespan') {
         const text = decode(token.text);
         const node = make('code', '', text);
-        if (!insideLink && looksLikeFile(text) && !isFolderLink(text)) {
-          node.classList.add('md-file'); node.title = text;
-          clickable(node, () => openReference(text));
-          node.addEventListener('contextmenu', event => linkMenu(event, text));
+        if (!insideLink) {
+          if (looksLikeFile(text) && !isFolderLink(text)) {
+            node.classList.add('md-file'); node.title = text;
+            clickable(node, () => openReference(text));
+            node.addEventListener('contextmenu', event => linkMenu(event, text));
+          } else if (looksLikeFolder(text)) {
+            node.classList.add('md-folder'); node.title = text;
+            node.style.cursor = 'pointer';
+            clickable(node, () => openFolderReference(text));
+            node.addEventListener('contextmenu', event => linkMenu(event, text, { folder: true }));
+          }
         }
         parent.append(node);
       } else if (['strong', 'em', 'del'].includes(token.type)) {
@@ -617,7 +849,7 @@ function createText(view, base = '', place = null) {
         inlineTokens(node, token.tokens, insideLink); parent.append(node);
       } else if (token.type === 'br') parent.append(make('br'));
       else if (token.type === 'html') parent.append(token.raw);
-      else parent.append(decode(token.text ?? token.raw));
+      else appendPlainText(parent, decode(token.text ?? token.raw), insideLink);
     }
   }
   function codeBlock(parent, text, language = '') {
@@ -694,6 +926,105 @@ function createText(view, base = '', place = null) {
     writing = live;
     try { appendProse(body, getLexer().lexer(source)); } finally { writing = false; }
   }
+  // Incrementally patch a streaming reply container (`liveTail`): freeze finalized top-level blocks ended by a blank
+  // line so Marked only lexes the active tail, keep DOM nodes for unchanged blocks untouched, and rebuild only the
+  // changing tail token(s). Falls back to full lexing when link reference definitions (`def`) appear or while Marked /
+  // rich math & diagram extensions are still loading.
+  const FREEZABLE_BLOCKS = new Set(['paragraph', 'heading', 'code', 'hr', 'table']);
+  const isFreezableToken = token => FREEZABLE_BLOCKS.has(token.type) && (token.type !== 'code' || /^[ \t]*(?:`{3,}|~{3,})/.test(token.raw || ''));
+  function patchLiveMarkdown(body, cache, text) {
+    const source = String(text || '').replace(/\r\n|\r/g, '\n');
+    if (cache.rendered && cache.text === source) return { changed: false, addedNodes: [], prefixChars: cache.totalChars };
+    if (!globalThis.marked || (!rich && /[$\\]|(?:^|\n)\s*(?:`{3,}|~{3,})(?:mermaid|math|latex)\b/i.test(source))) {
+      cache.text = source;
+      cache.rendered = false;
+      cache.frozenRaw = '';
+      cache.frozenGroups = [];
+      cache.frozenChars = 0;
+      cache.tokens = [];
+      cache.groups = [];
+      cache.totalChars = 0;
+      body.replaceChildren();
+      markdown(body, source, false, true);
+      return { changed: true, addedNodes: [...body.childNodes], prefixChars: 0 };
+    }
+    const lex = getLexer();
+    let useFrozen = Boolean(cache.rendered && cache.frozenRaw && source.startsWith(cache.frozenRaw));
+    let nextTokens = lex.lexer(useFrozen ? source.slice(cache.frozenRaw.length) : source);
+    const hasDef = Object.keys(nextTokens.links || {}).length > 0 || nextTokens.some(token => token.type === 'def');
+    const resetAll = hasDef || (Boolean(cache.frozenRaw) && !useFrozen) || !cache.rendered;
+    if (resetAll) {
+      if (useFrozen) nextTokens = lex.lexer(source);
+      useFrozen = false;
+      body.replaceChildren();
+      cache.frozenRaw = '';
+      cache.frozenGroups = [];
+      cache.frozenChars = 0;
+    }
+    const prevTokens = resetAll ? [] : cache.tokens;
+    const prevGroups = resetAll ? [] : cache.groups;
+    // Never reuse the previous final token because newly appended text can alter its Markdown block structure.
+    const maxStable = Math.min(Math.max(0, prevTokens.length - 1), nextTokens.length);
+    let stable = 0;
+    while (stable < maxStable && prevTokens[stable].type === nextTokens[stable].type && prevTokens[stable].raw === nextTokens[stable].raw) stable += 1;
+    for (let i = stable; i < prevGroups.length; i += 1) {
+      for (const child of prevGroups[i].nodes) child.remove();
+    }
+    const keptGroups = prevGroups.slice(0, stable);
+    let prefixChars = cache.frozenChars || 0;
+    for (const group of keptGroups) prefixChars += group.chars;
+    const addedNodes = [];
+    const fragment = document.createDocumentFragment();
+    writing = true;
+    try {
+      for (let i = stable; i < nextTokens.length; i += 1) {
+        const scratch = document.createDocumentFragment();
+        appendProse(scratch, [nextTokens[i]]);
+        const nodes = [...scratch.childNodes];
+        let chars = 0;
+        for (const child of nodes) chars += child.textContent.length;
+        keptGroups.push({ nodes, chars });
+        for (const child of nodes) { addedNodes.push(child); fragment.append(child); }
+      }
+    } finally { writing = false; }
+    body.append(fragment);
+    let totalChars = prefixChars;
+    for (let i = stable; i < keptGroups.length; i += 1) totalChars += keptGroups[i].chars;
+    // Advance the frozen prefix past finalized non-list/non-blockquote blocks cleanly closed by a blank line.
+    let freezeUpTo = 0;
+    if (!hasDef && nextTokens.length >= 3) {
+      for (let i = 1; i < nextTokens.length - 1; i += 1) {
+        if (nextTokens[i].type === 'space' && /\n\s*\n/.test(nextTokens[i].raw) && isFreezableToken(nextTokens[i - 1])) {
+          freezeUpTo = i + 1;
+        }
+      }
+    }
+    if (freezeUpTo > 0) {
+      let extraRaw = '';
+      let extraChars = 0;
+      for (let i = 0; i < freezeUpTo; i += 1) {
+        extraRaw += nextTokens[i].raw;
+        extraChars += keptGroups[i].chars;
+      }
+      if (source.startsWith(cache.frozenRaw + extraRaw)) {
+        for (let i = 0; i < freezeUpTo; i += 1) cache.frozenGroups.push(keptGroups[i]);
+        cache.frozenRaw += extraRaw;
+        cache.frozenChars += extraChars;
+        cache.tokens = nextTokens.slice(freezeUpTo);
+        cache.groups = keptGroups.slice(freezeUpTo);
+      } else {
+        cache.tokens = nextTokens;
+        cache.groups = keptGroups;
+      }
+    } else {
+      cache.tokens = nextTokens;
+      cache.groups = keptGroups;
+    }
+    cache.text = source;
+    cache.rendered = true;
+    cache.totalChars = totalChars;
+    return { changed: true, addedNodes, prefixChars };
+  }
   // A path as the chat's folder sees it; outside it, the end of the path.
   function shortPath(value) {
     const text = String(value || '');
@@ -715,7 +1046,7 @@ function createText(view, base = '', place = null) {
     else if (where.kind === 'file') openFile(where.path);
     else explain(where);
   }
-  return { markdown, appendImage, imageAddress, openReference, openPath, locate, isFolderLink, shortPath, clickable, openStepFile, linkMenu };
+  return { markdown, patchLiveMarkdown, appendImage, imageAddress, openReference, openFolderReference, openPath, locate, isFolderLink, shortPath, clickable, openStepFile, linkMenu };
 }
 
 // Shared Markdown preview renderer used by the Files editor preview (`renderMarkdown(text, { cwd, imageAddress })`).
@@ -776,9 +1107,11 @@ export function pageView(session) {
     announce: () => {},
     fail: (error, retry = null) => poly.ui.toast(typeof error === 'string' ? error : error?.message || String(error), retry ? { action: 'Retry', run: retry } : {}),
     background: { open: () => false },
-    openFile: (path, options = {}) => poly.workbench?.openFile(path, { ...options, folder: view.folder(), ...(session.id ? { chatId: session.id } : {}) }),
-    // File link context menu scoped to this session's folder and machine, matching `openFile`.
-    fileMenu: (path, options = {}) => poly.workbench?.fileMenu?.(path, { ...options, folder: view.folder(), ...(session.id ? { chatId: session.id } : {}) }),
+    openFile: (path, options = {}) => poly.workbench?.openFile(path, { ...options, folder: view.folder(), connection: view.connection(), ...(session.id ? { chatId: session.id } : {}) }),
+    openFolder: (path, options = {}) => poly.workbench?.openFolder?.(path, { ...options, folder: view.folder(), connection: view.connection(), ...(session.id ? { chatId: session.id } : {}) }),
+    // File and folder link context menus scoped to this session's folder and machine, matching `openFile`/`openFolder`.
+    fileMenu: (path, options = {}) => poly.workbench?.fileMenu?.(path, { ...options, folder: view.folder(), connection: view.connection(), ...(session.id ? { chatId: session.id } : {}) }),
+    folderMenu: (path, options = {}) => poly.workbench?.folderMenu?.(path, { ...options, folder: view.folder(), connection: view.connection(), ...(session.id ? { chatId: session.id } : {}) }),
   };
   view.copyButton = copyButtonOf(view.svg, () => {});
   return Object.assign(view, createText(view, session.folder || '/'));
@@ -1667,19 +2000,45 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
     const old = liveLines.get(step.id);
     return old?.agent && old.key === key ? old : { key, node, agent: true };
   }
-  // What follows the running turn's steps, out of its fold: the reply as it is written.
+  // What follows the running turn's steps, out of its fold: the reply as it is written. Reuses the reply node and
+  // already-finalized Markdown blocks across stream ticks so only the changing tail block(s) re-render and fade in.
+  let liveTailState = null;
+  function clearLiveTail() {
+    if (liveTailState?.timer) clearTimeout(liveTailState.timer);
+    liveTailState = null;
+  }
   function liveTail(live) {
-    const out = [];
-    if (live.text) {
-      // Render streaming text without timestamp/Copy (leaving incomplete diagrams as text); show the typing cursor
-      // (`.message.writing`) only while chunks arrived within `FADE_MS` so it disappears when the agent pauses or runs a tool.
-      const node = arrive(messageNode({ id: live.text.id, role: 'assistant', agent: live.agent, text: live.text.text }, true), live.text.id);
-      const arrivingNow = live.phase === 'responding' && arriving.runs.length > 0;
-      node.classList.toggle('writing', arrivingNow);
-      if (arrivingNow) setTimeout(() => node.classList.remove('writing'), FADE_MS);
-      out.push(node);
+    if (!live.text) { clearLiveTail(); return []; }
+    const text = live.text.text || 'No text response.';
+    if (!liveTailState || liveTailState.id !== live.text.id || liveTailState.agent !== live.agent) {
+      clearLiveTail();
+      const row = make('article', 'message message-reply');
+      if (live.text.id) row.id = `message-${live.text.id}`;
+      row.setAttribute('aria-label', `${view.agentName(live.agent)} response`);
+      const body = make('div', 'message-text markdown');
+      row.append(body);
+      liveTailState = { id: live.text.id, agent: live.agent, node: row, body, timer: 0, md: { text: '', rendered: false, frozenRaw: '', frozenGroups: [], frozenChars: 0, tokens: [], groups: [], totalChars: 0 } };
     }
-    return out;
+    const { node, body, md } = liveTailState;
+    if (view.patchLiveMarkdown) {
+      const patched = view.patchLiveMarkdown(body, md, text);
+      if (patched.changed) arriveNodes(patched.addedNodes, live.text.id, patched.prefixChars);
+      else {
+        const now = performance.now();
+        arriving.runs = arriving.runs.filter(run => now - run.at < FADE_MS);
+      }
+    } else {
+      body.replaceChildren();
+      view.markdown(body, text, false, true);
+      arriveNodes([...body.childNodes], live.text.id, 0);
+    }
+    // Show the typing cursor (`.message.writing`) only while chunks arrived within `FADE_MS` so it disappears when the
+    // agent pauses or runs a tool.
+    const arrivingNow = live.phase === 'responding' && arriving.runs.length > 0;
+    node.classList.toggle('writing', arrivingNow);
+    if (liveTailState.timer) { clearTimeout(liveTailState.timer); liveTailState.timer = 0; }
+    if (arrivingNow) liveTailState.timer = setTimeout(() => { if (liveTailState?.node === node) { liveTailState.timer = 0; node.classList.remove('writing'); } }, FADE_MS);
+    return [node];
   }
   // Keyed turn fold element (`<details>`) preserving DOM identity, hover, and user-chosen open state across redraws and
   // chat switches (`opened`). Wraps content in `.fold-body` so vertical spacing matches the turn inside `::details-content`.
@@ -1734,17 +2093,20 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
     kept.drawn = open;
     return kept;
   }
-  // Fade in each newly streamed chunk over 0.7 s (disabled under Reduce motion). Re-wraps recent spans across re-renders
-  // using character offsets in the rendered text.
+  // Fade in each newly streamed chunk over 0.7 s (disabled under Reduce motion). Re-wraps recent spans only inside
+  // newly rendered tail nodes using character offsets from `prefixChars`, leaving finalized earlier blocks untouched.
   const FADE_MS = 700;
   let arriving = { id: null, shown: 0, runs: [] };
-  function arrive(node, id) {
+  function arriveNodes(roots, id, prefixChars = 0) {
     if (arriving.id !== id) arriving = { id, shown: 0, runs: [] };
-    const body = node.querySelector('.message-text');
     const texts = [];
-    let total = 0;
-    const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
-    for (let text = walker.nextNode(); text; text = walker.nextNode()) { texts.push([text, total]); total += text.data.length; }
+    let total = prefixChars;
+    for (const root of roots) {
+      if (root.nodeType === Node.TEXT_NODE) { texts.push([root, total]); total += root.data.length; continue; }
+      if (root.nodeType !== Node.ELEMENT_NODE) continue;
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      for (let text = walker.nextNode(); text; text = walker.nextNode()) { texts.push([text, total]); total += text.data.length; }
+    }
     const now = performance.now();
     if (total > arriving.shown) arriving.runs.push({ from: arriving.shown, at: now });
     arriving.shown = Math.max(arriving.shown, total);
@@ -1754,10 +2116,11 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
       const end = start + text.data.length;
       const pieces = runs.filter(run => run.from < end && run.to > start)
         .map(run => ({ from: Math.max(run.from, start) - start, to: Math.min(run.to, end) - start, delay: run.delay }));
+      if (!pieces.length) continue;
       // Fade inline code spans as a unit (background together with text).
       const code = text.parentNode?.tagName === 'CODE' && !text.parentNode.closest('pre') ? text.parentNode : null;
       if (code) {
-        if (pieces.length) { code.classList.add('arriving'); code.style.animationDelay = `${-Math.round(pieces[0].delay)}ms`; }
+        code.classList.add('arriving'); code.style.animationDelay = `${-Math.round(pieces[0].delay)}ms`;
         continue;
       }
       // From the last piece back, so the earlier offsets in the same text stay true.
@@ -1770,7 +2133,6 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
         fade.append(target);
       }
     }
-    return node;
   }
   // Switch divider shown when the agent or provider changes: summarizes agent, provider (`ranOn` via `providerWords`),
   // model, effort, and reason (e.g. limit) so the turn below does not repeat a redundant header; clicking opens the Brief
@@ -1944,11 +2306,22 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
       return node;
     }
     const parts = [];
-    if (turn.switched) parts.push(switchNode(turn, running ? live : null));
+    let switchCache = kept?.switchCache || null;
+    if (turn.switched) {
+      const model = turn.model || (running ? live?.model : turn.end?.effectiveModel) || null;
+      const on = providerWords(turn.agent, turn.ranOn);
+      const sKey = `${turn.agent}:${turn.switched}:${on}:${model || ''}:${turn.effort || ''}:${turn.cause || ''}:${composer.picker.names()}`;
+      if (!switchCache || switchCache.key !== sKey) switchCache = { key: sKey, node: switchNode(turn, running ? live : null) };
+      parts.push(switchCache.node);
+    }
+    let promptPin = kept?.promptPin || null;
     if (turn.prompt) {
-      const pin = make('div', 'prompt-pin');
-      pin.append(cached(turn.prompt, () => messageNode(turn.prompt)));
-      parts.push(pin);
+      const msg = cached(turn.prompt, () => messageNode(turn.prompt));
+      if (!promptPin || promptPin.firstChild !== msg) {
+        promptPin ||= make('div', 'prompt-pin');
+        setChildren(promptPin, [msg]);
+      }
+      parts.push(promptPin);
     }
     if (!turn.switched && turn.modelChanged) parts.push(make('div', 'note', `Model changed from ${composer.picker.modelName(turn.agent, turn.modelChanged.from)} to ${composer.picker.modelName(turn.agent, turn.modelChanged.to)}.`));
     const hooks = hookRuns(turn.hooks || []);
@@ -1960,7 +2333,13 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
     }
     // Suppress redundant agent heading on empty failed attempts replaced by API-key failover (keep it if the failed
     // attempt already produced work, omitting the heading on the continuation instead).
-    if (turn.agent && !turn.switched && !turn.under && (!turn.carried || shownWork(turn))) parts.push(headNode(turn, running ? live : null));
+    let headCache = kept?.headCache || null;
+    if (turn.agent && !turn.switched && !turn.under && (!turn.carried || shownWork(turn))) {
+      const model = turn.model || (running ? live?.model : turn.end?.effectiveModel) || null;
+      const hKey = `${turn.agent}:${model || ''}:${turn.effort || ''}:${composer.picker.names()}`;
+      if (!headCache || headCache.key !== hKey) headCache = { key: hKey, node: headNode(turn, running ? live : null) };
+      parts.push(headCache.node);
+    }
     if (gone) parts.push(make('div', 'note', `${view.agentName(turn.agent)}'s session could not be found, so this turn went on in a new session, given the conversation so far.`));
     // Codex writer conflict (`session-busy` category from engine): replace raw error + diagnostics with one callout
     // offering Retry and Fork chat.
@@ -2123,7 +2502,7 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
       stats.append(svg('list'));
       row.insertBefore(stats, row.querySelector(':scope > time')?.nextSibling || row.firstChild);
     }
-    blocks.set(turn.id, { node, signature, prompt: turn.prompt });
+    blocks.set(turn.id, { node, signature, prompt: turn.prompt, promptPin, headCache, switchCache });
     return node;
   }
   // ---- Pending messages not yet recorded in the log (shared by main and side chats) ----------------------------------
@@ -2196,10 +2575,17 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
   return {
     turnsOf, drawTurn, failedTurn, noteNode, keyLine, handoffNode, messageNode, cached, drawProgress, tick, opened, folds, sendingNode, waitingAtEnd,
     ticking: () => ticking, nodes: () => nodes, blocks: () => blocks,
+    // Evict detached DOM caches for turns outside the active rendered window while preserving user toggle state (`opened`).
+    prune(usedTurns, usedSeqs) {
+      for (const id of blocks.keys()) if (!usedTurns.has(id)) blocks.delete(id);
+      for (const key of folds.keys()) if (!usedTurns.has(key.slice(5))) folds.delete(key);
+      for (const seq of nodes.keys()) if (!usedSeqs.has(seq)) nodes.delete(seq);
+      for (const [key, box] of runBoxes) if (!box.isConnected) runBoxes.delete(key);
+    },
     // Another chat on screen: what was drawn for the last one goes (`mount`'s `route`).
-    reset() { nodes = new Map(); blocks = new Map(); runBoxes = new Map(); liveLines = new Map(); waitingNodes = new Map(); folds.clear(); },
+    reset() { clearLiveTail(); nodes = new Map(); blocks = new Map(); runBoxes = new Map(); liveLines = new Map(); waitingNodes = new Map(); folds.clear(); },
     // A tab that closes: its clock stops.
-    dispose() { clearTimeout(ticking); ticking = null; },
+    dispose() { clearLiveTail(); clearTimeout(ticking); ticking = null; },
   };
 }
 
@@ -2352,7 +2738,11 @@ export function createRail(view, { scroller, log, rows, reveal }) {
   let frame = 0;
   let disposed = false;
   let failed = false;
-  const nodeOf = id => log.querySelector(`#message-${CSS.escape(id)}`);
+  const nodeOf = id => {
+    const target = document.getElementById(`message-${id}`);
+    if (!target) return null;
+    return log.contains(target) ? target : log.querySelector(`#message-${CSS.escape(id)}`);
+  };
   // Reserve 44 px inline padding (`rail-room`, keeping the column centered) so the rail never crowds conversation text;
   // automatically hide the rail on narrow panes (<640 px) so text keeps full width, restoring it when widened.
   const RAIL_ROOM = 44;
@@ -2374,18 +2764,23 @@ export function createRail(view, { scroller, log, rows, reveal }) {
     if (!shows) { if (carded) railCardHide(); return; }
     const top = scroller.getBoundingClientRect().top - scroller.scrollTop;
     const at = items.map(item => { const target = nodeOf(item.id); return target ? target.getBoundingClientRect().top - top : null; });
-    // The messages not drawn yet are the earliest; they take the rail's top part, the drawn ones the rest.
-    const missing = at.findIndex(y => y !== null);
-    const before = missing < 0 ? items.length : missing;
-    const share = before / items.length;
-    const fraction = (y, index) => (y === null ? (index + 0.5) / items.length : share + (1 - share) * (y / height));
-    // The message being read: the last whose top is at or above the view's upper third (at the end, its bottom: nothing
-    // is left below to read), else the first in view.
-    const atEnd = scroller.scrollTop + scroller.clientHeight >= height - 2;
+    // Unmounted leading and trailing turns take their proportional shares at the rail's top and bottom while mounted
+    // turns map by real scroll position into the span between them.
+    const firstDrawn = at.findIndex(y => y !== null);
+    let lastDrawn = -1;
+    for (let i = at.length - 1; i >= 0; i -= 1) if (at[i] !== null) { lastDrawn = i; break; }
+    const startShare = firstDrawn < 0 ? 1 : firstDrawn / items.length;
+    const endShare = lastDrawn < 0 ? 1 : (lastDrawn + 1) / items.length;
+    const spanShare = Math.max(0, endShare - startShare);
+    const fraction = (y, index) => (y === null ? (index + 0.5) / items.length : startShare + spanShare * (y / height));
+    // The message being read: the last whose top is at or above the view's upper third (at the true end, its bottom:
+    // nothing is left below to read), else the first in view.
+    const hasTrailingUnmounted = lastDrawn >= 0 && lastDrawn < items.length - 1;
+    const atEnd = !hasTrailingUnmounted && scroller.scrollTop + scroller.clientHeight >= height - 2;
     const reading = scroller.scrollTop + (atEnd ? scroller.clientHeight : scroller.clientHeight / 3);
     let current = -1;
     at.forEach((y, index) => { if (y !== null && y <= reading) current = index; });
-    if (current < 0) current = at.findIndex(y => y !== null);
+    if (current < 0) current = firstDrawn;
     items.forEach((item, index) => {
       item.mark.style.top = `${(fraction(at[index], index) * 100).toFixed(3)}%`;
       if (index === current) item.mark.setAttribute('aria-current', 'true'); else item.mark.removeAttribute('aria-current');
@@ -2552,7 +2947,7 @@ export function mount(poly) {
       const name = String(model || (agent === 'antigravity' ? 'gemini' : '')).toLowerCase();
       return (view.usage(agent, connection)?.windows || []).filter(row => typeof row.used === 'number' && (!row.scope || (name && String(row.scope).toLowerCase().split(',').some(token => token && name.includes(token)))));
     },
-    render: () => render(),
+    render: () => render({ full: true }),
     // Per-chat in-flight sending state (keyed by chatId or `new:<projectId>`) so sending in Chat A never bleeds
     // "Sending…" into Chat B or survives cancellation.
     sendingByChat: new Map(),
@@ -2615,7 +3010,7 @@ export function mount(poly) {
   // Expose this column's project picker button so the composer's ⌥⇧⌘O shortcut opens it.
   view.projectChoice = projectChoice;
   const toBottom = button('to-bottom', '', () => {
-    if (fromEnd() > scroller.clientHeight * 2) toEnd();
+    if (hasLater() || fromEnd() > scroller.clientHeight * 2) toEnd();
     else { stopSettling(); scroller.scrollTo({ top: scroller.scrollHeight, behavior: 'smooth' }); }
     composer.focus();
   });
@@ -2659,7 +3054,7 @@ export function mount(poly) {
     Promise.resolve(asked).catch(error => view.fail(error));
   });
   const connectionsButton = button('btn', 'Connections', () => { const off = view.away(); if (off) poly.settings.open('connections', off.id); });
-  const retryButton = button('btn btn-primary', 'Retry', () => { if (poly.state.chatId) poly.openChat(poly.state.chatId); });
+  const retryButton = button('btn btn-primary', 'Retry', () => { if (poly.state.chatId) poly.openChat(poly.state.chatId, { reveal: false }); });
   awayActions.append(connectButton, connectionsButton, retryButton);
   away.append(awayTitle, awayLine, awayActions);
   away.hidden = true;
@@ -2696,23 +3091,53 @@ export function mount(poly) {
     catch (error) { view.fail(error); }
   } }] });
   archived.hidden = true;
-  // Message navigation rail (`createRail`) backed by the engine's `navigation` index, loading earlier pages on jump.
+  // Message navigation rail (`createRail`) backed by the engine's `navigation` index, jumping the rendered window directly
+  // to the target turn (loading earlier pages on demand when needed) without mounting all intermediate turns.
   const messageRail = createRail(view, {
     scroller, log,
     rows: () => poly.get(view.chatPath(view.chat().id, 'navigation')),
     reveal: async id => {
       const chatId = view.chat()?.id;
-      while (chatId && poly.state.chatId === chatId && !log.querySelector(`#message-${CSS.escape(id)}`) && hasEarlier()) if (!await loadEarlier()) break;
-      const target = chatId && poly.state.chatId === chatId ? log.querySelector(`#message-${CSS.escape(id)}`) : null;
+      if (!chatId || poly.state.chatId !== chatId) return null;
+      const existing = log.querySelector(`#message-${CSS.escape(id)}`);
+      if (existing) { stopSettling(); return existing; }
+      await revealByPredicate(
+        chatId,
+        record => record.type === 'message' && record.id === id,
+        entry => entryHasMessageId(entry, id),
+      );
+      const target = poly.state.chatId === chatId ? log.querySelector(`#message-${CSS.escape(id)}`) : null;
       if (target) stopSettling();
       return target;
     },
   });
   const rail = messageRail.node;
   let railKey = '';
+  let railScan = { chatId: '', firstSeq: 0, len: 0, lastSeq: 0, lastUserSeq: 0, lastTurnEndSeq: 0, lastRewindSeq: 0 };
+  // Re-fetch `/navigation` only when chat identity, turn lifecycle, user messages, or rewinds change — never on
+  // intermediate streaming ticks, tool steps, or earlier-page scroll loads (`messageRail.place()` handles repositioning).
+  function railStateKey(chat, records) {
+    if (!chat) return '';
+    const list = records || [];
+    const firstSeqNow = list[0]?.seq || 0;
+    const lastSeqNow = list.at(-1)?.seq || 0;
+    if (railScan.chatId !== chat.id || railScan.firstSeq !== firstSeqNow || list.length < railScan.len
+        || (railScan.len > 0 && list[railScan.len - 1]?.seq !== railScan.lastSeq)) {
+      railScan = { chatId: chat.id, firstSeq: firstSeqNow, len: 0, lastSeq: 0, lastUserSeq: 0, lastTurnEndSeq: 0, lastRewindSeq: 0 };
+    }
+    for (let i = railScan.len; i < list.length; i += 1) {
+      const record = list[i];
+      if (record.type === 'message' && record.role === 'user') railScan.lastUserSeq = record.seq;
+      else if (record.type === 'turn-end') railScan.lastTurnEndSeq = record.seq;
+      else if (record.type === 'rewind' || record.type === 'rewind-undo') railScan.lastRewindSeq = record.seq;
+    }
+    railScan.len = list.length;
+    railScan.lastSeq = lastSeqNow;
+    return `${chat.id}:${chat.status || ''}:${chat.turn?.id || ''}:${railScan.lastUserSeq}:${railScan.lastTurnEndSeq}:${railScan.lastRewindSeq}:${chat.withdrawn?.length || 0}`;
+  }
   function updateRail() {
     const chat = view.chat();
-    const key = chat ? `${chat.id}:${poly.state.records?.at(-1)?.seq || 0}` : '';
+    const key = railStateKey(chat, poly.state.records);
     if (railKey === key) { messageRail.place(); return; }
     if (railKey.split(':')[0] !== (chat?.id || '')) messageRail.clear();
     railKey = key;
@@ -2746,7 +3171,7 @@ export function mount(poly) {
   }
 
   // Shared turn renderer (`createTurns`) wired to this chat's composer, Brief, cards, and render callback.
-  const turns = createTurns(view, { steps, composer, brief, cards, render: () => render(), openSummary });
+  const turns = createTurns(view, { steps, composer, brief, cards, render: () => render({ full: true }), openSummary });
   const { opened, folds, turnsOf, drawTurn, failedTurn, noteNode, keyLine, handoffNode, messageNode, cached, tick } = turns;
   document.addEventListener('visibilitychange', tick);
 
@@ -2765,10 +3190,110 @@ export function mount(poly) {
     rewoundKept = { rewind: rewound.rewind, node };
     return node;
   }
+  // ---- Bounded live turn window & drawing state -----------------------------------------------------------------------
+  // Mount at most `WINDOW_TURNS` entries at the tail during normal following (expanding in `WINDOW_CHUNK` steps up to
+  // `WINDOW_MAX` while browsing older turns, trimming the far-offscreen end once content overflows cleanly) so long
+  // 200+ turn chats stay bounded in DOM size and memory while preserving seamless scroll, rail jump, search, and copy.
+  const WINDOW_TURNS = 30;
+  const WINDOW_CHUNK = 20;
+  const WINDOW_MAX = 60;
+  let winStart = 0;
+  let winEnd = 0;
+  let winTotal = 0;
+  let winAnchorKey = null;
+  let winEntries = [];
+  let suppressWindowRender = false;
+  const entryKey = entry => (entry.loose ? `loose:${entry.loose.seq}` : `turn:${entry.id}`);
+  const entryHasSeq = (entry, seq) => (entry.loose
+    ? entry.loose.seq === seq
+    : entry.prompt?.seq === seq || entry.end?.seq === seq
+      || entry.items.some(item => item.seq === seq)
+      || Boolean(entry.generated?.some(item => item.seq === seq))
+      || Boolean(entry.hooks?.some(item => item.seq === seq)));
+  const entryHasMessageId = (entry, messageId) => (entry.loose
+    ? entry.loose.id === messageId
+    : entry.prompt?.id === messageId || entry.items.some(item => item.id === messageId));
+  function collectEntrySeqs(entry, set) {
+    if (entry.loose) { if (entry.loose.seq) set.add(entry.loose.seq); return; }
+    if (entry.prompt?.seq) set.add(entry.prompt.seq);
+    for (const item of entry.items) if (item.seq) set.add(item.seq);
+    if (entry.generated) for (const item of entry.generated) if (item.seq) set.add(item.seq);
+    if (entry.hooks) for (const item of entry.hooks) if (item.seq) set.add(item.seq);
+    if (entry.end?.seq) set.add(entry.end.seq);
+  }
+  const hasLater = () => winEnd < winTotal;
+  function entriesOf(records, live = null) {
+    const list = turnsOf(records);
+    if (live && !list.some(entry => entry.id === live.id)) {
+      list.push({ id: live.id, agent: live.agent, model: null, effort: null, cause: null, at: live.startedAt, prompt: null, items: [], end: null, reported: false, files: new Map(), switched: null });
+    }
+    return list;
+  }
+  function snapWindowToTail(total = winTotal) {
+    winEnd = total;
+    winStart = Math.max(0, total - WINDOW_TURNS);
+  }
+  function focusWindowAt(index, total) {
+    const half = Math.floor(WINDOW_TURNS / 2);
+    let start = Math.max(0, index - half);
+    const end = Math.min(total, start + WINDOW_TURNS);
+    start = Math.max(0, end - WINDOW_TURNS);
+    winStart = start;
+    winEnd = end;
+  }
+  function reconcileWindow(entries, { nearEnd, sent, preserveWindow }) {
+    const total = entries.length;
+    const firstKey = total ? entryKey(entries[0]) : null;
+    if (!total) {
+      winStart = 0; winEnd = 0; winAnchorKey = null;
+    } else if (preserveWindow) {
+      winAnchorKey = firstKey;
+    } else if (winAnchorKey === null || sent) {
+      snapWindowToTail(total);
+      winAnchorKey = firstKey;
+    } else if (firstKey !== winAnchorKey) {
+      const shifted = entries.findIndex(entry => entryKey(entry) === winAnchorKey);
+      if (shifted > 0) {
+        if (nearEnd) {
+          snapWindowToTail(total);
+        } else {
+          winStart += shifted;
+          winEnd += shifted;
+          winStart = Math.max(0, winStart - WINDOW_CHUNK);
+          if (!find.isOpen() && winEnd - winStart > WINDOW_MAX && scroller.scrollHeight > scroller.clientHeight * 2) {
+            winEnd = winStart + WINDOW_MAX;
+          }
+        }
+      } else {
+        snapWindowToTail(total);
+      }
+      winAnchorKey = firstKey;
+    } else {
+      const wasAtTail = winEnd >= winTotal;
+      if (total < winTotal) {
+        winEnd = Math.min(winEnd, total);
+        winStart = Math.min(winStart, winEnd);
+        if (wasAtTail) {
+          winEnd = total;
+          winStart = Math.max(0, Math.min(winStart, total - WINDOW_TURNS));
+        }
+      } else if (wasAtTail) {
+        winEnd = total;
+        if (nearEnd && !find.isOpen() && winEnd - winStart > WINDOW_TURNS
+            && (scroller.scrollHeight > scroller.clientHeight * 1.5 || winEnd - winStart > WINDOW_MAX)) {
+          winStart = Math.max(winStart, winEnd - WINDOW_TURNS);
+        }
+      }
+    }
+    winEnd = Math.max(0, Math.min(winEnd, total));
+    winStart = Math.max(0, Math.min(winStart, winEnd));
+    winTotal = total;
+    winEntries = entries;
+  }
   // ---- Drawing, and where the reader is ------------------------------------------------------------------------------
   const fromEnd = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-  // Readers within 110 px of the bottom count as following the end and track new content / viewport resizes.
-  const atEnd = distance => distance < 110;
+  // Readers within 110 px of the true bottom count as following the end and track new content / viewport resizes.
+  const atEnd = distance => !hasLater() && distance < 110;
   // The scroll area's height the place was last set for, by `render` or by the observer of its size.
   let placedFor = 0;
   // The reader's place read at the last scroll and not yet kept, and its timer (`keepPlace`).
@@ -2779,6 +3304,15 @@ export function mount(poly) {
   // diagram, maths) moves the target, until the view holds it for two frames, at most 60. The person's own navigation
   // (a wheel, a touch, a press, a scroll key: `timelineViewport.ts`, `subscribe`) cancels it where it is. A settle that
   // puts a chat back holds its own scrolls from being kept as the place (`holdProgrammaticScroll`).
+  // Whether the last scroll moved the reader up, away from the end (a wheel, a key, a rail jump's smooth scroll), and not
+  // the browser putting a reader back at a nearer end. Declared here so programmatic scroll restores can sync `lastTop`.
+  let lastTop = 0;
+  let goingUp = false;
+  // Scoped message lookup so forked Compare panes sharing identical `message-<uuid>` DOM ids always target this log.
+  const messageInLog = domId => {
+    const n = domId && document.getElementById(domId);
+    return n && log.contains(n) ? n : domId ? log.querySelector(`#${CSS.escape(domId)}`) : null;
+  };
   const SETTLE_MAX_FRAMES = 60;
   let settling = null;
   const endOffset = () => scroller.scrollHeight - scroller.clientHeight;
@@ -2796,7 +3330,7 @@ export function mount(poly) {
       const offset = scroller.clientHeight ? target() : undefined;
       frames += 1;
       if (offset === undefined || frames > SETTLE_MAX_FRAMES) return ended();
-      if (Math.abs(scroller.scrollTop - offset) > 1) { stable = 0; scroller.scrollTop = offset; }
+      if (Math.abs(scroller.scrollTop - offset) > 1) { stable = 0; scroller.scrollTop = offset; lastTop = scroller.scrollTop; }
       else if (++stable >= 2) return ended();
       run.frame = requestAnimationFrame(reconcile);
     };
@@ -2813,6 +3347,10 @@ export function mount(poly) {
   function toEnd() {
     toBottom.hidden = true;
     holding = null;
+    if (hasLater()) {
+      snapWindowToTail(winTotal);
+      render({ full: true, preserveWindow: true });
+    }
     settle(endOffset);
   }
   const SCROLL_KEYS = new Set(['PageUp', 'PageDown', 'Home', 'End', 'ArrowUp', 'ArrowDown', ' ']);
@@ -2832,11 +3370,20 @@ export function mount(poly) {
   async function placeAsLeft(chatId) {
     const saved = poly.store.get(`scroll:${chatId}`, null);
     const id = typeof saved?.id === 'string' ? saved.id : null;
-    const drawn = () => { const node = id && document.getElementById(id); return node && log.contains(node) ? node : null; };
-    if (id && !drawn()) {
+    const drawn = () => messageInLog(id);
+    if (!id) {
+      if (hasLater()) { snapWindowToTail(winTotal); render({ full: true, preserveWindow: true }); }
+    } else if (!drawn()) {
+      const rawId = id.replace(/^message-/, '');
       const loading = settle(null, true);
-      while (!loading.cancelled && shownChat === chatId && !drawn() && hasEarlier()) if (!await loadEarlier()) break;
+      const found = await revealByPredicate(
+        chatId,
+        record => record.type === 'message' && record.id === rawId,
+        entry => entryHasMessageId(entry, rawId),
+        () => loading.cancelled,
+      );
       if (loading.cancelled || shownChat !== chatId) return;
+      if (!found && hasLater()) { snapWindowToTail(winTotal); render({ full: true, preserveWindow: true }); }
     }
     // The message is found again at each frame, as T3 finds its row: a redraw can replace its node. Its text at the top is
     // put where it was, as the text wraps now (`placeTop`).
@@ -2882,13 +3429,17 @@ export function mount(poly) {
     const reply = latestReply();
     return reply && startOf(reply) < scroller.scrollTop - 1 ? reply.id : null;
   }
-  // Keep the reader's current visible message anchored by id when content above re-renders.
+  // Keep the reader's current visible message anchored by id when content above re-renders. Skip whole turns above the
+  // viewport before inspecting messages inside the first visible turn.
   function anchor() {
     const frame = scroller.getBoundingClientRect().top;
-    const top = frame;
-    for (const node of log.querySelectorAll('.message[id]')) {
-      const box = node.getBoundingClientRect();
-      if (box.bottom > top) return { id: node.id, offset: box.top - frame, node };
+    for (const child of log.children) {
+      if (child.getBoundingClientRect().bottom <= frame) continue;
+      if (child.classList.contains('message') && child.id) return { id: child.id, offset: child.getBoundingClientRect().top - frame, node: child };
+      for (const node of child.querySelectorAll('.message[id]')) {
+        const box = node.getBoundingClientRect();
+        if (box.bottom > frame) return { id: node.id, offset: box.top - frame, node };
+      }
     }
     return null;
   }
@@ -2916,7 +3467,46 @@ export function mount(poly) {
   let wasRunning = false;
   let sentWith = null;
   let renderStale = false;
-  function render() {
+  let cachedRecLen = 0;
+  let cachedLastSeq = 0;
+  let lastLiveTurnId = null;
+  let lastTailSig = '';
+  // Fold newly appended records belonging solely to the active turn into `liveEntry` for the incremental streaming path.
+  function foldLiveRecords(turn, list) {
+    let hasDuring = turn.items.some(item => item.type === 'message' && typeof item.during === 'string');
+    for (const record of list) {
+      if (record.type === 'message') {
+        if (record.generated) { (turn.generated ||= []).push(record); continue; }
+        if (record.hook || record.hooks) { (turn.hooks ||= []).push(record); continue; }
+        turn.items.push(record);
+        if (record.role === 'error') turn.reported = true;
+        if (typeof record.during === 'string' || record.role === 'assistant') hasDuring = true;
+      } else if (record.type === 'step') {
+        if (record.status === 'ok') for (const file of record.files || []) turn.files.set(file.to || file.path, file);
+        if (!(record.sub && record.kind !== 'agent')) turn.items.push(record);
+      } else if (record.type === 'answer') {
+        turn.items.push(record);
+      }
+    }
+    if (hasDuring) {
+      const replies = new Set(turn.items.filter(item => item.type === 'message' && item.role === 'assistant').map(item => item.id));
+      const moves = item => item.type === 'message' && typeof item.during === 'string' && replies.has(item.during);
+      const after = new Map();
+      for (const item of turn.items) if (moves(item)) after.set(item.during, [...(after.get(item.during) || []), item]);
+      if (after.size) turn.items = turn.items.flatMap(item => (moves(item) ? [] : [item, ...((item.type === 'message' && after.get(item.id)) || [])]));
+    }
+  }
+  function tailSignature(chat, own, currentSending) {
+    const q = own?.queued;
+    const qKey = Array.isArray(q) && q.length ? q.map(item => `${item.id}:${item.text}`).join('|') : '';
+    const sKey = currentSending ? `${currentSending.text}:${currentSending.taken}:${currentSending.cancelling}` : '';
+    return `${Boolean(chat?.archived)}:${Boolean(chat?.rewound)}:${chat?.plan?.length || 0}:${own?.waitingFor || ''}:${qKey}:${sKey}:${composer.pending() || ''}`;
+  }
+  function render(opts = null) {
+    if (suppressWindowRender) return;
+    const full = Boolean(opts?.full);
+    const keepAnchor = Boolean(opts?.keepAnchor);
+    const preserveWindow = Boolean(opts?.preserveWindow);
     // While this chat's tab is hidden behind another tab or a maximized pane, skip expensive conversation DOM/Markdown
     // redraws (`renderStale`) and catch up immediately when shown, while keeping companion state (`composer` indicators
     // read by the status bar, `background` sub-agent/command tabs, and right-panel `brief`) live.
@@ -2933,15 +3523,70 @@ export function mount(poly) {
       wasRunning = Boolean(live);
       return;
     }
+    const wasStale = renderStale;
     renderStale = false;
     const { project, chatId } = poly.state;
     const chat = view.chat();
     const records = chat ? poly.state.records || [] : [];
+    const off = view.away();
+    const failed = off ? null : view.failed();
+    const live = chat?.status === 'running' ? chat.turn : null;
+    const own = chat ? openSummary() : null;
+    const sKey = view.sendingKey(chatId, project?.id);
+    let currentSending = view.sendingFor(sKey);
+    const tSig = tailSignature(chat, own, currentSending);
+
+    // Incremental live-turn fast path: when only the active streaming turn changed (live text/steps or newly appended
+    // non-user records belonging solely to `live.id`), patch only that turn in place instead of rebuilding the whole log.
+    if (!full && !keepAnchor && !preserveWindow && !wasStale && project && chat && chatId === shownChat
+        && !restoreFor && !off && !failed && placedFor > 0 && live && wasRunning && lastLiveTurnId === live.id
+        && !hasLater() && tSig === lastTailSig && cachedRecLen > 0 && records.length >= cachedRecLen
+        && records[0]?.seq === firstSeq && records[cachedRecLen - 1]?.seq === cachedLastSeq) {
+      const liveEntry = winEntries.at(-1);
+      const liveNode = liveEntry && !liveEntry.loose && liveEntry.id === live.id ? turns.blocks().get(live.id)?.node : null;
+      const appended = records.length > cachedRecLen ? records.slice(cachedRecLen) : null;
+      const simpleAppend = !appended || appended.every(record =>
+        record.turn === live.id && (
+          (record.type === 'step' && record.kind !== 'plan')
+          || (record.type === 'message' && record.role !== 'user')
+          || record.type === 'answer'
+        ));
+      if (liveNode && log.contains(liveNode) && simpleAppend) {
+        const nearEnd = atEnd(fromEnd());
+        const top = scroller.scrollTop;
+        const held = !nearEnd ? anchor() : null;
+        const past = nearEnd ? passed() : null;
+        if (appended) {
+          foldLiveRecords(liveEntry, appended);
+          cachedRecLen = records.length;
+          cachedLastSeq = records.at(-1)?.seq ?? 0;
+        }
+        try { drawTurn(liveEntry, chat, live, true); } catch (error) { liveNode.replaceWith(failedTurn(liveEntry, error)); }
+        cards.update(chat);
+        composer.update();
+        background.update();
+        brief.update();
+        if (settling) { /* settle places it at its next frame */ }
+        else if (nearEnd) { follow(past); lastTop = scroller.scrollTop; }
+        else {
+          scroller.scrollTop = top;
+          const kept = held && messageInLog(held.id);
+          if (kept) scroller.scrollTop += kept.getBoundingClientRect().top - scroller.getBoundingClientRect().top - held.offset;
+          lastTop = scroller.scrollTop;
+        }
+        placedFor = scroller.clientHeight;
+        toBottom.hidden = fromEnd() < 240;
+        if (!turns.ticking()) tick();
+        if (find.isOpen()) find.refresh();
+        if (!pinFrame) pinFrame = requestAnimationFrame(pin);
+        updateRail();
+        return;
+      }
+    }
+
     host.hidden = !project;
     composerHost.hidden = !project || Boolean(chat?.archived);
     archived.hidden = !chat?.archived;
-    const off = view.away();
-    const failed = off ? null : view.failed();
     away.hidden = !off && !failed;
     scroller.hidden = Boolean(off || failed);
     if (off || failed) {
@@ -2956,35 +3601,32 @@ export function mount(poly) {
     }
     // Prepend the remote machine's colour dot (`connectionMark`) whenever the disconnected title updates.
     if (off && !awayTitle.querySelector('[data-connection-color]')) awayTitle.prepend(connectionMark(off.id));
-    const nearEnd = atEnd(fromEnd());
+    const nearEnd = !keepAnchor && atEnd(fromEnd());
     const top = scroller.scrollTop;
     const height = scroller.scrollHeight;
     const held = !nearEnd && !restoreFor ? anchor() : null;
     // Whether a following reader is already past the latest reply's stop line, read before anything moves.
     const past = nearEnd && !restoreFor ? passed() : null;
-    const live = chat?.status === 'running' ? chat.turn : null;
-    const entries = turnsOf(records);
-    if (live && !entries.some(entry => entry.id === live.id)) {
-      entries.push({ id: live.id, agent: live.agent, model: null, effort: null, cause: null, at: live.startedAt, prompt: null, items: [], end: null, reported: false, files: new Map(), switched: null });
-    }
+    const entries = entriesOf(records, live);
+    const pendingNow = composer.pending();
+    const sent = (pendingNow === 'send' || pendingNow === 'continue') && pendingNow !== sentWith;
+    reconcileWindow(entries, { nearEnd, sent, preserveWindow });
+    const slice = entries.slice(winStart, winEnd);
     const lastTurn = entries.findLast(entry => !entry.loose) || null;
     const used = new Set();
+    const usedSeqs = new Set();
     // A turn's Continue and fork name the agent chosen: the composer takes up the opened chat's selection first.
     composer.syncSelection();
-    const kids = entries.map(entry => {
+    const kids = slice.map(entry => {
+      collectEntrySeqs(entry, usedSeqs);
       if (entry.loose) return cached(entry.loose, () => (entry.loose.type === 'checkout' ? handoffNode(entry.loose) : entry.loose.keys ? keyLine(entry.loose, entry.tip) : noteNode(entry.loose)));
       used.add(entry.id);
       try { return drawTurn(entry, chat, live, entry === lastTurn); } catch (error) { return failedTurn(entry, error); }
     });
-    for (const id of turns.blocks().keys()) if (!used.has(id)) turns.blocks().delete(id);
-    // Append pending steered messages and this chat's own in-flight send at the end (`waitingAtEnd`).
-    const own = chat ? openSummary() : null;
+    // Append pending steered messages and this chat's own in-flight send at the true end (`waitingAtEnd`).
     const takesBack = (live?.agent || own?.agent) === 'claude';
-    const sKey = view.sendingKey(chatId, project?.id);
-    let currentSending = view.sendingFor(sKey);
     const sendNow = sendsNow(chat, live) ? id => poly.post(view.chatPath(chatId, 'send-now'), { id }).catch(view.fail) : null;
     const waiting = turns.waitingAtEnd({ records, queued: own?.queued, sending: currentSending, takeBack: takesBack ? () => shell.emit('take-back', chatId) : null, sendNow });
-    kids.push(...waiting.nodes);
     const { listed } = waiting;
     if (waiting.settled) {
       view.deleteSending(sKey, currentSending);
@@ -3004,39 +3646,40 @@ export function mount(poly) {
       const objective = /^Objective: (.+)$/m.exec(goalNotice.text || '')?.[1]?.trim();
       if (objective) composer.fill(`/goal ${objective}`);
     }
-    if (currentSending && !listed) kids.push(turns.sendingNode(currentSending));
-    // Show the undoable rewind notice with Redo at the end of the conversation.
-    if (chat?.rewound && !live) kids.push(rewoundNode(chat.rewound, records));
+    if (!hasLater()) {
+      kids.push(...waiting.nodes);
+      if (currentSending && !listed) kids.push(turns.sendingNode(currentSending));
+      // Show the undoable rewind notice with Redo at the end of the conversation.
+      if (chat?.rewound && !live) kids.push(rewoundNode(chat.rewound, records));
+    }
     setChildren(log, kids);
+    turns.prune(used, usedSeqs);
     // Keep timestamp and Copy visible on the final reply (never on intermediate messages folded inside steps).
     log.querySelector('.last-reply')?.classList.remove('last-reply');
-    [...log.querySelectorAll('.message-reply')].filter(node => !node.closest('.turn-fold, .turn-live')).at(-1)?.classList.add('last-reply');
+    if (!hasLater()) [...log.querySelectorAll('.message-reply')].filter(node => !node.closest('.turn-fold, .turn-live')).at(-1)?.classList.add('last-reply');
     // Position the Edit button on the last editable user message (`Engine.editLast`) when idle with no send in flight.
-    const editable = chat && !chat.archived && !live && !composer.busy() ? editableMessage(records, chat) : null;
-    const editRow = editable ? document.getElementById(`message-${editable.id}`)?.querySelector(':scope > .message-actions') : null;
+    const editable = !hasLater() && chat && !chat.archived && !live && !composer.busy() ? editableMessage(records, chat) : null;
+    const editRow = editable ? messageInLog(`message-${editable.id}`)?.querySelector(':scope > .message-actions') : null;
     if (!editRow) editButton.remove();
     else if (editButton.parentNode !== editRow) editRow.insertBefore(editButton, editRow.querySelector(':scope > .copy-btn'));
     cards.update(chat);
     setChildren(tail, [cards.node]);
     // Withdrawn turns do not count as started conversation content.
-    const withdrawn = withdrawnTurns(records, chat);
-    const started = records.some(record => (record.type === 'turn' || record.type === 'message') && !withdrawn.has(record.turn)) || Boolean(currentSending);
+    const started = entries.some(entry => !entry.loose || entry.loose.type === 'message') || Boolean(currentSending);
     // A chat rewound to its first message is non-empty while Redo is available, and a chat with unloaded earlier pages
     // may still have visible content above (`readEarlierAtTop`).
-    empty.hidden = !project || started || Boolean(live) || Boolean(chat?.rewound) || hasEarlier();
+    empty.hidden = !project || started || Boolean(live) || Boolean(chat?.rewound) || hasEarlierServer();
     if (project && projectName.textContent !== `${project.name}?`) projectName.textContent = `${project.name}?`;
     // While those are read with nothing drawn, the empty chat's layout stays, its heading held back: the box does not
     // drop to the pane's foot and come back up for a chat that turns out to hold no message.
-    host.classList.toggle('is-empty', !empty.hidden || (Boolean(project) && !log.childElementCount && hasEarlier()));
+    host.classList.toggle('is-empty', !empty.hidden || (Boolean(project) && !log.childElementCount && hasEarlierServer()));
     updateNoAgent();
     // Draw cards and footer controls before restoring scroll so viewport height is finalized first.
     composer.update();
     background.update();
     brief.update();
     // Scroll to the end immediately when the user sends a message or clicks Continue.
-    const pending = composer.pending();
-    const sent = (pending === 'send' || pending === 'continue') && pending !== sentWith;
-    sentWith = pending;
+    sentWith = pendingNow;
     const first = records[0]?.seq ?? null;
     if (restoreFor && restoreFor === chatId && records.length) {
       restoreFor = null;
@@ -3045,20 +3688,28 @@ export function mount(poly) {
       // Wait for records to arrive before following so the saved scroll position restores accurately.
       stopSettling();
     } else if (!placedFor && scroller.clientHeight && shownChat && records.length && !settling?.hold) {
-      // Coming back from a `display: none` pane (e.g. un-maximizing another pane) before the scroller's ResizeObserver runs.
+      // Coming back from a `display: none` pane or hidden tab before the scroller's ResizeObserver runs.
       placeAsLeft(shownChat);
     } else if (sent) toEnd();
-    else if (first !== null && firstSeq !== null && first < firstSeq) scroller.scrollTop = top + (scroller.scrollHeight - height);
     else if (settling) { /* the settle places it, at its next frame */ }
-    else if (nearEnd) follow(past);
-    else {
+    else if (nearEnd) { follow(past); lastTop = scroller.scrollTop; }
+    else if (held) {
       scroller.scrollTop = top;
-      const kept = held && document.getElementById(held.id);
+      const kept = messageInLog(held.id);
       if (kept) scroller.scrollTop += kept.getBoundingClientRect().top - scroller.getBoundingClientRect().top - held.offset;
+      else if (first !== null && firstSeq !== null && first < firstSeq) scroller.scrollTop = top + (scroller.scrollHeight - height);
+      lastTop = scroller.scrollTop;
+    } else if (first !== null && firstSeq !== null && first < firstSeq) {
+      scroller.scrollTop = top + (scroller.scrollHeight - height);
+      lastTop = scroller.scrollTop;
     }
     placedFor = scroller.clientHeight;
     firstSeq = first;
-    toBottom.hidden = Boolean(off) || fromEnd() < 240;
+    cachedRecLen = records.length;
+    cachedLastSeq = records.at(-1)?.seq ?? 0;
+    lastLiveTurnId = live?.id ?? null;
+    lastTailSig = tailSignature(chat, own, currentSending);
+    toBottom.hidden = Boolean(off) || (!hasLater() && fromEnd() < 240);
     if (wasRunning && !live && chat) {
       view.announce(chat.last?.status === 'completed' ? `${view.agentName(chat.last.agent)} finished its response.` : 'The turn stopped. You can continue this chat.');
     }
@@ -3070,17 +3721,18 @@ export function mount(poly) {
     readEarlierAtTop();
   }
 
-  // Load earlier records as the reader approaches the top, showing a spinner while fetching. `seq` starts at 1
-  // (`LogRecord`), so a first seq > 1 implies earlier records exist. Serialize concurrent loads (rail jump, restore,
-  // find, Copy Last Code Block) so in-flight requests never misreport "no earlier records". `limit` defaults to 200.
+  // Load earlier records as the reader approaches the top, showing a spinner while fetching from the engine.
+  // First expands the in-memory rendered window (`winStart > 0`), then fetches earlier pages via `poly.more(limit)`.
+  // Serialize concurrent loads (rail jump, restore, find, Copy Last Code Block) so in-flight requests never race.
   let earlierRead = null;
   // The first record held when a read of the earlier page failed (core.js `more` threw), the chat still on screen: said
   // once, with Retry; no drawing reads it again, only Retry, the person's own scroll up, or opening the chat again.
   let failedBefore = null;
-  const hasEarlier = () => Boolean(view.chat()) && (poly.state.records?.[0]?.seq ?? 1) > 1;
-  async function loadEarlier(limit) {
+  const hasEarlierServer = () => Boolean(view.chat()) && (poly.state.records?.[0]?.seq ?? 1) > 1;
+  const hasEarlier = () => winStart > 0 || hasEarlierServer();
+  async function fetchEarlierServer(limit) {
     while (earlierRead) await earlierRead;
-    if (!hasEarlier()) return false;
+    if (!hasEarlierServer()) return false;
     const chatId = poly.state.chatId;
     const before = poly.state.records[0].seq;
     const focused = poly.isFocused?.() ?? true;
@@ -3097,9 +3749,77 @@ export function mount(poly) {
     await earlierRead;
     return (poly.state.records?.[0]?.seq ?? before) < before;
   }
-  // Trigger an earlier-page fetch when within 120 px of the top (if not settling, not already loading, and not failed).
+  async function loadEarlier(limit) {
+    while (earlierRead) await earlierRead;
+    if (winStart > 0) {
+      const prevStart = winStart;
+      winStart = Math.max(0, winStart - WINDOW_CHUNK);
+      if (!find.isOpen() && winEnd - winStart > WINDOW_MAX && scroller.scrollHeight > scroller.clientHeight * 2) {
+        winEnd = winStart + WINDOW_MAX;
+      }
+      if (winStart !== prevStart) {
+        render({ full: true, keepAnchor: true, preserveWindow: true });
+        return true;
+      }
+      return false;
+    }
+    return fetchEarlierServer(limit);
+  }
+  // Expand the rendered window downward when scrolling back toward newer turns (`hasLater()`), trimming offscreen top
+  // turns past `WINDOW_MAX` while anchoring on the current top visible message for a seamless zero-jump scroll.
+  function loadLater() {
+    if (!hasLater() || settling || restoreFor) return false;
+    const prevEnd = winEnd;
+    winEnd = Math.min(winTotal, winEnd + WINDOW_CHUNK);
+    if (!find.isOpen() && winEnd - winStart > WINDOW_MAX && scroller.scrollHeight > scroller.clientHeight * 2) {
+      winStart = winEnd - WINDOW_MAX;
+    }
+    if (winEnd !== prevEnd) {
+      render({ full: true, keepAnchor: true, preserveWindow: true });
+      return true;
+    }
+    return false;
+  }
+  // Locate a target record (already loaded or on the engine) and jump the rendered window directly around its turn
+  // without mounting intermediate turns into the DOM.
+  async function revealByPredicate(chatId, matchRecord, matchEntry, isCancelled = () => false) {
+    const locateInLoaded = () => {
+      const chat = view.chat();
+      const live = chat?.status === 'running' ? chat.turn : null;
+      const list = entriesOf(poly.state.records || [], live);
+      const idx = list.findIndex(matchEntry);
+      return idx >= 0 ? { list, idx } : null;
+    };
+    let found = locateInLoaded();
+    if (!found) {
+      let fetched = false;
+      suppressWindowRender = true;
+      try {
+        while (!isCancelled() && chatId && poly.state.chatId === chatId && !(poly.state.records || []).some(matchRecord) && hasEarlierServer()) {
+          if (!await fetchEarlierServer(1000)) break;
+          fetched = true;
+        }
+      } finally { suppressWindowRender = false; }
+      if (isCancelled() || poly.state.chatId !== chatId) {
+        if (fetched && poly.state.chatId === chatId) render({ full: true });
+        return null;
+      }
+      found = locateInLoaded();
+      if (!found) {
+        if (fetched) render({ full: true });
+        return null;
+      }
+    }
+    focusWindowAt(found.idx, found.list.length);
+    winAnchorKey = found.list.length ? entryKey(found.list[0]) : null;
+    winTotal = found.list.length;
+    winEntries = found.list;
+    render({ full: true, keepAnchor: true, preserveWindow: true });
+    return found.list[found.idx];
+  }
+  // Trigger an earlier-page load when within 120 px of the top (if not settling, not already loading, and not failed).
   const nearTop = () => !settling && !earlierRead && scroller.clientHeight > 0 && scroller.scrollTop < 120;
-  const readable = () => hasEarlier() && poly.state.records[0].seq !== failedBefore;
+  const readable = () => winStart > 0 || (hasEarlierServer() && poly.state.records[0].seq !== failedBefore);
   // Scroll alone will not fire when the rendered content does not overflow (e.g. a long run of invisible `selection`
   // records or a collapsed long turn), so re-check after layout/settle/load until the viewport fills or seq 1 is reached.
   // While nothing is visible yet, scale the page size up from 200 to 1,000 (200, 400, 800, 1,000) to skip bookkeeping
@@ -3112,6 +3832,16 @@ export function mount(poly) {
       topFrame = 0;
       if (earlierRead) { earlierRead.then(readEarlierAtTop); return; }
       if (nearTop() && readable()) loadEarlier(log.childElementCount ? undefined : pageWhileBlank());
+    });
+  }
+  let bottomFrame = 0;
+  function readLaterAtBottom() {
+    if (bottomFrame) return;
+    bottomFrame = requestAnimationFrame(() => {
+      bottomFrame = 0;
+      if (!goingUp && !settling && !restoreFor && scroller.clientHeight > 0 && hasLater() && fromEnd() < Math.max(240, scroller.clientHeight * 0.5)) {
+        loadLater();
+      }
     });
   }
   view.loadEarlier = loadEarlier;
@@ -3152,15 +3882,19 @@ export function mount(poly) {
     poly.tabs.front('chat');
     restoreFor = null;
     stopSettling();
-    const held = () => (poly.state.records || []).some(record => record.seq === seq);
-    // A page another read is bringing (the place it was left, cancelled above) is waited for by `loadEarlier`, not taken
-    // as the last.
-    while (poly.state.chatId === chatId && !held() && hasEarlier()) if (!await loadEarlier()) break;
-    if (poly.state.chatId !== chatId || !held()) return false;
+    const entry = await revealByPredicate(
+      chatId,
+      record => record.seq === seq,
+      each => entryHasSeq(each, seq),
+    );
+    if (poly.state.chatId !== chatId || !entry) return false;
     // Opened on its element too: a turn whose records have not changed is not drawn again (`drawTurn`'s signature).
-    const turn = turnsOf(poly.state.records).find(each => each.items.some(item => item.seq === seq));
-    if (turn) { opened.set(`fold:${turn.id}`, true); const kept = folds.get(`fold:${turn.id}`); if (kept) kept.fold.open = true; }
-    render();
+    if (!entry.loose && entry.items.some(item => item.seq === seq)) {
+      opened.set(`fold:${entry.id}`, true);
+      const kept = folds.get(`fold:${entry.id}`);
+      if (kept) kept.fold.open = true;
+      render({ full: true, keepAnchor: true, preserveWindow: true });
+    }
     const node = turns.nodes().get(seq);
     if (!node || !log.contains(node)) return false;
     stopSettling();
@@ -3194,18 +3928,15 @@ export function mount(poly) {
     if (left) poly.store.set(`scroll:${left.chat}`, left.place);
     left = null;
   }
-  // Whether the last scroll moved the reader up, away from the end (a wheel, a key, a rail jump's smooth scroll), and not
-  // the browser putting a reader back at a nearer end.
-  let lastTop = 0;
-  let goingUp = false;
   scroller.addEventListener('scroll', () => {
     goingUp = scroller.scrollTop < lastTop && fromEnd() > 1;
     lastTop = scroller.scrollTop;
-    toBottom.hidden = fromEnd() < 240;
+    toBottom.hidden = !hasLater() && fromEnd() < 240;
     // A move up tries again a place whose read failed (`failedBefore`); a scroll of the page's own, following new text
     // down, does not.
     if (goingUp) failedBefore = null;
     if (nearTop() && readable()) loadEarlier();
+    if (!goingUp && hasLater() && fromEnd() < Math.max(240, scroller.clientHeight * 0.5)) readLaterAtBottom();
     if (!pinFrame) pinFrame = requestAnimationFrame(pin);
     clearTimeout(saving);
     // Nor at a width the observer below has not seen yet: that scroll is the browser's, clamping a text the new width made
@@ -3214,13 +3945,19 @@ export function mount(poly) {
     left = { chat: shownChat, place: placeNow() };
     saving = setTimeout(keepPlace, 300);
   }, { passive: true });
-  // Keep scroll position stable across viewport resizes (composer growth, banners, window/pane resize, Maximize/Restore):
+  // Keep scroll position stable across viewport resizes (composer growth, banners, window/pane resize, Maximize/Restore,
+  // and `.tab-body.behind` `display: none` hide/show):
+  // - When the scroller collapses to zero height (hidden tab/pane), flush any pending scroll save and mark `placedFor = 0`.
   // - If the scroller previously had zero height (hidden/unmounted), restore the chat's saved position once visible.
   // - If width changed (text re-wrapping), restore the last pre-resize anchor (`placedWidth` guards against browser
   //   scroll-clamp events firing before ResizeObserver in WebKit and Chromium).
   // - If height shrank while at the end, keep following the end (respecting a tall reply's stop line).
   let placedWidth = 0;
   new ResizeObserver(() => {
+    if (!scroller.clientHeight) {
+      if (placedFor) { keepPlace(); placedFor = 0; }
+      return;
+    }
     const width = scroller.clientWidth;
     const rewrapped = Boolean(placedFor && scroller.clientHeight && placedWidth && width && width !== placedWidth);
     if (width) placedWidth = width;
@@ -3233,7 +3970,7 @@ export function mount(poly) {
     if (!placedFor) {
       placedFor = scroller.clientHeight;
       // Not while a restore is reading earlier pages: a second would cancel it and open the chat at its end.
-      if (!restoreFor && !settling?.hold) placeAsLeft(shownChat);
+      if (!restoreFor && shownChat && !settling?.hold) placeAsLeft(shownChat);
       return;
     }
     // Follow only when the viewport shrinks and the user is not scrolling upward: growing viewports self-clamp at the
@@ -3272,13 +4009,23 @@ export function mount(poly) {
     firstSeq = null;
     failedBefore = null;
     wasRunning = false;
+    winStart = 0;
+    winEnd = 0;
+    winTotal = 0;
+    winAnchorKey = null;
+    winEntries = [];
+    cachedRecLen = 0;
+    cachedLastSeq = 0;
+    lastLiveTurnId = null;
+    lastTailSig = '';
+    railScan = { chatId: '', firstSeq: 0, len: 0, lastSeq: 0, lastUserSeq: 0, lastTurnEndSeq: 0, lastRewindSeq: 0 };
     log.replaceChildren();
     find.close(false);
     composer.route();
     cards.route();
     background.route();
     brief.route();
-    render();
+    render({ full: true });
   }
 
   // ---- Esc handling priority -----------------------------------------------------------------------------------------
@@ -3343,14 +4090,66 @@ export function mount(poly) {
   // Open the checkpoint rewind timeline (also triggered by `/rewind`).
   poly.commands.register('chat.rewind', { title: 'Rewind…', enabled: () => Boolean(view.chat() && !view.chat().archived && view.chat().status !== 'running'),
     run: () => (here() && view.chat() ? rewinding().then(module => module.openTimeline(view)).catch(view.fail) : false) });
-  poly.commands.register('chat.find', { title: 'Find in Chat', key: '⌘F', run: () => (here() ? find.open() : false) });
+  poly.commands.register('chat.find', {
+    title: 'Find in Chat', key: '⌘F',
+    run: () => {
+      if (!here()) return false;
+      // Ensure newer turns past the current window are mounted so in-chat Find covers the full loaded tail too.
+      if (hasLater()) { winEnd = winTotal; render({ full: true, keepAnchor: true, preserveWindow: true }); }
+      find.open();
+      return true;
+    },
+  });
   poly.commands.register('chat.find-next', { title: 'Find Next', key: '⌘G', run: () => (find.isOpen() ? find.step(1) : false) });
   poly.commands.register('chat.find-prev', { title: 'Find Previous', key: '⇧⌘G', run: () => (find.isOpen() ? find.step(-1) : false) });
   poly.commands.register('chat.stop', { title: 'Stop', key: '⌘.', run: () => (view.chat()?.status === 'running' || composer.canCancelSend?.() ? composer.stop() : false) });
+  function lastCodeInTokens(tokens) {
+    let last = null;
+    const walk = list => {
+      if (!Array.isArray(list)) return;
+      for (const token of list) {
+        if (!token || typeof token !== 'object') continue;
+        if (token.type === 'code' && typeof token.text === 'string') last = token.text;
+        if (Array.isArray(token.tokens)) walk(token.tokens);
+        if (Array.isArray(token.items)) walk(token.items);
+      }
+    };
+    walk(tokens);
+    return last;
+  }
+  function lastCodeInMarkdown(text) {
+    const source = String(text || '');
+    if (globalThis.marked?.lexer) {
+      return lastCodeInTokens(globalThis.marked.lexer(source, { gfm: true, breaks: true }));
+    }
+    let last = null;
+    const re = /(?:^|\n)[ \t]*(`{3,}|~{3,})[^\n]*\r?\n([\s\S]*?)(?:\r?\n[ \t]*\1[ \t]*(?=\r?\n|$)|$)/g;
+    for (const match of source.matchAll(re)) last = match[2];
+    return last;
+  }
   poly.commands.register('copyLastCodeBlock', {
     title: 'Copy Last Code Block', key: '⇧⌘;',
     run: async () => {
       if (!here()) return false;
+      // When viewing older windowed turns (`hasLater()`), inspect unmounted newer replies directly via Marked's lexer
+      // without DOM rendering or `rich.js` so `$`, `\`, and Mermaid/KaTeX replies copy deterministically.
+      if (hasLater()) {
+        if (!globalThis.marked) await loadMarked().catch(() => {});
+        for (let i = winEntries.length - 1; i >= winEnd; i -= 1) {
+          const entry = winEntries[i];
+          if (entry.loose) continue;
+          for (let j = entry.items.length - 1; j >= 0; j -= 1) {
+            const item = entry.items[j];
+            if (item.type !== 'message' || item.role !== 'assistant' || !item.text) continue;
+            const code = lastCodeInMarkdown(item.text);
+            if (code !== null) {
+              try { await navigator.clipboard.writeText(code); view.announce('Copied code'); }
+              catch (error) { view.fail(error); }
+              return true;
+            }
+          }
+        }
+      }
       return (await later()).copyLastCode(view, log, hasEarlier, loadEarlier);
     },
   });
@@ -3389,17 +4188,35 @@ export function mount(poly) {
   Object.assign(poly.models, { control: createModelControl(view) });
 
   poly.on('route', route);
-  poly.on('chat', render);
-  const flushHiddenRender = () => { if (renderStale && poly.tabs.isShown('chat')) render(); };
-  poly.on('tabs', flushHiddenRender);
-  poly.on('layout', flushHiddenRender);
-  poly.on('connection', render);
+  poly.on('chat', () => render());
+  // Track visibility transitions for `.tab-body.behind` (`display: none`): flush any pending scroll save on hide so
+  // returning from a hidden tab restores immediately without waiting for ResizeObserver, and refresh composer/rail sizing.
+  let wasShown = poly.tabs.isShown('chat');
+  const onVisibility = () => {
+    const shown = poly.tabs.isShown('chat');
+    if (wasShown && !shown) {
+      keepPlace();
+      placedFor = 0;
+    } else if (!wasShown && shown) {
+      composer.resize?.();
+      if (renderStale) render({ full: true });
+      else if (!placedFor && scroller.clientHeight && shownChat && (poly.state.records || []).length && !restoreFor && !settling?.hold) {
+        placedFor = scroller.clientHeight;
+        placeAsLeft(shownChat);
+      }
+      messageRail.place();
+    }
+    wasShown = shown;
+  };
+  poly.on('tabs', onVisibility);
+  poly.on('layout', onVisibility);
+  poly.on('connection', () => render({ full: true }));
   // Re-render once model lists or the provider catalogue load so reply headers show display names and switch lines show
   // provider names (`providerWords`).
-  poly.on('models', render);
-  readCatalogue().then(() => render(), () => {});
+  poly.on('models', () => render({ full: true }));
+  readCatalogue().then(() => render({ full: true }), () => {});
   // Re-render when Settings › Prompts toggles (`prefs` with `{ key: 'prompts' }`) so same-agent Continue updates immediately.
-  poly.on('prefs', ({ key } = {}) => { if (key === 'prompts') render(); });
+  poly.on('prefs', ({ key } = {}) => { if (key === 'prompts') render({ full: true }); });
   // Refresh the composer's worktree/restore controls on worktree updates (viewport ResizeObserver maintains scroll position).
   poly.on('worktree', () => composer.update());
   // `usage-view`: refresh usage visibility when the sidebar's Agents section enters or leaves view.

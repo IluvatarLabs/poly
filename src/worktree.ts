@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PolyError, type Worktree, type WorktreeRecovery, type WorktreeStart } from './contract.ts';
-import { gitIn, ownGit, refusal, type GitResult } from './git.ts';
+import { gitIn, ownGh, ownGit, refusal, type GitResult } from './git.ts';
 import { moveToTrash } from '../server/explorer.ts';
 
 const out = (result: { stdout: Buffer }) => result.stdout.toString('utf8').trim();
@@ -107,6 +107,66 @@ export async function createWorktree(projectPath: string, chatId: string, root: 
   const folder = path.join(checkout, prefix);
   fs.mkdirSync(folder, { recursive: true });
   return { worktree: { path: fs.realpathSync.native(folder), branch: from }, refused, ...(fetchWarning ? { fetchWarning } : {}) };
+}
+
+/**
+ * Checks out a GitHub pull request into a dedicated worktree under `<root>/<chatId>/<repoName>` using the user's own
+ * `gh pr checkout` on a fresh local branch (`pr/<number>`, or `pr/<number>-<shortId>` if `pr/<number>` already exists)
+ * so the project's main checkout and existing local branches are never touched. Copies `.worktreeinclude` ignored files
+ * and cleans up cleanly on failure.
+ */
+export async function createPrWorktree(
+  projectPath: string, chatId: string, root: string, pr: { number: number; url: string },
+): Promise<{ worktree: Worktree; refused: string[] }> {
+  if (!/^[\w-]{1,100}$/.test(chatId)) throw new PolyError('invalid', 'That is not a chat’s id.');
+  if (!Number.isSafeInteger(pr.number) || pr.number <= 0) throw new PolyError('invalid', 'Enter a valid pull request number.');
+  const { top, head } = await startOf(projectPath);
+  if (top === null) throw new PolyError('invalid', 'This project is not in a Git repository, so a PR worktree cannot be created.');
+  if (head === null) throw new PolyError('invalid', 'This repository has no commit yet, so a worktree has nothing to start from.');
+  const read = gitIn(projectPath);
+  const prefix = out(await read(['rev-parse', '--show-prefix']));
+
+  const baseBranch = `pr/${pr.number}`;
+  const fallbackBranch = `${baseBranch}-${chatId.slice(0, 8)}`;
+  const refExists = async (name: string) => (await read(['show-ref', '--verify', '--quiet', `refs/heads/${name}`])).status === 0;
+  const pickFallback = async () => ((await refExists(fallbackBranch)) ? `${baseBranch}-${chatId}` : fallbackBranch);
+  let branchName = (await refExists(baseBranch)) ? await pickFallback() : baseBranch;
+
+  const container = path.join(path.resolve(root), chatId);
+  const checkout = path.join(container, path.basename(top));
+  fs.mkdirSync(container, { recursive: true, mode: 0o700 });
+  const made = await ownGit(projectPath, ['worktree', 'add', '--detach', checkout, head], LONG);
+  if (made.status !== 0) {
+    try { fs.rmdirSync(container); } catch { /* Git left something there. */ }
+    throw refusal(made);
+  }
+  const currentBranch = async () => {
+    const headRef = await gitIn(checkout)(['symbolic-ref', '--quiet', '--short', 'HEAD']);
+    return headRef.status === 0 ? out(headRef) : null;
+  };
+  let refused: string[];
+  try {
+    let checked = await ownGh(checkout, ['pr', 'checkout', pr.url || String(pr.number), '--branch', branchName], { timeout: LONG });
+    // If `pr/<number>` was created concurrently before checkout, retry on a unique per-chat branch instead of clobbering it.
+    if (checked.status !== 0 && branchName === baseBranch && (await currentBranch()) !== baseBranch && await refExists(baseBranch)) {
+      branchName = await pickFallback();
+      checked = await ownGh(checkout, ['pr', 'checkout', pr.url || String(pr.number), '--branch', branchName], { timeout: LONG });
+    }
+    if (checked.status !== 0) throw refusal(checked);
+    refused = await copyIgnored(top, checkout);
+  } catch (error) {
+    const ownsBranch = (await currentBranch()) === branchName;
+    await ownGit(projectPath, ['worktree', 'remove', '--force', checkout], LONG);
+    // Only delete the branch if this worktree actually created and checked it out.
+    if (ownsBranch) {
+      await ownGit(projectPath, ['branch', '-D', branchName]);
+    }
+    try { fs.rmdirSync(container); } catch { /* Git left something there. */ }
+    throw typeof (error as { status?: unknown }).status === 'number' ? error : conflict((error as Error).message);
+  }
+  const folder = path.join(checkout, prefix);
+  fs.mkdirSync(folder, { recursive: true });
+  return { worktree: { path: fs.realpathSync.native(folder), branch: branchName }, refused };
 }
 
 /**
