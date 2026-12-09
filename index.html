@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Poly — One Mac App for Claude Code, Codex, and Other Coding Agents</title>
+  <title>Poly: One Mac App for Claude Code, Codex, and Other Coding Agents</title>
   <meta name="description" content="Poly is a free, open-source Mac app for Claude Code, Codex, Antigravity, and any ACP coding agent. Switch agents mid-conversation or at a usage limit, and the next agent continues in the same chat.">
   <link rel="canonical" href="https://iluvatarlabs.com/poly/">
   <link rel="icon" type="image/png" href="assets/poly-icon.png">
@@ -11,7 +11,7 @@
   <meta name="theme-color" content="#133EC2">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://iluvatarlabs.com/poly/">
-  <meta property="og:title" content="Poly — One Mac App for Claude Code, Codex, and Other Coding Agents">
+  <meta property="og:title" content="Poly: One Mac App for Claude Code, Codex, and Other Coding Agents">
   <meta property="og:description" content="Switch coding agents mid-conversation or at a usage limit, and the next agent continues in the same chat. Free and open source.">
   <meta property="og:image" content="https://iluvatarlabs.com/poly/assets/og-poly.jpg">
   <meta name="twitter:card" content="summary_large_image">
@@ -1763,7 +1763,7 @@
       <div class="wrap">
         <div class="section-head">
           <h2 class="section-title">How Poly Compares</h2>
-          <p class="section-intro">How other apps that run coding agents differ, as read in each project’s source code in November 2026. One conversation handed between agents is not unique to Poly; T3 Code does it too.</p>
+          <p class="section-intro">How other apps that run coding agents differ, read from their source code, or for closed apps from the installed app and its documentation, in November and December 2026. Moving one conversation between agents is not unique to Poly: T3 Code does it too, and OpenCode switches models within its own agent.</p>
         </div>
 
         <div class="table-scroll" role="region" aria-label="Comparison table" tabindex="0">
@@ -1784,8 +1784,32 @@
                 <td>Opens no port of its own</td>
                 <td>Adds a brief only on a switch; changes CLI settings only as you set them</td>
                 <td>Your CLI sign-ins; no Poly account</td>
-                <td>Mid-conversation or at a usage limit, in one chat</td>
+                <td>Between Claude Code, Codex, and other CLIs’ own agents, mid-conversation or at a usage limit</td>
                 <td>Swift and WebKit, Node.js engine · <span data-license>Apache-2.0</span></td>
+              </tr>
+              <tr>
+                <th scope="row">Codex App</th>
+                <td>Runs Codex as a child process; brief local ports for sign-in and previews</td>
+                <td>Adds its own instructions and tools; shares <code>~/.codex/config.toml</code> with the CLI</td>
+                <td>Your ChatGPT sign-in or an OpenAI API key</td>
+                <td>Codex only; imports Claude Code and Cursor chats one way; at a limit, buy credits or wait</td>
+                <td>Electron · Closed source</td>
+              </tr>
+              <tr>
+                <th scope="row">Claude App</th>
+                <td>Runs Claude Code as a child process; brief local ports for sign-ins</td>
+                <td>Adds its own text and tools to Claude Code’s prompt; reads your <code>~/.claude</code> settings</td>
+                <td>Its own Claude sign-in on a paid plan, or a cloud provider you set up</td>
+                <td>Claude models only; at a session limit, can continue after the reset</td>
+                <td>Electron · Closed source</td>
+              </tr>
+              <tr>
+                <th scope="row">OpenCode</th>
+                <td>Password-protected local server (port 49374 on macOS)</td>
+                <td>Its own agent, prompts, and tools; its own <code>opencode.json</code> config</td>
+                <td>Keys and sign-ins it stores itself; Claude through your Claude Code login</td>
+                <td>Any model mid-conversation, inside its own agent, without Claude Code’s tools or settings</td>
+                <td>Electron (desktop), Bun (terminal) · MIT</td>
               </tr>
               <tr>
                 <th scope="row">T3 Code</th>
