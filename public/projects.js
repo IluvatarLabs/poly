@@ -17,7 +17,10 @@ export const baseName = path => String(path || '').replace(/\/+$/, '').split('/'
 export function projectMark(project) {
   // Eight project icon colors; yellow, purple, and pink use mid-tone shades readable on both light and dark themes.
   const colors = { default: 'var(--muted)', blue: 'var(--gemini)', green: 'var(--success)', orange: 'var(--warning)', red: 'var(--danger)', yellow: '#e0ac00', purple: '#8046d9', pink: '#e04c91' };
-  const appearance = project.appearance || { icon: 'folder', color: 'default' };
+  const appearance = project?.appearance || { icon: 'folder', color: 'default' };
+  if (appearance.emoji) {
+    return el('span', { class: 'project-emoji', role: 'img', 'aria-label': `${project?.name || 'Project'} ${appearance.emoji}` }, appearance.emoji);
+  }
   const node = icon(appearance.icon);
   node.setAttribute('aria-label', `${appearance.color} ${appearance.icon}`);
   if (appearance.color !== 'default') node.style.color = colors[appearance.color] || colors.default;
@@ -53,15 +56,46 @@ export function agentMark(id) {
   const logo = typeof marks.agentLogo === 'function' && id ? marks.agentLogo(id, 14) : null;
   return el('span', { class: `agent-mark agent-${String(id || '').replace(/[^\w-]/g, '')}${logo ? ' has-logo' : ''}`, title: agentName(id), 'aria-hidden': 'true' }, logo);
 }
-// Chat tag chips (colored dot + tag name, in settings order), rendered on a row's second line so the title keeps line 1.
-// Deleted tags no longer in settings are skipped.
-export function tagChips(ids) {
-  const tags = poly.state.settings?.tags || [];
-  const shown = tags.filter(tag => (ids || []).includes(tag.id));
-  if (!shown.length) return null;
-  return el('span', { class: 'tag-chips' }, shown.map(tag => el('span', { class: 'tag-label', title: tag.name }, tagDot(tag), el('span', { class: 'tag-label-name' }, tag.name))));
+export const TAG_COLORS = [
+  ['grey', 'Grey'], ['blue', 'Blue'], ['amber', 'Amber'], ['green', 'Green'],
+  ['red', 'Red'], ['purple', 'Purple'], ['teal', 'Teal'], ['pink', 'Pink'],
+];
+const TAG_COLOR_CYCLE = ['blue', 'green', 'amber', 'red', 'purple', 'teal', 'pink', 'grey'];
+export function nextTagColor(tags = poly.state.settings?.tags || []) {
+  return TAG_COLOR_CYCLE.find(value => !tags.some(tag => tag.color === value)) || TAG_COLOR_CYCLE[tags.length % TAG_COLOR_CYCLE.length];
 }
-export const tagDot = tag => el('span', { class: 'tag-dot', dataset: { color: tag.color || 'grey' }, title: tag.name, 'aria-label': tag.name });
+function matchingTags(ids) {
+  if (!ids?.length) return [];
+  const held = new Set(ids);
+  return (poly.state.settings?.tags || []).filter(tag => held.has(tag.id));
+}
+export function tagNames(ids) {
+  return matchingTags(ids).map(tag => tag.name);
+}
+// Chat tag chips (colored swatch + tag name, in settings order), rendered on a row's second line so the title keeps line 1.
+// Deleted tags no longer in settings are skipped; optional `max` caps shown chips with a `+N` overflow badge.
+export function tagChips(ids, { max = Infinity } = {}) {
+  const shown = matchingTags(ids);
+  if (!shown.length) return null;
+  const head = Number.isFinite(max) ? shown.slice(0, max) : shown;
+  const extra = shown.length - head.length;
+  const allNames = shown.map(tag => tag.name).join(', ');
+  return el('span', { class: 'tag-chips', title: extra > 0 ? `Tags: ${allNames}` : null },
+    ...head.map(tag => el('span', { class: 'tag-label', title: tag.name }, tagDot(tag, { title: false }), el('span', { class: 'tag-label-name' }, tag.name))),
+    extra > 0 ? el('span', { class: 'tag-label tag-label-more', title: `Tags: ${allNames}` }, `+${extra}`) : null);
+}
+export function tagDots(ids, max = 3) {
+  const shown = matchingTags(ids);
+  if (!shown.length) return null;
+  const head = shown.slice(0, max);
+  const extra = shown.length - head.length;
+  return el('span', { class: 'tag-dots', title: `Tags: ${shown.map(tag => tag.name).join(', ')}` },
+    ...head.map(tag => tagDot(tag, { title: false })),
+    extra > 0 ? el('span', { class: 'tag-dots-more' }, `+${extra}`) : null);
+}
+export const tagDot = (tag, { title = true } = {}) => el('span', {
+  class: 'tag-dot', dataset: { color: tag.color || 'grey' }, title: title ? tag.name : null, 'aria-label': tag.name,
+});
 // Remote host lookup, display name, and disconnected check; connection state labels live in `final-sidebar/shared.js`.
 export const connectionOf = id => (id ? (poly.state.connections || []).find(connection => connection.id === id) || null : null);
 export const machineName = id => connectionOf(id)?.name || String(id || '');
@@ -429,17 +463,18 @@ export async function pinChat(chatId) {
   const back = async () => { await putChat(chatId, { pinned: true }); putPinBack(chatId, after); };
   poly.undo.push({ location: { chatId }, label: pinned ? 'Chat unpinned' : 'Chat pinned', undo: () => (pinned ? putChat(chatId, { pinned: false }) : back()), redo: () => putChat(chatId, { pinned }) });
 }
-// Tag submenu: toggles existing tags on this chat, offers "New tag…" to create and attach in one step, and "Edit tags…".
-const TAG_COLORS = ['blue', 'green', 'amber', 'red', 'grey'];
-async function newTagOn(chatId) {
+// Tag submenu: toggles existing tags on this chat (staying open for multi-tagging), offers "New tag…" to create and
+// attach in one step, and "Manage tags…".
+export async function newTagOn(target) {
+  const chatIds = Array.isArray(target) ? target : [target];
   const name = (await poly.ui.prompt({ title: 'New tag', placeholder: 'Tag name' }))?.trim();
   if (!name) return;
   const tags = poly.state.settings?.tags || [];
   const same = tags.find(tag => tag.name.toLowerCase() === name.toLowerCase());
   let id = same?.id;
   if (!id) {
-    // The first of the five colours no tag has yet, else grey (the Tags dialog's own), so a new tag is told apart.
-    const color = TAG_COLORS.find(value => !tags.some(tag => tag.color === value)) || 'grey';
+    // The first unused color across the 7 vivid tag colors then grey, cycling when all 8 are in use.
+    const color = nextTagColor(tags);
     const saved = await poly.post('/api/settings', { tags: [...tags.map(({ id: tagId, name: tagName, color: tagColor }) => ({ id: tagId, name: tagName, color: tagColor })), { name, color }] });
     // The settings taken as the Tags dialog takes them (`saveTags`), so every Tag menu and the sidebar's chips have it.
     poly.state.settings = saved;
@@ -447,21 +482,38 @@ async function newTagOn(chatId) {
     id = (saved?.tags || []).find(tag => !tags.some(old => old.id === tag.id))?.id;
     if (!id) return;
   }
-  const now = summaryOf(chatId)?.tags || [];
-  if (!now.includes(id)) shell.applySummary(await poly.post(`/api/chats/${enc(chatId)}/update`, { tags: [...now, id] }));
+  const order = (poly.state.settings?.tags || []).map(tag => tag.id);
+  const results = await Promise.allSettled(chatIds.map(async chatId => {
+    const now = summaryOf(chatId)?.tags || [];
+    if (now.includes(id)) return null;
+    const next = [...now, id];
+    const ordered = order.length ? order.filter(tagId => next.includes(tagId)) : next;
+    const summary = await poly.post(`/api/chats/${enc(chatId)}/update`, { tags: ordered });
+    shell.applySummary(summary);
+    return summary;
+  }));
+  const failed = results.filter(item => item.status === 'rejected').map(item => item.reason?.message || String(item.reason));
+  if (failed.length) toast(failed.join('; '), { error: true });
 }
-function tagItems(chatId) {
+export function tagItems(chatId) {
   const tags = poly.state.settings?.tags || [];
-  const held = summaryOf(chatId)?.tags || [];
+  const selected = new Set(summaryOf(chatId)?.tags || []);
+  let queue = Promise.resolve();
   const items = tags.map(tag => ({
-    label: tag.name, mark: tagDot(tag), checked: held.includes(tag.id),
-    run: () => {
-      const now = summaryOf(chatId)?.tags || [];
-      const next = now.includes(tag.id) ? now.filter(id => id !== tag.id) : [...now, tag.id];
-      poly.post(`/api/chats/${enc(chatId)}/update`, { tags: tags.map(item => item.id).filter(id => next.includes(id)) }).then(shell.applySummary, shell.fail);
+    label: tag.name, mark: tagDot(tag), checked: selected.has(tag.id), keepOpen: true,
+    run: nextChecked => {
+      const want = typeof nextChecked === 'boolean' ? nextChecked : !selected.has(tag.id);
+      if (want) selected.add(tag.id); else selected.delete(tag.id);
+      const ordered = (poly.state.settings?.tags || tags).map(item => item.id).filter(id => selected.has(id));
+      queue = queue.then(() => poly.post(`/api/chats/${enc(chatId)}/update`, { tags: ordered }).then(shell.applySummary, shell.fail));
     },
   }));
-  return [...items, ...(items.length ? ['-'] : []), { label: 'New tag…', run: () => newTagOn(chatId).catch(shell.fail) }, { label: 'Edit tags…', run: () => editTags() }];
+  return [...items, ...(items.length ? ['-'] : []), { label: 'New tag…', run: () => newTagOn(chatId).catch(shell.fail) }, { label: 'Manage tags…', run: () => editTags() }];
+}
+export function tagMenu(anchor, chatId) {
+  if (!chatId || !summaryOf(chatId)) return false;
+  menu(anchor, tagItems(chatId));
+  return true;
 }
 // Returns a user-facing reason if the chat cannot currently be resumed in a terminal, or null if ready.
 export function resumeRefusal(chat) {
@@ -674,8 +726,8 @@ async function leaveIfGone(chatId = poly.state.chatId) {
 }
 
 // ---- User tags -------------------------------------------------------------------------------------------------------
-// One list for every project, the engine's (`settings.json`), each tag a name and one of five colours; edited in the
-// dialog "Tags", in the form of Orca's editor of its statuses. Each change is saved as it is made.
+// One list for every project, the engine's (`settings.json`), each tag a name and one of eight colours; edited in the
+// dialog "Manage tags", in the form of Orca's editor of its statuses. Each change is saved as it is made.
 export function editTags(...args) { return import('./final-projects/dialogs.js').then(module => module.editTags(...args)); }
 export function mount() {
   const { commands } = poly;
@@ -696,7 +748,20 @@ export function mount() {
   commands.register('chat.rename', { title: 'Rename Chat…', key: '⌥⌘R', run: () => (poly.state.chatId ? renameChat(poly.state.chatId) : false) });
   commands.register('chat.pin', { title: 'Pin Chat', key: '⌥⌘P', run: () => (poly.state.chatId ? pinChat(poly.state.chatId) : false) });
   commands.register('chat.archive', { title: 'Archive Chat', key: '⇧⌘A', run: () => (poly.state.chatId ? archiveChat(poly.state.chatId) : false) });
-  commands.register('tags.edit', { title: 'Edit Tags…', run: () => editTags() });
+  commands.register('chat.tag', {
+    title: 'Tag Current Chat…',
+    run: () => {
+      const chatId = poly.state.chatId;
+      if (!chatId || !summaryOf(chatId)) return false;
+      if (!(poly.state.settings?.tags || []).length) return editTags({ startAdding: true });
+      const visible = node => (node && node.getClientRects().length > 0 ? node : null);
+      const anchor = visible(document.querySelector(`.chat-row[data-chat="${CSS.escape(chatId)}"]`))
+        || visible(document.querySelector('.lower-line[data-line="tags"]'))
+        || { x: Math.round(innerWidth / 2), y: 96 };
+      return tagMenu(anchor, chatId);
+    },
+  });
+  commands.register('tags.edit', { title: 'Manage Tags…', run: () => editTags() });
   poly.on('connection', syncFolderCommands);
   poly.on('index', syncFolderCommands);
 }

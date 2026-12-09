@@ -94,13 +94,14 @@ export function prompt({ title, value = '', placeholder = '' }) {
 }
 
 // A menu anchored at an element or point (a context menu event, or `{ x, y }`). Items are `{ label, detail?, key?,
-// danger?, checked?, disabled?, title?, run }`, where `detail` is a line under the label; null or '-' draws a
-// separator. Stays open until selection, Esc, or pointerdown outside it, then returns focus to the opener. Uses a
+// danger?, checked?, keepOpen?, disabled?, title?, run }`, where `detail` is a line under the label; null or '-' draws
+// a separator. Stays open until selection, Esc, or pointerdown outside it, then returns focus to the opener. Uses a
 // manual popover dismissed on pointerdown outside: browser light-dismiss closes on pointerup, which would immediately
 // close a right-click menu opened on pointerdown. Esc closes it and stops propagation so it does not also deny an
 // approval or stop a turn. An item may also be `{ heading }` (non-focusable section label) or `{ label, items }`
 // (nested submenu opened by hover, →, or Return and closed by ← or Esc), and any item may carry `mark` (a node drawn
-// before its label, such as a tag dot or agent icon). Clicking an item at any level closes the whole menu.
+// before its label, such as a tag dot or agent icon). Clicking an item closes the menu unless `keepOpen: true` is set,
+// in which case checkable items flip in place and run without dismissing the popover.
 let openMenu = null;
 document.addEventListener('keydown', event => {
   if (event.key !== 'Escape' || event.defaultPrevented || !openMenu?.isConnected) return;
@@ -164,12 +165,24 @@ export function menu(anchor, items) {
       if (Object.hasOwn(item, 'heading')) { container.append(el('div', { class: 'menu-heading', role: 'presentation' }, item.heading)); continue; }
       const checkable = Object.hasOwn(item, 'checked');
       const nested = Array.isArray(item.items);
+      const checkSlot = checkable || gutter
+        ? el('span', { class: 'menu-check' }, item.checked === 'mixed' ? icon('minus') : item.checked ? icon('check') : null)
+        : null;
       const button = el('button', {
         type: 'button', class: `menu-item${item.danger ? ' danger' : ''}`, role: checkable ? 'menuitemcheckbox' : 'menuitem',
-        'aria-checked': checkable ? String(Boolean(item.checked)) : null, 'aria-haspopup': nested ? 'menu' : null, 'aria-expanded': nested ? 'false' : null,
+        'aria-checked': checkable ? (item.checked === 'mixed' ? 'mixed' : String(Boolean(item.checked))) : null, 'aria-haspopup': nested ? 'menu' : null, 'aria-expanded': nested ? 'false' : null,
         disabled: Boolean(item.disabled), title: item.title || null,
         onclick: () => {
           if (nested) { openSubmenu(button, item.items, level + 1, true); return; }
+          if (item.keepOpen) {
+            if (checkable) {
+              item.checked = item.checked !== true;
+              button.setAttribute('aria-checked', String(item.checked));
+              if (checkSlot) checkSlot.replaceChildren(...(item.checked ? [icon('check')] : []));
+            }
+            item.run?.(item.checked);
+            return;
+          }
           node.hidePopover();
           item.run?.();
         },
@@ -177,7 +190,7 @@ export function menu(anchor, items) {
           if (nested && !item.disabled) openSubmenu(button, item.items, level + 1, false);
           else closeFrom(level + 1);
         },
-      }, checkable || gutter ? el('span', { class: 'menu-check' }, item.checked ? icon('check') : null) : null,
+      }, checkSlot,
       markGutter ? el('span', { class: 'menu-mark' }, item.mark instanceof Node ? item.mark : null) : null,
       el('span', { class: 'menu-label' }, el('span', { class: 'menu-name' }, item.label), item.detail ? el('span', { class: 'menu-detail' }, item.detail) : null),
       item.key ? el('kbd', { class: 'menu-key' }, keyLabel(item.key)) : null,

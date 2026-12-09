@@ -636,7 +636,7 @@ export interface Settings { upstreamRefresh?: boolean; projectlessFolder?: strin
 export interface Project { standalone?: boolean }
 /** The project of another app it was imported as (`codex:<id>`), absent for one added by its folder. */
 export interface Project { source?: string }
-export interface ProjectAppearance { icon: 'folder' | 'code' | 'terminal' | 'globe' | 'pencil' | 'branch'; color: 'default' | 'red' | 'orange' | 'yellow' | 'green' | 'blue' | 'purple' | 'pink' }
+export interface ProjectAppearance { icon: 'folder' | 'code' | 'terminal' | 'globe' | 'pencil' | 'branch'; color: 'default' | 'red' | 'orange' | 'yellow' | 'green' | 'blue' | 'purple' | 'pink'; emoji?: string }
 export interface Project { appearance?: ProjectAppearance; updatedAt?: string }
 export interface Worktree { owner?: string }
 /** `agent`: the fork's agent when different from the reply's; starts a new session with the switch note at its first turn. */
@@ -1080,8 +1080,8 @@ export interface StartWith { agent: Agent; model: string | null; effort: string 
 export interface StartWithModel { model: string | null; effort: string | null }
 /** A tag, its `id` engine-generated so that a rename changes no chat. */
 export interface Tag { id: string; name: string; color: TagColor }
-/** Grey `--muted`, Blue `--gemini`, Amber `--warning`, Green `--success`, Red `--danger`, each defined by every theme. */
-export type TagColor = 'grey' | 'blue' | 'amber' | 'green' | 'red';
+/** Tag swatch colours: grey, blue, amber, green, red, purple, teal and pink, each readable on every theme. */
+export type TagColor = 'grey' | 'blue' | 'amber' | 'green' | 'red' | 'purple' | 'teal' | 'pink';
 /** What `POST /api/settings` takes: any field except `connections`; a tag without `id` is new and gets one. */
 export type SettingsPatch = Partial<Omit<Settings, 'tags' | 'connections'>> & { tags?: (Omit<Tag, 'id'> & { id?: string })[] };
 

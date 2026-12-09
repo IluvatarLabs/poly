@@ -9,7 +9,7 @@ Open Settings anytime with `⌘,` (**Poly › Settings…**). Use the search fie
 | **AI Capabilities** | **Agents** | Default agent/model/effort, native starting permissions, limit takeover order, third-party providers & API keys, visible models, sub-agent defaults, chat-to-chat messaging, custom ACP agents |
 | **Set Up** | **General** | Send shortcut, follow-up behavior, side chat placement, plain text composer, file openers & auto save, storage inspection, dictation, scheduled tasks, Computer & Browser Use, optional local session-trace viewer (SITREP), Mac app preferences & updates |
 | **Set Up** | **Extensions** | **MCP servers**, **Plugins**, **Customize** (skills, commands, sub-agents, hooks, instructions), and **Prompts** |
-| **Interface** | **Appearance & Keys** | 87 light/dark themes, contrast & custom colors, chat width, status bar items, fonts, notifications, and keyboard shortcuts |
+| **Interface** | **Appearance & Keys** | 87 light/dark themes, contrast & custom colors, chat width, Sidebar (Pinned style/layout/order, tags, worktree line), status bar items, fonts, notifications, and keyboard shortcuts |
 | **Workflows** | **Git & Worktrees** | `/review` delivery, PR draft/merge defaults, diff settings, branch prefix, worktree root, auto-cleanup, and managed worktrees |
 | **Workflows** | **Terminal** | Default shell, terminal placement, font, cursor, scrollback, Option as Meta, Copy on select, and OSC 52 clipboard |
 | **Remote Hosts** | **SSH hosts** | Add, import, connect, disconnect, color-tag, and troubleshoot remote SSH machines |

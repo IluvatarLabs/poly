@@ -1,14 +1,15 @@
-// Left sidebar: New chat, Search, and History controls; the Pinned section; anchored list header (view switcher:
-// Projects, Worktrees, List, Machines; Sort & View menu, Activity, Quick-filter, Filter, Import, Add project; one-click
-// tag chips; inline filter input); project/tree/list/machine groups; chat rows (agent logo, unread dot, title, status
-// or age, optional worktree line); keyboard shortcuts; History swap-in; and the lower "This chat" card.
-// Incremental updates redraw only the changed chat row (or a single folded project row). Rows and projects support
-// drag-and-drop and keyboard reordering. Cross-module calls happen at event time, never during module load.
+// Left sidebar: New chat, Search, and History controls; the Pinned section (Compact/Tall, Flat/Group by project with
+// independent draggable project folder order, Manual/Most recent); anchored list header (view switcher: Projects,
+// Worktrees, List, Machines; Sort & Display menu, Activity, stay-open Filter popover, Add project menu; single-row
+// Tag strip with overflow; honest Active Filter strip); project/tree/list/machine groups; chat rows (agent logo, unread
+// dot, title, status or age, optional tags/worktree line); keyboard shortcuts; History swap-in; and the lower "This chat"
+// card. Incremental updates redraw only the changed chat row (or a single folded project row). Rows, projects, and
+// grouped Pinned folders support drag-and-drop and keyboard reordering. Cross-module calls happen at event time.
 import { poly, shell } from './core.js';
 import { bind } from './keys.js';
 import {
   addFolders, addRemoteFolder, agentMark, age, archiveChat, nextRunLabel, baseName, chatMenu, connectionOf, deleteChat, deleteWords, historySummaries, importProjects, keyOf, machineName,
-  copyText, deleteMany, editTags, holdsWork, moveChatProject, notConnected, pinChat, projectMenu, saveOrder, tagChips, tagDot, withOwnTask,
+  copyText, deleteMany, editTags, holdsWork, moveChatProject, notConnected, pinChat, projectMark, projectMenu, saveOrder, TAG_COLORS, tagChips, tagDot, tagDots, tagNames, withOwnTask,
 } from './projects.js';
 import { phoneIcon } from './composer.js';
 import { mount as mountHistory } from './history.js';
@@ -19,11 +20,11 @@ const { el, icon } = poly.ui;
 const LIMIT = 10;
 // Group key for the flat "List" view.
 const LIST = '\u0000list';
-// Sentinel tag key representing "No tag" in the filter menu.
+// Sentinel tag key representing "Untagged" in the filter popover.
 const NO_TAG = '\u0000none';
 const keep = (key, set) => poly.store.set(key, [...set]);
-// Sidebar UI state persisted locally (unfolded projects, unreads, sort, grouping, worktree line, manual chat order).
-// Active search/menu filters are session-only and not persisted.
+// Sidebar UI state persisted locally (unfolded projects, unreads, sort, grouping, display prefs, manual order).
+// Active search/popover filters are session-only and not persisted.
 const unfolded = new Set(poly.store.get('unfolded', []) || []);
 // Distinguish an uninitialized store (absent key) from a user who explicitly folded all projects (empty array).
 const foldsKept = poly.store.get('unfolded', null) !== null;
@@ -40,49 +41,71 @@ function readRowWorktree() {
   // Default to "Worktrees only": show the second-line worktree label only for chats running in a linked worktree.
   return 'worktrees';
 }
-let sort = poly.store.get('chat-sort', 'updated');
-let group = poly.store.get('chat-group', 'project');
-let rowWorktree = readRowWorktree();
-// Pinned section preferences: placement ('top' dedicated section vs 'folders' inside projects only) and order
-// ('manual' drag-reorderable vs 'recent').
-const readPinnedLayout = () => (poly.store.get('pinned-layout', 'top') === 'folders' ? 'folders' : 'top');
-// Migrate legacy 'project' pinned-order value to Manual order (grouping is now an independent boolean).
-const readPinnedOrder = () => (poly.store.get('pinned-order', 'manual') === 'recent' ? 'recent' : 'manual');
-let pinnedLayout = readPinnedLayout();
-let pinnedOrder = readPinnedOrder();
-// Pinned defaults to a flat list unless "Group by project" is toggled (`pinned-grouped`). One-time migration for
-// stores that previously used `pinned-order: 'project'` so changing sort order later preserves grouping.
+// Clean up removed legacy `pinned-layout` ("Inside projects only") so users always see their Pinned section at top.
+if (poly.store.get('pinned-layout', null) !== null) poly.store.set('pinned-layout', undefined);
+// One-time migration from legacy `sidebar-details.pinned === 'on'` to `pinned-style: 'tall'`.
+const legacyDetails = poly.store.get('sidebar-details', null);
+if (legacyDetails !== null) {
+  if (poly.store.get('pinned-style', null) === null && legacyDetails?.pinned === 'on') poly.store.set('pinned-style', 'tall');
+  poly.store.set('sidebar-details', undefined);
+}
+// One-time migration for stores that previously used `pinned-order: 'project'` so changing sort order preserves grouping.
 if (poly.store.get('pinned-grouped', null) === null && poly.store.get('pinned-order', null) === 'project') {
   poly.store.set('pinned-grouped', true);
   poly.store.set('pinned-order', 'manual');
 }
+const readPinnedStyle = () => (poly.store.get('pinned-style', 'compact') === 'tall' ? 'tall' : 'compact');
 const readPinnedGrouped = () => poly.store.get('pinned-grouped', false) === true;
-let pinnedGrouped = readPinnedGrouped();
-// Optional Details second line for Pinned rows (off by default, stored per section under `sidebar-details` so main
-// project/session lists remain compact): worktree branch, tags, pull request, working sub-agents, and next run.
-let pinnedDetails = (poly.store.get('sidebar-details', null) || {}).pinned === 'on';
-// Optional relative timestamp on Pinned rows (on by default); when off, idle ages hide while active/waiting states stay.
+const readPinnedOrder = () => (poly.store.get('pinned-order', 'manual') === 'recent' ? 'recent' : 'manual');
+const readPinnedProject = () => poly.store.get('pinned-project', true) !== false;
+const readPinnedTags = () => poly.store.get('pinned-tags', true) !== false;
 const readPinnedTime = () => poly.store.get('pinned-time', true) !== false;
+const readPinnedProjectOrder = () => {
+  const saved = poly.store.get('pinned-project-order', null);
+  return Array.isArray(saved) ? saved.filter(id => typeof id === 'string' && id) : [];
+};
+const readShowPinnedInProjects = () => poly.store.get('show-pinned-in-projects', false) === true;
+const readShowTagBar = () => poly.store.get('show-tag-bar', true) !== false;
+const readRowTags = () => poly.store.get('row-tags', true) !== false;
+const readShowWorkingSides = () => poly.store.get('sidebar-working-sides', false) === true;
+const readShowEmptyTrees = () => poly.store.get('worktrees-empty', true) !== false;
+
+let sort = poly.store.get('chat-sort', 'updated');
+let group = poly.store.get('chat-group', 'project');
+let rowWorktree = readRowWorktree();
+let pinnedStyle = readPinnedStyle();
+let pinnedGrouped = readPinnedGrouped();
+let pinnedOrder = readPinnedOrder();
+let pinnedProject = readPinnedProject();
+let pinnedTags = readPinnedTags();
 let pinnedTime = readPinnedTime();
+let pinnedProjectOrder = readPinnedProjectOrder();
 let pinnedFolded = poly.store.get('pinned-folded', false) === true;
-// Keep pinned chats in the Pinned section alone unless "Show pinned in regular list" is enabled.
-let showPinnedInProjects = poly.store.get('show-pinned-in-projects', false) === true;
+// Keep pinned chats in the Pinned section alone unless "Also show in regular list" is enabled.
+let showPinnedInProjects = readShowPinnedInProjects();
+let showTagBar = readShowTagBar();
+let rowTags = readRowTags();
 // Optional nested rows for working/unread side chats under their parent chat (off by default).
-let showWorkingSides = poly.store.get('sidebar-working-sides', false) === true;
-// Worktrees view lists every Git working tree by default unless "Worktrees with no chats" is off; primary always stays.
-let showEmptyTrees = poly.store.get('worktrees-empty', true) !== false;
-const includePinnedInProject = () => pinnedLayout === 'folders' || showPinnedInProjects;
+let showWorkingSides = readShowWorkingSides();
+// Worktrees view lists every Git working tree by default unless "Empty worktrees" is off; primary always stays.
+let showEmptyTrees = readShowEmptyTrees();
+const includePinnedInProject = () => showPinnedInProjects;
 const filters = { tags: new Set(), agents: new Set(), states: new Set() };
 // Inline text filter matching against chat title, project name, branch, worktree, and tags (not persisted).
 // Archived chats live exclusively in History rather than as a sidebar filter.
 let query = '';
-let includeProjects = true;
+let tagMatch = 'any';
+let generalOnly = false;
 const chatsFor = project => project.chats || [];
-const filterCount = () => filters.tags.size + filters.agents.size + filters.states.size + (includeProjects ? 0 : 1);
-// The states Activity or the status bar's click set are said by their own chip (`drawTags`), not counted on Filter again.
-const filterBadgeCount = () => filters.tags.size + filters.agents.size + (isActivityOn() || isAttentionOn() ? 0 : filters.states.size) + (includeProjects ? 0 : 1);
-const optionFilters = () => filterCount() > 0;
-const filtering = () => Boolean(query) || optionFilters();
+const activeFilterCount = () => (query ? 1 : 0) + filters.tags.size + filters.agents.size + (isActivityOn() ? 1 : filters.states.size) + (generalOnly ? 1 : 0);
+// The 3-state Activity toggle is shown by `[⚡]` itself; every other active filter (including partial state subsets
+// like Status Bar's Needs you + Running, or typed text query) is honestly counted on the `[▽]` badge.
+const filterBadgeCount = () => (query ? 1 : 0) + filters.tags.size + filters.agents.size + (isActivityOn() ? 0 : filters.states.size) + (generalOnly ? 1 : 0);
+const filtering = () => activeFilterCount() > 0;
+function normalizeTagMatch() {
+  const realCount = [...filters.tags].filter(id => id !== NO_TAG).length;
+  if (realCount < 2) tagMatch = 'any';
+}
 // Chats whose log files failed to load on this Mac or a connected remote host. Engines scan logs on startup, so this
 // list is fetched at page load and when a host connects; failed fetches preserve previously known rows.
 let unreadable = [];
@@ -130,6 +153,7 @@ let speaker;
 let sortButton;
 let viewSwitch;
 let tagBar;
+let activeFilters;
 let addButton;
 let historyRow;
 let history = null;
@@ -193,22 +217,30 @@ const isOpen = project => unfolded.has(project.id);
 const onScreen = id => poly.onScreen(id) && document.visibilityState === 'visible';
 // Hide empty chats with no messages unless currently open or holding open terminals.
 const listed = chat => !chat.empty || chat.id === poly.state.chatId || (chat.terminals || 0) > 0;
-// Filter logic: OR within each category (tags, agents, states), AND across categories.
-const STATE_TEST = { needs: chat => Boolean(chat.waitingFor), running: runs, unread: chat => unread.has(chat.id), pinned: chat => Boolean(chat.pinned) };
+// Filter logic: OR within each category (agents, states; tags default Any or optional All for 2+ real tags), AND across categories.
+const STATE_TEST = { needs: chat => Boolean(chat.waitingFor), running: runs, unread: chat => unread.has(chat.id) };
 // Match every whitespace-separated word against chat title, project name, branch/tree name, or tag names.
 function typedIn(chat) {
   if (!query) return true;
   const project = shell.projectById(chat.project);
-  const tags = (poly.state.settings?.tags || []).filter(tag => (chat.tags || []).includes(tag.id)).map(tag => tag.name);
+  const tags = tagNames(chat.tags);
   const text = [chat.title || 'New chat', project?.name, chat.checkout?.branch, chat.checkout?.tree?.name, ...tags].filter(Boolean).join(' ').toLowerCase();
   return query.toLowerCase().split(/\s+/).filter(Boolean).every(word => text.includes(word));
 }
 function matches(chat) {
-  if (!includeProjects && shell.projectById(chat.project)?.standalone !== true) return false;
-  const tags = chat.tags || [];
-  if (filters.tags.size && !(tags.some(id => filters.tags.has(id)) || (filters.tags.has(NO_TAG) && !tags.length))) return false;
+  if (generalOnly && shell.projectById(chat.project)?.standalone !== true) return false;
+  if (filters.tags.size) {
+    const tags = chat.tags || [];
+    const real = [...filters.tags].filter(id => id !== NO_TAG);
+    const wantUntagged = filters.tags.has(NO_TAG);
+    if (tagMatch === 'all' && real.length >= 2) {
+      if (!real.every(id => tags.includes(id))) return false;
+    } else if (!(real.some(id => tags.includes(id)) || (wantUntagged && !tags.length))) {
+      return false;
+    }
+  }
   if (filters.agents.size && !filters.agents.has(chat.agent)) return false;
-  if (filters.states.size && ![...filters.states].some(state => STATE_TEST[state](chat))) return false;
+  if (filters.states.size && ![...filters.states].some(state => STATE_TEST[state]?.(chat))) return false;
   return typedIn(chat);
 }
 // Activity sort priority: waiting for user, running, background work, unread, then last updated.
@@ -353,24 +385,84 @@ export function putPinBack(id, after) {
   keepPins(order);
   render();
 }
-// Pinned chats follow `pinned-layout` ('top' dedicated section vs 'folders' inside projects only) and `pinned-order`
-// ('manual' vs 'recent'). In 'top' layout, `show-pinned-in-projects` optionally duplicates pinned chats inside their
-// project folder with a quiet pin mark. Even when that option is off, a project folder whose every listed chat is pinned
-// still lists its pinned chats so a non-empty project never appears empty; folders with unpinned chats show only those.
+// Pinned chats always live in the top Pinned section when ≥1 exist (and disappear cleanly when 0 exist or match filters).
+// `show-pinned-in-projects` optionally also shows them inside their regular list with a quiet pin mark. Even when off,
+// a project folder whose every listed chat is pinned still lists its pinned chats so a non-empty project never looks empty.
 const onlyPinned = project => { const chats = chatsFor(project).filter(listed); return chats.length > 0 && chats.every(chat => chat.pinned); };
 const pinnedHere = project => includePinnedInProject() || onlyPinned(project);
 const sortedChats = project => ordered(chatsFor(project).filter(chat => listed(chat) && matchesHere(chat) && (pinnedHere(project) || !chat.pinned)), project.id);
-const allChats = () => ordered(shell.ordered(poly.state.projects).flatMap(project => chatsFor(project).filter(chat => listed(chat) && matchesHere(chat) && (includePinnedInProject() || !chat.pinned))), LIST);
-function pinnedChats() {
-  if (pinnedLayout !== 'top') return [];
+// In flat List view, sort every shown chat purely by the active List sort so pinned chats aren't duplicated at the top.
+const allChats = () => shell.ordered(poly.state.projects)
+  .flatMap(project => chatsFor(project).filter(chat => listed(chat) && matchesHere(chat) && (includePinnedInProject() || !chat.pinned)))
+  .sort(bySort(LIST));
+function keepPinnedProjectOrder(order) {
+  const clean = [...new Set(order.filter(id => typeof id === 'string' && id))];
+  if (same(clean, pinnedProjectOrder)) return;
+  pinnedProjectOrder = clean;
+  poly.store.set('pinned-project-order', clean);
+  shell.emit('prefs', { key: 'pinned-project-order' });
+}
+function ensurePinnedProjectOrder(projects = shell.ordered(poly.state.projects)) {
+  if (poly.store.get('pinned-project-order', null) === null && projects.length) {
+    pinnedProjectOrder = projects.map(project => project.id);
+    poly.store.set('pinned-project-order', pinnedProjectOrder);
+  }
+}
+function allListedPinnedChats(projects = shell.ordered(poly.state.projects)) {
+  return projects.flatMap(project => [
+    ...chatsFor(project),
+    ...sidesFor(project).filter(side => !side.archived),
+  ].filter(chat => listed(chat) && chat.pinned));
+}
+function pinnedProjectRankMap(projects, chats, mode = pinnedOrder) {
+  ensurePinnedProjectOrder(projects);
+  const mainRank = new Map(projects.map((project, index) => [project.id, index]));
+  const manualRank = id => {
+    const at = pinnedProjectOrder.indexOf(id);
+    return at >= 0 ? at : pinnedProjectOrder.length + (mainRank.get(id) ?? projects.length);
+  };
+  if (mode === 'recent') {
+    const latest = new Map();
+    for (const chat of chats) {
+      const cur = latest.get(chat.project) || '';
+      const next = String(chat.updatedAt || '');
+      if (next > cur) latest.set(chat.project, next);
+    }
+    const ids = [...new Set([...latest.keys(), ...pinnedProjectOrder, ...projects.map(project => project.id)])];
+    ids.sort((a, b) => (latest.get(b) || '').localeCompare(latest.get(a) || '') || (manualRank(a) - manualRank(b)));
+    return new Map(ids.map((id, index) => [id, index]));
+  }
+  const ids = [...new Set([...pinnedProjectOrder, ...projects.map(project => project.id)])];
+  ids.sort((a, b) => manualRank(a) - manualRank(b));
+  return new Map(ids.map((id, index) => [id, index]));
+}
+function fullRecentPinOrder() {
   const projects = shell.ordered(poly.state.projects);
-  const matching = projects.flatMap(project => [...chatsFor(project), ...sidesFor(project).filter(side => !side.archived)].filter(chat => listed(chat) && matches(chat) && chat.pinned));
+  const loaded = projects.flatMap(project => [
+    ...chatsFor(project),
+    ...sidesFor(project).filter(side => !side.archived),
+  ].filter(chat => chat.pinned));
+  const recentIds = [...loaded].sort(newest('updatedAt')).map(chat => chat.id);
+  const seen = new Set(recentIds);
+  const preserved = (Array.isArray(manual[PINNED]) ? manual[PINNED] : []).filter(id => !seen.has(id) && !rowChat(id));
+  return [...recentIds, ...preserved];
+}
+function fullPinnedProjectOrder(mode = pinnedOrder) {
+  const projects = shell.ordered(poly.state.projects);
+  return [...pinnedProjectRankMap(projects, allListedPinnedChats(projects), mode).keys()];
+}
+function pinnedChats() {
+  const projects = shell.ordered(poly.state.projects);
+  const matching = projects.flatMap(project => [
+    ...chatsFor(project),
+    ...sidesFor(project).filter(side => !side.archived),
+  ].filter(chat => listed(chat) && matches(chat) && chat.pinned));
   const mine = pinnedOrder === 'recent' ? [...matching].sort(newest('updatedAt')) : ordered(matching, PINNED);
   if (!pinnedGrouped) return mine;
-  // When grouped by project, order project groups to match the main sidebar project order, keeping pinned order inside each.
-  const rank = new Map(projects.map((project, index) => [project.id, index]));
+  // When grouped by project, sort groups by independent `pinned-project-order` (Manual) or max chat recency (Most recent).
+  const rank = pinnedProjectRankMap(projects, matching, pinnedOrder);
   const at = new Map(mine.map((chat, index) => [chat.id, index]));
-  return [...mine].sort((a, b) => ((rank.get(a.project) ?? Infinity) - (rank.get(b.project) ?? Infinity)) || at.get(a.id) - at.get(b.id));
+  return [...mine].sort((a, b) => ((rank.get(a.project) ?? Infinity) - (rank.get(b.project) ?? Infinity)) || (at.get(a.id) - at.get(b.id)));
 }
 // The Pinned section's key among the drawn groups, and its order's; the key its Manual order had before it was kept under
 // every sort, read once by `readPins`.
@@ -436,15 +528,15 @@ function byFolder(project) {
 const byTrees = project => group === 'worktree' && !project.standalone && project.repo !== false;
 // A project's chats in the order the sidebar shows them.
 const projectChats = project => (byTrees(project) ? byFolder(project).flatMap(folder => folder.chats) : sortedChats(project));
-// Show the first 10 chats per group followed by "Show more" / "Show less" (or all matches while searching). If the active
-// chat lies past the 10th item, expand its group automatically; in Worktrees view, the 10-item cap applies per tree heading.
-const limitOf = key => (expanded.has(key) || query ? Infinity : LIMIT);
+// Show the first 10 chats per group followed by "Show more" / "Show less" (or all matches while any filter is active).
+// If the active chat lies past the 10th item, expand its group automatically; in Worktrees view, the cap is per tree.
+const limitOf = key => (expanded.has(key) || filtering() ? Infinity : LIMIT);
 const headKey = (project, folder) => `${project.id}\u0000${folder.key}`;
 function shownFolders(project) {
   return byFolder(project).map(folder => {
     const key = headKey(project, folder);
     const open = folder.chats.findIndex(chat => chat.id === poly.state.chatId) >= LIMIT;
-    return { ...folder, more: folder.chats.length > LIMIT && !query ? key : null, chats: open ? folder.chats : folder.chats.slice(0, limitOf(key)) };
+    return { ...folder, more: folder.chats.length > LIMIT && !filtering() ? key : null, chats: open ? folder.chats : folder.chats.slice(0, limitOf(key)) };
   });
 }
 function visibleChats(project) {
@@ -521,13 +613,19 @@ function prMark(pr) {
   const words = (pr.state === 'open' ? OPEN_PR[checks] : SHUT_PR[pr.state]) || 'Open PR';
   return el('span', { class: 'chat-pr', title: words, dataset: { state: pr.state, checks } }, `#${pr.number}`, el('span', { class: 'sr-only' }, ` ${words}`));
 }
-// Optional second metadata line under a chat row: tags, project/machine name (in flat List view so line 1 keeps room
-// for the title), working tree label, and next scheduled run. Pinned rows use `detailsLine` instead.
+// Return a project's emoji mark when set (reusing `projectMark`'s shared `.project-emoji` contract), or null.
+function emojiOf(project) {
+  if (!project || project.standalone) return null;
+  const mark = projectMark(project);
+  return mark?.classList?.contains('project-emoji') ? mark : null;
+}
+// Optional second metadata line under a regular chat row: tags (when `rowTags` is on), project/machine name (in flat
+// List view so line 1 keeps room for the title), working tree label, and next scheduled run.
 function rowLine(chat, withTree, owner = null) {
   const parts = [];
-  const tags = tagChips(chat.tags);
+  const tags = rowTags ? tagChips(chat.tags, { max: 3 }) : null;
   if (tags) parts.push(tags);
-  if (owner) parts.push(el('span', { class: 'chat-line-part' }, el('span', { class: 'chat-line-words' }, owner.name)));
+  if (owner) parts.push(el('span', { class: 'chat-line-part' }, emojiOf(owner), el('span', { class: 'chat-line-words' }, owner.name)));
   // Render remote host mark (server icon + status corner dot) and host name.
   if (owner?.connection) parts.push(el('span', { class: 'chat-line-part', title: machineTitle(owner.connection) }, connectionMark(owner.connection), el('span', { class: 'chat-line-words' }, machineName(owner.connection))));
   const tree = checkoutWords(chat, withTree);
@@ -541,22 +639,41 @@ function nextRunPart(chat) {
   const date = new Date(schedule.nextRunAt);
   return el('span', { class: 'chat-line-part', title: date.toISOString() }, icon('clock'), el('span', { class: 'chat-line-words' }, `Next run ${nextRunLabel(date)}`));
 }
-// Running sub-agent count ("2 agents") for the Pinned Details line.
+// Running sub-agent count ("2 agents") for Tall Pinned rows.
 function agentsPart(chat) {
   const count = chat.subagents || 0;
   return count > 0 ? el('span', { class: 'chat-line-part', title: `${count} ${count === 1 ? 'sub-agent' : 'sub-agents'} working` }, icon('agent'), el('span', { class: 'chat-line-words' }, `${count} ${count === 1 ? 'agent' : 'agents'}`)) : null;
 }
-// Optional Details second line under a Pinned row: worktree branch, tags, pull request, running sub-agents, and next run.
-function detailsLine(chat) {
-  const words = checkoutWords(chat, rowWorktree === 'always' ? 'always' : 'worktrees');
-  const name = chat.checkout?.removed ? words : chat.checkout?.tree?.name || chat.checkout?.branch || words;
-  const parts = [
-    words ? el('span', { class: 'chat-line-part', title: words }, icon('branch'), el('span', { class: 'chat-line-words' }, name)) : null,
-    tagChips(chat.tags),
-    prMark(chat.pr),
-    agentsPart(chat),
-    nextRunPart(chat),
-  ];
+// Second metadata line under a Tall Pinned row (`pinned-style === 'tall'`): project/machine (when Flat and Show project
+// is on), tags (when Show tags is on), worktree/branch (respecting `row-worktree`, including `'off'`), working sub-agents,
+// and next scheduled run. Returns null cleanly when empty so no blank second row renders.
+function pinnedTallLine(chat, owner) {
+  const parts = [];
+  const grouped = !owner;
+  if (owner && pinnedProject) {
+    const remote = owner.connection || null;
+    parts.push(el('span', { class: 'chat-line-part', title: remote ? `${owner.name} · ${machineName(remote)}:${owner.path}` : owner.path },
+      emojiOf(owner), el('span', { class: 'chat-line-words' }, owner.name)));
+    if (remote) {
+      parts.push(el('span', { class: 'chat-line-part', title: machineTitle(remote) },
+        connectionMark(remote), el('span', { class: 'chat-line-words' }, machineName(remote))));
+    }
+  }
+  const treeMode = rowWorktree === 'off' ? 'off' : grouped ? 'always' : rowWorktree;
+  const treeWords = checkoutWords(chat, treeMode);
+  const treePart = treeWords
+    ? el('span', { class: 'chat-line-part', title: treeWords }, icon('branch'), el('span', { class: 'chat-line-words' }, treeWords))
+    : null;
+  const tagsPart = pinnedTags ? tagChips(chat.tags, { max: 3 }) : null;
+  if (grouped) {
+    if (treePart) parts.push(treePart);
+    if (tagsPart) parts.push(tagsPart);
+  } else {
+    if (tagsPart) parts.push(tagsPart);
+    if (treePart) parts.push(treePart);
+  }
+  parts.push(agentsPart(chat));
+  parts.push(nextRunPart(chat));
   return parts.some(Boolean) ? el('span', { class: 'chat-line' }, parts) : null;
 }
 // Prefix forked chat titles with "Fork ·" and set a "Fork of {source}" tooltip (stripping any trailing " (fork)").
@@ -578,26 +695,35 @@ function remoteMark(chat) {
   const words = `Remote Control on${chat.remote.state ? ` · ${chat.remote.state}` : ''}`;
   return el('span', { class: 'chat-remote', title: words }, phoneIcon(), el('span', { class: 'sr-only' }, words));
 }
-// Right-aligned project label on flat Pinned rows (with remote machine mark when remote) so titles stay left-aligned.
+// Right-aligned project label on Compact flat Pinned rows (with remote machine mark or emoji when set) so titles stay aligned.
 function placeMark(project) {
   const remote = project.connection || null;
   return el('span', { class: 'chat-place', title: remote ? `${project.name} · ${machineName(remote)}:${project.path}` : project.path },
-    remote ? connectionMark(remote) : null, el('span', { class: 'chat-place-name' }, project.name));
+    remote ? connectionMark(remote) : null, emojiOf(project), el('span', { class: 'chat-place-name' }, project.name));
 }
-export function chatRow(chat, { project = false, line: withLine = rowWorktree, inPinned = false, details = false } = {}) {
+export function chatRow(chat, { project = false, line: withLine = rowWorktree, inPinned = false, grouped = false } = {}) {
   // A side chat's row (above, "Side chats as rows"): under its chat one step in, or in Pinned; never selected with
   // others, since what several selected chats share (Archive, Move) is not a side chat's.
   const side = isSide(chat);
   const selected = !side && chat.id === poly.state.chatId;
   const title = chat.title || 'New chat';
   const owner = project ? shell.projectById(chat.project) : null;
-  // Pinned rows default to a single line (logo, title, project when flat, status/age); Details enables a second line.
-  const second = inPinned ? (details ? detailsLine(chat) : null) : rowLine(chat, withLine, owner);
+  const tallPinned = inPinned && pinnedStyle === 'tall';
+  const compactPinned = inPinned && !tallPinned;
+  // Compact Pinned is 1 line; Tall Pinned uses `pinnedTallLine`; regular rows use `rowLine`.
+  const second = tallPinned ? pinnedTallLine(chat, grouped ? null : owner) : compactPinned ? null : rowLine(chat, withLine, owner);
   const parentTitle = side ? chat.sideParentTitle || rowChat(chat.sideParent)?.title || 'New chat' : '';
+  const names = tagNames(chat.tags);
+  const tagText = Array.isArray(names) ? names.filter(Boolean).join(', ') : String(names || '').trim();
+  const fork = forkOf(chat);
+  const forkText = fork ? (fork.title ? `Fork of ${fork.forked ? `Fork · ${fork.title}` : fork.title}` : 'Fork of another chat') : null;
+  const baseTitle = side ? `${title}\nSide chat of ${parentTitle}` : fork ? null : title;
+  const rowTitle = tagText ? [side ? baseTitle : (forkText ? `${title}\n${forkText}` : title), `Tags: ${tagText}`].join('\n') : baseTitle;
+  const showPr = !inPinned || tallPinned || grouped;
   const row = el('div', {
     class: `side-row chat-row${side && !inPinned ? ' side-chat-row' : ''}${selected ? ' selected' : ''}${selection.has(chat.id) ? ' multi-selected' : ''}${unread.has(chat.id) ? ' unread' : ''}${second ? ' has-line' : ''}`,
     role: 'treeitem', tabIndex: -1, 'aria-selected': String(selection.size ? selection.has(chat.id) : selected),
-    title: side ? `${title}\nSide chat of ${parentTitle}` : forkOf(chat) ? null : title, draggable: 'true',
+    title: rowTitle, draggable: 'true',
     dataset: { chat: chat.id, nav: '', ...(side ? { parent: chat.sideParent } : {}) },
     onclick: event => {
       if (side) { if (selection.size) { selection.clear(); render(); } openSide(chat); return; }
@@ -608,8 +734,14 @@ export function chatRow(chat, { project = false, line: withLine = rowWorktree, i
     oncontextmenu: event => { event.preventDefault(); if (side) sideMenu({ x: event.clientX, y: event.clientY }, chat); else sidebarChatMenu(event, chat.id); },
   }, chatMark(chat),
   // Keep line 1 non-wrapping so an optional second line never displaces status/age; the title truncates first.
-  el('span', { class: 'chat-main' }, chatTitle(chat), chat.pinned && !inPinned ? el('span', { class: 'chat-pin', title: 'Pinned' }, icon('pin')) : null, remoteMark(chat),
-    el('span', { class: 'row-gap' }), inPinned ? null : prMark(chat.pr), inPinned && owner ? placeMark(owner) : null,
+  el('span', { class: 'chat-main' },
+    chatTitle(chat),
+    chat.pinned && !inPinned ? el('span', { class: 'chat-pin', title: 'Pinned' }, icon('pin')) : null,
+    remoteMark(chat),
+    compactPinned && pinnedTags ? tagDots(chat.tags, 3) : null,
+    el('span', { class: 'row-gap' }),
+    showPr ? prMark(chat.pr) : null,
+    compactPinned && !grouped && pinnedProject && owner ? placeMark(owner) : null,
     // Trailing status/age slot followed by hover tools at the right edge so clicks on the title never hit hover icons.
     // In Pinned with Show time off, omit idle ages while keeping active/waiting states.
     el('span', { class: 'row-end' }, ((end) => (inPinned && !pinnedTime && end.classList.contains('age') ? null : end))(stateNode(chat))),
@@ -646,7 +778,7 @@ function projectTools(project) {
 }
 function projectRow(project) {
   const chats = sortedChats(project);
-  const open = isOpen(project) || Boolean(query && chats.length);
+  const open = isOpen(project) || Boolean(filtering() && chats.length);
   const missing = project.available === false;
   const remote = Boolean(project.connection);
   const machine = remote ? machineName(project.connection) : '';
@@ -675,16 +807,15 @@ function projectRow(project) {
   // With the machine's line under it, line 1 is one box that never wraps, as a chat row's is (`.chat-main`).
   return el('div', {
     class: `side-row project-row${chats.length ? '' : ' empty'}${missing && !remote ? ' missing' : ''}${current ? ' current' : ''}${second ? ' has-line' : ''}`, role: 'treeitem', tabIndex: -1,
-    'aria-expanded': chats.length ? String(open) : null, title, draggable: 'true',
+    'aria-expanded': chats.length ? String(open) : null, title, draggable: project.standalone ? 'false' : 'true',
     dataset: { project: project.id, nav: '' },
   }, second ? [el('span', { class: 'row-main' }, first), second] : first);
 }
 const showMoreRow = key => el('button', { type: 'button', class: 'side-row show-more', tabIndex: -1, dataset: { more: key, nav: '' } }, expanded.has(key) ? 'Show less' : 'Show more');
-import { projectMark } from './projects.js';
 // Build a chat row adapted for its container: flat List includes project name; Worktrees omits tree line (heading names
-// it); Pinned renders single-line without a duplicate pin mark (optional Details line); project folders keep quiet pin.
+// it); Pinned uses Compact (1-line) or Tall (2-line) style; regular rows show quiet pin mark when duplicated.
 const listRow = (chat, { inPinned = false, hideProject = false } = {}) => (inPinned
-  ? chatRow(chat, { project: !hideProject, inPinned: true, details: pinnedDetails })
+  ? chatRow(chat, { project: !hideProject, inPinned: true, grouped: hideProject })
   : chatRow(chat, { project: group === 'list', line: group === 'worktree' ? false : rowWorktree, inPinned: false }));
 // ---- Side chats as rows ----------------------------------------------------------------------------------------------
 // Side chats are stored alongside a project's chats in `sides` (`core.js` `sidesApart`). When "Working side chats" is
@@ -789,7 +920,7 @@ function projectGroup(project) {
   const heads = [];
   const chats = sortedChats(project);
   // In Worktrees view, draw working trees even when empty (unless a filter is active).
-  if ((isOpen(project) || query) && (chats.length || (byTrees(project) && !filtering()))) {
+  if ((isOpen(project) || filtering()) && (chats.length || (byTrees(project) && !filtering()))) {
     if (byTrees(project)) {
       for (const folder of shownFolders(project)) {
         box.append(el('div', { class: 'worktree-group', role: 'group', 'aria-label': folder.words },
@@ -799,7 +930,7 @@ function projectGroup(project) {
       }
     } else {
       for (const chat of visibleChats(project)) { box.append(...rowsOf(chat)); ids.push(chat.id); }
-      if (chats.length > LIMIT && !query) box.append(showMoreRow(project.id));
+      if (chats.length > LIMIT && !filtering()) box.append(showMoreRow(project.id));
     }
   }
   drawn.set(project.id, { group: box, ids, heads });
@@ -810,7 +941,7 @@ function oneList() {
   const chats = allChats();
   const shown = chats.slice(0, limitOf(LIST));
   const node = el('div', { class: 'project one-list', role: 'group' }, shown.flatMap(chat => rowsOf(chat)),
-    chats.length > LIMIT && !query ? showMoreRow(LIST) : null);
+    chats.length > LIMIT && !filtering() ? showMoreRow(LIST) : null);
   drawn.set(LIST, { group: node, ids: shown.map(chat => chat.id), heads: [] });
   return chats.length ? node : null;
 }
@@ -821,35 +952,64 @@ function togglePinnedFold() {
   poly.store.set('pinned-folded', pinnedFolded);
   render();
 }
-// Per-project heading inside grouped Pinned: project icon/name, remote host badge/menu, hover tools, and right-click menu.
-function pinnedProject(projectId, items) {
+const SVG_NS = 'http://www.w3.org/2000/svg';
+function gripMark() {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 6 12');
+  svg.setAttribute('width', '6');
+  svg.setAttribute('height', '12');
+  svg.setAttribute('aria-hidden', 'true');
+  for (const cy of [2, 6, 10]) {
+    for (const cx of [1.5, 4.5]) {
+      const dot = document.createElementNS(SVG_NS, 'circle');
+      dot.setAttribute('cx', String(cx));
+      dot.setAttribute('cy', String(cy));
+      dot.setAttribute('r', '1');
+      dot.setAttribute('fill', 'currentColor');
+      svg.append(dot);
+    }
+  }
+  return el('span', { class: 'pinned-project-grip', 'aria-hidden': 'true' }, svg);
+}
+// Per-project heading inside grouped Pinned: draggable & keyboard-reorderable, with project icon/emoji/name, remote
+// host badge/menu, hover tools, and right-click project menu.
+function pinnedProjectGroup(projectId, items) {
   const project = shell.projectById(projectId);
   const remote = project?.connection || null;
   return el('div', { class: 'pinned-project-group', role: 'group', 'aria-label': project?.name || 'Project', dataset: { pinnedProject: projectId } },
-    el('div', { class: 'pinned-project-label', title: project ? (remote ? `${machineName(remote)}:${project.path}` : project.path) : null, dataset: project ? { projectLabel: projectId } : {} },
-      project ? (project.standalone ? icon('chat') : projectMark(project)) : icon('folder'),
-      el('span', { class: 'pinned-project-name' }, project?.name || 'Project'),
-      remote ? el('button', {
-        type: 'button', class: 'project-machine', title: machineTitle(remote), 'aria-haspopup': 'menu',
-        onclick: event => { event.stopPropagation(); machineMenu(event.currentTarget, remote); },
-      }, connectionMark(remote), el('span', { class: 'project-machine-name' }, machineName(remote))) : null,
-      // After the machine in the page, so the keys reach it and then the tools, as on its row; drawn at its left
-      // (`sidebar.css`), so that under the pointer its name never moves.
-      project ? projectTools(project) : null),
+    el('div', {
+      class: 'side-row pinned-project-label',
+      role: 'treeitem',
+      tabIndex: -1,
+      draggable: 'true',
+      title: project ? (remote ? `${machineName(remote)}:${project.path}` : project.path) : null,
+      dataset: { nav: '', pinnedProjectHead: projectId, ...(project ? { projectLabel: projectId } : {}) },
+    },
+    gripMark(),
+    project ? (project.standalone ? icon('chat') : projectMark(project)) : icon('folder'),
+    el('span', { class: 'pinned-project-name' }, project?.name || 'Project'),
+    remote ? el('button', {
+      type: 'button', class: 'project-machine', title: machineTitle(remote), 'aria-haspopup': 'menu',
+      onclick: event => { event.stopPropagation(); machineMenu(event.currentTarget, remote); },
+    }, connectionMark(remote), el('span', { class: 'project-machine-name' }, machineName(remote))) : null,
+    // After the machine in the page, so the keys reach it and then the tools, as on its row; drawn at its left
+    // (`sidebar.css`), so that under the pointer its name never moves.
+    project ? projectTools(project) : null),
     items.flatMap(chat => rowsOf(chat, { inPinned: true, hideProject: true })));
 }
 function pinnedGroup() {
   const chats = pinnedChats();
   if (!chats.length) return null;
+  const folded = !filtering() && pinnedFolded;
   const body = [];
-  if (!pinnedFolded) {
+  if (!folded) {
     if (pinnedGrouped) {
       const byProject = new Map();
       for (const chat of chats) {
         if (!byProject.has(chat.project)) byProject.set(chat.project, []);
         byProject.get(chat.project).push(chat);
       }
-      for (const [projectId, items] of byProject) body.push(pinnedProject(projectId, items));
+      for (const [projectId, items] of byProject) body.push(pinnedProjectGroup(projectId, items));
     } else {
       body.push(...chats.flatMap(chat => rowsOf(chat, { inPinned: true })));
     }
@@ -859,18 +1019,40 @@ function pinnedGroup() {
   const headBtn = el('div', {
     class: 'side-row pinned-heading',
     role: 'button', tabIndex: -1,
-    'aria-expanded': String(!pinnedFolded),
-    title: pinnedFolded ? `Expand Pinned chats (${chats.length})` : 'Collapse Pinned chats',
+    'aria-expanded': String(!folded),
+    title: folded ? `Expand Pinned chats (${chats.length})` : 'Collapse Pinned chats',
     dataset: { nav: '', pinnedHead: '' },
   }, el('span', { class: 'pinned-heading-label' }, 'Pinned'), el('span', { class: 'pinned-fold' }, icon('chevron-down')),
   el('span', { class: 'row-gap' }),
-  el('span', { class: 'row-end' }, pinnedFolded ? [foldedOf(chats, true), el('span', { class: 'section-count' }, String(chats.length))] : null),
+  el('span', { class: 'row-end' }, folded ? [foldedOf(chats, true), el('span', { class: 'section-count' }, String(chats.length))] : null),
   el('span', { class: 'row-tools' }, toolButton('more', 'Pinned options', event => poly.ui.menu(event.currentTarget, pinnedItems()))));
-  const node = el('div', { class: `pinned-group${pinnedFolded ? ' folded' : ''}`, role: 'group', 'aria-label': 'Pinned' }, headBtn, ...body);
-  drawn.set(PINNED, { group: node, ids: pinnedFolded ? [] : chats.map(chat => chat.id), heads: [] });
+  const node = el('div', { class: `pinned-group${folded ? ' folded' : ''}`, role: 'group', 'aria-label': 'Pinned' }, headBtn, ...body);
+  drawn.set(PINNED, { group: node, ids: folded ? [] : chats.map(chat => chat.id), heads: [] });
   return node;
 }
-const noMatch = () => el('p', { class: 'side-empty' }, query ? 'No chats match' : 'No chats match the filters');
+function activeFilterSummary() {
+  const names = [];
+  if (query) names.push(`“${query}”`);
+  if (isActivityOn()) names.push('Active');
+  else {
+    for (const [value, label] of STATES) if (filters.states.has(value)) names.push(label);
+  }
+  for (const id of filters.agents) {
+    const agent = (poly.state.agents || []).find(item => item.id === id);
+    names.push(agent?.name || id);
+  }
+  for (const tag of poly.state.settings?.tags || []) if (filters.tags.has(tag.id)) names.push(tag.name);
+  if (filters.tags.has(NO_TAG)) names.push('Untagged');
+  if (generalOnly) names.push('General only');
+  return names;
+}
+function noMatch() {
+  const names = activeFilterSummary();
+  const text = names.length ? `No chats match ${names.join(' · ')}` : 'No chats match the filters';
+  return el('div', { class: 'side-empty side-empty-filter' },
+    el('p', { class: 'side-empty-words' }, text),
+    el('button', { type: 'button', class: 'btn btn-primary side-empty-clear', onclick: () => clearFilters() }, 'Clear filters'));
+}
 // ---- Machines view ---------------------------------------------------------------------------------------------------
 // Collapsible host header rows (modeled on Orca's `HostSectionHeader.tsx` and VS Code's Remote Explorer): server glyph
 // with status corner badge (`connectionMark`), host name, inline state and primary action (Connect / Retry) when not
@@ -907,7 +1089,7 @@ function machineLine(status, { withAct = true, withWhy = true } = {}) {
 function machineRow(id, projects) {
   const key = id || LOCAL;
   const status = id ? connectionOf(id) : null;
-  const folded = foldedMachines.has(key);
+  const folded = !filtering() && foldedMachines.has(key);
   const name = id ? machineName(id) : 'This Mac';
   // Connected says nothing in words, its green mark says it, as Orca's host header keeps healthy silent
   // (`HostSectionHeader.tsx` `HostHeaderHealthIcon`: "only surface states needing attention").
@@ -946,7 +1128,7 @@ function connectionGroups(projects) {
   const order = ['', ...(poly.state.connections || []).map(connection => connection.id)];
   return [...groups].filter(([id, list]) => id || list.length || !filtering()).sort(([a], [b]) => order.indexOf(a) - order.indexOf(b)).map(([id, list]) => {
     const title = id ? machineName(id) : 'This Mac';
-    const folded = foldedMachines.has(id || LOCAL);
+    const folded = !filtering() && foldedMachines.has(id || LOCAL);
     return el('section', { class: 'connection-group', role: 'group', 'aria-label': title, dataset: { machine: id || LOCAL } },
       machineRow(id || null, list), ...(folded ? [] : list.map(projectGroup)));
   });
@@ -964,6 +1146,8 @@ function focusOrigin(node) {
   return {
     chat: row.dataset.chat || null,
     project: row.dataset.project || null,
+    pinnedProjectHead: row.dataset.pinnedProjectHead || null,
+    pinnedHead: 'pinnedHead' in row.dataset,
     inPinned: Boolean(row.closest('.pinned-group')),
     projectId: row.closest('.project[data-id]')?.dataset.id || null,
   };
@@ -981,8 +1165,8 @@ function render() {
   const bulk = selectionBar();
   if (bulk) list.append(bulk);
   if (pinned) list.append(pinned);
-  // Show unreadable chat logs above projects (their project cannot be inferred until the log loads).
-  if (unreadable.length && !query) list.append(el('div', { class: 'project unreadable-chats', role: 'group', 'aria-label': "Chats that couldn't be loaded" }, unreadable.map(unreadableRow)));
+  // Show unreadable chat logs above projects (suppressed while any filter is active).
+  if (unreadable.length && !filtering()) list.append(el('div', { class: 'project unreadable-chats', role: 'group', 'aria-label': "Chats that couldn't be loaded" }, unreadable.map(unreadableRow)));
   list.append(...(filtering() && !pinned && !rest.length ? [noMatch()] : rest));
   roving(focused);
   renderHead();
@@ -997,6 +1181,8 @@ function roving(focused = null) {
       && Boolean(row.closest('.pinned-group')) === Boolean(focused.inPinned)
       && (!focused.projectId || row.closest('.project[data-id]')?.dataset.id === focused.projectId))
     || rows.find(row => row.dataset.chat === focused.chat)))
+    || (focused?.pinnedProjectHead && rows.find(row => row.dataset.pinnedProjectHead === focused.pinnedProjectHead))
+    || (focused?.pinnedHead && rows.find(row => 'pinnedHead' in row.dataset))
     || (focused?.project && rows.find(row => row.dataset.project === focused.project))
     || rows.find(row => row.classList.contains('selected')) || rows[0];
   if (pick) pick.tabIndex = 0;
@@ -1037,12 +1223,12 @@ function redrawGroup(key) {
   roving(focused);
 }
 // Snapshot rendered row IDs and worktree headings for a group to detect order/heading changes.
-const shownIds = key => (key === PINNED ? (pinnedFolded ? [] : pinnedChats().map(chat => chat.id))
-  : key === LIST ? (expanded.has(LIST) ? allChats() : allChats().slice(0, LIMIT)).map(chat => chat.id)
-  : (() => { const project = shell.projectById(key); return project && (isOpen(project) || query) ? visibleChats(project).map(chat => chat.id) : []; })());
+const shownIds = key => (key === PINNED ? (!filtering() && pinnedFolded ? [] : pinnedChats().map(chat => chat.id))
+  : key === LIST ? (expanded.has(LIST) || filtering() ? allChats() : allChats().slice(0, LIMIT)).map(chat => chat.id)
+  : (() => { const project = shell.projectById(key); return project && (isOpen(project) || filtering()) ? visibleChats(project).map(chat => chat.id) : []; })());
 const shownHeads = key => {
   const project = group === 'worktree' && key !== LIST ? shell.projectById(key) : null;
-  return project && (isOpen(project) || query) ? shownFolders(project).map(headOf) : [];
+  return project && (isOpen(project) || filtering()) ? shownFolders(project).map(headOf) : [];
 };
 const same = (a, b) => a.length === b.length && a.every((item, at) => item === b[at]);
 const stale = key => { const entry = drawn.get(key); return Boolean(entry) && (!same(shownIds(key), entry.ids) || !same(shownHeads(key), entry.heads)); };
@@ -1057,6 +1243,7 @@ function onSummary(summary, previous) {
     if (previous && runs(previous) && !runs(summary) && !sideShown(summary)) { unread.add(summary.id); keep('unread', unread); }
     if (summary.archived && unread.delete(summary.id)) keep('unread', unread);
     if (showWorkingSides || summary.pinned || previous?.pinned) render();
+    else if (JSON.stringify(summary.tags || []) !== JSON.stringify(previous?.tags || [])) { drawTags(); if (filterPop?.matches(':popover-open')) drawFilterPop(); }
     return;
   }
   takePin(summary, previous);
@@ -1073,11 +1260,11 @@ function onSummary(summary, previous) {
   // Pinning/unpinning moves a chat between the Pinned section and its project group.
   if (Boolean(summary.pinned) !== Boolean(previous?.pinned)) { render(); return; }
   const project = shell.projectById(summary.project);
-  const keys = summary.pinned && pinnedLayout === 'top'
+  const keys = summary.pinned
     ? [PINNED, ...(showPinnedInProjects || (group !== 'list' && project && onlyPinned(project)) ? [group === 'list' ? LIST : summary.project] : [])]
     : [group === 'list' ? LIST : summary.project];
   if (!project || !drawn.has(keys[0])) { render(); return; }
-  if (summary.archived || (keys.includes(PINNED) && stale(PINNED))) { render(); drawActivity(); return; }
+  if (summary.archived || (keys.includes(PINNED) && (pinnedFolded || stale(PINNED)))) { render(); drawActivity(); return; }
   for (const key of keys) {
     const entry = drawn.get(key);
     if (!entry) continue;
@@ -1094,6 +1281,7 @@ function onSummary(summary, previous) {
     for (const row of list.querySelectorAll('.tree-row')) row.classList.toggle('current', row.dataset.tree === activeTree);
   }
   drawActivity();
+  drawTags();
   startTicking();
 }
 // Explicit Mark as unread / Mark as read (⇧⌘U): tracks `markedOpen` so marking the active chat unread stays unread
@@ -1118,7 +1306,8 @@ let routedOnce = false;
 let lastRouted = null;
 function onRoute({ projectId, chatId }) {
   markedOpen = null;
-  if (chatId && unread.delete(chatId)) keep('unread', unread);
+  const clearedUnread = Boolean(chatId && unread.delete(chatId));
+  if (clearedUnread) keep('unread', unread);
   const left = lastRouted && lastRouted !== chatId ? shell.chatSummary(lastRouted) : null;
   lastRouted = chatId;
   // Expand the project list when opening a chat past its 10-item cap so the row is visible and "Show less" works.
@@ -1150,7 +1339,9 @@ function onRoute({ projectId, chatId }) {
   // Drop an empty chat that was just navigated away from, and insert the newly opened chat if not yet rendered.
   const keys = [...(drawn.has(PINNED) ? [PINNED] : []), ...(group === 'list' ? [LIST] : [...new Set([projectId, left?.project].filter(Boolean))])];
   const moved = keys.filter(key => stale(key) || (key !== LIST && key === left?.project && left.empty));
-  if (moved.includes(PINNED)) { render(); renderHead(); drawActivity(); showOpen(); return; }
+  const opened = chatId ? shell.chatSummary(chatId) : null;
+  const pinnedFoldedChanged = pinnedFolded && !filtering() && ((clearedUnread && opened?.pinned) || (left?.empty && left.pinned) || (opened?.empty && opened.pinned));
+  if (moved.includes(PINNED) || pinnedFoldedChanged) { render(); renderHead(); drawActivity(); showOpen(); return; }
   for (const key of moved) redrawGroup(key);
   if (chatId) {
     const summary = shell.chatSummary(chatId) || { id: chatId, project: projectId };
@@ -1188,18 +1379,39 @@ let renderHead = () => {};
 const SIDEBAR_TYPE = 'application/x-poly-sidebar';
 const CHAT_TYPE = 'application/x-poly-chat';
 // A side chat's row moves only among the pins, as a pinned row: under its chat it keeps its place there.
-const movable = row => Boolean(row?.dataset.project || (row?.dataset.chat && (!row.dataset.parent || !row.classList.contains('side-chat-row')) && row.parentElement?.matches('.project, .worktree-group, .pinned-group, .pinned-project-group, .one-list')));
+// Standalone General cannot be dragged in the main list, while grouped Pinned project headers reorder freely.
+const movable = row => Boolean(
+  (row?.dataset.project && !shell.projectById(row.dataset.project)?.standalone)
+  || row?.dataset.pinnedProjectHead
+  || (row?.dataset.chat && (!row.dataset.parent || !row.classList.contains('side-chat-row'))
+      && row.parentElement?.matches('.project, .worktree-group, .pinned-group, .pinned-project-group, .one-list')),
+);
 function peers(row) {
-  if (row.dataset.project) {
-    const pinned = Boolean(shell.projectById(row.dataset.project)?.pinned);
-    return [...list.querySelectorAll('.project-row')].filter(item => Boolean(shell.projectById(item.dataset.project)?.pinned) === pinned
-      && item.closest('.connection-group') === row.closest('.connection-group'));
+  if (row.dataset.pinnedProjectHead) {
+    const pins = row.closest('.pinned-group');
+    return pins ? [...pins.querySelectorAll(':scope > .pinned-project-group > .pinned-project-label[data-pinned-project-head]')] : [];
   }
+  if (row.dataset.project) {
+    const project = shell.projectById(row.dataset.project);
+    if (!project || project.standalone) return [];
+    const pinned = Boolean(project.pinned);
+    return [...list.querySelectorAll('.project-row')].filter(item => {
+      const candidate = shell.projectById(item.dataset.project);
+      return candidate && !candidate.standalone && Boolean(candidate.pinned) === pinned
+        && item.closest('.connection-group') === row.closest('.connection-group');
+    });
+  }
+  const direct = [...row.parentElement.querySelectorAll(':scope > .chat-row:not(.side-chat-row)')];
+  if (row.parentElement.matches('.one-list')) return direct;
   const pinned = Boolean(rowChat(row.dataset.chat)?.pinned);
-  return [...row.parentElement.querySelectorAll(':scope > .chat-row:not(.side-chat-row)')].filter(item => Boolean(rowChat(item.dataset.chat)?.pinned) === pinned);
+  return direct.filter(item => Boolean(rowChat(item.dataset.chat)?.pinned) === pinned);
 }
-const nameOf = row => (row.dataset.project ? shell.projectById(row.dataset.project)?.name : rowChat(row.dataset.chat)?.title) || 'Item';
-const unitOf = row => (row.dataset.project ? row.closest('.project') : row);
+const nameOf = row => (row.dataset.pinnedProjectHead ? shell.projectById(row.dataset.pinnedProjectHead)?.name
+  : row.dataset.project ? shell.projectById(row.dataset.project)?.name
+  : rowChat(row.dataset.chat)?.title) || 'Item';
+const unitOf = row => (row.dataset.pinnedProjectHead ? row.closest('.pinned-project-group')
+  : row.dataset.project ? row.closest('.project')
+  : row);
 function placeBefore(row, target, after) {
   const unit = unitOf(row);
   const anchor = unitOf(target);
@@ -1214,7 +1426,7 @@ function orderKeyOf(container) {
 }
 function membersOf(key) {
   const projects = shell.ordered(poly.state.projects);
-  if (key === LIST) return projects.flatMap(project => (project.chats || []).filter(chat => !chat.pinned));
+  if (key === LIST) return projects.flatMap(project => (project.chats || []).filter(chat => includePinnedInProject() || !chat.pinned));
   const project = shell.projectById(key);
   return project ? [...(project.chats || [])] : [];
 }
@@ -1224,20 +1436,75 @@ function toManualOrder() {
   if (sort === 'manual') return;
   const before = sort;
   const keys = [LIST, ...poly.state.projects.map(project => project.id)];
-  for (const key of keys) manual[key] = ordered(membersOf(key), key).map(chat => chat.id);
+  for (const key of keys) manual[key] = (key === LIST ? [...membersOf(key)].sort(bySort(key)) : ordered(membersOf(key), key)).map(chat => chat.id);
   sort = 'manual';
   poly.store.set('chat-sort', sort);
   poly.ui.toast('Sorted by Manual order: chats stay where you drop them', { action: `Back to ${SORT_NAMES[before] || 'the sort before'}`, run: () => {
     sort = before; poly.store.set('chat-sort', sort); render();
   } });
 }
+function restorePinnedOrder(before, { hadProjectOrder, prevProjectOrder, prevPins }) {
+  return () => {
+    if (hadProjectOrder) keepPinnedProjectOrder(prevProjectOrder);
+    else {
+      pinnedProjectOrder = [];
+      poly.store.set('pinned-project-order', undefined);
+      shell.emit('prefs', { key: 'pinned-project-order' });
+    }
+    if (prevPins !== null) keepPins([...prevPins]);
+    else {
+      delete manual[PINNED];
+      poly.store.set('chat-order', manual);
+    }
+    pinnedOrder = before;
+    poly.store.set('pinned-order', before);
+    shell.emit('prefs', { key: 'pinned-order' });
+    render();
+  };
+}
 async function commit(row) {
+  // Reordering grouped Pinned project folders persists to independent `pinned-project-order` without touching main list.
+  if (row.dataset.pinnedProjectHead) {
+    const pins = row.closest('.pinned-group');
+    if (!pins) return;
+    const moved = [...pins.querySelectorAll(':scope > .pinned-project-group > .pinned-project-label[data-pinned-project-head]')]
+      .map(item => item.dataset.pinnedProjectHead);
+    const before = pinnedOrder;
+    const snapshot = {
+      hadProjectOrder: poly.store.get('pinned-project-order', null) !== null,
+      prevProjectOrder: [...pinnedProjectOrder],
+      prevPins: Array.isArray(manual[PINNED]) ? [...manual[PINNED]] : null,
+    };
+    const order = fullPinnedProjectOrder(before);
+    for (const id of moved) if (!order.includes(id)) order.push(id);
+    const shown = moved.filter(id => order.includes(id));
+    shown.map(id => order.indexOf(id)).sort((a, b) => a - b).forEach((at, index) => { order[at] = shown[index]; });
+    keepPinnedProjectOrder(order);
+    if (before !== 'manual') {
+      keepPins(fullRecentPinOrder());
+      pinnedOrder = 'manual';
+      poly.store.set('pinned-order', 'manual');
+      shell.emit('prefs', { key: 'pinned-order' });
+      poly.ui.toast('Pinned set to Manual order', {
+        action: 'Back to Most recent',
+        run: restorePinnedOrder(before, snapshot),
+      });
+    }
+    render();
+    return;
+  }
   if (row.dataset.project) {
+    // Capture full order before flipping `project-order` so hidden/other-machine/filtered projects keep their exact slots.
+    const full = shell.ordered(poly.state.projects).filter(project => !project.standalone).map(project => project.id);
+    const moved = peers(row).map(item => item.dataset.project);
+    const shown = moved.filter(id => full.includes(id));
+    shown.map(id => full.indexOf(id)).sort((a, b) => a - b).forEach((at, index) => { full[at] = shown[index]; });
     if (projectOrder() !== 'manual') {
       poly.store.set('project-order', 'manual');
-      poly.ui.toast('Projects are in your order now', { action: 'Back to Recent activity', run: () => { poly.store.set('project-order', 'recent'); render(); } });
+      shell.emit('prefs', { key: 'project-order' });
+      poly.ui.toast('Projects are in your order now', { action: 'Back to Recent activity', run: () => { poly.store.set('project-order', 'recent'); shell.emit('prefs', { key: 'project-order' }); render(); } });
     }
-    await saveOrder([...list.querySelectorAll('.project-row')].map(item => item.dataset.project));
+    await saveOrder(full);
     return;
   }
   // The chats moved among (the group's shown), in their new order, take the places they held in the group's order; every
@@ -1247,26 +1514,39 @@ async function commit(row) {
   if (!key) return;
   // Exclude nested side-chat rows (they travel with their parent) so pinned side chats are never double-counted.
   const moved = [...container.querySelectorAll(':scope > .chat-row:not(.side-chat-row)')].map(item => item.dataset.chat);
-  // A pinned chat moves among the pins, whose order is their own: the list's sort stays.
-  const pinned = Boolean(rowChat(row.dataset.chat)?.pinned);
-  if (pinned && !Array.isArray(manual[PINNED])) readPins();
   const pins = container.closest('.pinned-group');
+  const inList = container.matches('.one-list');
+  // In List view, all rows share `manual[LIST]`; in Pinned or project folders, pinned chats follow `manual[PINNED]`.
+  const pinned = !inList && Boolean(rowChat(row.dataset.chat)?.pinned);
+  const prevPins = Array.isArray(manual[PINNED]) ? [...manual[PINNED]] : null;
+  if (pinned && !Array.isArray(manual[PINNED])) readPins();
   if (pinned && pins && pinnedOrder !== 'manual') {
     const before = pinnedOrder;
-    // Capture every pinned row across all project subgroups so grouped drag-reorder persists cleanly.
-    keepPins([...pins.querySelectorAll('.chat-row:not(.side-chat-row)')].map(item => item.dataset.chat));
+    const snapshot = {
+      hadProjectOrder: poly.store.get('pinned-project-order', null) !== null,
+      prevProjectOrder: [...pinnedProjectOrder],
+      prevPins,
+    };
+    // Merge visible DOM order back into ALL pinned chats (including hidden/filtered/disconnected) so zero pins are lost.
+    const order = fullRecentPinOrder();
+    for (const id of moved) if (!order.includes(id)) order.push(id);
+    const shown = moved.filter(id => order.includes(id));
+    shown.map(id => order.indexOf(id)).sort((a, b) => a - b).forEach((at, index) => { order[at] = shown[index]; });
+    keepPins(order);
+    if (pinnedGrouped) keepPinnedProjectOrder(fullPinnedProjectOrder(before));
     pinnedOrder = 'manual';
     poly.store.set('pinned-order', 'manual');
     shell.emit('prefs', { key: 'pinned-order' });
-    poly.ui.toast('Pinned chats set to Manual order', {
+    poly.ui.toast('Pinned set to Manual order', {
       action: 'Back to Most recent',
-      run: () => { pinnedOrder = before; poly.store.set('pinned-order', before); shell.emit('prefs', { key: 'pinned-order' }); render(); },
+      run: restorePinnedOrder(before, snapshot),
     });
     render();
     return;
   }
   if (!pinned) toManualOrder();
-  const order = pinned ? [...(manual[PINNED] || [])] : ordered(membersOf(key), key).map(chat => chat.id);
+  const order = pinned ? [...(manual[PINNED] || [])]
+    : (inList ? [...membersOf(key)].sort(bySort(key)) : ordered(membersOf(key), key)).map(chat => chat.id);
   const shown = moved.filter(id => order.includes(id));
   shown.map(id => order.indexOf(id)).sort((a, b) => a - b).forEach((at, index) => { order[at] = shown[index]; });
   if (pinned) keepPins(order);
@@ -1330,8 +1610,11 @@ function dropTarget(event) {
     }
   }
   const items = peers(row).filter(item => item !== row);
-  const own = row.dataset.project ? items.some(item => unitOf(item).contains(event.target)) || row.closest('.project')?.contains(event.target)
-    : row.parentElement.contains(event.target);
+  const own = row.dataset.pinnedProjectHead
+    ? Boolean(row.closest('.pinned-group')?.contains(event.target))
+    : row.dataset.project
+      ? items.some(item => unitOf(item).contains(event.target)) || row.closest('.project')?.contains(event.target)
+      : row.parentElement.contains(event.target);
   if (own && items.length) {
     for (const item of items) {
       const box = unitOf(item).getBoundingClientRect();
@@ -1357,6 +1640,7 @@ function endDrag() {
   if (!drag) return;
   drag.line?.remove();
   drag.row.classList.remove('dragging');
+  unitOf(drag.row)?.classList.remove('dragging');
   for (const node of list.querySelectorAll('.drop-into')) node.classList.remove('drop-into');
   drag = null;
 }
@@ -1380,7 +1664,7 @@ async function dropOn(target) {
 const hasFiles = event => Boolean(event.dataTransfer?.types?.includes('Files'));
 let folderLine = null;
 function folderIndex(clientY) {
-  const groups = [...list.querySelectorAll('.project')];
+  const groups = [...list.querySelectorAll('.project[data-id]')];
   const at = groups.findIndex(item => clientY < item.getBoundingClientRect().top + item.getBoundingClientRect().height / 2);
   return at < 0 ? groups.length : at;
 }
@@ -1442,13 +1726,13 @@ function newChat() {
 
 // ---- Sidebar view switcher, sorting, and filtering -------------------------------------------------------------------
 // Anchored list header: one-click view switcher (Projects, Worktrees, List, Machines when remote hosts exist), Sort &
-// View options menu (sort order, project order, Pinned options, worktree line, working side chats), Activity toggle,
-// Filter menu (text search, agent, state, tags, standalone toggle), one-click tag chips, and inline filter input.
+// Display menu, 3 toolbar actions (Activity, stay-open Filter popover, Add project menu), single-row Tag strip with
+// overflow, and honest Active Filter strip.
 const SORTS = [['updated', 'Last updated'], ['created', 'Created'], ['name', 'Name'], ['activity', 'Agent activity'], ['manual', 'Manual order']];
 const PROJECT_ORDERS = [['manual', 'Manual'], ['recent', 'Recent activity']];
 // Grouping views: Projects, Worktrees, List, and Machines (shown when at least one remote connection exists).
-const GROUPS = [['project', 'Projects', 'Chats under their project'], ['worktree', 'Worktrees', 'Chats under their worktree'], ['list', 'List', 'Every chat in one list'], ['connection', 'Machines', 'Projects under their machine']];
-const STATES = [['needs', 'Needs you'], ['running', 'Running'], ['unread', 'Unread'], ['pinned', 'Pinned']];
+const GROUPS = [['project', 'Projects', 'Chats under their project'], ['worktree', 'Worktrees', 'Chats under their worktree'], ['list', 'Recents', 'Recent chats across all projects'], ['connection', 'Machines', 'Projects under their machine']];
+const STATES = [['needs', 'Needs you'], ['running', 'Running'], ['unread', 'Unread']];
 function setGroup(next) {
   if (next === group) return;
   group = next;
@@ -1462,260 +1746,618 @@ function drawViewSwitch() {
     type: 'button', class: 'view-choice', role: 'radio', 'aria-checked': String(group === key), title, onclick: () => setGroup(key),
   }, words)));
 }
-// The sort's value in words at the list's head; its menu: Sort by, Project order (where projects are listed), the
-// worktree line (where no tree row says it), sections and Customize sidebar.
+// The sort's value in words at the list's head; its menu: Sort chats, Order projects (where projects are listed), and Display.
 function drawSort() {
   if (!sortButton) return;
   sortButton.replaceChildren(icon('sort'), el('span', { class: 'view-sort-words' }, SORTS.find(([key]) => key === sort)?.[1] || 'Last updated'), icon('chevron-down'));
 }
-const PINNED_LAYOUTS = [['top', 'Separate section at top'], ['folders', 'Inside projects only']];
-const PINNED_ORDERS = [['manual', 'Manual order'], ['recent', 'Most recent']];
-const choosePref = (key, set) => value => { set(value); poly.store.set(key, value); shell.emit('prefs', { key }); render(); };
-// Pinned's options: where it stands, its order, grouped by project or not, Details, Show time, and whether its chats stay
-// in their projects' lists too.
+function syncSet(target, key) {
+  const saved = poly.store.get(key, []) || [];
+  const next = new Set(Array.isArray(saved) ? saved : []);
+  if (next.size === target.size && [...next].every(item => target.has(item))) return false;
+  target.clear();
+  for (const item of next) target.add(item);
+  return true;
+}
+// Refresh in-memory sidebar state from `poly.store` for one key (or all keys when `key === null`). Returns
+// `{ changed, worktree }` so `prefs` and `storage` events redraw only when state actually changed.
+function applyPref(key) {
+  const all = key === null;
+  let changed = false;
+  let worktree = false;
+  const take = (k, current, read, set) => {
+    if (!all && key !== k) return;
+    const next = read();
+    if (next !== current) { set(next); changed = true; if (k === 'row-worktree') worktree = true; }
+  };
+  take('chat-sort', sort, () => poly.store.get('chat-sort', 'updated'), v => { sort = v; });
+  take('chat-group', group, () => poly.store.get('chat-group', 'project'), v => { group = v; });
+  take('row-worktree', rowWorktree, readRowWorktree, v => { rowWorktree = v; });
+  take('pinned-style', pinnedStyle, readPinnedStyle, v => { pinnedStyle = v; });
+  take('pinned-grouped', pinnedGrouped, readPinnedGrouped, v => { pinnedGrouped = v; });
+  take('pinned-order', pinnedOrder, readPinnedOrder, v => { pinnedOrder = v; });
+  take('pinned-project', pinnedProject, readPinnedProject, v => { pinnedProject = v; });
+  take('pinned-tags', pinnedTags, readPinnedTags, v => { pinnedTags = v; });
+  take('pinned-time', pinnedTime, readPinnedTime, v => { pinnedTime = v; });
+  take('pinned-folded', pinnedFolded, () => poly.store.get('pinned-folded', false) === true, v => { pinnedFolded = v; });
+  take('show-pinned-in-projects', showPinnedInProjects, readShowPinnedInProjects, v => { showPinnedInProjects = v; });
+  take('show-tag-bar', showTagBar, readShowTagBar, v => { showTagBar = v; });
+  take('row-tags', rowTags, readRowTags, v => { rowTags = v; });
+  take('sidebar-working-sides', showWorkingSides, readShowWorkingSides, v => { showWorkingSides = v; });
+  take('worktrees-empty', showEmptyTrees, readShowEmptyTrees, v => { showEmptyTrees = v; });
+  if (all || key === 'pinned-project-order') {
+    const next = readPinnedProjectOrder();
+    if (!same(next, pinnedProjectOrder)) { pinnedProjectOrder = next; changed = true; }
+  }
+  if (all || key === 'chat-order') {
+    const next = poly.store.get('chat-order', {}) || {};
+    if (JSON.stringify(next) !== JSON.stringify(manual)) {
+      for (const k of Object.keys(manual)) delete manual[k];
+      Object.assign(manual, next);
+      changed = true;
+    }
+  }
+  if (all || key === 'project-order') changed = true;
+  if (all || key === 'unfolded') if (syncSet(unfolded, 'unfolded')) changed = true;
+  if (all || key === 'unread') if (syncSet(unread, 'unread')) changed = true;
+  if (all || key === 'machines-folded') if (syncSet(foldedMachines, 'machines-folded')) changed = true;
+  return { changed, worktree };
+}
+function syncPref(key) {
+  const { changed, worktree } = applyPref(key);
+  if (changed) render();
+  if (worktree) lower?.redraw();
+}
+function writePref(key, value) {
+  poly.store.set(key, value);
+  const { changed, worktree } = applyPref(key);
+  shell.emit('prefs', { key });
+  if (changed || key === 'project-order') render();
+  if (worktree || key === 'row-worktree') lower?.redraw();
+}
+// Pinned ⋯ (and right-click on Pinned heading) options: Style, Layout, Order, and per-row metadata toggles.
 function pinnedItems() {
-  const choose = choosePref;
   return [
-    { heading: 'Placement' },
-    ...PINNED_LAYOUTS.map(([key, label]) => ({ label, checked: pinnedLayout === key, run: () => choose('pinned-layout', next => { pinnedLayout = next; })(key) })),
-    ...(pinnedLayout === 'top' ? [
-      '-',
-      { heading: 'Pinned order' },
-      ...PINNED_ORDERS.map(([key, label]) => ({ label, checked: pinnedOrder === key, run: () => choose('pinned-order', next => { pinnedOrder = next; })(key) })),
-      '-',
-      { label: 'Group by project', checked: pinnedGrouped, title: 'Each project named once over its pinned chats', run: () => choose('pinned-grouped', next => { pinnedGrouped = next; })(!pinnedGrouped) },
-      {
-        label: 'Details', checked: pinnedDetails, title: 'A second line under each pinned chat: its worktree, tags, pull request and working sub-agents',
-        run: () => choose('sidebar-details', next => { pinnedDetails = next.pinned === 'on'; })({ ...(poly.store.get('sidebar-details', null) || {}), pinned: pinnedDetails ? 'off' : 'on' }),
-      },
-      { label: 'Show time', checked: pinnedTime, title: "Each pinned chat's age at its row's end", run: () => choose('pinned-time', next => { pinnedTime = next; })(!pinnedTime) },
-      {
-        label: 'Show pinned in regular list',
-        checked: showPinnedInProjects,
-        run: () => {
-          showPinnedInProjects = !showPinnedInProjects;
-          poly.store.set('show-pinned-in-projects', showPinnedInProjects);
-          shell.emit('prefs', { key: 'show-pinned-in-projects' });
-          render();
-        },
-      },
-    ] : []),
+    { heading: 'Style' },
+    { label: 'Compact', detail: '1 line', checked: pinnedStyle === 'compact', run: () => writePref('pinned-style', 'compact') },
+    { label: 'Tall', detail: '2 lines', checked: pinnedStyle === 'tall', run: () => writePref('pinned-style', 'tall') },
+    '-',
+    { heading: 'Layout' },
+    { label: 'Flat', checked: !pinnedGrouped, run: () => writePref('pinned-grouped', false) },
+    { label: 'Group by project', checked: pinnedGrouped, run: () => writePref('pinned-grouped', true) },
+    '-',
+    { heading: 'Order' },
+    { label: 'Manual', checked: pinnedOrder === 'manual', run: () => writePref('pinned-order', 'manual') },
+    { label: 'Most recent', checked: pinnedOrder === 'recent', run: () => writePref('pinned-order', 'recent') },
+    '-',
+    ...(!pinnedGrouped ? [{ label: 'Show project', checked: pinnedProject, keepOpen: true, run: next => writePref('pinned-project', typeof next === 'boolean' ? next : !pinnedProject) }] : []),
+    { label: 'Show tags', checked: pinnedTags, keepOpen: true, run: next => writePref('pinned-tags', typeof next === 'boolean' ? next : !pinnedTags) },
+    { label: 'Show time', checked: pinnedTime, keepOpen: true, run: next => writePref('pinned-time', typeof next === 'boolean' ? next : !pinnedTime) },
+    { label: 'Also show in regular list', checked: showPinnedInProjects, keepOpen: true, run: next => writePref('show-pinned-in-projects', typeof next === 'boolean' ? next : !showPinnedInProjects) },
   ];
 }
 function sortMenu(anchor) {
-  const choose = choosePref;
-  const section = (heading, value, entries, set) => [{ heading }, ...entries.map(([key, label]) => ({ label, checked: value === key, run: () => set(key) })), '-'];
+  const section = (title, value, entries, set) => [{ heading: title }, ...entries.map(([key, label]) => ({ label, checked: value === key, run: () => set(key) })), '-'];
+  const tags = poly.state.settings?.tags || [];
   const worktreeDetail = ROW_WORKTREE_MODES.find(([key]) => key === rowWorktree)?.[1] || 'Off';
-  // Its order, and its grouping where on ("Manual · by project").
-  const pinnedDetail = pinnedLayout === 'folders'
-    ? 'In folders'
-    : [pinnedOrder === 'recent' ? 'Most recent' : 'Manual', pinnedGrouped ? 'by project' : ''].filter(Boolean).join(' · ');
-  // Kept here too: with Pinned inside the projects, or nothing pinned, there is no Pinned header to hold them.
-  const flag = (label, on, key, set) => ({ label, checked: on, run: () => { set(!on); poly.store.set(key, !on); shell.emit('prefs', { key }); render(); } });
+  const flag = (label, get, key) => ({ label, checked: get(), keepOpen: true, run: next => writePref(key, typeof next === 'boolean' ? next : !get()) });
   const displayItems = [
-    { label: 'Pinned', detail: pinnedDetail, items: pinnedItems() },
-    flag('Working side chats', showWorkingSides, 'sidebar-working-sides', value => { showWorkingSides = value; }),
-    ...(group === 'worktree' ? [flag('Worktrees with no chats', showEmptyTrees, 'worktrees-empty', value => { showEmptyTrees = value; })] : []),
+    { heading: 'Display' },
+    ...(tags.length ? [
+      flag('Show tag bar', () => showTagBar, 'show-tag-bar'),
+      flag('Show tags on rows', () => rowTags, 'row-tags'),
+    ] : []),
+    flag('Working side chats', () => showWorkingSides, 'sidebar-working-sides'),
+    ...(group === 'worktree' ? [flag('Empty worktrees', () => showEmptyTrees, 'worktrees-empty')] : []),
     ...(group === 'worktree' ? [] : [{
       label: 'Worktree line',
       detail: worktreeDetail,
       items: ROW_WORKTREE_MODES.map(([mode, label]) => ({
         label,
         checked: rowWorktree === mode,
-        run: () => {
-          rowWorktree = mode;
-          poly.store.set('row-worktree', mode);
-          shell.emit('prefs', { key: 'row-worktree' });
-          render();
-        },
+        run: () => writePref('row-worktree', mode),
       })),
     }]),
   ];
   poly.ui.menu(anchor, [
-    ...section('Sort by', sort, SORTS, choose('chat-sort', next => { sort = next; })),
-    ...(group === 'list' ? [] : section('Project order', projectOrder(), PROJECT_ORDERS, choose('project-order', () => {}))),
+    ...section('Sort chats', sort, SORTS, next => writePref('chat-sort', next)),
+    ...(group === 'list' ? [] : section('Order projects', projectOrder(), PROJECT_ORDERS, next => writePref('project-order', next))),
     ...displayItems,
   ]);
 }
-// Count how many listed chats carry each tag so tag chips & menus communicate what tags do at a glance.
+// Count how many sidebar-visible, non-archived chats (including pinned or shown working side chats) carry each tag.
+const sidebarSides = project => sidesFor(project).filter(side => !side.archived && (side.pinned || (showWorkingSides && (runs(side) || side.waitingFor || unread.has(side.id)))));
 function tagCounts() {
   const counts = new Map();
   for (const project of poly.state.projects) {
-    for (const chat of project.chats || []) {
-      if (!listed(chat)) continue;
+    const seen = new Set();
+    for (const chat of [...chatsFor(project), ...sidebarSides(project)]) {
+      if (seen.has(chat.id) || chat.archived || !listed(chat)) continue;
+      seen.add(chat.id);
       for (const id of chat.tags || []) counts.set(id, (counts.get(id) || 0) + 1);
     }
   }
   return counts;
 }
-// Filter (Orca's `SidebarFilter`): the field for words, the agent, the state, tags (always discoverable), chats with
-// no tag, standalone chats only, and Clear filters while any is on.
-function filtersMenu(anchor) {
-  const toggle = (set, value) => () => { if (set.has(value)) set.delete(value); else set.add(value); render(); };
-  const agents = (poly.state.agents || []).filter(agent => agent.installed);
-  const tags = poly.state.settings?.tags || [];
-  const counts = tagCounts();
-  const words = (entries, set) => (set.size ? entries.filter(([key]) => set.has(key)).map(([, label]) => label).join(', ') : 'Any');
-  const tagWords = () => {
-    const picked = tags.filter(tag => filters.tags.has(tag.id)).map(tag => tag.name);
-    if (filters.tags.has(NO_TAG)) picked.push('No tag');
-    return picked.length ? picked.join(', ') : 'Any';
-  };
+function untaggedCount() {
+  let count = 0;
+  for (const project of poly.state.projects) {
+    const seen = new Set();
+    for (const chat of [...chatsFor(project), ...sidebarSides(project)]) {
+      if (seen.has(chat.id) || chat.archived || !listed(chat)) continue;
+      seen.add(chat.id);
+      if (!(chat.tags || []).length) count += 1;
+    }
+  }
+  return count;
+}
+function stateCounts() {
+  const counts = { needs: 0, running: 0, unread: 0 };
+  const seen = new Set();
+  for (const project of poly.state.projects || []) {
+    for (const chat of [...chatsFor(project), ...sidesFor(project).filter(side => !side.archived && (side.pinned || showWorkingSides))]) {
+      if (seen.has(chat.id) || !listed(chat)) continue;
+      seen.add(chat.id);
+      if (STATE_TEST.needs(chat)) counts.needs += 1;
+      if (STATE_TEST.running(chat)) counts.running += 1;
+      if (STATE_TEST.unread(chat)) counts.unread += 1;
+    }
+  }
+  return counts;
+}
+function toggleTagFilter(id) {
+  if (filters.tags.has(id)) {
+    filters.tags.delete(id);
+  } else {
+    if (id === NO_TAG) tagMatch = 'any';
+    filters.tags.add(id);
+  }
+  normalizeTagMatch();
+  render();
+}
+async function saveTags(next) {
+  const saved = await poly.post('/api/settings', { tags: next });
+  poly.state.settings = saved;
+  shell.emit('settings', saved);
+}
+function tagChipMenu(anchor, tag) {
+  const currentTags = () => [...(poly.state.settings?.tags || [])];
   poly.ui.menu(anchor, [
-    { label: 'Filter by name…', run: () => openFilter() },
+    {
+      label: 'Rename…',
+      run: async () => {
+        const name = (await poly.ui.prompt({ title: 'Rename tag', value: tag.name, placeholder: 'Tag name' }))?.trim();
+        if (!name || name === tag.name) return;
+        await saveTags(currentTags().map(item => (item.id === tag.id ? { ...item, name } : item))).catch(shell.fail);
+      },
+    },
+    {
+      label: 'Color',
+      items: TAG_COLORS.map(([value, label]) => ({
+        label,
+        mark: tagDot({ name: label, color: value }),
+        checked: (tag.color || 'grey') === value,
+        run: () => saveTags(currentTags().map(item => (item.id === tag.id ? { ...item, color: value } : item))).catch(shell.fail),
+      })),
+    },
     '-',
-    { label: 'Agent', detail: words(agents.map(agent => [agent.id, agent.name]), filters.agents), items: agents.map(agent => ({ label: agent.name, mark: agentMark(agent.id), checked: filters.agents.has(agent.id), run: toggle(filters.agents, agent.id) })) },
-    { label: 'State', detail: words(STATES, filters.states), items: STATES.map(([value, label]) => ({ label, checked: filters.states.has(value), run: toggle(filters.states, value) })) },
-    ...(tags.length ? [{
-      label: 'Tag',
-      detail: tagWords(),
-      items: [
-        ...tags.map(tag => ({
-          label: tag.name,
-          mark: tagDot(tag),
-          detail: counts.get(tag.id) ? String(counts.get(tag.id)) : '',
-          checked: filters.tags.has(tag.id),
-          run: toggle(filters.tags, tag.id),
-        })),
-        '-',
-        { label: 'No tag', checked: filters.tags.has(NO_TAG), run: toggle(filters.tags, NO_TAG) },
-      ],
-    }] : [{ label: 'Chats with no tag', checked: filters.tags.has(NO_TAG), run: toggle(filters.tags, NO_TAG) }]),
-    { label: 'Chats from projects', checked: includeProjects, run: () => { includeProjects = !includeProjects; render(); } },
+    { label: 'Manage tags…', run: () => editTags() },
     '-',
-    // Single Manage tags… entry (explain purpose via tooltip when no tags exist yet).
-    { label: 'Manage tags…', title: tags.length ? null : 'Create labels', run: () => editTags() },
-    ...(optionFilters() ? ['-', { label: 'Clear filters', run: clearFilters }] : []),
+    {
+      label: `Remove ${tag.name}…`,
+      danger: true,
+      run: async () => {
+        const seen = new Set();
+        for (const project of poly.state.projects || []) {
+          for (const chat of [...chatsFor(project), ...sidesFor(project)]) {
+            if (chat?.id && (chat.tags || []).includes(tag.id)) seen.add(chat.id);
+          }
+        }
+        const count = seen.size;
+        if (count > 0) {
+          const yes = await poly.ui.confirm({
+            title: `Remove "${tag.name}"?`,
+            body: `This removes the tag from ${count} ${count === 1 ? 'chat' : 'chats'}.`,
+            confirm: 'Remove',
+            danger: true,
+          });
+          if (!yes) return;
+        }
+        await saveTags(currentTags().filter(item => item.id !== tag.id)).catch(shell.fail);
+      },
+    },
   ]);
 }
 function clearFilters() {
-  includeProjects = true;
+  query = '';
+  if (filterField) filterField.value = '';
+  generalOnly = false;
+  tagMatch = 'any';
   filters.tags.clear();
   filters.agents.clear();
   filters.states.clear();
   render();
 }
-// Tags filter bar: "Tags" label, colored chips with live chat counts, right-click to edit, Clear pill when active,
-// and an inline `+` button to manage tags.
+
+// ---- Single-row Tag strip, Active Filter strip, and stay-open Filter popover ------------------------------------------
+const overflowTagIds = new Set();
+let tagBarState = null;
+function fitTagBar() {
+  if (!tagBar || tagBar.hidden || !tagBarState) {
+    const had = overflowTagIds.size > 0;
+    overflowTagIds.clear();
+    return had;
+  }
+  const { orderedTags, counts, chips, matchChip, overflowButton, addChip } = tagBarState;
+  const before = new Set(overflowTagIds);
+  for (const chip of chips) { chip.hidden = false; chip.classList.remove('sole'); }
+  overflowButton.hidden = true;
+  const style = getComputedStyle(tagBar);
+  const available = tagBar.clientWidth - (parseFloat(style.paddingLeft) || 0) - (parseFloat(style.paddingRight) || 0);
+  if (available <= 0) {
+    overflowTagIds.clear();
+    return before.size > 0;
+  }
+  const gap = parseFloat(style.columnGap || style.gap) || 4;
+  const fixedWidth = addChip.offsetWidth + gap + (matchChip ? matchChip.offsetWidth + gap : 0);
+  const widths = chips.map(chip => chip.offsetWidth);
+  const totalChips = widths.reduce((sum, w) => sum + w, 0) + gap * Math.max(0, widths.length - 1);
+  overflowTagIds.clear();
+  if (totalChips + fixedWidth <= available) {
+    return before.size > 0;
+  }
+  // If only 1 tag exists and it exceeds available space, ellipsize it rather than showing an empty `+0` button.
+  if (chips.length === 1) {
+    chips[0].classList.add('sole');
+    return before.size > 0;
+  }
+  // Reserve room for the `[+N ⌄]` overflow button and show as many chips as fit on 1 row.
+  overflowButton.hidden = false;
+  overflowButton.replaceChildren(el('span', null, `+${orderedTags.length}`), icon('chevron-down'));
+  const ovWidth = overflowButton.offsetWidth + gap;
+  const budget = available - fixedWidth - ovWidth;
+  let used = 0;
+  let shown = 0;
+  for (let i = 0; i < chips.length; i += 1) {
+    const need = widths[i] + (shown > 0 ? gap : 0);
+    if (shown === 0 || used + need <= budget) {
+      used += need;
+      shown += 1;
+    } else {
+      break;
+    }
+  }
+  if (shown >= chips.length) {
+    overflowButton.hidden = true;
+    return before.size > 0;
+  }
+  if (shown === 1 && widths[0] > budget) chips[0].classList.add('sole');
+  for (let i = shown; i < chips.length; i += 1) chips[i].hidden = true;
+  const hiddenTags = orderedTags.slice(shown);
+  for (const tag of hiddenTags) overflowTagIds.add(tag.id);
+  overflowButton.replaceChildren(el('span', null, `+${hiddenTags.length}`), icon('chevron-down'));
+  overflowButton.title = `${hiddenTags.length} more ${hiddenTags.length === 1 ? 'tag' : 'tags'}`;
+  overflowButton.setAttribute('aria-label', `${hiddenTags.length} more tags`);
+  overflowButton.onclick = event => poly.ui.menu(event.currentTarget, [
+    ...hiddenTags.map(tag => ({
+      label: tag.name,
+      mark: tagDot(tag),
+      detail: counts.get(tag.id) ? String(counts.get(tag.id)) : '',
+      checked: filters.tags.has(tag.id),
+      run: () => toggleTagFilter(tag.id),
+    })),
+    '-',
+    { label: 'Manage tags…', run: () => editTags() },
+  ]);
+  return before.size !== overflowTagIds.size || [...overflowTagIds].some(id => !before.has(id));
+}
+function tagMatchPill() {
+  return el('button', {
+    type: 'button', class: 'tag-chip tag-match-pill', 'aria-pressed': String(tagMatch === 'all'),
+    title: tagMatch === 'all' ? 'Matching all selected tags · Click to match any' : 'Matching any selected tag · Click to match all',
+    onclick: () => {
+      tagMatch = tagMatch === 'all' ? 'any' : 'all';
+      if (tagMatch === 'all') filters.tags.delete(NO_TAG);
+      render();
+    },
+  }, tagMatch === 'all' ? 'All' : 'Any');
+}
+// Single-row tag strip (shown only when tags exist and `show-tag-bar` is on): active tags promoted to front, overflow
+// menu `[+N ⌄]` when needed, `[Any]`/`[All]` pill for 2+ selected tags, and right-edge `+` quick-add button.
 function drawTags() {
   if (!tagBar) return;
   const tags = poly.state.settings?.tags || [];
-  const hasActive = filters.tags.size > 0;
-  const activity = isActivityOn();
-  const attention = isAttentionOn();
-  tagBar.hidden = !tags.length && !hasActive && !activity && !attention;
-  if (tagBar.hidden) return;
-  const activityChip = activity ? el('button', {
-    type: 'button', class: 'tag-chip tag-chip-clear', 'aria-pressed': 'true', title: 'Show every chat',
-    onclick: () => showActivity(),
-  }, icon('activity'), el('span', null, 'Active only'), icon('close')) : attention ? el('button', {
-    type: 'button', class: 'tag-chip tag-chip-clear', 'aria-pressed': 'true', title: 'Show every chat',
-    onclick: () => { filters.states.clear(); render(); },
-  }, icon('activity'), el('span', null, 'Needs you or working'), icon('close')) : null;
+  tagBar.hidden = !tags.length || !showTagBar;
+  if (tagBar.hidden) {
+    tagBarState = null;
+    overflowTagIds.clear();
+    return;
+  }
   const counts = tagCounts();
-  const chips = tags.map(tag => {
+  const realSelected = tags.filter(tag => filters.tags.has(tag.id));
+  const orderedTags = [...realSelected, ...tags.filter(tag => !filters.tags.has(tag.id))];
+  const chips = orderedTags.map(tag => {
     const active = filters.tags.has(tag.id);
     const count = counts.get(tag.id) || 0;
     return el('button', {
       type: 'button', class: 'tag-chip', 'aria-pressed': String(active),
-      title: `${active ? `Filtering by ${tag.name}` : `Click to filter by ${tag.name}`} · Right-click to edit`,
-      onclick: () => { if (!filters.tags.delete(tag.id)) filters.tags.add(tag.id); render(); },
-      oncontextmenu: event => { event.preventDefault(); editTags(); },
-    }, tagDot(tag), el('span', { class: 'tag-chip-name' }, tag.name), count ? el('span', { class: 'tag-chip-count' }, String(count)) : null);
+      title: `${active ? `Filtering by ${tag.name}` : `Click to filter by ${tag.name}`} · Right-click for options`,
+      onclick: () => toggleTagFilter(tag.id),
+      oncontextmenu: event => { event.preventDefault(); tagChipMenu(event, tag); },
+    }, tagDot(tag, { title: false }), el('span', { class: 'tag-chip-name' }, tag.name), count ? el('span', { class: 'tag-chip-count' }, String(count)) : null);
   });
-  const clearChip = hasActive ? el('button', {
-    type: 'button', class: 'tag-chip tag-chip-clear', title: 'Clear tag filter',
-    onclick: () => { filters.tags.clear(); render(); },
-  }, icon('close'), el('span', null, 'Clear')) : null;
-  // Compact `+` icon button aligned at the end of the tag chips row.
+  const matchChip = realSelected.length >= 2 ? tagMatchPill() : null;
+  const overflowButton = el('button', { type: 'button', class: 'tag-chip tag-chip-overflow', 'aria-haspopup': 'menu', hidden: true });
   const addChip = el('button', {
-    type: 'button', class: 'icon-btn tag-chip-add', title: 'Edit tags', 'aria-label': 'Edit tags',
-    onclick: () => editTags(),
+    type: 'button', class: 'icon-btn tag-chip-add', title: 'Add tag · Right-click to manage tags', 'aria-label': 'Add tag',
+    onclick: () => editTags({ startAdding: true }),
+    oncontextmenu: event => {
+      event.preventDefault();
+      poly.ui.menu(event, [
+        { label: 'Add tag…', run: () => editTags({ startAdding: true }) },
+        { label: 'Manage tags…', run: () => editTags() },
+      ]);
+    },
   }, icon('plus'));
-  tagBar.replaceChildren(...[
-    activityChip,
-    tags.length ? el('span', { class: 'tag-bar-label', title: 'Click a tag to filter chats · Right-click to edit' }, 'Tags') : null,
-    ...chips,
-    clearChip,
-    tags.length ? addChip : null,
-  ].filter(Boolean));
+  tagBar.replaceChildren(...[...chips, overflowButton, matchChip, addChip].filter(Boolean));
+  tagBarState = { orderedTags, counts, chips, matchChip, overflowButton, addChip };
+  fitTagBar();
 }
-// The field's row under the head, shown by Filter by name… (or a letter typed on a row, as a Finder list takes one), and
-// while it holds words; Esc empties the field, then hides the row.
-let filterRow = null;
+// Honest Active Filter strip: renders removable pills for every active filter (skipping real tags already visibly shown
+// in the tag strip right above, while always surfacing hidden/overflow tags, Untagged, query, states, agents, and scope).
+function drawActiveFilters() {
+  if (!activeFilters) return;
+  if (!filtering()) { activeFilters.hidden = true; activeFilters.replaceChildren(); return; }
+  const pills = [];
+  if (query) {
+    pills.push(el('span', { class: 'active-pill active-pill-split' },
+      el('button', {
+        type: 'button', class: 'active-pill-main', title: 'Edit text filter',
+        onclick: () => { openFilter(); filterField?.select(); },
+      }, el('span', { class: 'active-pill-words' }, `“${query}”`)),
+      el('button', {
+        type: 'button', class: 'active-pill-x', title: 'Clear text filter', 'aria-label': 'Clear text filter',
+        onclick: () => { if (filterField) filterField.value = ''; setQuery(''); },
+      }, icon('close'))));
+  }
+  if (isActivityOn()) {
+    pills.push(el('button', {
+      type: 'button', class: 'active-pill', title: 'Remove Active only filter',
+      onclick: () => showActivity(),
+    }, icon('activity'), el('span', { class: 'active-pill-words' }, 'Active only'), icon('close')));
+  } else {
+    for (const [value, label] of STATES) {
+      if (!filters.states.has(value)) continue;
+      pills.push(el('button', {
+        type: 'button', class: 'active-pill', title: `Remove ${label} filter`,
+        onclick: () => { filters.states.delete(value); render(); },
+      }, el('span', { class: 'active-pill-words' }, label), icon('close')));
+    }
+  }
+  const agents = poly.state.agents || [];
+  for (const id of filters.agents) {
+    const name = agents.find(agent => agent.id === id)?.name || id;
+    pills.push(el('button', {
+      type: 'button', class: 'active-pill', title: `Remove ${name} filter`,
+      onclick: () => { filters.agents.delete(id); render(); },
+    }, agentMark(id), el('span', { class: 'active-pill-words' }, name), icon('close')));
+  }
+  const tags = poly.state.settings?.tags || [];
+  const realSelected = tags.filter(tag => filters.tags.has(tag.id));
+  for (const tag of realSelected) {
+    if (showTagBar && !overflowTagIds.has(tag.id)) continue;
+    pills.push(el('button', {
+      type: 'button', class: 'active-pill', title: `Remove ${tag.name} filter`,
+      onclick: () => toggleTagFilter(tag.id),
+    }, tagDot(tag, { title: false }), el('span', { class: 'active-pill-words' }, tag.name), icon('close')));
+  }
+  if (tagBar?.hidden && realSelected.length >= 2) pills.push(tagMatchPill());
+  if (filters.tags.has(NO_TAG)) {
+    pills.push(el('button', {
+      type: 'button', class: 'active-pill', title: 'Remove Untagged filter',
+      onclick: () => toggleTagFilter(NO_TAG),
+    }, el('span', { class: 'active-pill-words' }, 'Untagged'), icon('close')));
+  }
+  if (generalOnly) {
+    pills.push(el('button', {
+      type: 'button', class: 'active-pill', title: 'Remove General chats only filter',
+      onclick: () => { generalOnly = false; render(); },
+    }, el('span', { class: 'active-pill-words' }, 'General only'), icon('close')));
+  }
+  activeFilters.hidden = !pills.length;
+  if (!pills.length) { activeFilters.replaceChildren(); return; }
+  activeFilters.replaceChildren(...pills, el('button', {
+    type: 'button', class: 'active-clear', onclick: () => clearFilters(),
+  }, 'Clear all'));
+}
+
+let filterPop = null;
+let filterPopBody = null;
+let filterPopFoot = null;
 let filterField = null;
+let filterFieldClear = null;
 let filterButton = null;
 let activityButton = null;
-let searchFilterButton = null;
-let filterOpen = false;
-function drawActivity() {
+let filterReturnFocus = null;
+function placeFilterPop() {
+  if (!filterPop?.matches(':popover-open')) return;
+  const headBox = heading.getBoundingClientRect();
+  const sideBox = heading.closest('#sidebar')?.getBoundingClientRect() || headBox;
+  const edge = 8;
+  const width = Math.min(Math.max(Math.round(sideBox.width - 16), 248), Math.min(312, window.innerWidth - edge * 2));
+  filterPop.style.setProperty('width', `${width}px`);
+  const popBox = filterPop.getBoundingClientRect();
+  const left = Math.max(edge, Math.min(sideBox.left + 8, window.innerWidth - width - edge));
+  let top = headBox.bottom + 4;
+  if (top + popBox.height > window.innerHeight - edge) top = Math.max(edge, window.innerHeight - popBox.height - edge);
+  filterPop.style.setProperty('left', `${Math.round(left)}px`);
+  filterPop.style.setProperty('top', `${Math.round(top)}px`);
+}
+function drawFilterPop() {
+  if (!filterPop) return;
+  if (filterFieldClear) filterFieldClear.hidden = !filterField.value;
+  if (!filterPop.matches(':popover-open')) return;
+  const activeKey = filterPop.contains(document.activeElement) && document.activeElement !== filterField
+    ? document.activeElement?.dataset?.filterKey || null
+    : null;
+  const sections = [];
+  // 1. State (Needs you, Running, Unread — with live counts)
+  const sCounts = stateCounts();
+  sections.push(el('div', { class: 'filter-pop-section' },
+    el('div', { class: 'filter-pop-head' }, el('span', { class: 'filter-pop-heading' }, 'State')),
+    el('div', { class: 'filter-pop-pills' }, STATES.map(([value, label]) => el('button', {
+      type: 'button', class: 'filter-pill', 'aria-pressed': String(filters.states.has(value)),
+      dataset: { filterKey: `state:${value}` },
+      onclick: () => { if (!filters.states.delete(value)) filters.states.add(value); render(); },
+    }, el('span', { class: 'filter-pill-name' }, label), sCounts[value] ? el('span', { class: 'filter-pill-count' }, String(sCounts[value])) : null)))));
+  // 2. Agent (installed agents, plus any currently selected agent)
+  const agents = (poly.state.agents || []).filter(agent => agent.installed || filters.agents.has(agent.id));
+  if (agents.length) {
+    sections.push(el('div', { class: 'filter-pop-section' },
+      el('div', { class: 'filter-pop-head' }, el('span', { class: 'filter-pop-heading' }, 'Agent')),
+      el('div', { class: 'filter-pop-pills' }, agents.map(agent => el('button', {
+        type: 'button', class: 'filter-pill', 'aria-pressed': String(filters.agents.has(agent.id)),
+        dataset: { filterKey: `agent:${agent.id}` },
+        onclick: () => { if (!filters.agents.delete(agent.id)) filters.agents.add(agent.id); render(); },
+      }, agentMark(agent.id), el('span', { class: 'filter-pill-name' }, agent.name))))));
+  }
+  // 3. Tags (with right-aligned Manage tags… or + Create tag… when 0 tags exist; Untagged shown only when ≥1 tag exists)
+  const tags = poly.state.settings?.tags || [];
+  const tCounts = tagCounts();
+  const realSelectedCount = tags.filter(tag => filters.tags.has(tag.id)).length;
+  const tagAction = tags.length
+    ? el('button', {
+      type: 'button', class: 'filter-pop-action', dataset: { filterKey: 'tags:manage' },
+      onclick: () => { filterPop.hidePopover(); editTags(); },
+    }, 'Manage tags…')
+    : el('button', {
+      type: 'button', class: 'filter-pop-action', dataset: { filterKey: 'tags:create' },
+      onclick: () => { filterPop.hidePopover(); editTags({ startAdding: true }); },
+    }, '+ Create tag…');
+  const tagPills = tags.length ? [
+    ...tags.map(tag => {
+      const count = tCounts.get(tag.id) || 0;
+      return el('button', {
+        type: 'button', class: 'filter-pill', 'aria-pressed': String(filters.tags.has(tag.id)),
+        dataset: { filterKey: `tag:${tag.id}` },
+        onclick: () => toggleTagFilter(tag.id),
+      }, tagDot(tag, { title: false }), el('span', { class: 'filter-pill-name' }, tag.name), count ? el('span', { class: 'filter-pill-count' }, String(count)) : null);
+    }),
+    (() => {
+      const none = untaggedCount();
+      return el('button', {
+        type: 'button', class: 'filter-pill', 'aria-pressed': String(filters.tags.has(NO_TAG)),
+        dataset: { filterKey: 'tag:none' },
+        onclick: () => toggleTagFilter(NO_TAG),
+      }, el('span', { class: 'filter-pill-name' }, 'Untagged'), none ? el('span', { class: 'filter-pill-count' }, String(none)) : null);
+    })(),
+    ...(realSelectedCount >= 2 ? [el('button', {
+      type: 'button', class: 'filter-pill', 'aria-pressed': String(tagMatch === 'all'),
+      dataset: { filterKey: 'tag:match' },
+      title: 'Match any selected tag or all selected tags',
+      onclick: () => {
+        tagMatch = tagMatch === 'all' ? 'any' : 'all';
+        if (tagMatch === 'all') filters.tags.delete(NO_TAG);
+        render();
+      },
+    }, `Match: ${tagMatch === 'all' ? 'All' : 'Any'}`)] : []),
+  ] : [];
+  sections.push(el('div', { class: 'filter-pop-section' },
+    el('div', { class: 'filter-pop-head' }, el('span', { class: 'filter-pop-heading' }, 'Tags'), tagAction),
+    tagPills.length ? el('div', { class: 'filter-pop-pills' }, tagPills) : null));
+  // 4. Scope (opt-in General chats only)
+  sections.push(el('div', { class: 'filter-pop-section' },
+    el('div', { class: 'filter-pop-head' }, el('span', { class: 'filter-pop-heading' }, 'Scope')),
+    el('div', { class: 'filter-pop-pills' }, el('button', {
+      type: 'button', class: 'filter-pill', 'aria-pressed': String(generalOnly),
+      dataset: { filterKey: 'scope:general' },
+      onclick: () => { generalOnly = !generalOnly; render(); },
+    }, el('span', { class: 'filter-pill-name' }, 'General chats only')))));
+  filterPopBody.replaceChildren(...sections);
+  const active = activeFilterCount();
+  filterPopFoot.replaceChildren(
+    el('span', { class: 'filter-pop-summary' }, active ? `${active} active ${active === 1 ? 'filter' : 'filters'}` : 'No active filters'),
+    el('button', {
+      type: 'button', class: 'filter-pop-clear', disabled: active === 0, dataset: { filterKey: 'clear' },
+      onclick: () => clearFilters(),
+    }, 'Clear all'));
+  placeFilterPop();
+  if (activeKey) {
+    const refocus = filterPop.querySelector(`[data-filter-key="${CSS.escape(activeKey)}"]`);
+    if (refocus && !refocus.disabled) refocus.focus({ preventScroll: true });
+    else filterField?.focus({ preventScroll: true });
+  }
+}
+function drawActivity(refreshPop = true) {
   if (!activityButton) return;
   const on = isActivityOn();
   const { count, tone } = activityCount();
   activityButton.classList.toggle('filled', on);
   activityButton.setAttribute('aria-pressed', String(on));
   activityButton.dataset.attention = tone;
-  // The count of the chats it would show, at the button's corner as Filter's count stands at its own; the words in its
-  // tooltip and for a screen reader.
   activityButton.replaceChildren(icon('activity'), ...(count ? [el('span', { class: 'activity-count', dataset: { tone } }, String(count))] : []));
   const key = keyOf('view.activity');
   const words = on ? 'Show every chat' : count ? `Show only the ${count} ${count === 1 ? 'chat that needs you, works or is unread' : 'chats that need you, work or are unread'}` : 'Show only chats that need you, work or are unread';
   activityButton.title = `${words}${key ? ` ${key}` : ''}`;
   activityButton.setAttribute('aria-label', words);
-  // While it is on, the tag bar's line says so in a chip that takes it off, as a tag's filter shows its own Clear.
-  drawTags();
+  if (refreshPop && filterPop?.matches(':popover-open')) drawFilterPop();
 }
 function drawFilter() {
-  if (!filterRow) return;
-  const searchOn = filterOpen || Boolean(query);
-  filterRow.hidden = !searchOn;
-  if (searchFilterButton) {
-    searchFilterButton.classList.toggle('filled', searchOn);
-    searchFilterButton.setAttribute('aria-pressed', String(searchOn));
-  }
+  if (!filterButton) return;
   const on = filterBadgeCount();
   filterButton.classList.toggle('filled', on > 0);
   filterButton.replaceChildren(icon('filter'), ...(on ? [el('span', { class: 'filter-count' }, String(on))] : []));
   const words = on ? `Filter chats (${on} on)` : 'Filter chats';
   filterButton.title = words;
   filterButton.setAttribute('aria-label', words);
-  drawActivity();
+  drawActivity(false);
   drawViewSwitch();
   drawSort();
   drawTags();
+  drawActiveFilters();
+  drawFilterPop();
 }
 function openFilter(text = null) {
-  filterOpen = true;
-  drawFilter();
-  if (text !== null) { filterField.value = text; setQuery(text); }
-  filterField.focus();
+  if (!filterPop) return;
+  if (!filterPop.matches(':popover-open')) {
+    filterReturnFocus = document.activeElement instanceof Element ? document.activeElement : filterButton;
+    filterPop.showPopover();
+  }
+  if (text !== null) {
+    filterField.value = text;
+    setQuery(text);
+  }
+  drawFilterPop();
+  filterField.focus({ preventScroll: true });
+  if (text !== null) filterField.setSelectionRange(filterField.value.length, filterField.value.length);
 }
-function closeFilter() {
-  filterOpen = false;
-  filterField.value = '';
-  setQuery('');
-  drawFilter();
-  (searchFilterButton || filterButton).focus({ preventScroll: true });
+function closeFilter(restoreFocus = true) {
+  if (filterPop?.matches(':popover-open')) filterPop.hidePopover();
+  if (restoreFocus) (filterReturnFocus?.isConnected ? filterReturnFocus : filterButton)?.focus({ preventScroll: true });
 }
 function setQuery(text) {
   const next = text.trim();
+  if (filterFieldClear) filterFieldClear.hidden = !text;
   if (next === query) return;
   query = next;
   render();
 }
 
 // ---- Add project menu ------------------------------------------------------------------------------------------------
-// Unified + menu: Add local project, connected remote folders, and Import projects (keeps the list toolbar uncluttered).
+// Unified + menu: Add local project, connected remote folders, New folder from scratch (when registered), and Import projects.
 const connectedMachines = () => (poly.state.connections || []).filter(connection => connection.state === 'connected');
 function addProjectMenu(anchor) {
   const machines = connectedMachines();
+  const hasScratch = poly.commands.list().some(item => item.id === 'project.new-folder');
   return poly.ui.menu(anchor, [
     { label: 'Add local project…', key: keyOf('project.add'), run: () => poly.commands.run('project.add') },
     ...machines.map(connection => ({ mark: connectionMark(connection.id), label: `Add folder on ${connection.name}…`, run: () => addRemoteFolder(connection.id) })),
+    ...(hasScratch ? [{ label: 'New folder from scratch…', run: () => poly.commands.run('project.new-folder') }] : []),
     '-',
     { label: 'Import projects…', run: () => importProjects() },
   ]);
 }
+
 function addProjectFrom(anchor) {
   if (!connectedMachines().length) return poly.commands.run('project.add');
   return addProjectMenu(anchor);
@@ -1830,41 +2472,83 @@ export function mount() {
     newChatRow,
     sideButton('search', 'Search', 'palette.open', () => commands.run('palette.open')),
     historyRow);
-  // Anchored list header above `list`: view switcher, Sort & View, Activity, Quick-filter, Filter, Import/Add buttons,
-  // tag filter bar, and inline filter input.
+  // Anchored list header above `list`: view switcher, Sort & Display, 4 toolbar actions (Activity, Filter popover, Import, Add),
+  // single-row Tag strip, and honest Active Filter strip.
   viewSwitch = el('div', { class: 'view-switch', role: 'radiogroup', 'aria-label': 'Group chats' });
-  sortButton = el('button', { type: 'button', class: 'view-sort', title: 'Sort & View options', 'aria-haspopup': 'menu', onclick: event => sortMenu(event.currentTarget) });
+  sortButton = el('button', { type: 'button', class: 'view-sort', title: 'Sort & Display', 'aria-haspopup': 'menu', onclick: event => sortMenu(event.currentTarget) });
   activityButton = el('button', { type: 'button', class: 'icon-btn activity-button', 'aria-pressed': 'false', onclick: () => showActivity() }, icon('activity'));
-  searchFilterButton = el('button', { type: 'button', class: 'icon-btn search-filter-button', title: 'Filter by name', 'aria-label': 'Filter by name', 'aria-pressed': 'false',
-    onclick: () => (filterRow.hidden ? openFilter() : closeFilter()) }, icon('search'));
-  filterButton = el('button', { type: 'button', class: 'icon-btn filter-button', title: 'Filter chats', 'aria-label': 'Filter chats', 'aria-haspopup': 'menu',
-    onclick: event => filtersMenu(event.currentTarget) }, icon('filter'));
+  let suppressFilterOpen = false;
+  filterButton = el('button', {
+    type: 'button', class: 'icon-btn filter-button', title: 'Filter chats', 'aria-label': 'Filter chats', 'aria-haspopup': 'dialog', 'aria-expanded': 'false',
+    onpointerdown: () => { suppressFilterOpen = Boolean(filterPop?.matches(':popover-open')); },
+    onpointercancel: () => { suppressFilterOpen = false; },
+    onclick: () => {
+      if (suppressFilterOpen) { suppressFilterOpen = false; return; }
+      if (filterPop?.matches(':popover-open')) closeFilter(true);
+      else openFilter();
+    },
+  }, icon('filter'));
+  const importButton = el('button', { type: 'button', class: 'icon-btn', title: 'Import projects…', 'aria-label': 'Import projects…', onclick: () => importProjects() }, icon('import'));
   addButton = keyedButton('plus', 'Add project', 'project.add', event => addProjectFrom(event.currentTarget), {
     oncontextmenu: event => { event.preventDefault(); addProjectMenu(event.currentTarget); },
   });
-  // Direct one-click Import projects… button beside Add project (also accessible in the + menu when remotes are connected).
-  const importButton = el('button', { type: 'button', class: 'icon-btn', title: 'Import projects…', 'aria-label': 'Import projects…', onclick: () => importProjects() }, icon('import'));
   heading = el('div', { class: 'projects-heading' }, sortButton,
-    el('div', { class: 'heading-tools' }, activityButton, searchFilterButton, filterButton, importButton, addButton));
+    el('div', { class: 'heading-tools' }, activityButton, filterButton, importButton, addButton));
   tagBar = el('div', { class: 'tag-bar', role: 'group', 'aria-label': 'Tags', hidden: true });
-  filterField = el('input', { class: 'input filter-field', type: 'search', placeholder: 'Filter chats', 'aria-label': 'Filter chats', autocomplete: 'off',
+  activeFilters = el('div', { class: 'active-filters', role: 'group', 'aria-label': 'Active filters', hidden: true });
+  filterField = el('input', {
+    class: 'filter-pop-input', type: 'search', placeholder: 'Filter chats…', 'aria-label': 'Filter chats', autocomplete: 'off',
     oninput: () => setQuery(filterField.value),
     onkeydown: event => {
-      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); if (filterField.value) { filterField.value = ''; setQuery(''); } else closeFilter(); }
-      else if (event.key === 'ArrowDown') { event.preventDefault(); const first = list.querySelector('[data-nav]'); if (first) { roving(); first.focus(); } }
-      else if (event.key === 'Enter') { event.preventDefault(); list.querySelector('.chat-row')?.click(); }
-    } });
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        if (filterField.value) { filterField.value = ''; setQuery(''); }
+        else closeFilter(true);
+      } else if (event.key === 'Enter') {
+        event.preventDefault();
+        closeFilter(false);
+        list.querySelector('.chat-row')?.click();
+      }
+    },
+  });
   filterField.spellcheck = false;
-  filterRow = el('div', { class: 'filter-row', hidden: true }, filterField,
-    el('button', { type: 'button', class: 'icon-btn', title: 'Close filter', 'aria-label': 'Close filter', onclick: () => closeFilter() }, icon('close')));
-  listHead = el('div', { class: 'list-head' }, viewSwitch, heading, tagBar, filterRow);
+  filterFieldClear = el('button', {
+    type: 'button', class: 'icon-btn', title: 'Clear search', 'aria-label': 'Clear search', hidden: true,
+    onclick: () => { filterField.value = ''; setQuery(''); filterField.focus({ preventScroll: true }); },
+  }, icon('close'));
+  filterPopBody = el('div', { class: 'filter-pop-body' });
+  filterPopFoot = el('div', { class: 'filter-pop-foot' });
+  filterPop = el('div', { class: 'filter-pop', popover: 'auto', role: 'dialog', 'aria-label': 'Filter chats' },
+    el('div', { class: 'filter-pop-search' }, icon('search'), filterField, filterFieldClear),
+    filterPopBody,
+    filterPopFoot);
+  filterPop.addEventListener('toggle', event => {
+    const open = event.newState === 'open';
+    filterButton.setAttribute('aria-expanded', String(open));
+    if (open) { drawFilterPop(); placeFilterPop(); }
+    else suppressFilterOpen = false;
+  });
+  filterPop.addEventListener('keydown', event => {
+    if (event.key !== 'Escape' || event.defaultPrevented) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (document.activeElement === filterField && filterField.value) { filterField.value = ''; setQuery(''); return; }
+    closeFilter(true);
+  });
+  window.addEventListener('resize', placeFilterPop);
+  const tagObserver = new ResizeObserver(() => {
+    if (fitTagBar()) drawActiveFilters();
+  });
+  tagObserver.observe(tagBar);
+  listHead = el('div', { class: 'list-head' }, viewSwitch, heading, tagBar, activeFilters);
   list = el('div', { class: 'project-list', role: 'tree', 'aria-label': 'Chats', 'aria-multiselectable': 'true' });
   const historyHost = el('div', { class: 'history', hidden: true });
   const body = el('div', { class: 'side-body' }, listHead, list, historyHost);
   const lowerHost = el('div', { class: 'lower-scroll' });
   const lowerPart = el('div', { class: 'lower-part' }, lowerHost);
   lowerPart.prepend(lowerDivider(lowerPart, body));
-  side.append(top, head, body, lowerPart, speaker);
+  side.append(top, head, body, lowerPart, filterPop, speaker);
   // New chat falls back to a standalone General chat when no project is open, missing, or disconnected; tooltip explains why.
   renderHead = () => {
     const project = poly.state.project;
@@ -1880,6 +2564,7 @@ export function mount() {
 
   // History takes the full height of the sidebar below the top buttons, temporarily hiding the list and lower card.
   const giveWay = shown => {
+    if (shown) closeFilter(false);
     historyShown = shown;
     for (const node of [listHead, list, lowerPart]) node.classList.toggle('history-away', shown);
     historyHost.hidden = !shown;
@@ -1902,6 +2587,7 @@ export function mount() {
   lower = mountLower(lowerHost, { showWorktree: () => rowWorktree !== 'off' });
   poly.on('summary', onSummary);
   poly.on('route', onRoute);
+  poly.on('sidebar-view', shown => { if (!shown) closeFilter(false); });
   // A chat on screen (`poly.onScreen`: its tab in front of a shown pane) is read as the window comes back, every one of
   // them, and as its tab comes back to the front (core.js `on-screen`), but for one marked unread while open (`markedOpen`).
   const readShown = ids => {
@@ -1944,8 +2630,7 @@ export function mount() {
     const row = event.target.closest('.side-row');
     if (row && 'pinnedHead' in row.dataset) { event.preventDefault(); poly.ui.menu(event, pinnedItems()); return; }
     // Project heading inside grouped Pinned opens the standard project menu.
-    const label = !row && event.target.closest('.pinned-project-label[data-project-label]');
-    if (label) { event.preventDefault(); projectMenu(event, label.dataset.projectLabel); return; }
+    if (row?.dataset.pinnedProjectHead && row.dataset.projectLabel) { event.preventDefault(); projectMenu(event, row.dataset.projectLabel); return; }
     const tree = row?.dataset.tree ? treeAt(row) : null;
     if (tree) { event.preventDefault(); treeMenu(event, tree.project, tree.folder); return; }
     if (!row?.dataset.project) return;
@@ -1957,7 +2642,7 @@ export function mount() {
     if (!row.matches?.('[data-nav]') || modifiedArrow(event)) return;
     if (picked) {
       if (event.key === 'ArrowUp' || event.key === 'ArrowDown') moveBy(event.key === 'ArrowDown' ? 1 : -1);
-      else if (event.key === ' ') drop(true);
+      else if (event.key === ' ' || event.key === 'Enter') drop(true);
       else if (event.key === 'Escape') drop(false);
       else return;
       event.preventDefault();
@@ -1966,38 +2651,47 @@ export function mount() {
     }
     if (treeKeys(event)) return;
     // Pinned's header folds as a machine's row does (→, ←), and on Return or Space, as the button it was.
-    if ('pinnedHead' in row.dataset && (event.key === 'Enter' || event.key === ' ' || (event.key === 'ArrowRight' && pinnedFolded) || (event.key === 'ArrowLeft' && !pinnedFolded))) {
-      event.preventDefault();
-      togglePinnedFold();
-      return;
+    if ('pinnedHead' in row.dataset) {
+      const folded = !filtering() && pinnedFolded;
+      if (event.key === 'Enter' || event.key === ' ' || (!filtering() && ((event.key === 'ArrowRight' && folded) || (event.key === 'ArrowLeft' && !folded)))) {
+        event.preventDefault();
+        togglePinnedFold();
+        return;
+      }
     }
     const project = row.dataset.project && shell.projectById(row.dataset.project);
     const machineFolded = row.dataset.machine ? foldedMachines.has(row.dataset.machine) : null;
     if (machineFolded !== null && (event.key === 'ArrowRight' ? machineFolded : event.key === 'ArrowLeft' && !machineFolded)) toggleMachine(row.dataset.machine);
     else if (event.key === 'ArrowRight' && project && sortedChats(project).length && !isOpen(project)) setOpen(project.id, true);
     else if (event.key === 'ArrowLeft' && project && isOpen(project)) setOpen(project.id, false);
-    else if (event.key === 'ArrowLeft' && row.dataset.chat) row.closest('.project')?.querySelector('.project-row')?.focus();
-    else if (event.key === ' ' && movable(row)) pickUp(row);
-    // Typing a printable character on a focused tree row opens the inline filter with that character.
+    else if (event.key === 'ArrowLeft' && row.dataset.chat) {
+      (row.closest('.project')?.querySelector('.project-row')
+        || row.closest('.pinned-project-group')?.querySelector('.pinned-project-label')
+        || row.closest('.pinned-group')?.querySelector('.pinned-heading'))?.focus();
+    } else if (event.key === ' ' && movable(row)) pickUp(row);
+    // Typing a printable character on a focused tree row opens the Filter popover with that character.
     else if (event.key.length === 1 && /\S/.test(event.key) && !event.metaKey && !event.ctrlKey && !event.altKey) openFilter(event.key);
     else return;
     event.preventDefault();
   });
   // Row drag-and-drop (the whole row acts as the drag handle; `dropTarget` resolves drop destinations).
   list.addEventListener('dragstart', event => {
-    const row = event.target.closest?.('.chat-row, .project-row');
-    if (!row || picked) return;
+    const row = event.target.closest?.('.chat-row, .project-row, .pinned-project-label');
+    if (!row || picked || !movable(row)) { if (row) event.preventDefault(); return; }
     drag = { row, line: null };
-    const kind = row.dataset.project ? 'projects' : 'chats';
-    const id = row.dataset.project || row.dataset.chat;
+    const kind = row.dataset.pinnedProjectHead ? 'pinned-projects' : row.dataset.project ? 'projects' : 'chats';
+    const id = row.dataset.pinnedProjectHead || row.dataset.project || row.dataset.chat;
     event.dataTransfer.setData(SIDEBAR_TYPE, JSON.stringify({ kind, id }));
     if (row.dataset.chat) {
       event.dataTransfer.setData(CHAT_TYPE, id);
       event.dataTransfer.setData('text/plain', row.title || id);
     }
     event.dataTransfer.effectAllowed = 'copyMove';
-    // The drag image is the row as it stands; the row then dims in its place.
-    requestAnimationFrame(() => row.classList.add('dragging'));
+    // The drag image is the row as it stands; the row (or grouped pinned project) then dims in its place.
+    requestAnimationFrame(() => {
+      if (row.dataset.pinnedProjectHead) unitOf(row)?.classList.add('dragging');
+      else row.classList.add('dragging');
+    });
   });
   // Handle both `dragenter` and `dragover`: WebKit checks `dragenter` when entering a child element to decide drop validity.
   for (const type of ['dragenter', 'dragover']) list.addEventListener(type, event => {
@@ -2025,7 +2719,7 @@ export function mount() {
     event.preventDefault();
     side.classList.add('dropping');
     folderLine ||= list.appendChild(el('div', { class: 'drop-line' }));
-    const groups = [...list.querySelectorAll('.project')];
+    const groups = [...list.querySelectorAll('.project[data-id]')];
     const at = folderIndex(event.clientY);
     const edge = groups[at] ? groups[at].getBoundingClientRect().top : (groups.at(-1)?.getBoundingClientRect().bottom ?? list.getBoundingClientRect().top);
     folderLine.style.setProperty('top', `${edge - list.getBoundingClientRect().top + list.scrollTop - 1}px`);
@@ -2059,12 +2753,10 @@ export function mount() {
       if (group === 'worktree') render();
     }
   });
-  // Another window's order (the browser's) is taken as it is kept, so that this one does not write over it.
+  // Sync every persisted sidebar preference when modified from another window/tab.
   window.addEventListener('storage', event => {
-    if (event.key !== 'poly:chat-order') return;
-    for (const key of Object.keys(manual)) delete manual[key];
-    Object.assign(manual, poly.store.get('chat-order', {}) || {});
-    render();
+    if (event.key !== null && !event.key.startsWith('poly:')) return;
+    syncPref(event.key === null ? null : event.key.slice(5));
   });
   readUnreadable();
   const linked = new Set();
@@ -2076,33 +2768,18 @@ export function mount() {
     linked.add(status.id);
     readUnreadable();
   });
-  // A tag renamed or recoloured, a machine's state, or sidebar display prefs show immediately on the rows they name.
-  poly.on('settings', render);
-  poly.on('prefs', event => {
-    if (event?.key === 'show-pinned-in-projects') {
-      const next = poly.store.get('show-pinned-in-projects', false) === true;
-      if (next !== showPinnedInProjects) { showPinnedInProjects = next; render(); }
-    } else if (event?.key === 'pinned-layout') {
-      const next = readPinnedLayout();
-      if (next !== pinnedLayout) { pinnedLayout = next; render(); }
-    } else if (event?.key === 'pinned-order') {
-      const next = readPinnedOrder();
-      if (next !== pinnedOrder) { pinnedOrder = next; render(); }
-    } else if (event?.key === 'pinned-time') {
-      const next = readPinnedTime();
-      if (next !== pinnedTime) { pinnedTime = next; render(); }
-    } else if (event?.key === 'pinned-grouped' || event?.key === 'sidebar-details') {
-      const grouped = readPinnedGrouped();
-      const details = (poly.store.get('sidebar-details', null) || {}).pinned === 'on';
-      if (grouped !== pinnedGrouped || details !== pinnedDetails) { pinnedGrouped = grouped; pinnedDetails = details; render(); }
-    } else if (event?.key === 'sidebar-working-sides' || event?.key === 'worktrees-empty') {
-      const sides = poly.store.get('sidebar-working-sides', false) === true;
-      const empty = poly.store.get('worktrees-empty', true) !== false;
-      if (sides !== showWorkingSides || empty !== showEmptyTrees) { showWorkingSides = sides; showEmptyTrees = empty; render(); }
-    } else if (event?.key === 'row-worktree') {
-      const next = readRowWorktree();
-      if (next !== rowWorktree) { rowWorktree = next; render(); lower?.redraw(); }
+  // Prune any deleted tag UUIDs from active tag filters (preventing ghost-filter wipeouts) and redraw on settings changes.
+  poly.on('settings', () => {
+    const valid = new Set((poly.state.settings?.tags || []).map(tag => tag.id));
+    for (const id of [...filters.tags]) {
+      if (id !== NO_TAG && !valid.has(id)) filters.tags.delete(id);
     }
+    if (!valid.size) filters.tags.delete(NO_TAG);
+    normalizeTagMatch();
+    render();
+  });
+  poly.on('prefs', event => {
+    if (event?.key) syncPref(event.key);
   });
   poly.on('connection', render);
   poly.on('connection', refreshConnectionColors);
@@ -2138,6 +2815,7 @@ export function mount() {
   // Project menu action to mark all chats in a project as read.
   commands.register('project.mark-read', { run: id => { if (typeof id !== 'string' || !shell.projectById(id)) return false; markProjectRead(id); return true; } });
   commands.register('sidebar.filter', { title: 'Filter Chats', run: () => { if (!poly.state.sidebarShown) commands.run('view.sidebar'); if (historyShown) history.leave(); openFilter(); return true; } });
+  commands.register('sidebar.clear-filters', { title: 'Clear Sidebar Filters', run: () => { if (!filtering()) return false; clearFilters(); return true; } });
   // ⌘1–⌘9: jump to the 1st–9th visible chat in the sidebar (or tab, per `number-target` preference).
   for (let number = 1; number <= 9; number += 1) {
     bind(`⌘${number}`, () => {
@@ -2151,7 +2829,7 @@ export function mount() {
       return true;
     });
   }
-  // Refresh relative chat ages on window focus rather than running a periodic timer.
-  window.addEventListener('focus', () => { for (const row of list.querySelectorAll('.chat-row')) { const chat = shell.chatSummary(row.dataset.chat); const node = row.querySelector('.age'); if (chat && node) node.textContent = age(chat.updatedAt); } });
+  // Refresh relative chat ages (including pinned side chats) on window focus rather than running a periodic timer.
+  window.addEventListener('focus', () => { for (const row of list.querySelectorAll('.chat-row')) { const chat = rowChat(row.dataset.chat); const node = row.querySelector('.age'); if (chat && node) node.textContent = age(chat.updatedAt); } });
   render();
 }

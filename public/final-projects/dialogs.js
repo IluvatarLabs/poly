@@ -1,7 +1,7 @@
 // Dialogs and the Projects page are loaded only at their first use.
 import { poly, shell } from '../core.js';
 import { connectionLabel, connectionOption } from '../final-sidebar/shared.js';
-import { addFolders, addOne, afterAdding, agentName, baseName, cliName, folderWords, machineName, notConnected, pinProject, plural, projectMark, projectMenu, putProject, removeProject, sameFolder, setChatTitle, summaryOf, tagDot, titleOf } from '../projects.js';
+import { addFolders, addOne, afterAdding, agentName, baseName, cliName, folderWords, machineName, nextTagColor, notConnected, pinProject, plural, projectMark, projectMenu, putProject, removeProject, sameFolder, setChatTitle, summaryOf, TAG_COLORS, tagDot, titleOf } from '../projects.js';
 const { el, icon, menu, toast } = poly.ui;
 const enc = encodeURIComponent;
 
@@ -305,6 +305,18 @@ export function importProjects() {
   });
 }
 
+const PROJECT_EMOJIS = ['🚀', '⚡', '🧠', '📦', '🔧', '🎨', '🔒', '🌐', '📱', '🤖', '🔬', '🗂️'];
+const PROJECT_EMOJI_RE = /(?:\p{Extended_Pictographic}|\p{Regional_Indicator}{2}|[0-9#*]\uFE0F?\u20E3)/u;
+function isValidProjectEmoji(value) {
+  if (!value) return true;
+  if (/[<>&\x00-\x1f\x7f]/.test(value) || value.length > 32) return false;
+  if (typeof Intl?.Segmenter === 'function') {
+    const segments = [...new Intl.Segmenter('en', { granularity: 'grapheme' }).segment(value)];
+    if (segments.length !== 1) return false;
+  }
+  return PROJECT_EMOJI_RE.test(value);
+}
+
 // ---- Edit project dialog ---------------------------------------------------------------------------------------------
 export function editProject(projectId) {
   const project = shell.projectById(projectId);
@@ -318,13 +330,34 @@ export function editProject(projectId) {
   if (!folders.some(folder => folder.primary) && folders[0]) folders[0].primary = true;
   const nameField = el('input', { class: 'input', value: project.name, placeholder: 'Project name', autocomplete: 'off', 'aria-label': 'Name' });
   nameField.spellcheck = false;
-  // Project icon and color choices matching the sidebar appearance badges.
+  // Project icon, color, and optional emoji matching the sidebar appearance badges.
   const marker = el('select', { class: 'input', 'aria-label': 'Project icon' }, [['folder', 'Folder'], ['code', 'Code Brackets'], ['terminal', 'Terminal'], ['globe', 'Globe'], ['pencil', 'Pencil'], ['branch', 'Branch']].map(([value, label]) => el('option', { value }, label)));
   const color = el('select', { class: 'input', 'aria-label': 'Project color' }, [['default', 'Default'], ['red', 'Red'], ['orange', 'Orange'], ['yellow', 'Yellow'], ['green', 'Green'], ['blue', 'Blue'], ['purple', 'Purple'], ['pink', 'Pink']].map(([value, label]) => el('option', { value }, label)));
   marker.value = project.appearance?.icon || 'folder'; color.value = project.appearance?.color || 'default';
-  const preview = el('span');
-  const drawMarker = () => preview.replaceChildren(projectMark({ appearance: { icon: marker.value, color: color.value } }));
-  marker.addEventListener('change', drawMarker); color.addEventListener('change', drawMarker); drawMarker();
+  const emojiField = el('input', { class: 'input project-emoji-input', value: project.appearance?.emoji || '', placeholder: 'Emoji (e.g. 🚀)', maxlength: 32, autocomplete: 'off', 'aria-label': 'Project emoji' });
+  emojiField.spellcheck = false;
+  const clearEmoji = el('button', { type: 'button', class: 'btn', onclick: () => { emojiField.value = ''; drawMarker(); emojiField.focus(); } }, 'Clear');
+  const emojiButtons = PROJECT_EMOJIS.map(glyph => el('button', {
+    type: 'button', class: 'icon-btn project-emoji-pick', title: `Use ${glyph}`, 'aria-label': `Use ${glyph}`, 'aria-pressed': 'false',
+    onclick: () => { emojiField.value = glyph; drawMarker(); },
+  }, glyph));
+  const emojiPicks = el('div', { class: 'project-emoji-picks', role: 'group', 'aria-label': 'Quick pick emoji' }, ...emojiButtons);
+  const preview = el('span', { class: 'project-mark-preview' });
+  const drawMarker = () => {
+    const emoji = emojiField.value.trim();
+    const hasEmoji = Boolean(emoji);
+    const validEmoji = hasEmoji && isValidProjectEmoji(emoji);
+    preview.replaceChildren(projectMark({ name: project.name, appearance: { icon: marker.value, color: color.value, ...(validEmoji ? { emoji } : {}) } }));
+    color.disabled = validEmoji;
+    color.title = validEmoji ? 'Clear emoji to pick an icon color' : '';
+    clearEmoji.hidden = !hasEmoji;
+    clearEmoji.disabled = !hasEmoji;
+    for (const button of emojiButtons) button.setAttribute('aria-pressed', String(emoji === button.textContent));
+  };
+  marker.addEventListener('change', () => { if (emojiField.value.trim()) emojiField.value = ''; drawMarker(); });
+  color.addEventListener('change', drawMarker);
+  emojiField.addEventListener('input', drawMarker);
+  drawMarker();
   const rows = el('div', { class: 'edit-folders' });
   const pathField = el('input', { class: 'input', placeholder: '~/projects/frontend', autocomplete: 'off', 'aria-label': 'Folder', hidden: true });
   pathField.spellcheck = false;
@@ -368,10 +401,21 @@ export function editProject(projectId) {
   const removeButton = el('button', { type: 'button', class: 'btn btn-danger', onclick: () => { close?.(null); removeProject(projectId).catch(shell.fail); } }, 'Remove project…');
   return shell.dialog({
     title: connectionLabel(project.connection, remote ? 'Edit remote project' : 'Edit project'), className: 'dialog-wide edit-project',
-    body: [el('label', { class: 'edit-label' }, 'Name', nameField), el('label', { class: 'edit-label' }, 'Icon', el('span', { class: 'order-item' }, preview, marker)), el('label', { class: 'edit-label' }, 'Color', color), el('div', { class: 'edit-label' }, 'Source folders'), rows, pathField, el('div', null, addButton)],
+    body: [
+      el('label', { class: 'edit-label' }, 'Name', nameField),
+      el('label', { class: 'edit-label' }, 'Icon', el('span', { class: 'order-item' }, preview, marker)),
+      el('label', { class: 'edit-label' }, 'Color', color),
+      el('div', { class: 'edit-label project-emoji-field' },
+        el('span', null, 'Emoji'),
+        el('div', { class: 'order-item project-emoji-row' }, emojiField, clearEmoji),
+        emojiPicks),
+      el('div', { class: 'edit-label' }, 'Source folders'), rows, pathField, el('div', null, addButton),
+    ],
     extra: removeButton, submit: 'Save',
     onOpen: (node, finish) => { close = finish; },
     onSubmit: async () => {
+      const emoji = emojiField.value.trim();
+      if (!isValidProjectEmoji(emoji)) throw new Error('Choose a single emoji for the project icon.');
       const primary = folders.find(folder => folder.primary) || folders[0];
       const patch = { name: nameField.value.trim() || baseName(primary?.path || project.path) };
       Object.assign(patch, { folders: folders.map(folder => folder.path), primary: primary?.path });
@@ -380,7 +424,7 @@ export function editProject(projectId) {
       // Push a rename undo entry when the project name changed.
       const before = project.name;
       if (patch.name !== before) poly.undo.push({ location: { projectId }, label: 'Project name restored', undo: () => putProject(projectId, { name: before }), redo: () => putProject(projectId, { name: patch.name }) });
-      await poly.post(`/api/projects/${enc(projectId)}/appearance`, { icon: marker.value, color: color.value });
+      await poly.post(`/api/projects/${enc(projectId)}/appearance`, { icon: marker.value, color: color.value, ...(emoji ? { emoji } : {}) });
       await shell.readProjects();
       return true;
     },
@@ -584,19 +628,60 @@ export async function renameChat(chatId) {
   }, 0);
 }
 
-const COLORS = [['grey', 'Grey'], ['blue', 'Blue'], ['amber', 'Amber'], ['green', 'Green'], ['red', 'Red']];
 async function saveTags(tags) {
   const saved = await poly.post('/api/settings', { tags });
   poly.state.settings = saved;
   shell.emit('settings', saved);
   return saved.tags || [];
 }
-export function editTags() {
+function tagUsageCounts() {
+  const seen = new Map();
+  const note = chat => {
+    if (!chat?.id || !chat.tags?.length) return;
+    for (const id of chat.tags) {
+      if (!seen.has(id)) seen.set(id, new Set());
+      seen.get(id).add(chat.id);
+    }
+  };
+  for (const project of poly.state.projects || []) {
+    for (const chat of project.chats || []) note(chat);
+    for (const chat of project.sides || []) note(chat);
+  }
+  return seen;
+}
+export function editTags({ startAdding = false } = {}) {
   const rows = el('div', { class: 'tag-rows' });
   let tags = [...(poly.state.settings?.tags || [])];
+  let draft = startAdding ? { name: '', color: nextTagColor(tags) } : null;
+  let draggingId = null;
+  let savingDraft = false;
   const write = next => saveTags(next).then(saved => { tags = saved; draw(); return saved; }, error => { shell.fail(error); draw(); return null; });
+  const moveTag = (from, to) => {
+    if (from === to || from < 0 || to < 0 || from >= tags.length || to >= tags.length) return;
+    const next = [...tags];
+    const [moved] = next.splice(from, 1);
+    next.splice(to, 0, moved);
+    return write(next);
+  };
+  async function removeTag(tag, count) {
+    if (count > 0) {
+      const yes = await poly.ui.confirm({
+        title: `Remove "${tag.name}"?`,
+        body: `This removes the tag from ${plural(count, 'chat', 'chats')}.`,
+        confirm: 'Remove',
+        danger: true,
+      });
+      if (!yes) return;
+    }
+    await write(tags.filter(item => item.id !== tag.id));
+  }
+  function clearDropHints() {
+    for (const item of rows.querySelectorAll('.drop-before, .drop-after')) item.classList.remove('drop-before', 'drop-after');
+  }
   function renameIn(row, tag) {
     const label = row.querySelector('.tag-name');
+    if (!label) return;
+    row.draggable = false;
     const field = el('input', { class: 'rename-field', value: tag.name, 'aria-label': 'Tag name', autocomplete: 'off' });
     field.spellcheck = false;
     let done = false;
@@ -607,42 +692,148 @@ export function editTags() {
       if (save && name && name !== tag.name) write(tags.map(item => (item.id === tag.id ? { ...item, name } : item)));
       else draw();
     };
-    // Enter saves and Esc cancels the inline rename without closing the surrounding Tags dialog.
+    // Enter saves and Esc cancels the inline rename without closing the surrounding Manage tags dialog.
     field.addEventListener('keydown', event => {
-      if (event.key === 'Enter') { event.preventDefault(); finish(true); }
-      else if (event.key === 'Escape') { event.preventDefault(); finish(false); }
+      if (event.key === 'Enter') { event.preventDefault(); event.stopPropagation(); finish(true); }
+      else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); finish(false); }
     });
     field.addEventListener('blur', () => finish(true));
     label.replaceWith(field);
     field.focus();
     field.select();
   }
-  function draw() {
-    rows.replaceChildren(...tags.map(tag => {
+  async function commitDraft(field, { refocus = false } = {}) {
+    if (!draft || savingDraft) return false;
+    const name = (field ? field.value : draft.name).trim();
+    if (!name) { field?.focus(); return false; }
+    savingDraft = true;
+    const color = draft.color;
+    try {
+      const saved = await saveTags([...tags, { name, color }]);
+      tags = saved;
+      draft = null;
+      draw();
+      if (refocus) add.focus();
+      return true;
+    } catch (error) {
+      shell.fail(error);
+      draw({ focusDraft: true });
+      return false;
+    } finally {
+      savingDraft = false;
+    }
+  }
+  function draw({ focusDraft = false } = {}) {
+    const counts = tagUsageCounts();
+    const list = tags.map((tag, index) => {
+      const count = counts.get(tag.id)?.size || 0;
       const row = el('div', { class: 'tag-row', dataset: { id: tag.id } });
+      if (tags.length > 1) {
+        row.draggable = true;
+        row.addEventListener('dragstart', event => {
+          draggingId = tag.id;
+          row.classList.add('dragging');
+          if (event.dataTransfer) {
+            event.dataTransfer.effectAllowed = 'move';
+            event.dataTransfer.setData('text/plain', tag.id);
+          }
+        });
+        for (const type of ['dragenter', 'dragover']) row.addEventListener(type, event => {
+          if (!draggingId || draggingId === tag.id) return;
+          event.preventDefault();
+          if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+          clearDropHints();
+          const rect = row.getBoundingClientRect();
+          row.classList.add(event.clientY > rect.top + rect.height / 2 ? 'drop-after' : 'drop-before');
+        });
+        row.addEventListener('dragleave', event => {
+          if (!row.contains(event.relatedTarget)) row.classList.remove('drop-before', 'drop-after');
+        });
+        row.addEventListener('drop', event => {
+          if (!draggingId || draggingId === tag.id) return;
+          event.preventDefault();
+          const after = row.classList.contains('drop-after');
+          clearDropHints();
+          const from = tags.findIndex(item => item.id === draggingId);
+          const to = tags.findIndex(item => item.id === tag.id);
+          draggingId = null;
+          if (from < 0 || to < 0) return;
+          const target = after ? (from < to ? to : to + 1) : (from < to ? to - 1 : to);
+          moveTag(from, target);
+        });
+        row.addEventListener('dragend', () => {
+          draggingId = null;
+          row.classList.remove('dragging');
+          clearDropHints();
+        });
+      }
       row.append(
         el('button', { type: 'button', class: 'icon-btn tag-color', title: 'Color', 'aria-label': `Color of ${tag.name}`, onclick: event => menu(event.currentTarget, [
           { heading: 'Color' },
-          ...COLORS.map(([value, label]) => ({ label, mark: tagDot({ name: label, color: value }), checked: tag.color === value,
+          ...TAG_COLORS.map(([value, label]) => ({ label, mark: tagDot({ name: label, color: value }), checked: tag.color === value,
             run: () => write(tags.map(item => (item.id === tag.id ? { ...item, color: value } : item))) })),
         ]) }, tagDot(tag)),
         el('button', { type: 'button', class: 'tag-name', onclick: () => renameIn(row, tag) }, tag.name),
+        el('span', { class: 'tag-count' }, plural(count, 'chat', 'chats')),
         el('button', { type: 'button', class: 'icon-btn', title: 'More', 'aria-label': `${tag.name} options`, onclick: event => menu(event.currentTarget, [
-          { label: `Remove ${tag.name}`, danger: true, run: () => write(tags.filter(item => item.id !== tag.id)) },
+          { label: 'Rename', run: () => renameIn(row, tag) },
+          { label: 'Move up', disabled: index === 0, run: () => moveTag(index, index - 1) },
+          { label: 'Move down', disabled: index === tags.length - 1, run: () => moveTag(index, index + 1) },
+          '-',
+          { label: `Remove ${tag.name}…`, danger: true, run: () => removeTag(tag, count).catch(shell.fail) },
         ]) }, icon('more')));
       return row;
-    }));
+    });
+    let draftInput = null;
+    if (draft) {
+      draftInput = el('input', { class: 'rename-field tag-draft-input', value: draft.name, placeholder: 'Tag name', 'aria-label': 'New tag name', autocomplete: 'off' });
+      draftInput.spellcheck = false;
+      draftInput.addEventListener('input', () => { if (draft) draft.name = draftInput.value; });
+      draftInput.addEventListener('keydown', event => {
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          event.stopPropagation();
+          void commitDraft(draftInput, { refocus: true });
+        } else if (event.key === 'Escape') {
+          event.preventDefault();
+          event.stopPropagation();
+          draft = null;
+          draw();
+          add.focus();
+        }
+      });
+      const colorButton = el('button', { type: 'button', class: 'icon-btn tag-color', title: 'Color', 'aria-label': 'Color of new tag', onclick: event => menu(event.currentTarget, [
+        { heading: 'Color' },
+        ...TAG_COLORS.map(([value, label]) => ({ label, mark: tagDot({ name: label, color: value }), checked: draft?.color === value,
+          run: () => { if (!draft) return; draft.color = value; draw({ focusDraft: true }); } })),
+      ]) }, tagDot({ name: 'New tag', color: draft.color }));
+      const saveButton = el('button', { type: 'button', class: 'icon-btn', title: 'Save tag', 'aria-label': 'Save tag', onclick: () => { void commitDraft(draftInput, { refocus: true }); } }, icon('check'));
+      const cancelButton = el('button', { type: 'button', class: 'icon-btn', title: 'Cancel', 'aria-label': 'Cancel new tag', onclick: () => { draft = null; draw(); add.focus(); } }, icon('close'));
+      list.push(el('div', { class: 'tag-row tag-row-draft' }, colorButton, draftInput, saveButton, cancelButton));
+    }
+    if (!list.length) {
+      rows.replaceChildren(el('p', { class: 'pick-state tag-empty' }, 'No tags yet. Add a tag to organize and filter chats.'));
+    } else {
+      rows.replaceChildren(...list);
+    }
+    if (focusDraft && draftInput) draftInput.focus();
   }
-  // Add tag: a row "New tag", its name selected to be typed over.
-  const add = el('button', { type: 'button', class: 'btn', onclick: async () => {
-    const before = new Set(tags.map(tag => tag.id));
-    const saved = await write([...tags, { name: 'New tag', color: 'grey' }]);
-    const fresh = saved?.find(tag => !before.has(tag.id));
-    const row = fresh && rows.querySelector(`[data-id="${CSS.escape(fresh.id)}"]`);
-    if (row) renameIn(row, fresh);
+  const add = el('button', { type: 'button', class: 'btn', onclick: () => {
+    if (draft) { rows.querySelector('.tag-draft-input')?.focus(); return; }
+    draft = { name: '', color: nextTagColor(tags) };
+    draw({ focusDraft: true });
   } }, icon('plus'), 'Add tag');
   draw();
-  return shell.dialog({ title: 'Tags', className: 'tags-dialog', body: [rows, el('div', null, add)], submit: 'Done', cancel: null });
+  return shell.dialog({
+    title: 'Manage tags', className: 'tags-dialog', body: [rows, el('div', null, add)], submit: 'Done', cancel: null,
+    onSubmit: async () => {
+      if (draft && draft.name.trim()) {
+        const ok = await commitDraft(rows.querySelector('.tag-draft-input'));
+        if (!ok) throw Object.assign(new Error(), { stay: true });
+      }
+      return true;
+    },
+  });
 }
 
 

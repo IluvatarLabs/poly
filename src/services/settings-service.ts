@@ -70,7 +70,7 @@ export function checkSettings(settings: Settings, known: Set<Agent> | null): voi
   if (!Array.isArray(tags) || tags.length > 200 || new Set(tags.map(tag => tag?.id)).size !== tags.length || !tags.every(tag => plain(tag)
     && typeof tag.id === 'string' && /^[\w-]{1,100}$/.test(tag.id) && typeof tag.name === 'string' && tag.name.trim() && tag.name.length <= 100
     && TAG_COLORS.includes(tag.color))) {
-    throw invalid('A tag has a name of 1 to 100 characters and one of the five colours.');
+    throw invalid('A tag has a name of 1 to 100 characters and one of the eight colours.');
   }
   if (!Array.isArray(connections) || new Set(connections.map(item => item?.id)).size !== connections.length || !connections.every(item => plain(item)
     && typeof item.id === 'string' && item.id && typeof item.host === 'string' && item.host && typeof item.name === 'string' && typeof item.on === 'boolean')) {

@@ -3,6 +3,30 @@
 All notable changes to Poly are documented in this file.
 Poly follows [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] - 2026-12-08
+
+### Added
+- **Compact and Tall Pinned row styles.** Switch Pinned chats between **Compact** (single line with subtle rounded-square tag swatches) and **Tall** (two lines with full-width titles on line 1 and project, machine, tag chips, worktree, and sub-agents on line 2) from Pinned's `⋯` menu or **Settings › Appearance & Keys › Sidebar**.
+- **Draggable project folders in Grouped Pinned.** When Pinned is grouped by project, drag project headings (or press `Space` and arrow keys) to arrange pinned folders in their own independent order without changing your main project list order.
+- **Optional visibility toggles for Pinned and Tags.** Toggle **Show project**, **Show tags**, and **Show time** directly in Pinned's `⋯` menu, plus **Show tag bar** and **Show tags on rows** in **Sort & Display** and Settings.
+- **Project folder emojis.** Set any emoji (including flags, keycaps, and multi-person emoji) for a project in **Edit project…**, with quick picks and clean hover-to-chevron transitions across the sidebar, Pinned, and Command Menu (`⌘K`).
+- **Stay-open Filter popover and honest Active Filter strip.** Click the filter icon in the sidebar header to search by name and combine **State** (`Needs you`, `Running`, `Unread`), **Agent**, **Tags**, and opt-in **General chats only** in one pass without the popover closing after each click. Every active filter shows as a dismissible pill with a one-click **Clear all** button.
+- **Upgraded Tags across the app.** Eight-color rounded-square tag swatches (keeping circles for live status indicators), single-row Tag strip with `+N` overflow and `Any`/`All` multi-tag matching, keep-open **Tag** chat menus, bulk multi-select **Tag N selected**, a **Tags** row in **This chat**, tag search in `⌘K` and History, and automatic tag sync to connected SSH hosts.
+- **Settings › Appearance & Keys › Sidebar.** All persistent sidebar, Pinned, and tag display preferences now live-sync with inline menus and are searchable via `⌘K`.
+
+### Changed
+- **Pinned always lives at the top and hides automatically when empty.** Removed the confusing "Inside projects only" placement option (existing preferences migrate automatically back to the top section).
+- **Renamed the sidebar's flat chronological view from "List" to "Recents".**
+- **Streamlined sidebar header and filter menus.** Removed the duplicate sidebar search icon, the inverted "Chats from projects" toggle, and redundant Pinned submenus from **Sort & Display**, while keeping one-click **Import projects…** and **Add project**.
+
+### Fixed
+- **Tagging chats on remote SSH hosts now persists cleanly** by syncing tag definitions to connected remote engines.
+- **Active filters now uniformly expand folded Pinned, project, and remote machine groups** and offer a one-click **Clear filters** button in empty filtered states.
+- **Deleting an actively filtered tag** now prunes it from active filters instead of leaving an empty list, and adding a tag in **Manage tags…** no longer saves a placeholder before you confirm.
+- **Dragging pinned chats or folders from Most recent** now preserves hidden/filtered pins and restores your prior manual order on Undo.
+- **Closing the sidebar (`⌘B`) or opening History** cleanly dismisses an open Filter popover.
+- **Live updates to folded Pinned badges and `"This chat"` tags** now refresh immediately, and `General` is no longer falsely draggable in the project list.
+
 ## [0.3.0] - 2026-12-07
 
 ### Added

@@ -391,7 +391,19 @@ export class ProjectService {
   projectAppearance(id: string, value: ProjectAppearance): Project {
     const project = this.project(id);
     if (!value || !['folder', 'code', 'terminal', 'globe', 'pencil', 'branch'].includes(value.icon) || !['default', 'red', 'orange', 'yellow', 'green', 'blue', 'purple', 'pink'].includes(value.color)) throw invalid('Choose a project icon and color.');
-    const next = { ...project, appearance: { icon: value.icon, color: value.color }, updatedAt: new Date().toISOString() };
+    let emoji: string | undefined;
+    if (value.emoji != null && value.emoji !== '') {
+      if (typeof value.emoji !== 'string') throw invalid('Choose a single emoji for the project icon.');
+      const trimmed = value.emoji.trim();
+      if (trimmed !== '') {
+        if (/[<>&\x00-\x1f\x7f]/.test(trimmed) || trimmed.length > 32) throw invalid('Choose a single emoji for the project icon.');
+        const segments = [...new Intl.Segmenter('en', { granularity: 'grapheme' }).segment(trimmed)];
+        if (segments.length !== 1 || !/(?:\p{Extended_Pictographic}|\p{Regional_Indicator}{2}|[0-9#*]\uFE0F?\u20E3)/u.test(trimmed)) throw invalid('Choose a single emoji for the project icon.');
+        emoji = trimmed;
+      }
+    }
+    const appearance: ProjectAppearance = { icon: value.icon, color: value.color, ...(emoji ? { emoji } : {}) };
+    const next = { ...project, appearance, updatedAt: new Date().toISOString() };
     this.saveProjects(this.projectList.map(p => (p === project ? next : p)));
     return this.toProject(next, this.projectList.indexOf(next));
   }

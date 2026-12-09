@@ -1,29 +1,80 @@
 // Lazy-loaded sidebar actions for multi-selection (selection bar, Remove from project, Archive) and ⇧Esc Clear all
 // unreads. Loaded by `sidebar.js` on first use.
 import { poly, shell } from '../core.js';
-import { historySummaries, holdsWork, manyArchiveWords } from '../projects.js';
+import { editTags, historySummaries, holdsWork, isSideChat, manyArchiveWords, newTagOn, summaryOf, tagDot } from '../projects.js';
 import { anyUnread, markAllRead } from '../sidebar.js';
 
 const { el, icon } = poly.ui;
 
+const selectedTagTargets = selection => [...selection]
+  .map(id => summaryOf(id) || shell.chatSummary(id) || historySummaries.get(id))
+  .filter(chat => chat && !isSideChat(chat));
+
+function bulkTagItems(selection, render) {
+  const tags = poly.state.settings?.tags || [];
+  const targets = selectedTagTargets(selection);
+  const perChat = new Map(targets.map(chat => [chat.id, new Set(chat.tags || [])]));
+  let queue = Promise.resolve();
+  const items = tags.map(tag => {
+    const count = targets.filter(chat => perChat.get(chat.id)?.has(tag.id)).length;
+    const checked = !targets.length || count === 0 ? false : count === targets.length ? true : 'mixed';
+    return {
+      label: tag.name, mark: tagDot(tag), checked, keepOpen: true,
+      run: nextChecked => {
+        const add = nextChecked === true;
+        const changedIds = [];
+        for (const [chatId, set] of perChat) {
+          const had = set.has(tag.id);
+          if (add && !had) { set.add(tag.id); changedIds.push(chatId); }
+          else if (!add && had) { set.delete(tag.id); changedIds.push(chatId); }
+        }
+        if (!changedIds.length) return;
+        const order = (poly.state.settings?.tags || tags).map(item => item.id);
+        const snapshots = changedIds.map(chatId => [chatId, order.filter(id => perChat.get(chatId)?.has(id))]);
+        queue = queue.then(async () => {
+          const results = await Promise.allSettled(snapshots.map(async ([chatId, nextTags]) => {
+            const summary = await poly.post(`/api/chats/${encodeURIComponent(chatId)}/update`, { tags: nextTags });
+            shell.applySummary(summary);
+          }));
+          const failures = results.filter(result => result.status === 'rejected');
+          if (failures.length) poly.ui.toast(failures.map(result => result.reason?.message || String(result.reason)).join('; '), { error: true });
+          render();
+        });
+      },
+    };
+  });
+  return [
+    ...items,
+    ...(items.length ? ['-'] : []),
+    { label: 'New tag…', run: () => newTagOn(targets.map(chat => chat.id)).then(render, shell.fail) },
+    { label: 'Manage tags…', run: () => editTags() },
+  ];
+}
+
 // What the selected chats can be given, Delete last (the row's menu and the bar's ⋯ alike).
-export const selectedActions = ({ selection, render, archiveMany, removeSelectedFromProjects, deleteSelected }) => [
-  { label: `Archive ${selection.size} selected…`, run: () => archiveMany([...selection]).then(() => {
-    for (const id of [...selection]) if (!shell.chatSummary(id)) selection.delete(id);
-    render();
-  }).catch(shell.fail) },
-  ...([...selection].some(id => {
-    const chat = shell.chatSummary(id) || historySummaries.get(id);
-    return chat && shell.projectById(chat.project) && !shell.projectById(chat.project).standalone;
-  }) ? [{ label: 'Remove from project', run: () => removeSelectedFromProjects().catch(shell.fail) }] : []),
-  '-',
-  { label: `Delete ${selection.size} selected…`, danger: true, run: () => deleteSelected().catch(shell.fail) },
-];
-// One line over the list: how many are selected, their actions behind ⋯ (the sidebar's menu), and Clear selection.
+export const selectedActions = ({ selection, render, archiveMany, removeSelectedFromProjects, deleteSelected }) => {
+  const targets = selectedTagTargets(selection);
+  return [
+    ...(targets.length ? [{ label: `Tag ${targets.length} selected`, items: bulkTagItems(selection, render) }] : []),
+    { label: `Archive ${selection.size} selected…`, run: () => archiveMany([...selection]).then(() => {
+      for (const id of [...selection]) if (!shell.chatSummary(id)) selection.delete(id);
+      render();
+    }).catch(shell.fail) },
+    ...([...selection].some(id => {
+      const chat = shell.chatSummary(id) || historySummaries.get(id);
+      return chat && shell.projectById(chat.project) && !shell.projectById(chat.project).standalone;
+    }) ? [{ label: 'Remove from project', run: () => removeSelectedFromProjects().catch(shell.fail) }] : []),
+    '-',
+    { label: `Delete ${selection.size} selected…`, danger: true, run: () => deleteSelected().catch(shell.fail) },
+  ];
+};
+// One line over the list: how many are selected, quick Tag menu, their actions behind ⋯ (the sidebar's menu), and Clear selection.
 export function selectionBar({ selection, render, selectedActions }) {
   if (!selection.size) return null;
+  const canTag = selectedTagTargets(selection).length > 0;
   return el('div', { class: 'sidebar-selection', role: 'toolbar', 'aria-label': 'Selected chats' },
     el('span', { class: 'side-label' }, `${selection.size} selected`),
+    canTag ? el('button', { type: 'button', class: 'btn lower-small sidebar-selection-tag', title: 'Tag selected chats', 'aria-label': 'Tag selected chats', 'aria-haspopup': 'menu', onclick: event => poly.ui.menu(event.currentTarget, bulkTagItems(selection, render)) }, 'Tag') : null,
     el('button', { type: 'button', class: 'icon-btn', title: 'Selected chats actions', 'aria-label': 'Selected chats actions', 'aria-haspopup': 'menu', onclick: event => poly.ui.menu(event.currentTarget, selectedActions()) }, icon('more')),
     el('button', { type: 'button', class: 'icon-btn', title: 'Clear selection', 'aria-label': 'Clear selection', onclick: () => { selection.clear(); render(); } }, icon('close')));
 }

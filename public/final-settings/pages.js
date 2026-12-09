@@ -33,6 +33,7 @@ const ALIASES = {
   skills: 'extensions',
   notifications: 'appearance',
   keys: 'appearance',
+  sidebar: 'appearance',
   browser: 'general',
   archived: 'general',
   sitrep: 'general',
@@ -1524,6 +1525,7 @@ function appearance() {
   const notifSections = notifications();
   return [
     { heading: 'Theme & Display', rows: [theme, light, dark, contrast, colors, chatWidth, jumpRail, diffMarkerPreference(), ...rest.filter(row => row.section !== 'fonts')] },
+    { heading: 'Sidebar', className: 'settings-sidebar-section', rows: sidebarRows() },
     { heading: 'Fonts', rows: rest.filter(row => row.section === 'fonts').concat([font, size]) },
     ...notifSections.map(part => ({ ...part, heading: 'Notifications', className: 'settings-notifications-section' })),
     { heading: 'Keyboard shortcuts', className: 'settings-keys-container', rows: [], note: page ? keysSectionBody() : null },
@@ -1963,14 +1965,133 @@ function writeStatusBarItems(next) {
     shell.emit('prefs', { key: 'status-bar.items' });
   } finally { syncingStatusBar = false; }
 }
+// Sidebar display preferences synced two-way with `sidebar.js` via `poly.store` + `prefs`.
+const SIDEBAR_PREF_KEYS = new Set([
+  'pinned-style', 'pinned-grouped', 'pinned-order', 'pinned-project', 'pinned-tags', 'pinned-time',
+  'show-pinned-in-projects', 'show-tag-bar', 'row-tags', 'row-worktree', 'sidebar-working-sides',
+  'worktrees-empty', 'translucent-sidebar',
+]);
+let syncingSidebarPref = false;
+function writeSidebarPref(key, value) {
+  syncingSidebarPref = true;
+  try {
+    poly.store.set(key, value);
+    shell.emit('prefs', { key });
+  } finally { syncingSidebarPref = false; }
+}
+function readPinnedStyle() {
+  const saved = poly.store.get('pinned-style', null);
+  if (saved === 'tall' || saved === 'compact') return saved;
+  return (poly.store.get('sidebar-details', null) || {}).pinned === 'on' ? 'tall' : 'compact';
+}
+function readPinnedGrouped() {
+  const saved = poly.store.get('pinned-grouped', null);
+  if (saved !== null) return saved === true;
+  return poly.store.get('pinned-order', null) === 'project';
+}
+const readPinnedOrder = () => (poly.store.get('pinned-order', 'manual') === 'recent' ? 'recent' : 'manual');
+function readRowWorktree() {
+  const saved = poly.store.get('row-worktree', null);
+  if (saved === 'worktrees' || saved === 'always' || saved === 'off') return saved;
+  const legacy = poly.store.get('show-worktree', null);
+  if (legacy === true) return 'always';
+  if (legacy === false) return 'off';
+  return 'worktrees';
+}
+function sidebarRows() {
+  return [{
+    id: 'pinned-style', title: 'Pinned style',
+    keywords: 'sidebar pinned style compact tall one line two lines layout density details',
+    controls: () => select([['compact', 'Compact (1 line)'], ['tall', 'Tall (2 lines)']], readPinnedStyle(),
+      value => writeSidebarPref('pinned-style', value), 'Pinned style'),
+  }, {
+    id: 'pinned-grouped', title: 'Pinned grouping',
+    keywords: 'sidebar pinned group grouping folder project flat projects layout',
+    controls: () => select([['flat', 'Flat'], ['grouped', 'Group by project']], readPinnedGrouped() ? 'grouped' : 'flat',
+      value => { writeSidebarPref('pinned-grouped', value === 'grouped'); draw('appearance'); }, 'Pinned grouping'),
+  }, {
+    id: 'pinned-order', title: 'Pinned order',
+    keywords: 'sidebar pinned order sort manual drag recent',
+    controls: () => select([['manual', 'Manual'], ['recent', 'Most recent']], readPinnedOrder(),
+      value => writeSidebarPref('pinned-order', value), 'Pinned order'),
+  }, {
+    id: 'pinned-project', title: 'Show project on pinned rows',
+    tip: 'Show the project folder name on flat pinned rows (disabled while Pinned grouping is Group by project)',
+    keywords: 'sidebar pinned project folder name flat rows',
+    controls: () => {
+      const grouped = readPinnedGrouped();
+      const node = toggle(poly.store.get('pinned-project', true) !== false, 'Show project on pinned rows',
+        value => writeSidebarPref('pinned-project', value));
+      node.disabled = grouped;
+      if (grouped) node.title = 'Applies only when Pinned grouping is Flat';
+      return node;
+    },
+  }, {
+    id: 'pinned-tags', title: 'Show tags on pinned rows',
+    keywords: 'sidebar pinned tags labels badges chips rows',
+    controls: () => toggle(poly.store.get('pinned-tags', true) !== false, 'Show tags on pinned rows',
+      value => writeSidebarPref('pinned-tags', value)),
+  }, {
+    id: 'pinned-time', title: 'Show time on pinned rows',
+    keywords: 'sidebar pinned time dates age timestamps rows',
+    controls: () => toggle(poly.store.get('pinned-time', true) !== false, 'Show time on pinned rows',
+      value => writeSidebarPref('pinned-time', value)),
+  }, {
+    id: 'show-pinned-in-projects', title: 'Also show pinned in regular list',
+    keywords: 'sidebar pinned projects folder regular list duplicate show',
+    controls: () => toggle(poly.store.get('show-pinned-in-projects', false) === true, 'Also show pinned in regular list',
+      value => writeSidebarPref('show-pinned-in-projects', value)),
+  }, {
+    id: 'show-tag-bar', title: 'Show tag bar',
+    tip: 'Show the single-row quick-filter tag strip when tags exist',
+    keywords: 'sidebar tag bar strip quick filter tags labels',
+    controls: () => toggle(poly.store.get('show-tag-bar', true) !== false, 'Show tag bar',
+      value => writeSidebarPref('show-tag-bar', value)),
+  }, {
+    id: 'row-tags', title: 'Show tags on regular rows',
+    keywords: 'sidebar tags labels badges chips regular rows chats',
+    controls: () => toggle(poly.store.get('row-tags', true) !== false, 'Show tags on regular rows',
+      value => writeSidebarPref('row-tags', value)),
+  }, {
+    id: 'tags', title: 'Tags',
+    hint: () => {
+      const tags = poly.state.settings?.tags || [];
+      return tags.length ? `${tags.length} ${tags.length === 1 ? 'tag' : 'tags'}` : 'No tags';
+    },
+    keywords: 'sidebar tags labels colors manage edit create delete',
+    controls: () => button('Manage tags…', () => poly.commands.run('tags.edit')),
+  }, {
+    id: 'row-worktree', title: 'Worktree line',
+    keywords: 'sidebar worktree worktrees branch line rows chats',
+    controls: () => select([['worktrees', 'Worktrees only'], ['always', 'Always'], ['off', 'Off']], readRowWorktree(),
+      value => writeSidebarPref('row-worktree', value), 'Worktree line'),
+  }, {
+    id: 'sidebar-working-sides', title: 'Working side chats',
+    keywords: 'sidebar working side chats sub-agents running nested',
+    controls: () => toggle(poly.store.get('sidebar-working-sides', false) === true, 'Working side chats',
+      value => writeSidebarPref('sidebar-working-sides', value)),
+  }, {
+    id: 'worktrees-empty', title: 'Empty worktrees',
+    tip: 'Show worktrees with no chats in Worktrees view',
+    keywords: 'sidebar worktree worktrees empty worktrees no chats view',
+    controls: () => toggle(poly.store.get('worktrees-empty', true) !== false, 'Empty worktrees',
+      value => writeSidebarPref('worktrees-empty', value)),
+  }, {
+    id: 'translucent-sidebar', title: 'Translucent sidebar',
+    keywords: 'appearance transparency sidebar translucent backdrop vibrancy',
+    controls: () => toggle(poly.store.get('translucent-sidebar', false) === true, 'Translucent sidebar', value => {
+      syncingSidebarPref = true;
+      try { appearancePreference('translucent-sidebar', value); }
+      finally { syncingSidebarPref = false; }
+    }),
+  }];
+}
 // Codex desktop's 75-theme catalog; keep the existing palettes and choices intact.
 function appearanceRows() {
   // Keep per-theme colour overrides tucked behind the "Customize…" dialog rather than expanded inline.
   return [{ id: 'theme-colors', title: 'Colors', keywords: 'appearance accent background surface foreground ink contrast preset customize colors',
     hint: ['light', 'dark'].some(mode => Object.keys(poly.store.get(`colors-${mode}`, {}) || {}).length) ? 'Customized' : '',
     controls: () => button('Customize…', () => customizeColors()),
-  }, { id: 'translucent-sidebar', title: 'Translucent sidebar', keywords: 'appearance transparency sidebar backdrop',
-    controls: () => toggle(poly.store.get('translucent-sidebar', false), 'Translucent sidebar', value => appearancePreference('translucent-sidebar', value)),
   }, { id: 'status-bar', title: 'Status bar',
     keywords: 'appearance status bar footer bottom machine git branch activity needs you working ports terminals sub-agents model effort context usage show hide minimal full',
     // Status bar visibility toggle, synced with `status-bar.js`.
@@ -3264,6 +3385,7 @@ function show(rawName, row = null) {
     // Scroll cleanly to merged sub-section when navigated via legacy alias.
     const anchorSelector = requested === 'notifications' ? '.settings-notifications-section'
       : requested === 'keys' ? '.settings-keys-container'
+      : requested === 'sidebar' ? '.settings-sidebar-section'
       : requested === 'worktrees' ? '.setting[data-row="worktree-root"]'
       : requested === 'sitrep' ? '.setting[data-row="sitrep-on"]'
       : requested === 'scheduled' ? '#settings-scheduled'
@@ -3377,7 +3499,7 @@ DRAW.general = () => {
     ])];
 };
 poly.on('media-ready', () => draw('general'));
-poly.on('settings', () => { draw('general'); draw('agents'); draw('git'); });
+poly.on('settings', () => { draw('general'); draw('agents'); draw('git'); if (!capturing) draw('appearance'); });
 poly.on('agents', () => { if (page && pageName === 'agents') readModels(); draw('agents'); if (page && pageName === 'general') draw('general'); });
 poly.on('usage', event => {
   const node = runsOnNodes.get(event?.agent);
@@ -3394,8 +3516,10 @@ poly.on('cua', event => {
 poly.on('keys', () => { if (!capturing) draw('appearance'); });
 poly.on('notification-outcome', () => draw('appearance'));
 poly.on('prefs', ({ key } = {}) => {
+  if (capturing) return;
   if (key === 'send-shortcut') draw('appearance');
   if (!syncingStatusBar && (key === 'status-bar' || key === 'status-bar.items')) draw('appearance');
+  if (!syncingSidebarPref && SIDEBAR_PREF_KEYS.has(key)) draw('appearance');
 });
 poly.on('connection', data => { draw('connections'); afterConnect(data?.status); });
 window.addEventListener('focus', () => {

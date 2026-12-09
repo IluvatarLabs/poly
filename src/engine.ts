@@ -348,6 +348,7 @@ class PolyEngine implements Engine {
       onIndex: () => this.index(),
     });
     this.remotes = this.remoteService.remotes;
+    if (this.remote === null) this.syncRemoteTags();
     this.unhear = onReading(folder => {
       for (const entry of this.entries.values()) if (path.resolve(this.cwd(entry)) === folder) this.pendingSummaries.add(entry);
       this.schedule();
@@ -4700,8 +4701,16 @@ class PolyEngine implements Engine {
 
   // ---- Settings & CUA (delegated to SettingsService & CuaStreamService) ---------------------------------------------
 
+  private syncRemoteTags(): void {
+    this.remotes.settings({ tags: this.settingsService.current.tags.map(tag => ({ ...tag })) });
+  }
+
   settings(): SettingsAnswer { return this.settingsService.settings(); }
-  setSettings(patch: SettingsPatch): Promise<SettingsAnswer> { return this.settingsService.setSettings(patch); }
+  async setSettings(patch: SettingsPatch): Promise<SettingsAnswer> {
+    const answer = await this.settingsService.setSettings(patch);
+    if (this.remote === null && patch.tags !== undefined) this.syncRemoteTags();
+    return answer;
+  }
   agents(): AgentInfo[] { return this.settingsService.agents(); }
 
   cuaStatus(): Promise<CuaLiveStatus> { return this.cuaStream.status(); }

@@ -5,7 +5,7 @@
 // only (including archived chats and by held CLI session IDs); standalone CLI sessions live in History. `#123` / `!123`
 // look up GitHub issues/PRs or GitLab MRs via `gh`/`glab`. Loaded lazily by `palette.js` on first opening.
 import { poly, shell } from '../core.js';
-import { age, agentMark, machineName } from '../projects.js';
+import { age, agentMark, machineName, projectMark, tagDots, tagNames } from '../projects.js';
 import { chatMark, runs, stateNode } from '../sidebar.js';
 import { connectionMark } from './shared.js';
 
@@ -163,7 +163,7 @@ export function open() {
     if (state.classList.contains('age')) state.className = 'palette-age';
     return item({
       mark: chatMark(chat, true, unread), label: chat.title || 'New chat', detail: [connectionMark(project?.connection), detail],
-      end: [state, key ? el('kbd', { class: 'menu-key' }, key) : null],
+      end: [tagDots(chat.tags, 3), state, key ? el('kbd', { class: 'menu-key' }, key) : null],
       run: () => poly.openChat(chat.id),
     });
   }
@@ -179,7 +179,7 @@ export function open() {
     const project = shell.projectById(chat.project);
     return chatItem({ chat, project }, { detail: [projectLabel(project), 'Archived'].filter(Boolean).join(' · ') });
   };
-  const projectItem = project => item({ mark: icon('folder'), label: project.name, detail: [connectionMark(project.connection), onMachine(project.connection, project.path)], run: () => poly.openProject(project.id) });
+  const projectItem = project => item({ mark: project.standalone ? icon('chat') : projectMark(project), label: project.name, detail: [connectionMark(project.connection), onMachine(project.connection, project.path)], run: () => poly.openProject(project.id) });
   const keyOf = spec => String(spec || '').split(/,\s+/).map(shell.keyLabel).filter(Boolean)[0] || '';
   const actionItem = command => item({ mark: icon('keyboard'), label: command.title, end: keyOf(command.key) ? el('kbd', { class: 'menu-key' }, keyOf(command.key)) : null, run: () => poly.commands.run(command.id) });
   // Settings row with "Settings › {page}" context label, opening directly to that setting.
@@ -234,10 +234,10 @@ export function open() {
   // Actions & Settings restrict to those projects. Includes held CLI session IDs so pasting a session ID finds its chat.
   const heldIds = chatId => history.sessions.filter(session => session.chat === chatId).map(session => session.id);
   function sections(query) {
-    const chats = ranked(query, chatsOf().filter(entry => inFilter(entry.project.id)), entry => [entry.chat.title, projectLabel(entry.project), entry.chat.id, ...heldIds(entry.chat.id)], entry => entry.chat.updatedAt);
-    // Archived chats matched by title, project, chat id, or held session ids.
+    const chats = ranked(query, chatsOf().filter(entry => inFilter(entry.project.id)), entry => [entry.chat.title, projectLabel(entry.project), ...tagNames(entry.chat.tags), entry.chat.id, ...heldIds(entry.chat.id)], entry => entry.chat.updatedAt);
+    // Archived chats matched by title, project, tags, chat id, or held session ids.
     const past = ranked(query, history.chats.filter(entry => inFilter(entry.chat.project)),
-      entry => [entry.chat.title, projectLabel(shell.projectById(entry.chat.project)), entry.chat.id, ...heldIds(entry.chat.id)], entry => entry.chat.updatedAt);
+      entry => [entry.chat.title, projectLabel(shell.projectById(entry.chat.project)), ...tagNames(entry.chat.tags), entry.chat.id, ...heldIds(entry.chat.id)], entry => entry.chat.updatedAt);
     // A chat found by its title is not repeated under Messages.
     const titled = new Set([...chats, ...past].map(entry => entry.chat.id));
     const tabs = inFilter(poly.state.project?.id) ? poly.tabs.list().filter(tab => tab.kind !== 'chat') : [];

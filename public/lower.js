@@ -8,7 +8,7 @@
 // while a pointer or key press is active so clicks land on the original element, and focus is preserved across redraws;
 // direct user clicks redraw immediately.
 import { poly, shell } from './core.js';
-import { agentMark, baseName, copyText, folderWords, machineName, notConnected } from './projects.js';
+import { agentMark, baseName, copyText, folderWords, machineName, notConnected, tagChips, tagMenu, tagNames } from './projects.js';
 import { connectionMark } from './final-sidebar/shared.js';
 
 const { el, icon, menu, toast } = poly.ui;
@@ -20,7 +20,18 @@ const loadMore = () => (later ||= import('./final-sidebar/lower.js').then(module
 // Customizable card lines (label on the left, value on the right), toggled from the card's ⋯ menu or heading
 // right-click. Changes defaults to hidden while the status bar's Git item is visible (to avoid duplication) and shown
 // otherwise, until explicitly toggled by the user.
-const LINES = [['changes', 'Changes'], ['folder', 'Folder'], ['agents', 'Agents'], ['mcp', 'MCP'], ['sources', 'Sources']];
+const LINES = [['changes', 'Changes'], ['folder', 'Folder'], ['tags', 'Tags'], ['agents', 'Agents'], ['mcp', 'MCP'], ['sources', 'Sources']];
+const SVG = 'http://www.w3.org/2000/svg';
+function tagIcon() {
+  const svg = document.createElementNS(SVG, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('class', 'icon icon-tag');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS(SVG, 'path');
+  path.setAttribute('d', 'M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42zM7.5 7.5h.01');
+  svg.append(path);
+  return svg;
+}
 // A server's dot by the CLI's own word for its state (`McpServer.status`: Claude's connected, failed, needs-auth, pending,
 // disabled; Codex's starting, ready, failed, cancelled); none reported yet, or one on its way, the quiet dot.
 const SERVER_TONE = { connected: 'ok', ready: 'ok', failed: 'bad', 'needs-auth': 'warn' };
@@ -121,7 +132,7 @@ export function mount(host, { showWorktree }) {
   // A line of the card: icon, secondary-colour label on the left, value on the right; clicking opens what it names.
   function cardLine({ mark, label, value = [], title = null, run, kind }) {
     return el('button', { type: 'button', class: 'lower-line card-line', title: title || label, onclick: run, dataset: { line: kind } },
-      icon(mark), el('span', { class: 'lower-label' }, label), el('span', { class: 'lower-value' }, value));
+      typeof mark === 'string' ? icon(mark) : mark, el('span', { class: 'lower-label' }, label), el('span', { class: 'lower-value' }, value));
   }
   const words = text => el('span', { class: 'lower-words' }, text);
 
@@ -188,6 +199,18 @@ export function mount(host, { showWorktree }) {
         { label: 'Copy path', run: () => copyText(path) },
       ]);
     } });
+  }
+  // Tags line: shown automatically when the open chat has at least one tag; clicking opens the chat's Tag menu.
+  function tagsLine(chatId, chat, summary) {
+    const ids = summary?.tags ?? chat?.tags ?? [];
+    const chips = tagChips(ids, { max: 2 });
+    if (!chips) return null;
+    const names = tagNames(ids);
+    return cardLine({
+      mark: tagIcon(), label: 'Tags', value: [chips], kind: 'tags',
+      title: `Tags: ${names.join(', ')}`,
+      run: event => tagMenu(event.currentTarget, chatId),
+    });
   }
   // Sources used by the chat: attached/touched files, MCP servers with call counts and state, and web searches.
   let servers = null;
@@ -292,6 +315,7 @@ export function mount(host, { showWorktree }) {
     const lines = {
       changes: () => changesLine(chatId, chat, summary, project),
       folder: () => folderLine(chat, summary, project),
+      tags: () => tagsLine(chatId, chat, summary),
       agents: () => subagentsLine(chat),
       mcp: () => mcpLine(chat),
       sources: () => sourcesLine(chat),
@@ -370,6 +394,7 @@ export function mount(host, { showWorktree }) {
   poly.on('worktree', ifDrawn(draw));
   poly.on('review', event => { if (drawnOnce && (!event?.chat || event.chat === poly.state.chatId)) draw(); });
   poly.on('connection', ifDrawn(draw));
+  poly.on('settings', ifDrawn(draw));
   // Changes follows the status bar's Git item visibility until the user explicitly toggles it.
   poly.on('prefs', event => { if (drawnOnce && (event?.key === 'status-bar' || event?.key === 'status-bar.items')) draw(); });
   document.addEventListener('visibilitychange', ifDrawn(draw));

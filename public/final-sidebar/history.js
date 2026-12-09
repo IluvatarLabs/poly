@@ -11,7 +11,7 @@
 // Loaded lazily by `history.js` on first open; queries each host and CLI independently on entry and Refresh (no polling).
 import { poly, shell } from '../core.js';
 import {
-  age, agentMark, agentName, baseName, chatMenu, connectionOf, copyText, deleteMany, deleteWords, historySummaries, machineName, plural, summaryOf, tagChips, tagDot,
+  age, agentMark, agentName, baseName, chatMenu, connectionOf, copyText, deleteMany, deleteWords, historySummaries, machineName, plural, summaryOf, tagChips, tagDot, tagNames,
 } from '../projects.js';
 import { connectionMark, copyResult } from './shared.js';
 
@@ -269,9 +269,12 @@ export function mount(host, ctx) {
       text = parts.filter(Boolean).join(' ').toLowerCase();
       searchText.set(owner, text);
     }
-    if (item.kind !== 'chat' || !item.held.length) return text;
-    const held = item.held.flatMap(entry => [entry.session.id, entry.session.title, entry.session.log, entry.session.model, cliName(entry.session.agent)]);
-    return `${text} ${held.filter(Boolean).join(' ').toLowerCase()}`;
+    if (item.kind !== 'chat') return text;
+    const extra = [
+      ...tagNames(item.chat.tags),
+      ...item.held.flatMap(entry => [entry.session.id, entry.session.title, entry.session.log, entry.session.model, cliName(entry.session.agent)]),
+    ];
+    return extra.length ? `${text} ${extra.filter(Boolean).join(' ').toLowerCase()}` : text;
   }
   // Scope matching: "This folder" matches the active chat/project folder; "Project" matches any worktree or subfolder
   // belonging to the selected project.
@@ -849,7 +852,7 @@ export function mount(host, ctx) {
     const tags = poly.state.settings?.tags || [];
     menu(anchor, [
       ...(tags.length ? [{ label: 'Tag', detail: tagFilter.size ? tags.filter(tag => tagFilter.has(tag.id)).map(tag => tag.name).join(', ') : 'Any',
-        items: tags.map(tag => ({ label: tag.name, mark: tagDot(tag), checked: tagFilter.has(tag.id), run: () => { if (!tagFilter.delete(tag.id)) tagFilter.add(tag.id); draw(); } })) }] : []),
+        items: tags.map(tag => ({ label: tag.name, mark: tagDot(tag), checked: tagFilter.has(tag.id), keepOpen: true, run: () => { if (!tagFilter.delete(tag.id)) tagFilter.add(tag.id); draw(); } })) }] : []),
       { label: 'Agents', detail: shownWords(agents, hiddenAgents), items: agents.map(([id, label]) => ({ label, mark: agentMark(id), checked: !hiddenAgents.has(id), run: flip(hiddenAgents, id, 'history-hidden-agents') })) },
       { label: 'Kind', detail: shownWords(kinds, hiddenKinds), items: kinds.map(([kind, label]) => ({ label, checked: !hiddenKinds.has(kind), run: flip(hiddenKinds, kind, 'history-hidden-kinds') })) },
       '-',
@@ -931,6 +934,11 @@ export function mount(host, ctx) {
       changed = true;
     }
     if (changed && shown) draw();
+  });
+  poly.on('settings', () => {
+    const valid = new Set((poly.state.settings?.tags || []).map(tag => tag.id));
+    for (const id of [...tagFilter]) if (!valid.has(id)) tagFilter.delete(id);
+    if (shown) draw();
   });
   poly.on('route', () => { if (shown) draw(); });
 

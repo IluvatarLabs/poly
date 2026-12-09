@@ -18,7 +18,7 @@ import type { McpStatus, Question, TaskInfo, WorkerConfig } from '../worker-type
 export type { HistoryAgent };
 
 export const EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
-export const TAG_COLORS = ['grey', 'blue', 'amber', 'green', 'red'];
+export const TAG_COLORS = ['grey', 'blue', 'amber', 'green', 'red', 'purple', 'teal', 'pink'];
 export const SELECTION_FIELDS = ['agent', 'model', 'effort', 'access', 'approval', 'speed', 'plan'] as const;
 export const NEWBORN_MS = 60 * 60_000;
 export const KEPT_OUTPUT = 16_000;
