@@ -5,6 +5,7 @@
 // the CLI exits by itself, only when the process is to end. Claude always starts as its CLI would in that folder.
 import { randomUUID, type UUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
+import os from 'node:os';
 import type {
   CanUseTool, EffortLevel, Options, PermissionMode, PermissionResult, PermissionUpdate, Query, SDKUserMessage, SessionMessage, SlashCommand,
 } from '@anthropic-ai/claude-agent-sdk';
@@ -71,17 +72,111 @@ const SETTINGS: Partial<Record<string, string>> = { userSettings: 'user', projec
 const MODES: Partial<Record<string, string>> = { default: 'Manual', acceptEdits: 'Accept edits', plan: 'Plan', auto: 'Auto', bypassPermissions: 'Bypass permissions' };
 const BEHAVIOURS = { allow: 'Allow', deny: 'Deny', ask: 'Ask before' } as const;
 
-/** What a suggestion Claude Code sent with a request grants, in its terms: a rule as its settings write one, `Tool(content)`. */
+/**
+ * What a suggestion Claude Code sent with a request grants, in its terms: a rule as its settings write one, `Tool(content)`.
+ * Each rule and folder is in backticks, as Codex's own prompt marks a command prefix, so that the card shows it as code
+ * (`final-tasks/cards.js` `approvalCard`); a list one of whose items holds a backtick itself is left plain. For what
+ * Claude Code's own prompt has no words for (`claudeLasting`).
+ */
 function grants(update: PermissionUpdate): string {
-  const rules = (list: { toolName: string; ruleContent?: string }[]) => list.map(rule => (rule.ruleContent ? `${rule.toolName}(${rule.ruleContent})` : rule.toolName)).join(', ');
+  const listed = (items: string[]) => (items.some(item => item.includes('`')) ? items : items.map(item => `\`${item}\``)).join(', ');
+  const rules = (list: { toolName: string; ruleContent?: string }[]) => listed(list.map(rule => (rule.ruleContent ? `${rule.toolName}(${rule.ruleContent})` : rule.toolName)));
   switch (update.type) {
     case 'addRules':
     case 'replaceRules': return `${BEHAVIOURS[update.behavior]} ${rules(update.rules)}`;
     case 'removeRules': return `Remove the rule ${rules(update.rules)}`;
     case 'setMode': return MODES[update.mode] ?? update.mode;
-    case 'addDirectories': return `Allow access to ${update.directories.join(', ')}`;
-    case 'removeDirectories': return `Remove access to ${update.directories.join(', ')}`;
+    case 'addDirectories': return `Allow access to ${listed(update.directories)}`;
+    case 'removeDirectories': return `Remove access to ${listed(update.directories)}`;
   }
+}
+const polyWords = (update: PermissionUpdate) => {
+  const grant = grants(update);
+  return update.destination === 'session' ? `${grant} for this chat` : `Always ${grant.charAt(0).toLowerCase()}${grant.slice(1)} in ${SETTINGS[update.destination]} settings`;
+};
+
+// A name or folder as code, as Claude Code's prompt sets it in bold; left plain where it holds a backtick itself.
+const code = (text: string) => (text.includes('`') ? text : `\`${text}\``);
+// Names as Claude Code's prompts list them: "a", "a and b", "a, b, and c".
+const list = (items: string[]) => {
+  const shown = [...new Set(items)].map(code);
+  return shown.length < 3 ? shown.join(' and ') : `${shown.slice(0, -1).join(', ')}, and ${shown.at(-1)}`;
+};
+// A command rule as Claude Code's prompt names it: its prefix without `:*` or ` *`.
+const prefix = (content: string) => (content.endsWith(':*') || content.endsWith(' *') ? content.slice(0, -2) : content);
+// A Read rule's path as Claude Code's prompt names it: without `/**`, a leading `./`, or the first slash of `//`.
+const readPath = (content: string) => content.replace(/\/\*\*$/, '').replace(/^\.\//, '').replace(/^\/\//, '/');
+type RulesUpdate = Extract<PermissionUpdate, { type: 'addRules' }>;
+const allows = (update: PermissionUpdate): update is RulesUpdate => update.type === 'addRules' && update.behavior === 'allow' && update.rules.length > 0;
+// The two places Claude Code's prompts grant in: the session, and the project's own settings file that is not shared.
+const near = (update: PermissionUpdate) => update.destination === 'session' || update.destination === 'localSettings';
+const oneRule = (update: PermissionUpdate, toolName: string) => (allows(update) && update.rules.length === 1 && update.rules[0].toolName === toolName ? update.rules[0] : null);
+
+/** A lasting choice on a Claude request: its words, and the suggestions it returns when taken. */
+export interface ClaudeLasting { label: string; updates: PermissionUpdate[] }
+
+/**
+ * The "don't ask again" choice Claude Code's own prompt offers with a request, in its words (Claude Code 2.1.318, the
+ * one this Agent SDK bundles: its prompts' consent rows). One choice returns every suggestion Claude Code sent, as the SDK
+ * asks of a host's "always allow" (`sdk.d.ts:231-239`) and as Claude Code's own row applies all it shows; a skill's are
+ * one choice each, as Claude Code's prompt offers the skill and its `name:*` family apart. A part Claude Code's prompt has
+ * no words for keeps Poly's (`polyWords`), so the choice names all it grants. A suggestion for no settings file Poly
+ * knows (`cliArg`) is left out. `cwd` is the folder Claude runs in, as its prompt names it, with `~` for the home folder.
+ */
+export function claudeLasting(tool: string, suggestions: PermissionUpdate[], cwd: string, home = os.homedir()): ClaudeLasting[] {
+  const usable = suggestions.filter(update => update.destination === 'session' || SETTINGS[update.destination]);
+  if (!usable.length) return [];
+  const where = code(cwd === home ? '~' : cwd.startsWith(`${home}/`) ? `~${cwd.slice(home.length)}` : cwd);
+  if (tool === 'Skill') {
+    return usable.map(update => {
+      const rule = update.destination === 'localSettings' ? oneRule(update, 'Skill') : null;
+      const name = rule?.ruleContent ?? '';
+      const words = !name || name.endsWith(' *') ? null
+        : name.endsWith(':*') ? `Yes, and don't ask again for ${code(name)} commands in ${where}` : `Yes, and don't ask again for ${code(name)} in ${where}`;
+      return { label: words ?? polyWords(update), updates: [update] };
+    });
+  }
+  const left = new Set(usable);
+  const parts: string[] = [];
+  const take = (picked: PermissionUpdate[], words: (picked: PermissionUpdate[]) => string | null) => {
+    const label = picked.length ? words(picked) : null;
+    if (!label) return;
+    parts.push(label);
+    for (const update of picked) left.delete(update);
+  };
+  const rules = (picked: PermissionUpdate[], toolName: string) => picked.filter(allows).flatMap(update => update.rules).filter(rule => rule.toolName === toolName).map(rule => rule.ruleContent ?? '');
+  const folders = (picked: PermissionUpdate[]) => picked.flatMap(update => (update.type === 'addDirectories' ? update.directories : []));
+  if (tool === 'Bash' || tool === 'PowerShell') {
+    // The shell's prompt: its command prefixes, the paths it may read and the folders it may reach, in one sentence.
+    take(usable.filter(update => near(update) && (update.type === 'addDirectories' ? update.directories.length > 0
+      : allows(update) && update.rules.every(rule => rule.ruleContent && (rule.toolName === tool ? prefix(rule.ruleContent) : rule.toolName === 'Read' && readPath(rule.ruleContent))))), picked => {
+      const commands = rules(picked, tool).map(prefix);
+      const places = [...folders(picked), ...rules(picked, 'Read').map(readPath)];
+      if (!commands.length) return folders(picked).length ? `Yes, and always allow access to ${list(places)} from this project` : `Yes, allow reading from ${list(places)} from this project`;
+      if (!places.length) return `Yes, and don't ask again for ${list(commands)} commands in ${where}`;
+      return places.length === 1 && commands.length === 1 ? `Yes, and allow access to ${list(places)} and ${list(commands)} commands` : `Yes, and allow ${list(places)} access and ${list(commands)} commands`;
+    });
+  } else {
+    // A file tool's prompt: accept edits, then folders, then paths to read, for the session; a web fetch's, its host; any
+    // other tool's, the tool itself in the project.
+    take(usable.filter(update => update.type === 'setMode' && update.destination === 'session' && update.mode === 'acceptEdits'),
+      () => 'Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session');
+    take(usable.filter(update => update.type === 'addDirectories' && update.destination === 'session' && update.directories.length > 0),
+      picked => `Yes, and always allow access to ${[...new Set(folders(picked))].map(code).join(', ')} for this session`);
+    take(usable.filter(update => update.destination === 'session' && allows(update) && update.rules.every(rule => rule.toolName === 'Read' && rule.ruleContent && readPath(rule.ruleContent))),
+      picked => `Yes, allow reading from ${list(rules(picked, 'Read').map(readPath))} during this session`);
+    take(usable.filter(update => update.destination === 'localSettings' && oneRule(update, 'WebFetch')?.ruleContent?.startsWith('domain:')),
+      picked => `Yes, and don't ask again for ${list(rules(picked, 'WebFetch').map(content => content.slice('domain:'.length)))}`);
+    if (tool === 'Monitor') {
+      take(usable.filter(update => near(update) && allows(update)),
+        picked => `Yes, and don't ask again for ${list(picked.filter(allows).flatMap(update => update.rules).map(rule => (rule.ruleContent ? `${rule.toolName}(${rule.ruleContent})` : rule.toolName)))}`);
+    }
+    take(usable.filter(update => update.destination === 'localSettings' && oneRule(update, tool)?.ruleContent === undefined && oneRule(update, tool) !== null),
+      () => `Yes, and don't ask again for ${code(tool)} commands in ${where}`);
+  }
+  // One row, its parts joined by "; " as Claude Code's own prompt joins them (`combineRows`: an edit outside the project
+  // reads "Yes, and switch to accept edits (…) for this session; Yes, and always allow access to /tmp/x for this session").
+  return [{ label: [...parts, ...[...left].map(polyWords)].join('; '), updates: usable }];
 }
 
 // The image types the Messages API takes (`Base64ImageSource.media_type`), told by their first bytes.
@@ -695,28 +790,24 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
       current = { ...current, mode: 'edit', plan: false };
       return { behavior: 'allow', updatedInput: input, ...(next ? { updatedPermissions: [{ type: 'setMode', mode: next, destination: 'session' }] } : {}) };
     }
-    // Each suggestion Claude Code sent with the request is one choice, named by what it grants and returned unchanged
-    // when taken: for the session, or a lasting rule in whichever settings file it names, which Claude Code writes
-    // (`sdk.d.ts:232-239`). A request marked `suppressAlwaysAllowRule` offers no lasting one (`:286-290`).
-    const offered = new Map<string, PermissionUpdate>();
-    const session: ApprovalChoice[] = [];
-    const always: ApprovalChoice[] = [];
-    for (const [index, update] of (request.suggestions ?? []).entries()) {
-      const grant = grants(update);
-      const where = SETTINGS[update.destination];
-      const choice: ApprovalChoice | null = update.destination === 'session' ? { id: `session-${index}`, kind: 'session', label: `${grant} for this chat` }
-        : where && !request.suppressAlwaysAllowRule ? { id: `always-${index}`, kind: 'always', label: `Always ${grant.charAt(0).toLowerCase()}${grant.slice(1)} in ${where} settings` }
-        : null;
-      if (!choice) continue;
-      offered.set(choice.id, update);
-      (choice.kind === 'session' ? session : always).push(choice);
-    }
+    // Claude Code's "don't ask again" choice, in its words, returning the suggestions it covers unchanged when taken;
+    // Claude Code writes each to the session or the settings file it names (`claudeLasting`). A request marked
+    // `suppressAlwaysAllowRule` offers none, not even for the session, as Claude Code saves nothing from its answer
+    // (`sdk.d.ts:286-290`).
+    const lasting = request.suppressAlwaysAllowRule ? [] : claudeLasting(toolName, request.suggestions ?? [], config.workspace);
+    const offered = new Map(lasting.map((choice, index) => [`lasting-${index}`, choice.updates]));
     const answer = await approval({
-      ...ask, choices: [{ id: 'once', kind: 'once', label: 'Approve' }, ...session, ...always, { id: 'deny', kind: 'deny', label: 'Deny' }],
+      ...ask, choices: [
+        { id: 'once', kind: 'once', label: 'Approve' },
+        ...lasting.map((choice, index): ApprovalChoice => ({
+          id: `lasting-${index}`, kind: choice.updates.every(update => update.destination === 'session') ? 'session' : 'always', label: choice.label,
+        })),
+        { id: 'deny', kind: 'deny', label: 'Deny' },
+      ],
     });
     if (!answer.allow) return { behavior: 'deny', message: refusal(answer.note) };
-    const update = answer.choice ? offered.get(answer.choice) : undefined;
-    return { behavior: 'allow', updatedInput: input, ...(update ? { updatedPermissions: [update] } : {}) };
+    const updates = answer.choice ? offered.get(answer.choice) : undefined;
+    return { behavior: 'allow', updatedInput: input, ...(updates ? { updatedPermissions: updates } : {}) };
   };
   // The session's own permission mode, as it last reported one outside plan mode (`reported`), else as its settings give it.
   let reported: PermissionMode | null = null;

@@ -14,8 +14,18 @@ final class MediaTranscription {
     }
     static var available: Bool { configured && SFSpeechRecognizer()?.supportsOnDeviceRecognition == true }
 
-    /// A dictation's own recording, a WAV (`Media.finishRecording`), read by its extension.
-    func recognize(data: String) async throws -> String {
+    /// The languages this Mac recognizes on-device, named in the person's own language, for Settings' Language.
+    static func languages() -> [[String: String]] {
+        SFSpeechRecognizer.supportedLocales().compactMap { locale -> [String: String]? in
+            guard SFSpeechRecognizer(locale: locale)?.supportsOnDeviceRecognition == true else { return nil }
+            let name = Locale.current.localizedString(forIdentifier: locale.identifier) ?? locale.identifier
+            return ["id": locale.identifier, "name": name]
+        }.sorted { ($0["name"] ?? "") < ($1["name"] ?? "") }
+    }
+
+    /// A dictation's own recording, a WAV (`Media.finishRecording`), read by its extension, in the chosen language
+    /// (none: the system's).
+    func recognize(data: String, language: String?) async throws -> String {
         guard Self.available else {
             throw Media.failure("On-device dictation is not available in this build or language.")
         }
@@ -38,14 +48,19 @@ final class MediaTranscription {
             "poly-dictation-\(UUID().uuidString).wav")
         try bytes.write(to: url, options: .atomic)
         defer { try? FileManager.default.removeItem(at: url) }
-        guard let recognizer = SFSpeechRecognizer(), recognizer.isAvailable, recognizer.supportsOnDeviceRecognition
+        let chosen = language.flatMap { $0.isEmpty ? nil : SFSpeechRecognizer(locale: Locale(identifier: $0)) }
+        guard let recognizer = chosen ?? SFSpeechRecognizer(), recognizer.isAvailable,
+            recognizer.supportsOnDeviceRecognition
         else {
-            throw Media.failure("On-device recognition is unavailable for the current language.")
+            throw Media.failure(
+                "On-device recognition is unavailable for the chosen language. Choose another in Settings.")
         }
         let request = SFSpeechURLRecognitionRequest(url: url)
         request.requiresOnDeviceRecognition = true
         request.shouldReportPartialResults = false
         request.taskHint = .dictation
+        // Punctuation as macOS's own dictation adds it (its Auto-punctuation, on by default).
+        request.addsPunctuation = true
         return try await withCheckedThrowingContinuation { continuation in
             pending = continuation
             task = recognizer.recognitionTask(with: request) { @Sendable [weak self] result, error in

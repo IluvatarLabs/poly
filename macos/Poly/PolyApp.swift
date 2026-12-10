@@ -41,7 +41,7 @@ private struct PolyCommands: Commands {
         // In place of New Window: one window shows Poly.
         CommandGroup(replacing: .newItem) {
             item("New Chat", "chat.new")
-            item("New Standalone Chat", "chat.standalone")
+            item("New General Chat", "chat.standalone")
             item("Open Folder…", "project.add")
             item("New Project…", "project.new-folder")
             item("Import Projects…", "project.import")

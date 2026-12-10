@@ -55,10 +55,12 @@ export interface MailboxHost {
   speaker: (chatId: string, token: string) => 'ok' | 'unknown' | { off: string } | 'unreachable';
   /** Queues the message in the target chat, as a follow-up from the sender, `hop` its place in its chain; answers at once. */
   deliver: (sender: string, target: string, text: string, hop: number) => Promise<string>;
+  /** Moves the asking chat to the folder as its running turn ends, else at once (`worktree-service.ts` `moveAsked`). */
+  move: (chatId: string, folder: string) => Promise<string>;
   title: (chatId: string) => string;
 }
 
-interface Request { v: 2; id: string; chat: string; token: string; op: 'list' | 'read' | 'send'; target?: string; limit?: number; text?: string }
+interface Request { v: 2; id: string; chat: string; token: string; op: 'list' | 'read' | 'send' | 'move'; target?: string; limit?: number; text?: string; folder?: string }
 
 export class MailboxService {
   readonly dir: string;
@@ -201,6 +203,11 @@ export class MailboxService {
         chat.agent, chat.project ? `project ${chat.project}` : null, chat.working ? 'working' : 'idle', chat.sideOf ? `side chat of ${chat.sideOf}` : null,
       ].filter(Boolean).join(' · '));
       return lines.length ? lines.join('\n') : 'No chats.';
+    }
+    if (request.op === 'move') {
+      const folder = typeof request.folder === 'string' ? request.folder.trim() : '';
+      if (!folder) throw new Error('Name the folder by its absolute path.');
+      return this.host.move(sender, folder);
     }
     const target = typeof request.target === 'string' ? request.target : '';
     if (!target) throw new Error('Name the chat by its id, from list_chats.');

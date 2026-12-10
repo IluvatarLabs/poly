@@ -76,6 +76,12 @@ export function cardBuilders(view, { planActions, hooksRead }) {
   // enabled in macOS or the element sets an explicit `tabindex`.
   const tabbable = list => { for (const control of list) control.tabIndex = 0; };
   const keyHint = text => { const hint = make('kbd', 'key-hint', text); hint.setAttribute('aria-hidden', 'true'); return hint; };
+  // A CLI's words with what it marks in backticks as code; words whose backticks do not pair stay as written.
+  const codeSpans = text => {
+    const parts = String(text).split('`');
+    if (parts.length % 2 === 0) return [String(text)];
+    return parts.map((part, index) => (index % 2 ? make('code', '', part) : part)).filter(part => part !== '');
+  };
   const asker = request => (request.sub ? make('p', 'card-asker', `${request.sub.name} asks`) : null);
   // Card heading displayed after the asking agent's logo mark.
   function head(request, title) {
@@ -190,39 +196,78 @@ export function cardBuilders(view, { planActions, hooksRead }) {
     }
     const choices = request.choices || [];
     const once = choices.find(choice => choice.kind === 'once');
-    const deny = choices.find(choice => choice.kind === 'deny');
+    // Deny and Esc are the agent's one-time refusal: for an ACP agent, the option its request marks `reject_once`, never
+    // `reject_always` (the agent's own kinds come with the request, `ask.options`); Claude Code and Codex offer one refusal.
+    const acpKind = id => (Array.isArray(ask.options) ? ask.options.find(option => option?.optionId === id)?.kind : undefined);
+    const deny = choices.find(choice => choice.kind === 'deny' && acpKind(choice.id) !== 'reject_always');
+    // Digits answer as the CLI's own prompt numbers its choices (Claude Code's "1. Yes", "2. Yes, and don't ask again
+    // for…", "3. No"; Codex's list alike): 1 Allow once, then each row, and Deny the last, past 9 rows the ones that do
+    // not fit taking none. None on a plan, and none where the CLI marks the request to open on its decline, whose prompt
+    // "takes no digit shortcut" (`sdk.d.ts`, `default_to_no`).
+    const numbered = !plan && !request.defaultDeny;
+    const rest = choices.filter(choice => choice !== once && choice !== deny);
+    const denyDigit = Math.min(rest.length + 2, 9);
     const controls = [];
     const take = (choice, allow) => answer(request.id, { allow, ...(choice ? { choice: choice.id } : {}), ...(!allow && note?.value.trim() ? { note: note.value.trim() } : {}) }, [...controls, ...(note ? [note] : [])]);
     const denyButton = button('btn card-deny', '', () => take(deny, false));
-    denyButton.append(make('span', '', plan ? 'Keep planning' : 'Deny'), keyHint('Esc'));
+    denyButton.append(make('span', '', plan ? 'Keep planning' : 'Deny'), keyHint('Esc'), ...(numbered ? [keyHint(String(denyDigit))] : []));
     controls.push(denyButton);
-    // Render each persistent-permission choice offered by the CLI in order at the start of the action row, with Deny and
-    // Allow once at the end. Only choices explicitly offered by the CLI are shown.
-    const lasting = choices.filter(choice => choice.kind === 'session' || choice.kind === 'always').map(choice => {
-      const control = button('btn card-choice', choice.label || (choice.kind === 'session' ? 'Allow this conversation' : 'Always allow'), () => take(choice, true));
+    const allowButton = button('btn btn-primary card-allow', '', () => take(once, true));
+    allowButton.append(make('span', '', plan ? 'Approve' : 'Allow once'), keyHint('⏎'), ...(numbered ? [keyHint('1')] : []));
+    // Every other choice the agent offers is a row of a list above the buttons, in its order, as the CLIs' prompts and
+    // Zed's list them: Claude Code's and Codex's lasting ones, an ACP agent's "always" options to allow and to reject
+    // alike. The agent's words, with what it marks in backticks (a rule, a folder, a command's start) as code, and the
+    // row's digit at its end.
+    const rows = rest.map((choice, index) => {
+      const control = button('card-choice', '', () => take(choice, choice.kind !== 'deny'));
+      const words = make('span', 'card-choice-words');
+      words.append(...codeSpans(choice.label || { once: 'Allow once', session: 'Allow this conversation', always: 'Always allow', deny: 'Deny' }[choice.kind] || ''));
+      control.append(words);
+      if (numbered && index + 2 < denyDigit) {
+        control.append(keyHint(String(index + 2)));
+        control.setAttribute('aria-keyshortcuts', String(index + 2));
+      }
       controls.push(control);
       return control;
     });
-    const allowButton = button('btn btn-primary card-allow', '', () => take(once, true));
-    allowButton.append(make('span', '', plan ? 'Approve' : 'Allow once'), keyHint('⏎'));
     controls.push(allowButton);
     if (noteButton) controls.push(noteButton);
+    if (rows.length) {
+      const list = make('div', 'card-choices');
+      list.append(...rows);
+      card.append(list);
+    }
     const actions = make('div', 'card-actions');
-    actions.append(...lasting, make('span', 'spacer'), ...(note ? [note, noteButton] : []), denyButton, allowButton);
+    actions.append(make('span', 'spacer'), ...(note ? [note, noteButton] : []), denyButton, allowButton);
     card.append(actions);
     tabbable(controls);
-    // With the card focused, ⏎ allows once unless the CLI marks the request to default to decline.
+    const byDigit = [allowButton, ...rows.slice(0, denyDigit - 2), denyButton];
+    if (numbered) {
+      allowButton.setAttribute('aria-keyshortcuts', 'Enter 1');
+      denyButton.setAttribute('aria-keyshortcuts', `Escape ${denyDigit}`);
+    }
     card.addEventListener('keydown', event => {
-      if (event.key !== 'Enter' || event.shiftKey || event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return;
-      if (event.target === note) { event.preventDefault(); denyButton.click(); return; }
-      if (event.target.closest('button, summary, input, textarea')) return;
+      if (event.shiftKey || event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return;
+      // With the card focused, ⏎ allows once unless the CLI marks the request to default to decline.
+      if (event.key === 'Enter') {
+        if (event.target === note) { event.preventDefault(); denyButton.click(); return; }
+        if (event.target.closest('button, summary, input, textarea')) return;
+        event.preventDefault();
+        if (!request.defaultDeny) allowButton.click();
+        return;
+      }
+      if (!numbered || !/^[1-9]$/.test(event.key) || event.target.closest('input, textarea')) return;
+      const control = byDigit[Number(event.key) - 1];
+      if (!control) return;
       event.preventDefault();
-      if (!request.defaultDeny) allowButton.click();
+      control.click();
     });
     return {
       node: card,
       deny: () => { if (!denyButton.disabled) denyButton.click(); return true; },
       focus: () => (request.defaultDeny ? denyButton : card).focus(),
+      // Whether a digit answers it (`cards.js` holds those keys for its first moment; a digit it ignores is typed on).
+      digits: numbered,
     };
   }
 

@@ -1,13 +1,18 @@
 // Chat-to-chat messages, switched on or off per CLI (Settings, Agents): the Poly chats MCP server
 // (`chats-mcp.ts`) in the CLI's own MCP settings, written and removed by the CLI's own means as the computer-use presets
 // are (`cua.ts`, `applyPresetToHarness`: `claude mcp add-json` and `remove` at the user's level, Codex's
-// `config/batchWrite`, `agy mcp add` and `remove`). Nothing of it reaches a CLI the person did not switch it on for.
+// `config/batchWrite`, `agy mcp add` and `remove`); for any other agent, which speaks ACP, in its sessions' own
+// `mcpServers`, the switch kept in the data folder (`acp-mcp.ts`). Nothing of it reaches a CLI the person did not switch it
+// on for.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { codexHome } from '../../server/explorer.ts';
 import { PolyError } from '../contract.ts';
+import { harnessAcp } from '../providers.ts';
+import type { AcpMcpServer } from '../worker-types.ts';
+import { acpMcpAgents, acpMcpOn, setAcpMcp } from './acp-mcp.ts';
 import { parse as parseToml } from 'smol-toml';
 import { MCP_NODE, applyPresetToHarness, readCodexState } from './cua.ts';
 import type { CodexRunner, IntegrationInput, IntegrationPrograms } from './integrations.ts';
@@ -33,8 +38,16 @@ const SPEC = {
   mcpConfig: { command: MCP_NODE, args: [CHATS_MCP_SCRIPT], env_vars: ['POLY_CHAT', 'POLY_MAILBOX'] },
 };
 
-/** For each CLI: whether the server is in its MCP settings and on; null where the CLI is not installed or could not be read. */
-export type ChatsState = Record<'claude' | 'codex' | 'antigravity', boolean | null>;
+/**
+ * For each CLI: whether the server is in its MCP settings and on; null where the CLI is not installed or could not be read.
+ * Each ACP agent switched on is there too, true (one absent is off).
+ */
+export type ChatsState = Record<'claude' | 'codex' | 'antigravity', boolean | null> & Record<string, boolean | null>;
+
+/** The server as an ACP session is given it (`mcpServers`), speaking for the chat `chat` (its id and token) into `mailbox`. */
+export function chatsServer(chat: string, mailbox: string): AcpMcpServer {
+  return { name: CHATS_SERVER, command: SPEC.mcpConfig.command, args: [...SPEC.mcpConfig.args], env: [{ name: 'POLY_CHAT', value: chat }, { name: 'POLY_MAILBOX', value: mailbox }] };
+}
 
 async function chatsState(cwd: string, programs: IntegrationPrograms, withCodex?: CodexRunner): Promise<ChatsState> {
   const on = (servers: { name: string; enabled?: boolean }[]) => servers.some(server => server.name === CHATS_SERVER && server.enabled !== false);
@@ -45,15 +58,21 @@ async function chatsState(cwd: string, programs: IntegrationPrograms, withCodex?
     claude: programs.claude ? on(readClaudeMcpServers(cwd).servers) : null,
     codex: codex.config ? Boolean(entry && typeof entry === 'object' && (entry as { enabled?: unknown }).enabled !== false) : null,
     antigravity: programs.antigravity ? on(readAntigravityMcpServers().servers) : null,
+    ...Object.fromEntries(acpMcpAgents('chats').map(agent => [agent, true])),
   };
 }
 
 export async function chatsAction(cwd: string, input: IntegrationInput, programs: IntegrationPrograms, withCodex?: CodexRunner): Promise<ChatsState> {
   if (input.action === 'list') return chatsState(cwd, programs, withCodex);
   if (input.action !== 'set') throw new PolyError('invalid', 'Choose list or set.');
-  if (input.agent !== 'claude' && input.agent !== 'codex' && input.agent !== 'antigravity') throw new PolyError('invalid', 'Choose Claude Code, Codex or Antigravity.');
   if (typeof input.enabled !== 'boolean') throw new PolyError('invalid', 'Choose on or off.');
-  await applyPresetToHarness(input.agent, SPEC, input.enabled, cwd, programs, withCodex);
+  const agent = input.agent as string | undefined;
+  if (agent === 'claude' || agent === 'codex' || agent === 'antigravity') await applyPresetToHarness(agent, SPEC, input.enabled, cwd, programs, withCodex);
+  else if (typeof agent === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(agent) && agent !== 'all') {
+    // Pi takes no MCP server from a client (pi-acp: `mcpCapabilities` off, its `session/new` drops `mcpServers`).
+    if (input.enabled && harnessAcp(agent).clientMcp === false) throw new PolyError('invalid', 'Pi takes no MCP servers from Poly, so it cannot message other chats.');
+    setAcpMcp('chats', agent, input.enabled);
+  } else throw new PolyError('invalid', 'Choose an agent.');
   return chatsState(cwd, programs, withCodex);
 }
 
@@ -75,10 +94,11 @@ const switchReads = new Map<string, { stamps: string; on: boolean }>();
  * reads them, at the moment a chat's process starts (`src/engine.ts`, `spawn`) and at each request it makes
  * (`mailbox-service.ts`): Claude Code's servers for the folder (its user and local entries in `.claude.json`, the
  * project's `.mcp.json`); Codex's `config.toml` in its home, where `config/batchWrite` writes the entry; Antigravity's
- * `mcp_config.json`. Each is read again only once a file's stamp changes. No other agent has it. A file that cannot be
- * read is off.
+ * `mcp_config.json`. Each is read again only once a file's stamp changes. Any other agent's, its switch in the data
+ * folder (`acp-mcp.ts`), off for one that takes no client's MCP servers (Pi). A file that cannot be read is off.
  */
 export function chatsOn(agent: string, cwd: string): boolean {
+  if (agent !== 'claude' && agent !== 'codex' && agent !== 'antigravity') return harnessAcp(agent).clientMcp !== false && acpMcpOn('chats', agent);
   const project = path.resolve(cwd) === path.resolve(os.homedir()) ? null : cwd;
   const files = agent === 'claude' ? [claudeJsonFile(), ...(project ? [path.join(project, '.mcp.json')] : [])]
     : agent === 'codex' ? [path.join(codexHome(), 'config.toml')]

@@ -1,7 +1,7 @@
 // On-device dictation (recorded in place and inserted at the composer caret with no dialog) and attachment previews.
 // Nothing initializes at page load.
 import { poly, shell } from './core.js';
-import { mediaCapabilities, setDictationState, setMediaBusy } from './final-media/controls.js';
+import { mediaCapabilities, setDictationLevel, setDictationState, setMediaBusy } from './final-media/controls.js';
 
 const { el, toast } = poly.ui;
 const native = () => window.webkit?.messageHandlers?.media;
@@ -21,6 +21,9 @@ let dictationMode = null, cancelDictation = null;
 let held = null, generation = 0, pendingGeneration = null, ending = Promise.resolve();
 
 const holding = () => poly.store.get('media-dictation-mode', 'toggle') === 'hold';
+// Settings › General › Dictation: the system's noise reduction (on unless turned off) and the language, none the system's.
+const noiseReduction = () => poly.store.get('media-noise-reduction', true) !== false;
+const language = () => String(poly.store.get('media-dictation-language', ''));
 const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
 
 export async function chooseMicrophone() {
@@ -40,6 +43,33 @@ export async function chooseMicrophone() {
   } });
 }
 
+// The meter's reads while it records, one each 100 ms (OpenWhispr's `getRecordingAudioLevel`, MIT): in the app, its
+// tap's loudest level since the last read; in a browser, an analyser's RMS (its `analyserRms`). A failed read ends the
+// meter, never the recording, whose own end reports its failure.
+function meter(stream) {
+  let stopped = false, timer, context, analyser, samples;
+  if (!native()) {
+    context = new AudioContext();
+    context.resume().catch(() => {});
+    analyser = context.createAnalyser();
+    analyser.fftSize = 2048;
+    context.createMediaStreamSource(stream).connect(analyser);
+    samples = new Float32Array(analyser.fftSize);
+  }
+  const read = async () => {
+    if (native()) return Number((await callNative('level')).level) || 0;
+    analyser.getFloatTimeDomainData(samples);
+    return Math.sqrt(samples.reduce((sum, value) => sum + value * value, 0) / samples.length);
+  };
+  const tick = () => read().then(level => {
+    if (stopped) return;
+    setDictationLevel(level);
+    timer = setTimeout(tick, 100);
+  }, error => { stopped = true; console.warn('Dictation level meter stopped:', error); });
+  tick();
+  return () => { stopped = true; clearTimeout(timer); context?.close().catch(() => {}); };
+}
+
 // In-place dictation (no modal dialog): the microphone button reflects recording state, and a second click, pressing
 // the shortcut again, releasing in Hold mode, or pressing Esc finishes recording and keeps the transcribed text. Words
 // transcribe on-device and insert at the caret with spacing before prior text so they can be edited before sending. A
@@ -47,18 +77,18 @@ export async function chooseMicrophone() {
 async function dictate(mode = 'toggle', gen = null, started = () => {}) {
   if (gen !== null && gen !== generation) return;
   const source = origin();
-  let stream, recognition, speechEnded, speechFailure, transcript = '', timer, finished;
+  let stream, recognition, speechEnded, speechFailure, transcript = '', timer, finished, endMeter;
   let stopping = false;
   const done = new Promise(resolve => { finished = resolve; });
   const stop = async keep => {
     if (stopping) return;
-    stopping = true; clearTimeout(timer);
+    stopping = true; clearTimeout(timer); endMeter?.();
     if (keep) setDictationState('transcribing');
     try {
       if (keep) {
         if (native()) {
           const recording = await callNative('stop');
-          transcript = (await callNative('transcribe', { data: recording.data })).text || '';
+          transcript = (await callNative('transcribe', { data: recording.data, language: language() })).text || '';
         } else {
           recognition.stop();
           await speechEnded;
@@ -75,7 +105,7 @@ async function dictate(mode = 'toggle', gen = null, started = () => {}) {
   dictationStarting = true;
   setDictationState('starting');
   try {
-    if (native()) await callNative('record', { microphone: String(poly.store.get('media-microphone', '')) });
+    if (native()) await callNative('record', { microphone: String(poly.store.get('media-microphone', '')), noiseReduction: noiseReduction() });
     else {
       recognition = new Speech(); recognition.processLocally = true; recognition.continuous = true; recognition.interimResults = false;
       const device = poly.store.get('media-browser-microphone', '');
@@ -92,12 +122,13 @@ async function dictate(mode = 'toggle', gen = null, started = () => {}) {
     cancelDictation = () => { stop(false); return true; };
     dictationStarting = false;
     setDictationState('recording');
+    endMeter = meter(stream);
     started();
     timer = setTimeout(() => stop(true), 60_000);
     if (finishWhenReady) { finishWhenReady = false; stop(true); }
     await done;
   } finally {
-    clearTimeout(timer); finishDictation = null; dictationStarting = false; finishWhenReady = false;
+    clearTimeout(timer); endMeter?.(); finishDictation = null; dictationStarting = false; finishWhenReady = false;
     // A start with no release (the palette's Dictation in Hold mode) ends with its dictation.
     dictationMode = null; cancelDictation = null; if (gen !== null && held?.gen === gen) held = null; started();
     if (native()) await callNative('cancel').catch(error => toast(error.message));

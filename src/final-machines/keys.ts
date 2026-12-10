@@ -37,8 +37,12 @@ import { parse as parseToml } from 'smol-toml';
 import { codexHome } from '../../server/explorer.ts';
 import { claudeKeyHeld, claudeProvider, swapClaudeKey } from './permissions.ts';
 import { chosen, filled, isGatewayGroup, keyGroup, matchAddress } from './provider-catalogue.ts';
+import { isKeyAgent, isProviderGroup, providerGroup, type KeyAgent } from './agent-keys.ts';
 
-export type KeyCli = 'claude' | 'codex';
+/** Claude Code and Codex, whose own settings name the key in use; and the agents carrying providers of their own (OpenCode,
+ *  Kilo, Pi), whose key in use is the one Poly last gave each through its own login (`agent-keys.json`): their stores are
+ *  never read (`agent-keys.ts`). */
+export type KeyCli = 'claude' | 'codex' | KeyAgent;
 /** A kept key. `out`: refused for it, a limit or an empty balance (`limit`) or the key itself (`refused`, `keyFault`). */
 interface Kept { id: string; name: string; key: string; out?: { why: 'limit' | 'refused'; at: string } }
 interface KeysFile { groups: Record<string, Kept[]> }
@@ -171,11 +175,17 @@ export function keyText(value: unknown): string | null {
 export class ProviderKeys {
   private readonly root: string;
   private readonly codexWrite: (provider: string, listed: string[], key: string) => Promise<boolean>;
+  private readonly agentWrite: (agent: KeyAgent, provider: string, key: string) => Promise<void>;
   /** Log a refused file once per engine run rather than on every turn. */
   private told = false;
-  constructor(root: string, codexWrite: (provider: string, listed: string[], key: string) => Promise<boolean>) {
+  /** Each key-carrying agent's count of changes to the keys Poly gave it this run: a process started before one is started
+   *  again at its next turn that holds no work (`src/engine.ts` `give`), as the agent reads its keys as it starts. */
+  private readonly revisions = new Map<string, number>();
+  constructor(root: string, codexWrite: (provider: string, listed: string[], key: string) => Promise<boolean>,
+    agentWrite: (agent: KeyAgent, provider: string, key: string) => Promise<void> = async () => { throw new PolyError('unavailable', 'This agent takes no key from Poly.'); }) {
     this.root = root;
     this.codexWrite = codexWrite;
+    this.agentWrite = agentWrite;
     // A write interrupted by process kill could leave a temporary file with keys in it. Built under the data folder's
     // lock (`src/engine.ts`, `lockDataFolder` first), so before anything reads keys, no write of this engine's is under way.
     let names: string[] = [];
@@ -263,13 +273,85 @@ export class ProviderKeys {
     }
     return held;
   }
-  /** The keys each CLI's own file holds now: Claude Code's settings, and each of Codex's tables saved by a maker's name. */
+  /** The keys each CLI's own file holds now: Claude Code's settings, and each of Codex's tables saved by a maker's name; and
+   *  the keys Poly last gave OpenCode, Kilo and Pi, where still in its list. */
   private held(): Held[] {
     const claude = this.claudeHeld();
-    return [...(claude ? [claude] : []), ...this.codexHeld()];
+    return [...(claude ? [claude] : []), ...this.codexHeld(), ...this.agentHeld()];
   }
   private heldBy(cli: KeyCli, provider?: string): Held | null {
+    if (isKeyAgent(cli)) return this.agentHeld().find(item => item.cli === cli && item.provider === provider) ?? null;
     return cli === 'claude' ? this.claudeHeld() : this.codexHeld().find(item => item.provider === provider) ?? null;
+  }
+
+  /** `agent-keys.json`: for each key-carrying agent, each provider's key Poly last gave it, by its id in the list (never a
+   *  key). One not of that shape, or unreadable, is none. */
+  private get agentsFile(): string { return path.join(this.root, 'agent-keys.json'); }
+  private agentHolds(): Record<string, Record<string, string>> {
+    let parsed: unknown;
+    try { parsed = JSON.parse(fs.readFileSync(this.agentsFile, 'utf8')); } catch { return {}; }
+    if (!plain(parsed)) return {};
+    const out: Record<string, Record<string, string>> = {};
+    for (const [agent, providers] of Object.entries(parsed)) {
+      if (!isKeyAgent(agent) || !plain(providers)) continue;
+      out[agent] = Object.fromEntries(Object.entries(providers).filter(([, id]) => text(id))) as Record<string, string>;
+    }
+    return out;
+  }
+  private setAgentHold(agent: KeyAgent, provider: string, id: string | null): void {
+    const all = this.agentHolds();
+    const own = { ...(all[agent] ?? {}) };
+    if (id) own[provider] = id; else delete own[provider];
+    all[agent] = own;
+    const temporary = `${this.agentsFile}.${process.pid}.tmp`;
+    fs.writeFileSync(temporary, `${JSON.stringify(all, null, 2)}\n`, { mode: 0o600 });
+    fs.renameSync(temporary, this.agentsFile);
+    this.revisions.set(agent, this.revision(agent) + 1);
+  }
+  private agentHeld(data?: KeysFile): Held[] {
+    const holds = this.agentHolds();
+    if (!Object.keys(holds).length) return [];
+    const groups = (data ?? this.read()).groups;
+    const out: Held[] = [];
+    for (const [agent, providers] of Object.entries(holds)) {
+      for (const [provider, id] of Object.entries(providers)) {
+        const group = providerGroup(provider);
+        const kept = groups[group]?.find(each => each.id === id);
+        if (kept) out.push({ cli: agent as KeyAgent, group, key: kept.key, provider });
+      }
+    }
+    return out;
+  }
+  /** The providers Poly gave `agent` a key of. */
+  agentProviders(agent: KeyAgent): string[] { return Object.keys(this.agentHolds()[agent] ?? {}); }
+  /** The changes to the keys Poly gave `agent` this run (`revisions`). */
+  revision(agent: string): number { return this.revisions.get(agent) ?? 0; }
+
+  /**
+   * A key typed in an agent's key window (OpenCode, Kilo, Pi): given to the agent through its own login first, then kept
+   * in the provider's list, last (one kept already is out no more), and held as the one Poly gave it. Every such key is
+   * kept from the first, as Poly cannot read the agent's own store to keep it when a second comes. A keys file Poly cannot
+   * read refuses it before the agent is given anything.
+   */
+  async agentSave(agent: KeyAgent, provider: string, typed: string): Promise<void> {
+    const group = providerGroup(provider);
+    this.read();
+    await this.agentWrite(agent, provider, typed);
+    const data = this.read();
+    const list = (data.groups[group] ??= []);
+    let kept = list.find(each => each.key === typed);
+    if (kept) delete kept.out;
+    else {
+      kept = { id: newId(), name: nameAfter(list.map(each => each.name)), key: typed };
+      list.push(kept);
+    }
+    this.write(data);
+    this.setAgentHold(agent, provider, kept.id);
+  }
+  /** The agent no longer holds a key of `provider` from Poly (its own logout ran); the kept keys stay. */
+  agentForget(agent: KeyAgent, provider: string): void {
+    if (this.agentHolds()[agent]?.[provider]) this.setAgentHold(agent, provider, null);
+    else this.revisions.set(agent, this.revision(agent) + 1);
   }
 
   /** Each held key of `group` that the list lacks is added to it, Claude Code's first, each named as the next key. */
@@ -305,9 +387,11 @@ export class ProviderKeys {
         keys.push({ id: heldId(one), name, inUse: [one.cli], out: null });
       }
       if (!keys.length) continue;
-      // A maker's group: its id, its key page and, for a plan whose address holds fields, that address (`keyGroup`).
+      // A maker's group: its id, its key page and, for a plan whose address holds fields, that address (`keyGroup`); a
+      // provider of the key-carrying agents' own, its id (`agent-keys.ts` `providerGroup`).
+      if (isProviderGroup(group)) { out.push({ id: group, maker: null, keyPage: null, provider: group.slice('provider:'.length), keys }); continue; }
       const [maker, keyPage] = isGatewayGroup(group) ? [null, null] : group.split(' ');
-      out.push({ id: group, maker, keyPage, keys });
+      out.push({ id: group, maker, keyPage: keyPage ?? null, ...(maker === 'openrouter' ? { provider: 'openrouter' } : {}), keys });
     }
     return out;
   }
@@ -315,6 +399,11 @@ export class ProviderKeys {
   /** A key's value put in each CLI of `holders`, as its Save put the one in use, where its setting holds one of `listed`. */
   private async put(holders: Held[], listed: string[], key: string): Promise<void> {
     for (const one of holders) {
+      if (isKeyAgent(one.cli)) {
+        await this.agentWrite(one.cli, one.provider!, key);
+        this.setAgentHold(one.cli, one.provider!, (this.read().groups[one.group] ?? []).find(each => each.key === key)?.id ?? null);
+        continue;
+      }
       const done = one.cli === 'claude' ? swapClaudeKey(listed, key) : await this.codexWrite(one.provider!, listed, key);
       if (!done) throw new PolyError('conflict', `${one.cli === 'claude' ? 'Claude Code' : 'Codex'}’s settings changed since they were read. Open this dialog again.`);
     }
@@ -368,7 +457,7 @@ export class ProviderKeys {
       list.splice(to, 0, key);
     } else if (input.action === 'use') {
       // Use now: the person chooses this key for the CLI whose dialog it is, which holds one of this provider's keys.
-      const cli = input.cli === 'codex' ? 'codex' : 'claude';
+      const cli: KeyCli = input.cli === 'codex' ? 'codex' : isKeyAgent(input.cli) ? input.cli : 'claude';
       const there = held.filter(item => item.cli === cli && item.group === input.group);
       if (!there.length) throw new PolyError('unavailable', 'Save this provider first.');
       delete key.out;

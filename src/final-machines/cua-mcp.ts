@@ -12,6 +12,14 @@ import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { POLY_VERSION } from '../version.ts';
 
+/**
+ * The helper app the Mac app names (`POLY_CUA_APP`, `macos/Poly/Engine.swift`), on this Mac alone; null in the browser
+ * backup and on other machines. Read once here, the first of the computer-use modules to load, and dropped from the
+ * environment so that no child inherits it (`cua.ts`, the `poly-cua` preset; `services/cua-stream.ts`, the helper).
+ */
+export const CUA_HELPER_APP = process.platform === 'darwin' ? process.env.POLY_CUA_APP || null : null;
+delete process.env.POLY_CUA_APP;
+
 export interface CuaSocketPaths {
   socketPath: string;
   tokenPath: string;
@@ -156,34 +164,28 @@ interface JsonRpcRequest {
   params?: Record<string, unknown>;
 }
 
+/** The tools, word for word those of PolyCUA's own MCP server (`macos/PolyCUA/CuaMcp.swift`); change both together. */
 const MCP_TOOLS = [
   {
     name: 'cua_apps',
-    description:
-      'List running macOS desktop applications and visible windows available for background automation. Credential managers and security apps are excluded by default.',
-    inputSchema: {
-      type: 'object',
-      properties: {},
-      additionalProperties: false,
-    },
+    description: 'List running macOS apps and their windows that computer use may act on (password and security apps are left out).',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
     name: 'cua_snapshot',
     description:
-      'Capture a compact macOS accessibility tree with deterministic @e1 element refs (and optional JPEG preview) for a target app by pid or bundleId.',
+      "Read an app's window as a compact accessibility tree: one line per control with an @eN ref that stays the same across snapshots while the control does.",
     inputSchema: {
       type: 'object',
       properties: {
-        pid: { type: 'integer', description: 'Target application process ID (from cua_apps).' },
-        bundleId: { type: 'string', description: 'Target application bundle ID (e.g. com.apple.finder).' },
-        includeScreenshot: {
+        pid: { type: 'integer', description: "The app's process ID (from cua_apps)." },
+        bundleId: { type: 'string', description: "The app's bundle ID, e.g. com.apple.finder." },
+        includeScreenshot: { type: 'boolean', description: 'Also return a scaled JPEG of the window (default false).' },
+        boxes: {
           type: 'boolean',
-          description: 'Include a scaled JPEG window preview (default false to keep token cost low).',
+          description: "Add each control's (x,y wxh) in screen points, for actions at coordinates (default false).",
         },
-        maxElements: {
-          type: 'integer',
-          description: 'Maximum interactive accessibility elements to return (20-500, default 250).',
-        },
+        maxElements: { type: 'integer', description: 'Most controls to list (20-500, default 250).' },
       },
       additionalProperties: false,
     },
@@ -191,30 +193,23 @@ const MCP_TOOLS = [
   {
     name: 'cua_act',
     description:
-      'Perform a background non-focus-stealing desktop action (click, doubleClick, rightClick, type, key, scroll) against a macOS app via CGEvent postToPid without stealing your cursor or window focus.',
+      "Act on a macOS app in the background, without taking the pointer or focus. On a ref, prefer press (the control's own AXPress) and setValue (sets a field's value). Shortcuts that quit an app, log out, lock the screen, open Force Quit or empty the Trash are refused.",
     inputSchema: {
       type: 'object',
       required: ['action'],
       properties: {
-        pid: { type: 'integer', description: 'Target application process ID.' },
-        bundleId: { type: 'string', description: 'Target application bundle ID.' },
-        action: {
-          type: 'string',
-          enum: ['click', 'doubleClick', 'rightClick', 'type', 'key', 'scroll'],
-          description: 'Action to execute.',
-        },
-        ref: { type: 'string', description: 'Element ref from cua_snapshot (e.g. @e1).' },
-        x: { type: 'number', description: 'Screen X coordinate in points when not targeting a ref.' },
-        y: { type: 'number', description: 'Screen Y coordinate in points when not targeting a ref.' },
-        text: { type: 'string', description: 'Unicode text to type when action is "type".' },
-        key: { type: 'string', description: 'Key name (return, tab, escape, space, a-z, f1-f12) when action is "key".' },
-        modifiers: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'Optional modifiers for key chords: command, shift, option, control.',
-        },
-        deltaY: { type: 'integer', description: 'Vertical scroll lines when action is "scroll" (negative scrolls down).' },
-        deltaX: { type: 'integer', description: 'Horizontal scroll lines when action is "scroll".' },
+        pid: { type: 'integer', description: "The app's process ID." },
+        bundleId: { type: 'string', description: "The app's bundle ID." },
+        action: { type: 'string', enum: ['click', 'doubleClick', 'rightClick', 'press', 'setValue', 'type', 'key', 'scroll'] },
+        ref: { type: 'string', description: 'A ref from cua_snapshot, e.g. @e1; press and setValue need one.' },
+        x: { type: 'number', description: 'Screen X in points, without a ref.' },
+        y: { type: 'number', description: 'Screen Y in points, without a ref.' },
+        value: { type: 'string', description: 'The value for setValue.' },
+        text: { type: 'string', description: 'The text for type.' },
+        key: { type: 'string', description: 'The key for key: return, tab, escape, space, delete, arrows, a-z, 0-9, f1-f12.' },
+        modifiers: { type: 'array', items: { type: 'string' }, description: 'Modifiers for key: command, shift, option, control.' },
+        deltaY: { type: 'integer', description: 'Lines to scroll; negative scrolls down.' },
+        deltaX: { type: 'integer', description: 'Lines to scroll sideways.' },
       },
       additionalProperties: false,
     },
@@ -222,12 +217,8 @@ const MCP_TOOLS = [
   {
     name: 'cua_status',
     description:
-      'Read live Poly macOS CUA session state (active, paused, human takeover, kill switch) and Accessibility / Screen Recording permission status.',
-    inputSchema: {
-      type: 'object',
-      properties: {},
-      additionalProperties: false,
-    },
+      "Computer use's state (active, paused, taken over, stopped) and its Accessibility and Screen Recording permissions.",
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
 ] as const;
 
@@ -239,12 +230,12 @@ async function callMcpTool(name: string, args: Record<string, unknown>): Promise
   try {
     if (name === 'cua_apps') {
       const result = await callCuaSocket('apps', {}, 5_000);
-      return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+      return { content: [{ type: 'text', text: JSON.stringify(result) }] };
     }
     if (name === 'cua_status') {
       // `driver`, the processes that last acted (the engine's, to name the chat acting, `cua-stream.ts`), is not the agent's.
       const { driver: _driver, ...result } = await callCuaSocket('state', {}, 3_000);
-      return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+      return { content: [{ type: 'text', text: JSON.stringify(result) }] };
     }
     if (name === 'cua_snapshot') {
       const params: Record<string, unknown> = {
@@ -255,7 +246,9 @@ async function callMcpTool(name: string, args: Record<string, unknown>): Promise
       const screenshot = typeof result.screenshot === 'string' && result.screenshot ? result.screenshot : null;
       const summary = { ...result };
       delete summary.screenshot;
-      const content: Record<string, unknown>[] = [{ type: 'text', text: JSON.stringify(summary, null, 2) }];
+      // The helper's own lines (`CuaEngine.snapshot` `text`): the window, then one line per control.
+      const text = typeof result.text === 'string' ? result.text : JSON.stringify(summary);
+      const content: Record<string, unknown>[] = [{ type: 'text', text }];
       if (screenshot) {
         content.push({
           type: 'image',
@@ -267,7 +260,7 @@ async function callMcpTool(name: string, args: Record<string, unknown>): Promise
     }
     if (name === 'cua_act') {
       const result = await callCuaSocket('act', args, 15_000);
-      return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+      return { content: [{ type: 'text', text: JSON.stringify(result) }] };
     }
     return { isError: true, content: [{ type: 'text', text: `Unknown tool: ${name}` }] };
   } catch (error) {

@@ -159,7 +159,7 @@ export function mentionParts({ view, textBeforeCaret, selection, poly, mention, 
       // if the fetch fails, leave Poly's own commands intact.
       mention.offered = { key, names: new Set(commands.flatMap(command => [command.name, ...command.aliases].map(name => name.toLowerCase()))) };
       take(commands, result?.note || null);
-    }, () => take([], `${view.agentName(agent)}'s commands show once it is running in this chat.`));
+    }, () => take([], `Couldn’t load ${view.agentName(agent)}’s commands`));
   }
   const noteRow = text => make('p', 'mention-note', text);
   const headingRow = text => { const node = make('p', 'mention-heading', text); node.setAttribute('role', 'presentation'); return node; };

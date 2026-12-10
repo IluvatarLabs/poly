@@ -440,7 +440,7 @@ async function openChatWorktreeMenu(anchor, chatId, project) {
     {
       label: 'Choose folder…',
       run: async () => {
-        const chosen = await chooseChatFolder(chatId, current);
+        const chosen = await chooseChatFolder(chatId, current, project.connection || null);
         if (!chosen || bareRoot(chosen) === current) return;
         await switchTo(chosen, baseName(chosen));
       },
@@ -489,7 +489,7 @@ function chatMenuItems(anchor, chatId, extra, tail = []) {
   const project = shell.projectById(chat.project);
   const running = chat.status === 'running';
   const why = resumeRefusal(chat);
-  const canSwitchWorktree = Boolean(project && project.repo && !project.connection && !project.standalone);
+  const canSwitchWorktree = Boolean(project && project.repo && !project.standalone);
   return [...(shell.columns.items?.(chatId) || []),
     { label: 'Rename chat…', key: side ? null : keyOf('chat.rename'), run: () => renameChat(chatId) },
     { label: chat.pinned ? 'Unpin chat' : 'Pin chat', key: side ? null : keyOf('chat.pin'), run: () => pinChat(chatId).catch(shell.fail) },
@@ -598,6 +598,11 @@ export function tagMenu(anchor, chatId) {
   menu(anchor, tagItems(chatId));
   return true;
 }
+// `agent`'s entry (`AgentInfo`) on the machine `chat` runs on; null where that machine lists none.
+export const agentOn = (chat, agent) => poly.agentsOf(chat?.project || poly.state.project?.id).find(item => item.id === agent) || null;
+// Whether `agent`'s session resumes in a terminal: Claude Code, Codex and Antigravity by the engine's own command, any
+// other agent by the one its entry names (`AgentInfo.resume`) on the chat's machine.
+export const resumesInTerminal = (chat, agent) => agent === 'claude' || agent === 'codex' || agent === 'antigravity' || Boolean(agentOn(chat, agent)?.resume);
 // Returns a user-facing reason if the chat cannot currently be resumed in a terminal, or null if ready.
 export function resumeRefusal(chat) {
   if (!chat) return 'Nothing to resume yet';
@@ -607,7 +612,7 @@ export function resumeRefusal(chat) {
   const agent = chat.agent || (typeof chat.last === 'object' ? chat.last?.agent : null) || null;
   if (chat.status === 'running' || work > 0) return 'Stop the turn to resume it in a terminal';
   if (!agent || chat.empty) return 'Nothing to resume yet';
-  if (agent !== 'claude' && agent !== 'codex' && agent !== 'antigravity') return 'Only Claude Code, Codex and Antigravity sessions resume in a terminal';
+  if (!resumesInTerminal(chat, agent)) return `${agentOn(chat, agent)?.name || agentName(agent)} has no command to resume a session in a terminal`;
   return null;
 }
 // Ask the engine for the CLI resume command (wrapping remote chats in `ssh -t`) and retire any idle worker first.
@@ -871,7 +876,7 @@ export function mount() {
   const { commands } = poly;
   poly.on('summary', summary => { if (summary?.id && isSideChat(summary)) sideSummaries.set(summary.id, summary); });
   commands.register('projects.open', { title: 'Projects', run: openProjects });
-  commands.register('chat.standalone', { title: 'New Chat Without a Project', key: '⌥⌘O', run: () => newStandaloneChat().catch(shell.fail) });
+  commands.register('chat.standalone', { title: 'New General Chat', key: '⌥⌘O', run: () => newStandaloneChat().catch(shell.fail) });
   commands.register('chat.fork', { title: 'Fork Chat…', run: () => poly.state.chatId ? forkChat(poly.state.chatId).catch(shell.fail) : false });
   commands.register('chat.open-terminal', { title: 'Open CLI in Terminal', run: () => (poly.state.chatId ? openChatInTerminal(poly.state.chatId).catch(shell.fail) : false) });
   // `project.add` with a path argument adds it directly without opening the folder picker (e.g. Dock drop), waiting for ready.

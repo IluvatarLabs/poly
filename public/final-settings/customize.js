@@ -1,4 +1,4 @@
-// Customize (skills, commands, sub-agents, hooks and instructions across Claude, Codex, and Antigravity):
+// Customize (skills, commands, sub-agents, hooks and instructions across Claude, Codex, Antigravity, OpenCode, Kilo and Pi):
 // mounts both inline inside Settings › Extensions › Customize (`mountCustomizePanel`) and as a quick page (`openCustomize`).
 import { poly, shell } from '../core.js';
 import { agentMark } from '../marks.js';
@@ -12,8 +12,15 @@ const TABS = [
   ['instructions', 'Instructions', 'instructions'],
 ];
 const LEVELS = { user: 'User', project: 'Project', local: 'Local', managed: 'Managed', plugin: 'Plugin' };
-const AGENT_NAMES = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity' };
-const AGENT_CHIPS = [['', 'All'], ['claude', 'Claude'], ['codex', 'Codex'], ['antigravity', 'Antigravity']];
+const AGENT_NAMES = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity', opencode: 'OpenCode', kilo: 'Kilo', 'pi-acp': 'Pi' };
+// Claude, Codex and Antigravity always, as before; OpenCode, Kilo and Pi where installed on this Mac, their own folders
+// read by the engine (`customize.ts` `ownAgentItems`).
+const OWN_CHIPS = [['opencode', 'OpenCode'], ['kilo', 'Kilo'], ['pi-acp', 'Pi']];
+const agentChipsShown = () => [['', 'All'], ['claude', 'Claude'], ['codex', 'Codex'], ['antigravity', 'Antigravity'],
+  ...OWN_CHIPS.filter(([id]) => (poly.state.agents || []).some(agent => agent.id === id && agent.installed))];
+// What each agent keeps a file of, which New makes where it looks (`customize.ts` `placeFor`).
+const MAKES = { skill: ['claude', 'codex', 'antigravity', 'opencode', 'kilo', 'pi-acp'], command: ['claude', 'opencode', 'kilo', 'pi-acp'],
+  agent: ['claude', 'codex', 'antigravity', 'opencode', 'kilo'], hook: ['claude', 'codex', 'antigravity'], instructions: ['claude', 'codex', 'antigravity', 'opencode', 'kilo', 'pi-acp'] };
 const button = (label, run, attrs = {}) => el('button', { type: 'button', class: 'btn', ...attrs, onclick: run }, label);
 const boxed = node => el('span', { class: 'select-box' }, node, icon('chevron-down'));
 
@@ -41,7 +48,7 @@ export function buildCustomizePanel({ initialTab = 'skills', onClose = null } = 
     }, label, el('span', { class: 'settings-tab-count' }))));
 
   const agentChips = el('div', { class: 'segmented settings-agent-tabs', role: 'group', 'aria-label': 'Filter by agent' },
-    ...AGENT_CHIPS.map(([id, label]) => el('button', {
+    ...agentChipsShown().map(([id, label]) => el('button', {
       type: 'button', 'aria-pressed': String(selectedAgent === id), dataset: { agent: id },
       onclick: () => { selectedAgent = id; draw(); },
     }, id ? agentMark(id, AGENT_NAMES[id]) : null, label)));
@@ -123,7 +130,7 @@ export function buildCustomizePanel({ initialTab = 'skills', onClose = null } = 
 
   async function create() {
     const kind = TABS.find(([key]) => key === activeTab)[2];
-    const agents = kind === 'command' ? ['claude'] : ['claude', 'codex', 'antigravity'];
+    const agents = (MAKES[kind] || []).filter(id => agentChipsShown().some(([chip]) => chip === id));
     const name = el('input', { class: 'input', autocomplete: 'off', 'aria-label': 'Name', placeholder: kind === 'command' ? 'review-pr' : 'my-skill', required: true });
     name.spellcheck = false;
     const agent = el('select', { 'aria-label': 'Agent' }, ...agents.map(id => el('option', { value: id }, AGENT_NAMES[id] || id)));

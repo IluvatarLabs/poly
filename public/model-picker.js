@@ -8,7 +8,7 @@
 // agent's effort is its own thought level, in its own words ("Medium thinking"), picked into `options` under the
 // selector's id (its values are not Poly's effort names).
 // Also provides `@` model mention completions, `/reasoning` & `/fast` helpers, and `createModelControl` for Settings.
-import { settingsForHost, shell } from './core.js';
+import { poly, settingsForHost, shell } from './core.js';
 import { agentMark } from './marks.js';
 import { makersOf } from './final-settings/provider-catalogue.js';
 
@@ -23,9 +23,216 @@ export const optionName = (name, selector) => {
   return bare.charAt(0).toUpperCase() + bare.slice(1);
 };
 
-// Each machine's ACP agents' settings lists as last read by any picker (`<connection>:<agent>`), with which a picker made
-// anew (Settings draws its controls again as each list arrives) starts, reading again once, rather than with nothing.
-const acpLists = new Map();
+// ---- The lists, one per machine and agent for the whole page ----------------------------------------------------------
+// Every picker (the message box's, a side chat's, Settings' controls) reads and draws the same lists: an ACP agent's is its
+// machine's (`@acp:<connection>:<agent>`, its own lists hold no project), Claude's and Codex's their project's or control's
+// scope (`<scope>:<agent>`, `scopeKey`). A list read again anywhere redraws every picker in place (`watchers`).
+const lists = new Map();
+// Per list: how to ask for it, when it last answered, the read under way, and what failed.
+const listAsks = new Map();
+const listAt = new Map();
+const listReads = new Map();
+const listFailures = new Map();
+const watchers = new Set();
+// A list this old is read again (`refresh=1`) when a menu shows it and when the window comes back to the front, as the
+// agent's own providers and enabled models may have changed meanwhile.
+const STALE_MS = 30_000;
+const stale = key => Date.now() - (listAt.get(key) || 0) > STALE_MS;
+
+// ---- Makers: one naming for every surface (the model menu, its search, Settings' Manage models) -------------------------
+// A maker's slug in a gateway's model ids (OpenRouter's, as OpenCode and Kilo list them without the gateway's
+// "Maker: model" names) in the words OpenRouter itself names that maker, aliases as one: "meta-llama" and "meta" as Meta.
+export const MAKERS = {
+  'ai21': 'AI21', 'aionlabs': 'AionLabs', 'alibaba': 'Alibaba', 'allenai': 'AllenAI', 'amazon': 'Amazon',
+  'anthropic': 'Anthropic', 'arcee-ai': 'Arcee AI', 'baidu': 'Baidu', 'bytedance': 'ByteDance',
+  'bytedance-seed': 'ByteDance Seed', 'cohere': 'Cohere', 'deepcogito': 'Deep Cogito', 'deepseek': 'DeepSeek',
+  'google': 'Google', 'ibm-granite': 'IBM', 'ibm': 'IBM', 'inception': 'Inception', 'kwaipilot': 'Kwaipilot',
+  'liquid': 'LiquidAI', 'meituan': 'Meituan', 'meta': 'Meta', 'meta-llama': 'Meta', 'microsoft': 'Microsoft',
+  'minimax': 'MiniMax', 'mistral': 'Mistral', 'mistralai': 'Mistral', 'moonshotai': 'MoonshotAI', 'morph': 'Morph',
+  'nousresearch': 'Nous', 'nvidia': 'NVIDIA', 'openai': 'OpenAI', 'opengvlab': 'OpenGVLab', 'openrouter': 'OpenRouter',
+  'perplexity': 'Perplexity', 'prime-intellect': 'Prime Intellect', 'qwen': 'Qwen', 'stepfun': 'StepFun',
+  'stepfun-ai': 'StepFun', 'tencent': 'Tencent', 'thedrummer': 'TheDrummer', 'tngtech': 'TNG', 'x-ai': 'xAI',
+  'xiaomi': 'Xiaomi', 'z-ai': 'Z.ai', 'aion-labs': 'AionLabs', 'cognitivecomputations': 'Cognitive Computations',
+  'inclusionai': 'inclusionAI', 'kt': 'KT', 'particle-ai': 'Particle AI', 'prism-ml': 'Prism ML', 'radixark': 'RadixArk',
+  'rekaai': 'Reka AI', 'ricursiveai': 'Ricursive AI', 'sakana': 'Sakana AI', 'sao10k': 'Sao10K',
+  'thinkingmachines': 'Thinking Machines', 'quiverai': 'QuiverAI', 'paperinstruments': 'Paper Instruments',
+};
+// An unknown slug title-cased ("foo-labs" as "Foo Labs"), never shown raw.
+export const makerName = slug => MAKERS[slug.toLowerCase()] || slug.split(/[-_]/).filter(Boolean).map(word => word[0].toUpperCase() + word.slice(1)).join(' ');
+// The maker of a gateway's model: its `family`, else the vendor of a `<gateway>/<vendor>/<model>` id less its alias mark
+// ("~"); named as the gateway names it before its model ("Anthropic: Claude Opus 4.5", `name` being the model's name
+// without its provider before it), else by its slug through `MAKERS`; null for a model of the gateway's own. The gateway's
+// own word wins over the id's slug, so that "meta" and "meta-llama" read as one "Meta", "ibm-granite" as "IBM".
+export function modelMaker({ id, family, name }, providerId) {
+  const parts = String(id || '').split('/');
+  const slug = typeof family === 'string' && family ? family : parts.length >= 3 && parts[0] === providerId ? parts[1].replace(/^~/, '') : null;
+  if (!slug) return null;
+  const words = String(name || '');
+  const cut = words.indexOf(': ');
+  return cut > 0 ? words.slice(0, cut) : makerName(slug);
+}
+// Models by maker (`makerFor`, `modelMaker`'s name or null), one maker under one heading however a gateway spells it
+// ("amazon", "Amazon"), by the name it gives in words; a model of the gateway's own under null.
+export function byMaker(members, makerFor) {
+  const families = new Map();
+  const spelled = new Map();
+  const bare = text => text.toLowerCase().replace(/[^a-z0-9]/g, '');
+  for (const row of members) {
+    const said = makerFor(row);
+    const known = said ? spelled.get(bare(said)) : null;
+    const family = known && (known !== known.toLowerCase() || said === said.toLowerCase()) ? known : said;
+    if (said) spelled.set(bare(said), family);
+    if (known && family !== known) { families.set(family, families.get(known)); families.delete(known); }
+    if (!families.has(family)) families.set(family, []);
+    families.get(family).push(row);
+  }
+  return families;
+}
+// A gateway's models fold by maker where it holds more than this many from more than one maker.
+export const GATEWAY_ROWS = 20;
+// An agent's providers in one order, the model menu's and Settings' Manage models': plans, then free, then pay per token,
+// then gateways (models of several makers); within each, by name, so that the order holds whatever order the agent's own
+// list gives (OpenCode's swapped two providers between two readings of the same configuration).
+export const providerRank = ({ plan, free, gateway }) => (plan ? 0 : gateway ? 3 : free ? 1 : 2);
+export const byProviderRank = (a, b) => a.rank - b.rank || String(a.name).localeCompare(String(b.name));
+// Figure 1's folds, unsearched: a free provider's first `FREE_ROWS` models, then "N more free models"; a gateway's first
+// `MAKER_ROWS` makers, then "N more makers…", the makers figure 1 shows above its fold first (`LEADING_MAKERS`), then
+// those with the most models. A fold that would hide one row alone does not fold.
+const FREE_ROWS = 5;
+const MAKER_ROWS = 10;
+const LEADING_MAKERS = new Set(['anthropic', 'deepseek', 'google', 'meta', 'mistral', 'moonshotai', 'openai', 'qwen', 'xai', 'zai']);
+const bareWord = text => String(text || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+// Reads a list (`ask`: `{ agent, address, own, connection, machine }`), showing what it held meanwhile; with `refresh`, the engine
+// reads it again from the agent itself. Asks made while one is under way wait on it, but for a refresh or one `after` a
+// change the engine told of, which follow it.
+function readList(key, ask, { refresh = false, after = false } = {}) {
+  listAsks.set(key, ask);
+  const running = listReads.get(key);
+  if (running && !refresh && !after) return running;
+  const read = (async () => {
+    if (running) await running.catch(() => {});
+    const before = JSON.stringify(lists.get(key) ?? null);
+    const hadFailure = listFailures.get(key) || null;
+    try {
+      // Just connected to a provider: read again (`rereadAfterConnect`); its slow second ask waits on the same reading.
+      const again = refresh || (ask.own && rereadWanted(ask.agent, ask.connection));
+      const join = ask.address.includes('?') ? '&' : '?';
+      let data = await poly.get(again ? `${ask.address}${join}refresh=1` : ask.address);
+      // An ACP agent's list still read (Kilo's takes 13 s): what is known now, then the list once it is read.
+      const keep = answer => {
+        lists.set(key, { models: Array.isArray(answer?.models) ? answer.models : [], effort: answer?.effort || null, selectors: Array.isArray(answer?.selectors) ? answer.selectors : [],
+          ...(answer?.pending ? { pending: true } : {}), ...(answer?.signedIn === false ? { signedIn: false } : {}) });
+      };
+      if (data?.pending) {
+        if (!lists.has(key) || !lists.get(key).models.length) { keep(data); tell(key, ask.agent, true); }
+        data = await poly.get(`${ask.address}${join}wait=1`);
+      }
+      keep(data);
+      listAt.set(key, Date.now());
+      if (ask.own) rereadAnswered(ask.agent, ask.connection, data);
+      // What failed where an ACP agent's settings list names nothing, as for a list that could not be read.
+      if (data?.error && !data.models?.length) listFailures.set(key, data.error);
+      else listFailures.delete(key);
+    } catch (error) {
+      listFailures.set(key, error.message);
+    } finally {
+      if (listReads.get(key) === read) listReads.delete(key);
+      tell(key, ask.agent, JSON.stringify(lists.get(key) ?? null) !== before || (listFailures.get(key) || null) !== hadFailure);
+    }
+  })();
+  listReads.set(key, read);
+  tell(key, ask.agent, false);
+  return read;
+}
+// Every picker redraws; listeners elsewhere (headers naming models, Settings' rows) hear `models` once a list changed.
+function tell(key, agent, changed) {
+  for (const watch of watchers) watch(key);
+  // The usage popup's and panel's Refresh turn with the lists (`usage.js` `drawRefresh`).
+  shell.emit('lists', key);
+  if (changed) shell.emit('models', agent);
+}
+/**
+ * The one refresh (the model menu's, the usage popup's and Settings' per-agent Refresh): every list a picker has read,
+ * or those of `agent` and/or the machine `connection` names (null: this Mac), read again from the agents themselves, and
+ * every agent's plan usage with them (`poly.usage.refreshEverything`, `usage.js`). Resolves once every list answered.
+ */
+export function refreshLists({ agent = null, connection, usage = true } = {}) {
+  const asked = [...listAsks].filter(([, ask]) => (!agent || ask.agent === agent) && (connection === undefined || ask.machine === (connection || null)));
+  if (usage) poly.usage?.refreshEverything?.();
+  return Promise.all(asked.map(([key, ask]) => readList(key, ask, { refresh: true })));
+}
+// Whether a list of `agent` is being read again; any agent's, without one.
+export const listsBusy = (agent = null) => [...listReads.keys()].some(key => !agent || key.endsWith(`:${agent}`));
+// The window back to the front: the list each picker shows for its chosen agent, where stale (`STALE_MS`).
+const fronts = new Set();
+window.addEventListener('focus', () => {
+  for (const front of fronts) {
+    const wanted = front();
+    if (wanted && stale(wanted[0]) && !listReads.has(wanted[0])) readList(wanted[0], wanted[1], { refresh: true });
+  }
+});
+// A model's provider as its agent's own list names it (`provider`, an id or `{ id, name }`, and `providerName`; an older
+// list's `<provider>/<model>` id), with its plan where it is one (`plan`: true, or the plan's name); else null.
+function rowProvider(row) {
+  const raw = row?.id || row?.model || row?.value || '';
+  if (!raw) return null;
+  const given = row.provider;
+  const plan = typeof row.plan === 'string' && row.plan ? row.plan : row.plan === true ? true : null;
+  const id = given && typeof given === 'object' ? given.id || null : typeof given === 'string' ? given : null;
+  const name = (given && typeof given === 'object' ? given.name : null) || row.providerName || null;
+  if (id || name) return { id: id || name, name: name || id, plan };
+  const cut = raw.indexOf('/');
+  return cut > 0 ? { id: raw.slice(0, cut), name: raw.slice(0, cut), plan } : null;
+}
+// What an ACP agent runs a model on, from its machine's list (`lists`), for the usage rows (`usage.js`): its provider's
+// name and, where it is a plan, the plan's name (`plan`); `model` null for the model it runs with none picked. Null where
+// the list is not read or names no provider.
+function providerFacts(agent, model = null, connection = null) {
+  const listed = lists.get(`@acp:${connection || ''}:${agent}`)?.models || [];
+  const row = model ? listed.find(item => [item.id, item.model, item.value].includes(model)) : listed.find(item => item.isDefault === true);
+  const provider = rowProvider(row);
+  return provider ? { id: provider.id, name: provider.name, plan: provider.plan === true ? provider.name : provider.plan, free: row.free === true } : null;
+}
+// Full access the first time it is picked on this Mac, in any box (the message box, a side chat, Compare): asked once, as
+// Codex asks before its own, and never again once turned on (`full-access-confirmed`). True where it may go on.
+export async function confirmFull(agentName) {
+  if (poly.store.get('full-access-confirmed', false) === true) return true;
+  const yes = await poly.ui.confirm({ title: 'Turn on Full access?', body: `${agentName} will run every tool and command without asking you first.`, confirm: 'Turn on' });
+  if (yes) poly.store.set('full-access-confirmed', true);
+  return Boolean(yes);
+}
+// The providers an ACP agent's list holds on a machine (`{ id, name, plan }`, in its order), for the limit row's offers
+// (`composer.js` `referral`); null where its list is not read, could not be read, or is still being read: unknown.
+function providerList(agent, connection = null) {
+  const key = `@acp:${connection || ''}:${agent}`;
+  const listed = lists.get(key);
+  if (!listed || listed.pending || listFailures.has(key) || !listed.models.length) return null;
+  return [...new Map(listed.models.map(rowProvider).filter(Boolean).map(provider => [provider.id, provider])).values()];
+}
+// An agent's list on a machine as Settings › Agents shows it (no project), the same list every picker draws: `list` what is
+// known (`{ models, effort, selectors, pending }`, else null), `read` asks for it (with `refresh`, from the agent itself),
+// `failure` what a read could not get; every listener hears each answer (`lists`, `models`). `own`: an ACP agent other
+// than Antigravity, whose list is its machine's whatever the project.
+function machineList(agent, { connection = null, own = false } = {}) {
+  const key = own ? `@acp:${connection || ''}:${agent}` : `${connection ? `@${connection}` : '-'}:${agent}`;
+  const address = `/api/providers/${encodeURIComponent(agent)}/models${connection ? `?connection=${encodeURIComponent(connection)}` : ''}`;
+  return { key, ask: { agent, own, connection: connection || null, machine: connection || null, address } };
+}
+Object.assign(poly.models, {
+  refresh: options => refreshLists(options), busy: listsBusy, provider: providerFacts, providers: providerList,
+  list: (agent, where) => lists.get(machineList(agent, where).key) ?? null,
+  read: (agent, where = {}) => { const { key, ask } = machineList(agent, where); return readList(key, ask, { refresh: Boolean(where.refresh) }); },
+  failure: (agent, where) => listFailures.get(machineList(agent, where).key) || null,
+});
+// A provider saved in Settings › Agents (`final-settings/provider-catalogue.js`), or connected through the agent's own
+// login: its lists read again from it, once for the page, showing what they held meanwhile.
+poly.on('provider', event => { if (event?.agent) refreshLists({ agent: event.agent, connection: event.connection ?? undefined, usage: false }); });
+// The engine's word that an agent's lists changed on a machine (`EngineEvent` `agent-lists`: its own sign-in or
+// configuration files, a refresh, a session reporting models): each list of it read, as the engine now holds it.
+poly.on('agent-lists', event => {
+  if (!event?.agent) return;
+  for (const [key, ask] of listAsks) if (ask.agent === event.agent && ask.machine === (event.connection || null)) readList(key, ask, { after: true });
+});
 // Agents a provider was just connected to through their own CLI in a terminal tab (Settings' "Set up…"), whose end Poly
 // does not see: each ask of their list reads it again (`refresh=1`) until the list changes or ten minutes pass.
 const rereads = new Map();
@@ -52,11 +259,9 @@ export function rereadAnswered(agent, connection, answer) {
 // a project (Settings); `only` restricts the picker to a single agent.
 export function createPicker(view, composer, { heading = null, project: inProject = true, only = null, projectId: fixedProjectId = null } = {}) {
   const { poly, make, button, svg, enc } = view;
-  const catalog = new Map();
-  const fetching = new Set();
-  const failures = new Map();
+  // The page's lists (`lists`): what this picker reads and draws, by `keyOf`.
+  const catalog = lists;
   let scope = null;
-  const seeded = new Set();
   let query = '';
   let highlighted = -1;
   let saving = false;
@@ -64,6 +269,8 @@ export function createPicker(view, composer, { heading = null, project: inProjec
   let purpose = null;
   // Turn signature last rendered into the open popover, so an open picker redraws when a turn starts or finishes.
   let drawnFor = null;
+  // The search last drawn (`draw`), by which a new one starts from the top of its results.
+  let drawnQuery = '';
 
   const popup = make('div', 'picker-popover model-control');
   popup.setAttribute('popover', 'auto');
@@ -144,8 +351,25 @@ export function createPicker(view, composer, { heading = null, project: inProjec
   rail.setAttribute('role', 'toolbar');
   rail.setAttribute('aria-orientation', 'vertical');
   rail.setAttribute('aria-label', 'Agents');
+  // Beside the search, the one refresh (`refreshLists`): every agent's providers and models read again from the agents
+  // themselves, and every plan's usage with them; it turns while they are read, and every picker redraws in place.
+  const refreshButton = button('icon-btn picker-refresh', '', () => { refreshLists().catch(() => {}); draw(); });
+  refreshButton.append(svg('refresh'));
+  refreshButton.title = 'Refresh models and providers';
+  refreshButton.setAttribute('aria-label', 'Refresh models and providers');
+  const head = make('div', 'picker-head');
+  head.append(search, refreshButton);
+  // The agent's models in Settings › Agents (its "Edit models…"; `poly.settings.manageModels` where Settings offers it).
+  const manageRow = button('picker-row picker-foot picker-foot-next', 'Manage models…', () => {
+    const agent = listedAgent();
+    const connection = view.connection() || null;
+    close();
+    Promise.resolve(poly.settings.manageModels ? poly.settings.manageModels(agent, connection) : poly.settings.open('agents'))
+      .catch(error => (view.fail || shell.fail)(error.message));
+  });
+  manageRow.hidden = true;
   const body = make('div', 'picker-body');
-  body.append(title, search, status, list, customToggle, custom, providerRow);
+  body.append(title, head, status, list, customToggle, custom, providerRow, manageRow);
   popup.append(rail, body);
   // The agent whose models the menu lists while no search is typed.
   let railAgent = null;
@@ -171,7 +395,10 @@ export function createPicker(view, composer, { heading = null, project: inProjec
   const idOf = row => row.id || row.model || row.value || '';
   const nameOf = row => row.displayName || row.name || idOf(row) || 'Default model';
   const scopeKey = () => (inProject ? scope || poly.state.project?.id : fixedProjectId || (view.connection?.() ? `@${view.connection()}` : '-'));
-  const keyOf = agent => `${scopeKey()}:${agent}`;
+  // An ACP agent's list is its machine's, whatever the project (`lists`).
+  const keyOf = agent => (isGeneric(agent) ? `@acp:${view.connection?.() || ''}:${agent}` : `${scopeKey()}:${agent}`);
+  const fetching = { has: agent => listReads.has(keyOf(agent)) };
+  const failures = { has: agent => listFailures.has(keyOf(agent)), get: agent => listFailures.get(keyOf(agent)) };
   const isAcp = id => view.isAcp(id);
   const hasModelList = id => !isAcp(id) || id === 'antigravity';
   // An ACP agent other than Antigravity (whose controls are Poly's unified ones): its list is its settings list.
@@ -213,7 +440,8 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     if (rail.hidden) return;
     const focused = rail.contains(document.activeElement);
     rail.replaceChildren(...railAgents().map(agent => {
-      const pick = button('picker-rail-agent', '', () => { railAgent = agent.id; highlighted = -1; draw(); rail.querySelector('[aria-pressed="true"]')?.focus(); });
+      // Its list from the top, the row ⏎ takes (its first) in view.
+      const pick = button('picker-rail-agent', '', () => { railAgent = agent.id; highlighted = -1; freshen(agent.id); draw(); list.scrollTop = 0; rail.querySelector('[aria-pressed="true"]')?.focus(); });
       pick.append(view.mark(agent.id));
       pick.title = agent.name;
       pick.setAttribute('aria-label', agent.name);
@@ -265,7 +493,9 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     // is "Model default", never the same word as Poly's "Default", the level it runs with none picked.
     const named = value => optionName((running ? live.options.find(option => option.value === value)?.name : null) || listed?.effort?.labels?.[value] || value, name);
     const label = value => (/^default$/i.test(named(value)) ? 'Model default' : named(value));
-    return { id, name, values, label, standard: row?.defaultReasoningEffort || null };
+    // Its own "default" as the level it runs with none picked is Poly's "Default" alone, never "Default (Model default)".
+    const standard = row?.defaultReasoningEffort && !/^default$/i.test(named(row.defaultReasoningEffort)) ? row.defaultReasoningEffort : null;
+    return { id, name, values, label, standard };
   }
   const chosenRow = () => rowFor(composer.selection().agent, composer.selection().model);
   // A Codex model of a maker's, `<model>@<provider id>` (the engine's `codexModel`): its model and its maker's name, read by
@@ -281,10 +511,10 @@ export function createPicker(view, composer, { heading = null, project: inProjec
   // as its "{{model}} (unavailable)" (`dialog.model.unavailable`); else its name, or the id it was given.
   function wordsOf(agent, id) {
     const row = rowFor(agent, id);
-    if (row) return row.providerName ? `${row.providerName} / ${nameOf(row)}` : nameOf(row);
+    if (row) return withProvider(agent, row);
     const maker = makerOf(agent, id);
     if (!maker) return isGeneric(agent) && acpGone(agent, id) ? `${id} (unavailable)` : String(id);
-    return gone(agent, id) ? `${maker.model} (unavailable)` : `${maker.name} / ${maker.model}`;
+    return gone(agent, id) ? `${maker.model} (unavailable)` : `${maker.name} · ${maker.model}`;
   }
   // An ACP agent's model it no longer offers: not in its live session's list while one runs, else not in its settings
   // list, read in full (not while a reading is under way).
@@ -341,7 +571,7 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     const raw = composer.cliDefaults?.(agentId)?.defaultModel;
     if (!raw && isGeneric(agentId)) {
       const row = defaultRow(agentId);
-      return row ? `Default (${nameOf(row)})` : 'Default model';
+      return row ? `Default (${withProvider(agentId, row)})` : 'Default model';
     }
     if (!raw) return 'Default model';
     const direct = rowFor(agentId, raw);
@@ -372,6 +602,41 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     return [{ id: '', displayName: defaultModelLabel(agent.id) }, ...reported];
   }
   const modelOf = agent => (agent === composer.selection().agent ? composer.selection().model : view.chat()?.agents?.[agent]?.model);
+  // ---- Providers, plans and families (an ACP agent's list: OpenCode's, Kilo's, Pi's) ------------------------------------
+  // A model's provider (`rowProvider`); null for Claude's and Codex's lists, which read as they always have.
+  const providerOf = (agent, row) => (isGeneric(agent) && row && idOf(row) ? rowProvider(row) : null);
+  // A model's name under its provider: its own, without the provider an older list put before it.
+  function bareName(row, provider) {
+    const name = nameOf(row);
+    if (!provider) return name;
+    for (const prefix of [`${provider.name}/`, `${provider.id}/`, `${provider.name} · `, `${provider.name} / `]) if (name.startsWith(prefix)) return name.slice(prefix.length);
+    const tail = ` (${provider.id})`;
+    return name.endsWith(tail) ? name.slice(0, -tail.length) : name;
+  }
+  // The maker of a gateway's model (OpenRouter's, Kilo's), by the one rule every surface names makers by (`modelMaker`);
+  // null for a model of the gateway's own.
+  function familyOf(row, provider) { return modelMaker({ id: idOf(row), family: row.family, name: bareName(row, provider) }, provider.id); }
+  // A model's name under its maker's heading, without the maker the gateway put before it (in any case: "amazon: " under "Amazon").
+  const inFamily = (row, provider, family) => {
+    const name = bareName(row, provider);
+    return family && name.toLowerCase().startsWith(`${family.toLowerCase()}: `) ? name.slice(family.length + 2) : name;
+  };
+  // A model in words where more than one is named: "OpenRouter · Claude Sonnet 4.5", one provider name for all agents.
+  const withProvider = (agent, row) => { const provider = providerOf(agent, row); return provider ? `${provider.name} · ${bareName(row, provider)}` : row.providerName ? `${row.providerName} · ${nameOf(row)}` : nameOf(row); };
+  // The makers opened of a gateway's, each folded until opened or searched (T3 Code's sub-provider headings), where it
+  // holds more than `GATEWAY_ROWS` models from more than one maker.
+  const openFamilies = new Set();
+  // The agent's recent picks (`remember`), newest first, as rows of its list: at most five.
+  function recentRows(agent, all) {
+    const picks = poly.store.get('recent-models', []).filter(item => item?.agent === agent.id && item.model);
+    const rows = [];
+    for (const pick of picks) {
+      const row = all.find(item => idOf(item) && [item.id, item.model, item.value].includes(pick.model));
+      if (row && !rows.includes(row)) rows.push(row);
+      if (rows.length === 5) break;
+    }
+    return rows;
+  }
 
   // ---- Plan usage limit detection ------------------------------------------------------------------------------------
   const exhausted = rows => rows.some(row => row.used >= 100 || row.status === 'rejected');
@@ -388,71 +653,40 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     if (last?.agent === agent && last.error?.category === 'limit' && (!model || model === modelOf(agent)) && !free) return true;
     return exhausted(windows(agent, model));
   }
-  async function fetchModels(agent) {
+  // How this picker asks for an agent's list: an ACP agent's from its machine (`?connection=`), whatever the project;
+  // Claude's and Codex's for the project's folder or the control's machine. Null where there is nothing to ask yet.
+  function askFor(agent) {
     const project = inProject ? scope || poly.state.project?.id : fixedProjectId;
-    if (inProject && !project) return;
-    // An ACP agent's list is its machine's, the project's or the control's (`?connection=`), whatever its folder.
+    if (inProject && !project) return null;
     const own = isGeneric(agent);
-    const targetProject = own ? null : project;
-    const targetConnection = own || !inProject ? view.connection?.() || null : null;
-    const key = keyOf(agent);
-    const before = JSON.stringify(catalog.get(key) ?? null);
-    fetching.add(agent);
-    try {
-      const params = new URLSearchParams();
-      if (targetProject) params.set('projectId', targetProject);
-      if (targetConnection) params.set('connection', targetConnection);
-      // Just connected to a provider: read again (`rereadAfterConnect`); its slow second ask waits on the same reading.
-      const reread = own && rereadWanted(agent, targetConnection);
-      const query = params.toString();
-      const address = `/api/providers/${enc(agent)}/models${query ? `?${query}` : ''}`;
-      let data = await poly.get(reread ? `${address}${query ? '&' : '?'}refresh=1` : address);
-      // An ACP agent's list still read (Kilo's takes 13 s): what is known now, then the list once it is read.
-      const keep = answer => {
-        const entry = { models: Array.isArray(answer?.models) ? answer.models : [], effort: answer?.effort || null, selectors: Array.isArray(answer?.selectors) ? answer.selectors : [], ...(answer?.pending ? { pending: true } : {}) };
-        catalog.set(key, entry);
-        if (own && (entry.models.length || entry.selectors.length || !entry.pending)) acpLists.set(`${targetConnection || ''}:${agent}`, entry);
-      };
-      if (data?.pending) {
-        keep(data);
-        if (isOpen()) draw();
-        update();
-        data = await poly.get(`${address}${query ? '&' : '?'}wait=1`);
-      }
-      keep(data);
-      if (own) rereadAnswered(agent, targetConnection, data);
-      // What failed where an ACP agent's settings list names nothing, as for a list that could not be read.
-      if (data?.error && !data.models?.length) failures.set(agent, data.error);
-      else failures.delete(agent);
-    } catch (error) {
-      failures.set(agent, error.message);
-    } finally {
-      fetching.delete(agent);
-      // An ACP agent's list asked again at each opening and answered as before redraws nothing.
-      const changed = !own || JSON.stringify(catalog.get(key) ?? null) !== before || failures.has(agent);
-      if (isOpen()) draw();
-      update();
-      // Notify listeners so existing UI using raw model IDs (headers, switch dividers) can redraw with display names.
-      if (changed) shell.emit('models', agent);
-    }
+    const connection = own || !inProject ? view.connection?.() || null : null;
+    const params = new URLSearchParams();
+    if (!own && project) params.set('projectId', project);
+    if (connection) params.set('connection', connection);
+    const query = params.toString();
+    return { agent, own, connection, machine: view.connection?.() || null, address: `/api/providers/${enc(agent)}/models${query ? `?${query}` : ''}` };
   }
-  // Fetch each agent's model list once per project scope (cached by the engine; retried on menu open after failure).
+  // Reads an agent's list into the page's (`readList`); every picker redraws as it answers.
+  function fetchModels(agent, options = {}) {
+    const ask = askFor(agent);
+    return ask ? readList(keyOf(agent), ask, options) : Promise.resolve();
+  }
+  // Fetch each agent's model list once per scope (cached by the engine; retried on menu open after failure).
   // Skip disconnected remote hosts (retrying on `connection`) and wait until remote host agents are listed (`agents`).
   function preload(retry = false) {
     if (inProject && !poly.state.project) return;
     if (view.away?.() || (view.connection?.() && !view.agents().length)) return;
-    let known = false;
     for (const agent of agents()) {
-      // An ACP agent's list another picker read on this machine, at once, then read again.
-      const last = isGeneric(agent.id) && !catalog.has(keyOf(agent.id)) ? acpLists.get(`${view.connection?.() || ''}:${agent.id}`) : null;
-      if (last) { catalog.set(keyOf(agent.id), last); seeded.add(agent.id); known = true; }
-      if (seeded.delete(agent.id) && !fetching.has(agent.id)) { fetchModels(agent.id); continue; }
       if (catalog.has(keyOf(agent.id)) || fetching.has(agent.id) || (failures.has(agent.id) && !retry)) continue;
       fetchModels(agent.id);
     }
     // The foot's row for Claude Code says "Add" or "Change" by what its settings name (`providerWords`).
     if (inProject && agents().some(agent => agent.id === 'claude')) readClaudeKind();
-    if (known) update();
+  }
+  // A list shown in the menu, read again from the agent where it is older than `STALE_MS` (its providers or enabled
+  // models may have changed), showing what it held meanwhile.
+  function freshen(agent) {
+    if (stale(keyOf(agent)) && !fetching.has(agent) && catalog.has(keyOf(agent))) fetchModels(agent, { refresh: true });
   }
 
   // ---- Effort levels (Default plus the model's supported levels) -----------------------------------------------------
@@ -466,7 +700,9 @@ export function createPicker(view, composer, { heading = null, project: inProjec
       // The model the chat runs: its pick, else an older chat's pick of it in `options` (`olderPick`).
       const own = acpEffort(selection.agent, selection.model || olderPick(selection));
       const current = own.id ? selection.options?.[own.id] || null : null;
-      const list = own.values.map(value => ({ value, label: own.label(value) }));
+      // Settings' "Efforts in the effort menu" hides an agent's own by `<agent>:<value>`; the one picked stays.
+      const hiddenOwn = poly.store.get('hidden-efforts', []);
+      const list = own.values.filter(value => value === current || !hiddenOwn.includes(`${selection.agent}:${value}`)).map(value => ({ value, label: own.label(value) }));
       if (current && !own.values.includes(current)) list.push({ value: current, label: own.label(current) });
       // Off where the control cannot carry an ACP agent's own effort (`createModelControl` without `acpOptions`), and, as
       // for Claude's and Codex's, in Settings' one-agent control while its "Default model" is chosen.
@@ -625,8 +861,14 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     popup.style.top = up ? 'auto' : `${anchor.bottom + 8}px`;
     popup.style.bottom = up ? `${window.innerHeight - anchor.top + 8}px` : 'auto';
   }
-  const matches = (agent, row) => !query || [nameOf(row), idOf(row), row.description, agent.name, row.providerName].some(text => String(text || '').toLowerCase().includes(query));
-  function optionRow(agent, row) {
+  const matches = (agent, row) => {
+    if (!query) return true;
+    const provider = providerOf(agent.id, row);
+    return [nameOf(row), idOf(row), row.description, agent.name, row.providerName, provider?.name, provider && familyOf(row, provider)].some(text => String(text || '').toLowerCase().includes(query));
+  };
+  // `label`: its words in a group (the model's name under its provider), else the model in full words (`withProvider`);
+  // `where`: its provider at the row's right, while searching. A free model of an agent's own list says "Free".
+  function optionRow(agent, row, label = null, where = null) {
     const option = button('picker-row', '', () => choose(agent, row));
     option.setAttribute('role', 'option');
     option.setAttribute('aria-selected', String(selected(agent, row)));
@@ -635,9 +877,13 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     // Another agent cannot take over a running turn: the user must stop the turn first.
     const otherWhileRunning = view.chat()?.status === 'running' && agent.id !== composer.selection().agent;
     option.disabled = saving || otherWhileRunning;
-    const limited = hasModelList(agent.id) && reached(agent.id, idOf(row) || null);
-    // A maker's model named as the model control and the status bar name it, "Z.ai / glm-5.4" (`wordsOf`).
-    option.append(svg('check'), make('span', 'picker-row-name', row.providerName ? `${row.providerName} / ${nameOf(row)}` : nameOf(row)), make('span', 'picker-row-tag', limited ? 'Usage limit reached' : ''));
+    // Every agent's: an ACP agent reports no plan usage, but its last turn's limit marks its model as any agent's does.
+    const limited = reached(agent.id, idOf(row) || null);
+    const free = !limited && isGeneric(agent.id) && row.free === true;
+    // A maker's model named as the model control and the status bar name it, "Z.ai · glm-5.4" (`wordsOf`).
+    option.append(svg('check'), make('span', 'picker-row-name', label ?? (idOf(row) ? withProvider(agent.id, row) : nameOf(row))),
+      ...(where ? [make('span', 'picker-row-where', where)] : []),
+      make('span', `picker-row-tag${free ? ' picker-row-free' : ''}`, limited ? 'Usage limit reached' : free ? 'Free' : ''));
     return option;
   }
   const navigable = () => [...list.querySelectorAll('.picker-row')].filter(row => row.dataset.nav === 'true' && !row.disabled);
@@ -650,6 +896,141 @@ export function createPicker(view, composer, { heading = null, project: inProjec
   // What of the chat a drawn menu shows: whether a turn runs (another agent's rows are off meanwhile) and how the last
   // ended (a model at its limit).
   const turnOf = () => { const chat = view.chat(); return chat ? `${chat.status}:${chat.turn?.id || ''}:${chat.last?.turn || ''}:${chat.last?.status || ''}` : ''; };
+  // A heading inside an agent's list: "Recent", a provider's name with its plan marked ("Plan" on every plan, its name
+  // saying so or not, as figure 1: "Z.AI Coding Plan  Plan", one tag to scan for), or "Pay per token" (`paid`).
+  function groupHead(name, plan = null, paid = false) {
+    const head = make('div', 'picker-group');
+    head.setAttribute('role', 'presentation');
+    head.append(make('span', 'picker-group-name', name));
+    const tag = typeof plan === 'string' && plan !== name ? plan : plan ? 'Plan' : paid ? 'Pay per token' : '';
+    if (tag) head.append(make('span', 'picker-group-tag', tag));
+    return head;
+  }
+  // A maker's models inside a gateway, folded: its name and how many, opened in place by a click or ⏎.
+  function familyRow(key, name, count, open) {
+    const row = button('picker-row picker-family', '', () => {
+      if (openFamilies.has(key)) openFamilies.delete(key); else openFamilies.add(key);
+      const at = navigable().indexOf(row);
+      draw();
+      highlight(at, false);
+    });
+    row.dataset.nav = 'true';
+    row.setAttribute('aria-expanded', String(open));
+    row.append(svg('chevron-down'), make('span', 'picker-row-name', name), make('span', 'picker-row-tag', String(count)));
+    return row;
+  }
+  // A gateway's models by maker (`byMaker`); a model of the gateway's own under null.
+  function familiesOf(members, provider) { return byMaker(members, row => familyOf(row, provider)); }
+  // The providers of `shown` (models of an agent's), in the one order (`providerRank`, `byProviderRank`), each one's kind
+  // read from all the agent's models, so that neither a search nor Recent moves a provider; `rows`, its models of `shown`
+  // in the agent's order.
+  function rankedGroups(agent, shown) {
+    const showing = new Set(shown);
+    const groups = new Map();
+    for (const row of [...rowsOf(agent).filter(item => idOf(item) && !showing.has(item)), ...shown]) {
+      const provider = providerOf(agent.id, row) || { id: '', name: agent.name, plan: null };
+      if (!groups.has(provider.id)) groups.set(provider.id, { provider, all: [], rows: [] });
+      groups.get(provider.id).all.push(row);
+    }
+    for (const row of shown) groups.get((providerOf(agent.id, row) || { id: '' }).id).rows.push(row);
+    return [...groups.values()].filter(group => group.rows.length).map(group => {
+      const gateway = [...familiesOf(group.all, group.provider).keys()].filter(Boolean).length > 1;
+      const rank = providerRank({ plan: Boolean(group.provider.plan), free: group.all.some(row => row.free === true), gateway });
+      return { ...group, families: familiesOf(group.rows, group.provider), gateway, rank, name: group.provider.name };
+    }).sort(byProviderRank);
+  }
+  // A fold of figure 1's ("54 more free models", "11 more makers…"), opened in place by a click or ⏎ until the menu opens
+  // again (`unfolded`).
+  const unfolded = new Set();
+  function moreRow(key, words) {
+    const row = button('picker-row picker-more', '', () => {
+      unfolded.add(key);
+      const at = navigable().indexOf(row);
+      draw();
+      highlight(at, false);
+    });
+    row.dataset.nav = 'true';
+    row.setAttribute('aria-expanded', 'false');
+    row.append(svg('check'), make('span', 'picker-row-name', words));
+    return row;
+  }
+  // A gateway's makers above its fold: those of figure 1's first (`LEADING_MAKERS`), then those with the most models, to
+  // `MAKER_ROWS`; one opened or holding the model chosen always.
+  function makersShown(agent, provider, named) {
+    const key = `${agent.id}:${provider.id}:makers`;
+    if (unfolded.has(key)) return { shown: named, hidden: 0, key };
+    const top = [...named].sort(([a, x], [b, y]) => Number(!LEADING_MAKERS.has(bareWord(a))) - Number(!LEADING_MAKERS.has(bareWord(b)))
+      || y.length - x.length || a.localeCompare(b)).slice(0, MAKER_ROWS).map(([name]) => name);
+    const shown = named.filter(([name, items]) => top.includes(name) || openFamilies.has(`${agent.id}:${provider.id}:${name}`) || items.some(row => selected(agent, row)));
+    return named.length - shown.length >= 2 ? { shown, hidden: named.length - shown.length, key } : { shown: named, hidden: 0, key };
+  }
+  // An agent's rows: as they always were for Claude and Codex (a hairline before Codex's makers' models); for an agent
+  // whose models have providers (OpenCode, Kilo, Pi), as OpenCode's own model dialog lists them (`dialog-model.tsx`): its
+  // default; Recent, each "Model · Provider" and not again below; then each provider under its name in the one order
+  // (`rankedGroups`: plans "Plan", free, each free model "Free", pay per token, gateways by maker, folded), the agent's
+  // own order within each, figure 1's folds after a free provider's first models and a gateway's first makers. Searching
+  // lists every match flat in the same order, its provider at its right, makers unfolded, then how many matched.
+  function agentRows(agent, all) {
+    const rows = [];
+    const providered = all.some(row => providerOf(agent.id, row));
+    if (!providered) {
+      for (const [at, row] of all.entries()) {
+        if (row.providerName && at > 0 && !all[at - 1].providerName) {
+          const rule = make('div', 'menu-separator');
+          rule.setAttribute('role', 'separator');
+          rows.push(rule);
+        }
+        rows.push(optionRow(agent, row));
+      }
+      return rows;
+    }
+    const models = all.filter(row => idOf(row));
+    for (const row of all.filter(item => !idOf(item))) rows.push(optionRow(agent, row));
+    // A gateway's makers by name, its own models first.
+    const byName = families => [...families].sort(([a], [b]) => (a === null ? -1 : b === null ? 1 : a.localeCompare(b)));
+    if (query) {
+      for (const { provider, rows: members, families, gateway } of rankedGroups(agent, models)) {
+        const ordered = gateway ? byName(families).flatMap(([, items]) => items) : members;
+        for (const row of ordered) {
+          const family = providerOf(agent.id, row) ? familyOf(row, provider) : null;
+          rows.push(providerOf(agent.id, row) ? optionRow(agent, row, family ? inFamily(row, provider, family) : bareName(row, provider), family ? `${provider.name} · ${family}` : provider.name) : optionRow(agent, row));
+        }
+      }
+      // Figure 2's count, after the matches: "31 matches across OpenCode’s providers".
+      if (models.length) rows.push(make('p', 'picker-empty picker-count', `${models.length} ${models.length === 1 ? 'match' : 'matches'} across ${agent.name}’s providers`));
+      return rows;
+    }
+    const recent = models.length > 8 ? recentRows(agent, models) : [];
+    if (recent.length) {
+      rows.push(groupHead('Recent'), ...recent.map(row => {
+        const provider = providerOf(agent.id, row);
+        return optionRow(agent, row, provider ? `${inFamily(row, provider, familyOf(row, provider))} · ${provider.name}` : nameOf(row));
+      }));
+    }
+    for (const { provider, rows: members, families, gateway, rank } of rankedGroups(agent, models.filter(row => !recent.includes(row)))) {
+      rows.push(groupHead(provider.name, provider.plan, Boolean(provider.id) && rank >= 2));
+      if (members.length <= GATEWAY_ROWS || !gateway) {
+        // A free provider's first models (the one chosen too), then the rest folded.
+        const key = `${agent.id}:${provider.id}:models`;
+        const first = rank === 1 && !unfolded.has(key) ? members.filter((row, at) => at < FREE_ROWS || selected(agent, row)) : members;
+        const hidden = members.length - first.length >= 2 ? members.filter(row => !first.includes(row)) : [];
+        rows.push(...(hidden.length ? first : members).map(row => optionRow(agent, row, bareName(row, provider))));
+        if (hidden.length) rows.push(moreRow(key, `${hidden.length} more ${hidden.every(row => row.free === true) ? 'free ' : ''}models`));
+        continue;
+      }
+      rows.push(...(families.get(null) || []).map(row => optionRow(agent, row, bareName(row, provider))));
+      const { shown, hidden, key: makersKey } = makersShown(agent, provider, byName(families).filter(([name]) => name));
+      for (const [family, items] of shown) {
+        const key = `${agent.id}:${provider.id}:${family}`;
+        // The family of the model chosen stands open.
+        const open = openFamilies.has(key) || items.some(row => selected(agent, row));
+        rows.push(familyRow(key, family, items.length, open));
+        if (open) rows.push(...items.map(row => { const option = optionRow(agent, row, inFamily(row, provider, family)); option.classList.add('picker-in-family'); return option; }));
+      }
+      if (hidden) rows.push(moreRow(makersKey, `${hidden} more makers…`));
+    }
+    return rows;
+  }
   function draw() {
     drawnFor = turnOf();
     const kids = [];
@@ -662,37 +1043,51 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     const setUp = providerWords(listedAgent());
     providerRow.hidden = !setUp;
     if (setUp && providerRow.textContent !== setUp) providerRow.textContent = setUp;
+    // An agent's own enabled models and providers (OpenCode, Kilo, Pi): Claude's, Codex's and Antigravity's menus as they were.
+    manageRow.hidden = !inProject || !poly.state.project || !isGeneric(listedAgent());
+    // The one refresh turning while any list is read again.
+    const busy = listsBusy();
+    refreshButton.setAttribute('aria-busy', String(busy));
     for (const agent of rail.hidden ? ordered() : ordered().filter(item => item.id === railAgent)) {
       const section = make('div', 'picker-section');
       const note = make('span', 'picker-section-note');
       // Agent mark before its section name.
       section.append(view.mark(agent.id), make('span', 'picker-section-name', agent.name), note);
-      const rows = [];
+      let rows = [];
       const listed = catalog.get(keyOf(agent.id));
       if (fetching.has(agent.id) && (!listed || (listed.pending && !listed.models.length))) note.textContent = 'Loading…';
       else {
         // What failed in its own words in the tooltip.
         if (failures.has(agent.id)) { note.textContent = 'Couldn’t load models'; note.title = failures.get(agent.id); }
-        // Flat model list: native models first, then configured third-party provider models separated by a hairline rule.
-        const all = rowsOf(agent).filter(row => matches(agent, row));
-        for (const [at, row] of all.entries()) {
-          if (row.providerName && at > 0 && !all[at - 1].providerName) {
-            const rule = make('div', 'menu-separator');
-            rule.setAttribute('role', 'separator');
-            rows.push(rule);
-          }
-          rows.push(optionRow(agent, row));
+        if (listed?.signedIn === false) {
+          // Not signed in (Antigravity's `agy models`): its own words, and its own sign-in (`poly.settings.signIn`).
+          if (query) continue;
+          note.textContent = '';
+          rows = [make('p', 'picker-empty', failures.get(agent.id) || ''), button('picker-row', 'Sign in…', () => {
+            const connection = view.connection() || null;
+            close();
+            Promise.resolve(poly.settings.signIn ? poly.settings.signIn(agent.id, connection) : poly.settings.open('agents'))
+              .catch(error => (view.fail || shell.fail)(error.message));
+          })];
+          kids.push(section, ...rows);
+          continue;
         }
+        const all = rowsOf(agent).filter(row => matches(agent, row));
+        rows = agentRows(agent, all);
         if (!query && all.length === 1 && !failures.has(agent.id)) note.textContent = 'No models reported';
       }
       if (query && !rows.length) continue;
       kids.push(section, ...rows);
-      shown += rows.length;
+      shown += rows.filter(row => row.classList?.contains('picker-row')).length;
     }
     if (!shown && query) kids.push(make('p', 'picker-empty', 'No models match'));
     list.replaceChildren(...kids);
     navigable().forEach((row, index) => { row.id = `picker-row-${index}`; });
-    highlight(Math.min(Math.max(highlighted, 0), navigable().length - 1), false);
+    // A search typed or cleared: its results from their top, the row ⏎ takes in view; the list kept where it was otherwise.
+    const searched = query !== drawnQuery;
+    drawnQuery = query;
+    if (searched) list.scrollTop = 0;
+    highlight(Math.min(Math.max(highlighted, 0), navigable().length - 1), searched);
     position();
   }
   async function choose(agent, row) {
@@ -739,6 +1134,7 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     search.value = '';
     searchHeight = 0;
     custom.hidden = true;
+    unfolded.clear();
     railAgent = purpose?.first || composer.selection().agent;
     if (!agents().some(agent => agent.id === railAgent)) railAgent = agents()[0]?.id || null;
     title.textContent = purpose?.title || heading || '';
@@ -748,9 +1144,9 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     anchor.setAttribute('aria-expanded', 'true');
     pointerAt = null;
     preload(true);
-    // An ACP agent's settings list asked again at each opening: the engine answers from its own reading, reading again once
-    // it is 5 minutes old (`src/acp-settings.ts`), so that a provider connected since shows.
-    for (const agent of agents()) if (isGeneric(agent.id) && catalog.has(keyOf(agent.id)) && !fetching.has(agent.id)) fetchModels(agent.id);
+    // The agent shown, read again where its list is older than `STALE_MS`, so that a provider or model turned on in it
+    // since shows; another agent's as the rail turns to it (`freshen`).
+    if (railAgent) freshen(railAgent);
     draw();
     const current = navigable().findIndex(row => row.getAttribute('aria-selected') === 'true');
     highlight(current >= 0 ? current : 0);
@@ -810,8 +1206,19 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     if (selection.model) model = wordsOf(agent.id, selection.model);
     else if (live) model = live.options.find(option => option.value === (older || live.current))?.name || (older ? wordsOf(agent.id, older) : live.current);
     else if (older) model = wordsOf(agent.id, older);
-    // The middle dot is its own, so that a narrow row that drops the agent's name (`composer.js`, `fit`) drops it too.
-    trigger.replaceChildren(view.mark(agent.id), make('span', 'picker-agent', agent.name), ...(model ? [make('span', 'picker-dot', '·'), make('span', 'picker-model', model)] : []), svg('chevron-down'));
+    // A picked model of an agent's whose models have providers (OpenCode, Kilo, Pi), in a message box: its mark and the
+    // model alone, as figure 1 draws the control ("GLM-5.4"); the agent and provider in its tooltip, and in the full
+    // words the status bar names it by (`data-words`, `status-bar.js`).
+    const pickedRow = inProject && selection.model ? rowFor(agent.id, selection.model) : null;
+    const pickedOn = providerOf(agent.id, pickedRow);
+    if (pickedOn) {
+      const alone = make('span', 'picker-model', inFamily(pickedRow, pickedOn, familyOf(pickedRow, pickedOn)));
+      alone.dataset.words = model;
+      trigger.replaceChildren(view.mark(agent.id), alone, svg('chevron-down'));
+    } else {
+      // The middle dot is its own, so that a narrow row that drops the agent's name (`composer.js`, `fit`) drops it too.
+      trigger.replaceChildren(view.mark(agent.id), make('span', 'picker-agent', agent.name), ...(model ? [make('span', 'picker-dot', '·'), make('span', 'picker-model', model)] : []), svg('chevron-down'));
+    }
     // Off too while the new chat shows the panel for a person with no agent (`view.noAgent`, `composer.js`), and marked so,
     // by which the status bar names no agent meanwhile (`status-bar.js` `drawModel`).
     const none = Boolean(view.noAgent?.());
@@ -827,6 +1234,8 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     const Noun = noun.charAt(0).toUpperCase() + noun.slice(1);
     const fast = speeds();
     effort.hidden = !offered && !fast.offered;
+    // What the control calls the effort ("effort", an ACP agent's own "thinking"), for the status bar's words.
+    if (effort.dataset.noun !== noun) effort.dataset.noun = noun;
     if (!effort.hidden) {
       // Label the chosen effort ("High effort", an ACP agent's in its own words, "Medium thinking"), or "Default (Extra
       // High)" when using the CLI's configured default; falls back to "Effort" when no CLI default is known.
@@ -860,14 +1269,25 @@ export function createPicker(view, composer, { heading = null, project: inProjec
   // A provider saved in Settings › Agents (`final-settings/provider-catalogue.js`): that agent's models are read again, as
   // its CLI now lists them (the engine reads them again too, `providers.ts` `listModels`).
   const offProvider = poly.on('provider', event => {
-    for (const key of [...catalog.keys()]) if (key.endsWith(`:${event?.agent}`)) catalog.delete(key);
-    failures.delete(event?.agent);
     if (event?.agent === 'claude') claudeKinds.delete(event.connection || '');
     preload();
   });
+  // Any list read anywhere: drawn again here, in place.
+  const watch = () => { if (isOpen()) draw(); update(); };
+  watchers.add(watch);
+  // The window back to the front: this picker's chosen agent's list, where stale.
+  const front = () => {
+    if (inProject && !poly.state.project) return null;
+    const agent = composer.selection().agent;
+    const ask = agent ? askFor(agent) : null;
+    return ask ? [keyOf(agent), ask] : null;
+  };
+  fronts.add(front);
   function dispose() {
     close();
     offProvider();
+    watchers.delete(watch);
+    fronts.delete(front);
     document.removeEventListener('keydown', onEscape, true);
     window.removeEventListener('resize', position);
     popup.remove();
@@ -878,11 +1298,13 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     trigger, effort, update, close, dispose, remember, recent, stepEffort, cycleEffort, acpMode,
     open: () => show(trigger),
     openFor: (anchor, options) => show(anchor, options),
-    // Display name for a model (with provider prefix for third-party Codex models unless `bare` is true), falling back
-    // to the raw model ID when the catalog has not loaded.
+    // Display name for a model (with its provider before it, "OpenRouter · Claude Sonnet 4.5", unless `bare` is true, a
+    // Codex maker's or an ACP agent's provider), falling back to the raw model ID when the catalog has not loaded.
     modelName: (agent, id, bare = false) => {
       const row = id ? rowFor(agent, id) : null;
-      return !id ? '' : row?.providerName && !bare ? `${row.providerName} / ${nameOf(row)}` : nameOf(row || { id: makerOf(agent, id)?.model ?? id });
+      if (!id) return '';
+      if (row && !bare) return withProvider(agent, row);
+      return row ? bareName(row, providerOf(agent, row)) : nameOf({ id: makerOf(agent, id)?.model ?? id });
     },
     // The maker a model of an agent's runs on, by its name ("Z.ai"), where it is one: Claude Code's, whatever the model, the
     // one its settings point at (`ChatState.claudeMaker`); Codex's, its row's, else, before the list is read or once the
@@ -899,6 +1321,13 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     // An ACP agent's settings list as read (`{ models, effort, selectors }`), its effort selector's id for a model, its
     // picks fitted to a model (`fitOptions`), and a value's name as the composer shows it.
     acpSettings: agent => settingsOf(agent),
+    // The model an agent runs with none picked, by its bare name ("Opus 5.5", "GLM-5.4"), where its list or its CLI's
+    // settings say; else ''. For the limit row's other agents (`composer.js` `drawLimit`).
+    defaultName: agent => {
+      if (isGeneric(agent)) { const row = defaultRow(agent); return row ? bareName(row, providerOf(agent, row)) : ''; }
+      const said = /^Default \((.+)\)$/.exec(defaultModelLabel(agent));
+      return said ? said[1] : '';
+    },
     effortKey: (agent, model) => (isGeneric(agent) ? acpEffort(agent, model).id : null),
     fitOptions,
     optionName,
@@ -919,8 +1348,8 @@ export function createPicker(view, composer, { heading = null, project: inProjec
 // `acpOptions`, an ACP agent's own effort is offered, picked into `options` under its selector's id (Settings carries it);
 // without, as for Compare and scheduled tasks, which carry no `options`, it is not.
 export function createModelControl(view) {
-  const { poly, make } = view;
-  return function control(host, { value, heading = null, onChange, agent: only = null, cliDefaults = null, connection = null, projectId = null, acpOptions = false } = {}) {
+  const { poly, make, svg } = view;
+  return function control(host, { value, heading = null, onChange, agent: only = null, cliDefaults = null, connection = null, projectId = null, acpOptions = false, modes = false, full = false } = {}) {
     const conn = connection || (projectId ? shell.projectById?.(projectId)?.connection || null : null);
     const agentsFor = () => {
       if (projectId && typeof poly.agentsOf === 'function') {
@@ -946,7 +1375,7 @@ export function createModelControl(view) {
     own.isAcp = id => own.agents().find(agent => agent.id === id)?.kind === 'acp';
     own.mark = id => agentMark(id, own.agentName(id));
     const hostOrder = (conn ? settingsForHost(conn)?.order : poly.state.settings?.order) || [];
-    const normal = next => ({ agent: next?.agent || hostOrder[0] || 'claude', model: next?.model ?? null, effort: next?.effort ?? null, ...(next?.options ? { options: { ...next.options } } : {}) });
+    const normal = next => ({ agent: next?.agent || hostOrder[0] || 'claude', model: next?.model ?? null, effort: next?.effort ?? null, ...(next?.options ? { options: { ...next.options } } : {}), ...(full && next?.approval === 'full' ? { approval: 'full' } : {}) });
     const fixed = next => normal(only ? { ...next, agent: only } : next);
     let current = fixed(value);
     const node = make('div', 'model-control');
@@ -987,12 +1416,78 @@ export function createModelControl(view) {
       focus: () => picker.trigger.focus(),
     };
     const picker = createPicker(own, self, { heading, project: false, only, projectId });
-    node.append(picker.trigger, picker.effort);
+    // `modes`: an ACP agent's own mode beside (OpenCode's Build or Plan), as the message box's permissions control shows it
+    // (`composer.js` `drawMode`): "Default (<its own>)" or the pick, those that run without asking in Full access's colour,
+    // picked into `options` under its selector's id; its menu the agent's modes, a divider, then Full access where the
+    // caller carries it (`full`: Compare's `approval`) and the agent's Full access is its launch setting
+    // (`AgentInfo.fullLaunch`), off in its own plan or read-only mode. Full access and a mode that runs without asking are
+    // asked once (`confirmFull`). Hidden for an agent with no modes (Claude's, Codex's and Antigravity's are the caller's).
+    const modeChip = modes ? make('button', 'composer-chip permissions model-control-mode') : null;
+    const infoOf = () => own.agents().find(agent => agent.id === current.agent) || null;
+    const fullModes = () => infoOf()?.fullModes || [];
+    const launchFull = () => full && own.isAcp(current.agent) && current.agent !== 'antigravity' && infoOf()?.fullLaunch === true;
+    const launchBarred = () => {
+      const kinds = infoOf()?.modes;
+      const picked = current.options?.mode ?? current.options?.modes;
+      return kinds && picked && (picked === kinds.plan || picked === kinds.read) ? picked : null;
+    };
+    const launchOn = () => launchFull() && current.approval === 'full' && !launchBarred();
+    const modeWord = make('span', 'permission-word');
+    function drawModeChip() {
+      if (!modeChip) return;
+      const mode = acpOptions ? picker.acpMode(current.agent, []) : null;
+      modeChip.hidden = !mode;
+      if (!mode) return;
+      const picked = current.options?.[mode.selector.id] || null;
+      const words = `${mode.words(picked).chosen}${launchOn() ? ' · Full access' : ''}`;
+      if (modeWord.textContent !== words) modeWord.textContent = words;
+      modeChip.classList.toggle('full', launchOn() || fullModes().includes(picked || mode.standard));
+      modeChip.title = `${mode.selector.name}: ${words}`;
+      modeChip.setAttribute('aria-label', modeChip.title);
+    }
+    const changed = () => { if (!current.options) delete current.options; drawModeChip(); onChange?.({ ...current }); };
+    if (modeChip) {
+      modeChip.type = 'button';
+      modeChip.setAttribute('aria-haspopup', 'menu');
+      modeChip.append(svg('approval'), modeWord, svg('chevron-down'));
+      modeChip.addEventListener('click', () => {
+        const mode = picker.acpMode(current.agent, []);
+        if (!mode) return;
+        const picked = current.options?.[mode.selector.id] || null;
+        const checked = picked || mode.standard;
+        const name = own.agentName(current.agent);
+        const items = mode.choices(picked).filter(item => item.value !== null || !mode.standard).map(item => ({
+          label: item.label, detail: item.detail, checked: item.value === checked,
+          run: async () => {
+            if (fullModes().includes(item.value) && item.value !== picked && !(await confirmFull(name))) return;
+            current = { ...current, options: withPick(mode.selector.id, item.value) };
+            changed();
+          },
+        }));
+        if (launchFull()) {
+          const barred = current.approval === 'full' ? launchBarred() : null;
+          const back = mode.standard && mode.standard !== barred ? ` · back on when ${mode.word(mode.standard)} is picked` : '';
+          items.push('-', { label: 'Full access', detail: barred ? `Off in ${mode.word(barred)} mode${back}` : 'Every tool runs without asking', checked: launchOn(), disabled: Boolean(barred),
+            run: async () => {
+              if (launchOn()) { current = { ...current }; delete current.approval; changed(); return; }
+              if (!(await confirmFull(name))) return;
+              current = { ...current, approval: 'full', ...(launchBarred() ? { options: withPick(mode.selector.id, null) } : {}) };
+              changed();
+            } });
+        }
+        poly.ui.menu(modeChip, items);
+      });
+    }
+    const update = picker.update;
+    picker.update = () => { update(); drawModeChip(); };
+    // Its modes arrive with the agent's list (`lists`).
+    const offLists = modeChip ? poly.on('lists', drawModeChip) : null;
+    node.append(picker.trigger, picker.effort, ...(modeChip ? [modeChip] : []));
     host.append(node);
     picker.update();
     return {
       set(next) { current = fixed(next); picker.update(); },
-      dispose() { picker.dispose(); node.remove(); },
+      dispose() { offLists?.(); picker.dispose(); node.remove(); },
     };
   };
 }

@@ -623,7 +623,18 @@ export function terminals(poly, kit) {
   const STATES = new Set(['idle', 'working', 'done', 'blocked', 'error', 'clear']);
   const KINDS = new Set(['permission', 'question', 'auth']);
   const ID = /^[A-Za-z0-9_.+-]{1,32}(?:\/[A-Za-z0-9_.+-]{1,32}){0,7}$/;
-  const APP_MARKS = { 'claude-code': 'claude', claude: 'claude', codex: 'codex', agy: 'antigravity', antigravity: 'antigravity' };
+  // The logo for the program's `app`: each agent with a mark by its program's name, else the agent installed on the chat's
+  // machine whose id or command's name it is.
+  const APP_MARKS = { 'claude-code': 'claude', claude: 'claude', codex: 'codex', agy: 'antigravity', antigravity: 'antigravity',
+    opencode: 'opencode', kilo: 'kilo', pi: 'pi-acp', 'pi-acp': 'pi-acp', kiro: 'kiro', 'kiro-cli': 'kiro', cursor: 'cursor', 'cursor-agent': 'cursor',
+    copilot: 'github-copilot-cli', 'github-copilot-cli': 'github-copilot-cli', hermes: 'hermes', devin: 'devin', grok: 'grok', autohand: 'autohand',
+    junie: 'junie', sigit: 'sigit', dsh: 'dsh' };
+  const markOf = app => {
+    if (!app) return null;
+    if (Object.hasOwn(APP_MARKS, app)) return APP_MARKS[app];
+    const agents = poly.agentsOf?.(poly.state.project?.id) || [];
+    return agents.find(agent => agent.installed && (agent.id === app || String(agent.command || '').split('/').pop() === app))?.id || null;
+  };
   const REPLY = '\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\';
   const bytes = text => new TextEncoder().encode(text).length;
   function text64(value, encoded, decoded) {
@@ -725,7 +736,7 @@ export function terminals(poly, kit) {
       attention: record?.state === 'blocked' ? words : '',
       unread: record?.state === 'done',
       warning: record?.state === 'error',
-      agent: APP_MARKS[app] || null,
+      agent: markOf(app),
     };
   }
   // Only what changed goes to the frame, so a title sent again redraws nothing.

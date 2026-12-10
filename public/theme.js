@@ -142,13 +142,19 @@
       root.dataset.translucentSidebar = 'false';
       fail(error.message);
     });
-    root.dataset.agentMarks = 'logo';
+    // Settings › Appearance › Mark agents by: each agent's logo, or its colour (`styles.css`), everywhere at once.
+    root.dataset.agentMarks = stored('poly:agent-marks') === 'color' ? 'color' : 'logo';
     root.style.setProperty('-webkit-font-smoothing', 'antialiased');
     // UI font size moves the whole scale (styles.css): captions two under the body, secondary text one under, the
     // headings one, two and four over; none under 12 px, whatever is chosen.
     const size = Number(stored('poly:ui-font-size'));
     for (const [name, offset] of [['xs', -2], ['sm', -1], ['base', 0], ['md', 1], ['lg', 2], ['heading', 4]]) {
       if (Number.isInteger(size) && size >= 12 && size <= 24) root.style.setProperty(`--text-${name}`, `${Math.max(12, size + offset)}px`);
+      else root.style.removeProperty(`--text-${name}`);
+    }
+    // A Markdown file's drawn page: its headings 2, 1.5 and 1.25 times the body, as GitHub's.
+    for (const [name, times] of [['h1', 2], ['h2', 1.5], ['h3', 1.25]]) {
+      if (Number.isInteger(size) && size >= 12 && size <= 24) root.style.setProperty(`--text-${name}`, `${size * times}px`);
       else root.style.removeProperty(`--text-${name}`);
     }
     // Apply chat content width and message jump rail visibility before first paint.

@@ -719,7 +719,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
       terminals.set(event.id, id);
       chats.set(event.chat, id);
     } else if (event.type === 'summary') learn(m, event.summary, 0);
-    emit(event.type === 'usage' ? { ...event, connection: id } : event);
+    emit(event.type === 'usage' || event.type === 'agent-lists' ? { ...event, connection: id } : event);
   }
 
   return {

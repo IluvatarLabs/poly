@@ -583,10 +583,10 @@ export function folderBrowser(connectionId = null, { mode = 'open', start = null
   });
 }
 
-// Choose folder… for a chat whose folder went missing. Uses the native macOS folder panel on this Mac when available;
-// falls back to Poly's folder browser in the browser backup and on remote machines.
-export async function chooseChatFolder(chatId, currentFolder = '') {
-  const connection = poly.state.project?.connection || null;
+// Choose folder… for a chat's move (the worktree switchers, a chat whose folder went missing): the native macOS folder
+// panel on this Mac when available; Poly's folder browser in the browser backup and for the machine (`connection`) of
+// a chat on another machine, which the folder must be on (the open project's unless named).
+export async function chooseChatFolder(chatId, currentFolder = '', connection = poly.state.project?.connection || null) {
   if (!connection && poly.app.native && typeof poly.app.pickFolder === 'function') {
     return (await poly.app.pickFolder()) || null;
   }

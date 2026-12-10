@@ -47,7 +47,8 @@ export type EngineSettings = Settings & { claudeChrome?: boolean };
  *  agent starts by itself (`Proc.ranOn`). `deferred`, the engine's alone, never sent to a worker: a turn begun while a
  *  process started for Remote Control holds the chat's note (`Proc.note`), whose note, notices and `brief` record wait for
  *  `give`, which knows whether that process takes the turn, holding the note already (`begin`). */
-export type EngineWorkerConfig = WorkerConfig & { claudeChrome?: boolean; ranOn?: string | null; deferred?: DeferredNote };
+/** `sideTo`: the parent's last record a side chat's first turn takes, by its fork and its note together (`engine.ts` `markFork`). */
+export type EngineWorkerConfig = WorkerConfig & { claudeChrome?: boolean; ranOn?: string | null; deferred?: DeferredNote; sideTo?: number };
 /**
  * The note a turn would carry in a process of its own (`brief`, '' for none) and its notices; and what it is given in the
  * process that holds the chat's note (`taken`): its prompt and, apart, its note, where its session lacks anything since
@@ -167,6 +168,9 @@ export interface Proc {
    *  its provider's key rotated: the key it sends then is not known (Claude Code's) or not the one in use
    *  (Codex's). */
   key?: TurnKey | null;
+  /** OpenCode's, Kilo's and Pi's: the keys Poly had given the agent as it started (`ProviderKeys.revision`); -1 once a
+   *  change came while it held work, its turns then named by no key (`engine.ts` `give`). */
+  keyRevision?: number;
   /** `provider` with Codex's table hashed without its key (`log-derive.ts` `providerKeys`): a change of that key alone, to
    *  another the provider keeps, without a Save in Codex's dialog (`codexSaved`), is a key rotation, which never ends work the
    *  process holds (`give`). */

@@ -6,8 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { findCommand, resolveBinary, setPrograms } from '../binaries.ts';
 import {
-  AGENTS, PolyError, type Agent, type AgentInfo, type AgentSelector, type ChatSession, type ChatSitrep, type Connection, type CustomAgent,
-  type HostAgent, type NativeConfigAction, type NativeConfigResult, type ServerAuth, type Settings, type SettingsAnswer,
+  AGENTS, PolyError, type Agent, type AgentInfo, type AgentKeysView, type AgentSelector, type ChatSession, type ChatSitrep, type Connection, type CustomAgent,
+  type AgentCommand, type HostAgent, type NativeConfigAction, type NativeConfigResult, type ServerAuth, type Settings, type SettingsAnswer,
   type SettingsPatch, type SitrepStatus, type SitrepTrace, type Tag,
 } from '../contract.ts';
 import { hostAgents } from '../final-machines/agents.ts';
@@ -18,8 +18,11 @@ import { keyText, ProviderKeys } from '../final-machines/keys.ts';
 import { claudeKeyHeld, claudeProviderChanges, type ClaudeProviderChoice } from '../final-machines/permissions.ts';
 import { askedFields, chosen, filled, gatewayGroup, keyGroup } from '../final-machines/provider-catalogue.ts';
 import { readJson, writeJson } from '../log.ts';
-import { acpModels, forgetAcpSettings, remember, rememberedOf, type RememberedSettings } from '../acp-settings.ts';
-import { agentInfos, invalidateAgentProbes } from '../providers.ts';
+import { acpModels, agentFiles, forgetAcpSettings, modelLabel, modelProvider, remember, rememberedOf, unreported, type RememberedSettings } from '../acp-settings.ts';
+import type { AcpFacts } from '../acp.ts';
+import { agentInfos, invalidateAgentProbes, listModels, othersProgram, providerUsage } from '../providers.ts';
+import { agentModels, setModels, type AgentModelsView, type ModelChange } from '../final-machines/agent-models.ts';
+import { agentOffers, isKeyAgent, listedCredentials, loginKey, logoutKey, offeredProviders, providerId, providerTitle, type AgentProgram, type KeyAgent } from '../final-machines/agent-keys.ts';
 import { refusedPaths } from '../../server/explorer.ts';
 import { NAMES } from '../turn.ts';
 import {
@@ -238,6 +241,38 @@ export interface SettingsHost {
   onAwake: () => void;
   onIndex: () => void;
   onWorktreeSettingsChanged: () => void;
+  /** An agent's lists changed (its models, providers, modes, commands or what its `initialize` said): every open view reads them again. */
+  onLists: (agent: Agent) => void;
+}
+
+/** A word for a shell line: plain, else in single quotes (as `providers.ts` `connectLine`). */
+const shellWord = (text: string): string => (/^[A-Za-z0-9@%_+=:,./-]+$/.test(text) ? text : `'${text.replace(/'/g, `'\\''`)}'`);
+
+/**
+ * What an ACP agent's last `initialize` on this machine said of it, for its `AgentInfo`: its version, the session methods
+ * and prompt content it takes, its own sign-in (its `terminal-auth` command, else its terminal method's arguments on its
+ * own program, else its connect line), and its mode table less the modes its sessions do not report.
+ */
+function heardOf(info: AgentInfo, memory: RememberedSettings | undefined): Partial<AgentInfo> {
+  const facts = memory?.facts;
+  const reported = memory?.selectors.find(selector => selector.category === 'mode')?.options.map(option => option.value);
+  const modes = info.modes && reported ? Object.fromEntries(Object.entries(info.modes).filter(([, id]) => reported.includes(id))) : info.modes;
+  const fullModes = info.fullModes && reported ? info.fullModes.filter(id => reported.includes(id)) : info.fullModes;
+  const connect = info.connect ? { command: info.connect.line, label: `Sign in to ${info.name}` } : null;
+  let signIn: AgentInfo['signIn'] = connect;
+  const own = facts?.signIn;
+  // A sign-in naming another offered agent's program runs the agent's own (Kilo 7.8.40's `terminal-auth` names `opencode`,
+  // its upstream's, while its description says `kilo auth login`).
+  const program = own ? (own.command && !othersProgram(info.id, own.command) ? own.command : info.command) : null;
+  if (own && program) {
+    const env = Object.entries(own.env).map(([name, value]) => `${name}=${shellWord(value)}`);
+    signIn = { command: [...env, shellWord(program), ...(own.command ? [] : info.args).map(shellWord), ...own.args.map(shellWord)].join(' '), label: own.label };
+  }
+  return {
+    ...(modes ? { modes } : {}), ...(fullModes ? { fullModes } : {}),
+    ...(facts ? { session: { ...facts.session }, prompt: { ...facts.prompt }, ...(facts.version ? { version: facts.version } : {}) } : {}),
+    ...(facts || connect ? { signIn } : {}),
+  };
 }
 
 export class SettingsService {
@@ -257,7 +292,9 @@ export class SettingsService {
   constructor(root: string, settingsFile: string) {
     this.root = root;
     this.settingsFile = settingsFile;
-    this.keys = new ProviderKeys(root, (provider, listed, key) => this.host!.reader.read('codexKey', provider, listed, key, this.program('codex')));
+    this.keys = new ProviderKeys(root, (provider, listed, key) => this.host!.reader.read('codexKey', provider, listed, key, this.program('codex')),
+      // OpenCode's, Kilo's and Pi's own login; its model list read again, now that it may name this provider's models.
+      async (agent, provider, key) => { await loginKey(this.keyAgent(agent), provider, key); forgetAcpSettings(agent); this.host?.onLists(agent); });
     const saved = readJson(this.settingsFile) ?? {};
     if (typeof saved !== 'object' || Array.isArray(saved)) throw new Error(`Poly could not read ${this.settingsFile}: it is not an object.`);
     const own = saved as Partial<Settings>;
@@ -278,6 +315,57 @@ export class SettingsService {
 
   bind(host: SettingsHost): void {
     this.host = host;
+    this.watchAgents();
+  }
+
+  /**
+   * Each installed ACP agent's own files (`agentFiles` `watched`), stat'ed every 2 s and never opened: a change (a provider
+   * signed in or out, a model turned on, from Poly or the agent's own terminal) tells every open view to read the agent's
+   * lists again (`onLists`), which reads them anew (`acpModels` compares the same times). Kept to the agents installed now.
+   */
+  private readonly watchedFiles = new Map<string, Agent>();
+  private watchAgents(): void {
+    const want = new Map<string, Agent>();
+    for (const info of agentInfos(this.currentValue.agents)) {
+      if (info.kind === 'acp' && info.installed) for (const file of agentFiles(info.id).watched) want.set(file, info.id);
+    }
+    for (const file of [...this.watchedFiles.keys()]) {
+      if (want.get(file) === this.watchedFiles.get(file)) continue;
+      fs.unwatchFile(file);
+      this.watchedFiles.delete(file);
+    }
+    for (const [file, agent] of want) {
+      if (this.watchedFiles.has(file)) continue;
+      this.watchedFiles.set(file, agent);
+      fs.watchFile(file, { interval: 2000, persistent: false }, (now, before) => {
+        if (now.mtimeMs !== before.mtimeMs) this.host?.onLists(agent);
+      });
+    }
+  }
+  /** Stops watching the agents' files (the engine's `close`). */
+  close(): void {
+    for (const file of this.watchedFiles.keys()) fs.unwatchFile(file);
+    this.watchedFiles.clear();
+  }
+
+  /**
+   * Reads an agent's lists anew, or every installed agent's: its models and providers (an ACP agent's settings list, Claude's
+   * and Codex's model lists) and its plan usage where it reports one, each open view told (`onLists`, and `usage` for a
+   * reading) once its own is read. Answers with the agents read; one that fails says so in its own list, as before.
+   */
+  async refreshAgents(agent: Agent | undefined, onUsage: (agent: Agent, reading: import('../contract.ts').PlanUsage) => void): Promise<{ refreshed: Agent[] }> {
+    const all = this.agents().filter(info => info.installed && (agent === undefined || info.id === agent));
+    if (agent !== undefined && !all.length) throw new PolyError('not-found', 'No such agent, or it is not installed.');
+    invalidateAgentProbes(agent);
+    forgetAcpSettings(agent);
+    await Promise.all(all.map(async info => {
+      const listed = info.kind === 'acp' && info.id !== 'antigravity'
+        ? this.acpModels(info.id, { refresh: true, wait: true }) : listModels(info.id, { refresh: true });
+      const usage = providerUsage(info.id, { refresh: true }).then(answer => { if (answer.reading) onUsage(info.id, answer.reading); });
+      await Promise.allSettled([listed, usage]);
+      this.host?.onLists(info.id);
+    }));
+    return { refreshed: all.map(info => info.id) };
   }
 
   get current(): Settings {
@@ -333,9 +421,10 @@ export class SettingsService {
 
   agents(): AgentInfo[] {
     this.infosValue = agentInfos(this.currentValue.agents);
+    const memory = this.memory();
     return this.infosValue.map(info => {
       const old = this.oldServers.get(info.id);
-      return { ...info, args: [...info.args], ...(old ? { oldServer: { ...old } } : {}) };
+      return { ...info, args: [...info.args], ...(old ? { oldServer: { ...old } } : {}), ...(info.kind === 'acp' ? heardOf(info, memory[info.id]) : {}) };
     });
   }
 
@@ -358,6 +447,8 @@ export class SettingsService {
    * `agent-options.json.unreadable`, and started again empty.
    */
   private remembered: Record<string, RememberedSettings> | null = null;
+  /** What an ACP agent's sessions last reported on this machine (`memory`), for what its menu holds without a reading. */
+  rememberedOf(agent: string): RememberedSettings | undefined { return this.memory()[agent]; }
   private memory(): Record<string, RememberedSettings> {
     if (this.remembered) return this.remembered;
     const file = path.join(this.root, 'agent-options.json');
@@ -378,8 +469,30 @@ export class SettingsService {
     return this.remembered;
   }
   sawSelectors(agent: Agent, list: AgentSelector[], opened: boolean): void {
+    this.keep(agent, remember(this.memory()[agent], list, opened));
+  }
+  /** What an ACP agent's `initialize` said of it (`acp.ts` `factsOf`), from a chat's process, History's or a settings read. */
+  sawFacts(agent: Agent, facts: AcpFacts): void {
+    const { commands: _commands, ...said } = facts;
+    const was = this.memory()[agent];
+    const { at: _at, ...before } = was?.facts ?? { at: '' };
+    if (JSON.stringify(before) === JSON.stringify(said)) return;
+    this.keep(agent, { ...(was ?? unreported()), facts: { ...said, at: new Date().toISOString() } });
+  }
+  /** An ACP agent's `/` commands as its session last listed them, for the menu before its next session lists them. */
+  sawCommands(agent: Agent, list: AgentCommand[]): void {
+    const was = this.memory()[agent];
+    if (JSON.stringify(was?.commands ?? null) === JSON.stringify(list)) return;
+    this.keep(agent, { ...(was ?? unreported()), commands: list.map(item => ({ ...item, aliases: [...item.aliases] })) });
+  }
+  /** Those commands, where a session of the agent has listed any on this machine. */
+  rememberedCommands(agent: Agent): AgentCommand[] | null {
+    const list = this.memory()[agent]?.commands;
+    return list ? list.map(item => ({ ...item, aliases: [...item.aliases] })) : null;
+  }
+  /** An agent's entry, written where it changed (its time aside), and every open view told. */
+  private keep(agent: Agent, next: RememberedSettings): void {
     const all = this.memory();
-    const next = remember(all[agent], list, opened);
     const { at: _at, ...was } = all[agent] ?? { at: '' };
     const { at: _now, ...is } = next;
     if (JSON.stringify(was) === JSON.stringify(is)) return;
@@ -387,9 +500,101 @@ export class SettingsService {
     try { writeJson(path.join(this.root, 'agent-options.json'), all); } catch (error) {
       console.error(`Poly could not keep ${this.name(agent)}'s reported settings in agent-options.json:`, (error as Error).message);
     }
+    this.host?.onLists(agent);
   }
-  /** An ACP agent's settings list (`GET /api/providers/:agent/models`, `src/acp-settings.ts` `acpModels`). */
-  acpModels(agent: Agent, options: { refresh?: boolean; wait?: boolean }): Promise<Record<string, unknown>> {
+  /** A key-carrying agent's program, as its chats run it, where installed. */
+  private keyAgent(agent: KeyAgent): AgentProgram {
+    const info = this.agents().find(item => item.id === agent);
+    if (!info?.command) throw new PolyError('unavailable', `${info?.name ?? agent} is not installed.`);
+    return { id: agent, command: info.command, args: info.args };
+  }
+  /**
+   * An agent's key window (`GET /api/agent-keys/:agent`): the providers it offers (`agent-keys.ts`), the ones it holds a key
+   * for now by its own key-free list (OpenCode's and Kilo's `auth list`; Pi's, the providers of the models it lists), and
+   * Poly's kept keys of each provider (`keys.ts` `rows`).
+   */
+  async agentKeys(agent: string): Promise<AgentKeysView> {
+    if (!isKeyAgent(agent)) throw new PolyError('not-found', 'This agent takes no key from Poly.');
+    const program = this.keyAgent(agent);
+    let connected: AgentKeysView['connected'] = [];
+    let error: string | null = null;
+    try {
+      if (agent === 'pi-acp') {
+        const listed = await this.acpModels(agent, { wait: true });
+        const models = Array.isArray(listed.models) ? listed.models as { value: string }[] : [];
+        connected = [...new Set(models.map(row => row.value.slice(0, row.value.indexOf('/'))).filter(Boolean))].map(id => ({ id, name: providerTitle(agent, id), kind: null }));
+      } else {
+        connected = (await listedCredentials(program)).map(item => ({ id: item.id ?? offeredProviders(agent).find(one => one.name === item.name)?.id ?? null, name: item.name, kind: item.kind }));
+      }
+    } catch (failed) { error = (failed as Error).message; }
+    let offered = offeredProviders(agent);
+    try { offered = await agentOffers(program); } catch (failed) { error = [error, (failed as Error).message].filter(Boolean).join('\n'); }
+    let groups: AgentKeysView['groups'] = [];
+    try { groups = this.keys.rows(); } catch (failed) { error = [error, (failed as Error).message].filter(Boolean).join('\n'); }
+    return { agent, offered, connected, groups, error };
+  }
+  /** Add a key (given through the agent's own login, then kept), or remove a provider (the agent's own logout). */
+  async agentKeysAct(input: { agent?: unknown; action?: unknown; provider?: unknown; key?: unknown }): Promise<AgentKeysView> {
+    const agent = input?.agent;
+    if (!isKeyAgent(agent)) throw new PolyError('not-found', 'This agent takes no key from Poly.');
+    if (input.action === 'add') {
+      const key = keyText(input.key);
+      if (!key) throw new PolyError('invalid', 'Paste the API key.');
+      await this.keys.agentSave(agent, providerId(input.provider), key);
+    } else if (input.action === 'remove') {
+      const named = typeof input.provider === 'string' ? input.provider.trim() : '';
+      if (!named || named.length > 200 || /[\r\n\0]/.test(named)) throw new PolyError('invalid', 'Choose a provider.');
+      await logoutKey(this.keyAgent(agent), named);
+      // OpenCode and Kilo name a provider in their list by its models.dev name: the id it was given by, where Poly gave one
+      // (an offered provider's name, or an id that reads as the name).
+      const plainName = (text: string) => text.toLowerCase().replace(/[^a-z0-9]/g, '');
+      const id = offeredProviders(agent).find(item => item.name === named)?.id ?? this.keys.agentProviders(agent).find(item => plainName(item) === plainName(named)) ?? named;
+      this.keys.agentForget(agent, id);
+      forgetAcpSettings(agent);
+      this.host?.onLists(agent);
+    } else throw new PolyError('invalid', 'Add a key or remove a provider.');
+    return this.agentKeys(agent);
+  }
+
+  /**
+   * OpenCode's models turned off in its own configuration (`GET /api/agent-models/opencode`), or turned off or on there at
+   * the user's act (`POST /api/agent-models`): one (`action` `off` or `on`, `model` its `provider/model`) or several in one
+   * edit (`changes`: `[{ model, on }]`, Manage models' Save), every open view then told once to read its list again
+   * (`final-machines/agent-models.ts`).
+   */
+  async agentModels(input: { agent?: unknown; action?: unknown; model?: unknown; changes?: unknown }): Promise<AgentModelsView> {
+    // Kilo is named as itself: the sheet shows these words above Poly's own boxes, which hide a model in Poly's menu alone.
+    if (input?.agent === 'kilo') throw new PolyError('not-found', "Poly can't turn Kilo's models off in Kilo; here they're only hidden in Poly's menu.");
+    if (input?.agent !== 'opencode') throw new PolyError('not-found', 'Turning a model off here works for OpenCode 2 and later.');
+    const program = this.keyAgent('opencode');
+    let changes: ModelChange[];
+    if (input.changes !== undefined) {
+      const list = input.changes;
+      if (!Array.isArray(list) || !list.length || list.length > 5000
+        || !list.every(item => Boolean(item) && typeof item === 'object' && typeof item.model === 'string' && typeof item.on === 'boolean')) {
+        throw new PolyError('invalid', 'Choose the models to turn off or on.');
+      }
+      changes = list.map(item => ({ model: item.model as string, on: item.on as boolean }));
+    } else {
+      if (input.action === undefined || input.action === 'list') return agentModels(program, path.join(this.root, 'agent-models.json'));
+      if (input.action !== 'off' && input.action !== 'on') throw new PolyError('invalid', 'Turn a model off or on.');
+      if (typeof input.model !== 'string') throw new PolyError('invalid', 'Choose a model.');
+      changes = [{ model: input.model, on: input.action === 'on' }];
+    }
+    // A model's names as the list Poly holds now gives them, kept as it is turned off (OpenCode lists it no more).
+    const memory = this.memory().opencode;
+    const named = (model: string) => {
+      const name = modelLabel('opencode', model, memory);
+      return name === model ? null : { name, providerName: modelProvider('opencode', model, memory)?.name ?? null };
+    };
+    const answer = await setModels(program, changes, path.join(this.root, 'agent-models.json'), named);
+    forgetAcpSettings('opencode');
+    this.host?.onLists('opencode');
+    return answer;
+  }
+
+  /** An ACP agent's settings list (`GET /api/providers/:agent/models`, `src/acp-settings.ts` `acpModels`), in `workspace`'s project where it configures the agent. */
+  acpModels(agent: Agent, options: { refresh?: boolean; wait?: boolean; workspace?: string }): Promise<Record<string, unknown>> {
     const info = this.agents().find(item => item.id === agent);
     if (!info || info.kind !== 'acp') throw new PolyError('not-found', 'No such agent.');
     return acpModels(info, this.memory()[agent], options);
@@ -622,6 +827,7 @@ export class SettingsService {
       host.reader.invalidateReadCache();
       host.reader.retireIfIdle();
     }
+    if (given('agents') || given('programs')) this.watchAgents();
     host.onAwake();
     host.onIndex();
     if (next.autoDeleteWorktrees !== before.autoDeleteWorktrees || next.worktreesToKeep !== before.worktreesToKeep) {

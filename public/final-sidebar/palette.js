@@ -109,6 +109,7 @@ export function open() {
   let searchError = null;
   let ticket = 0;
   let timer = null;
+  let searching = null;
   let more = {};
   let settingsRows = null;
   let filter = null;
@@ -321,7 +322,8 @@ export function open() {
     highlight(keep);
   }
 
-  // Query local and connected remote engines from their last cached History listing without triggering a rescan (`kept=1`).
+  // Asks this Mac's and each connected machine's engine; a session ID is found among the sessions its chats hold
+  // (`/api/history/sessions`).
   function take(path, keep) {
     poly.get(path).then(answer => { if (isOpen() && Array.isArray(answer)) { keep(answer); draw(); } })
       .catch(error => { if (isOpen()) { history.errors.add(error.message); draw(); } });
@@ -333,8 +335,10 @@ export function open() {
     for (const machine of machines) {
       const on = machine ? `connection=${enc(machine)}` : '';
       take(`/api/history/chats${on ? `?${on}` : ''}`, chats => history.chats.push(...chats.filter(chat => chat.archived).map(chat => ({ chat, machine }))));
-      for (const agent of ['claude', 'codex']) {
-        take(`/api/history/sessions?agent=${agent}&kept=1${on ? `&${on}` : ''}`, sessions => history.sessions.push(...sessions.filter(session => session.chat).map(session => ({ id: session.id, chat: session.chat }))));
+      // The sessions each chat holds, for every agent installed on the machine, Claude Code and Codex first.
+      const installed = ((machine ? poly.state.remoteAgents?.[machine] : poly.state.agents) || []).filter(agent => agent.installed).map(agent => agent.id);
+      for (const agent of new Set(['claude', 'codex', ...installed])) {
+        take(`/api/history/sessions?agent=${enc(agent)}${on ? `&${on}` : ''}`, sessions => history.sessions.push(...sessions.filter(session => session.chat).map(session => ({ id: session.id, chat: session.chat }))));
       }
     }
   }
@@ -358,7 +362,7 @@ export function open() {
     draw();
     if (!typed || typed.startsWith('>')) return;
     const mine = ++ticket;
-    timer = setTimeout(async () => {
+    timer = setTimeout(() => oneAtATime(mine, async () => {
       const paths = ['All', 'Text'].includes(scope) ? searchPaths(typed) : [];
       try {
         const answers = await Promise.all(paths.map(path => poly.get(path)));
@@ -389,7 +393,16 @@ export function open() {
         searchError = error.message;
       }
       draw();
-    }, 150);
+    }), 150);
+  }
+  // One message search under way at a time, so typing never stacks searches up on the engines: one typed meanwhile waits
+  // for it, and is dropped where more was typed since.
+  async function oneAtATime(mine, work) {
+    while (searching) {
+      await searching;
+      if (mine !== ticket || !isOpen()) return;
+    }
+    searching = work().finally(() => { searching = null; });
   }
 
   // ---- Project filter menu and chips -----------------------------------------------------------------------------------

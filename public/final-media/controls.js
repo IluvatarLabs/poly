@@ -22,8 +22,17 @@ function mediaStyles() {
 }
 
 export const mediaCapabilities = () => ({ ...capabilities });
+// Settings' lists, the app's alone (`Media.swift`): its microphones, or the languages it recognizes on-device.
+export const mediaList = action => native()?.postMessage({ action }) ?? null;
 export function setMediaBusy(value) { busy = value; sync(); }
-export function setDictationState(value) { dictation = value; sync(); }
+export function setDictationState(value) { dictation = value; if (value !== 'recording') levels = []; sync(); }
+// The input level while it records: a strip of bars left of the button, the newest at the right, one a read (OpenWhispr's
+// `PillWaveform`, MIT: 2 px bars 2 px apart; its `normalizeWaveformLevel`: RMS above a 0.0018 floor, against 0.055,
+// curved by 0.68).
+const BARS = 20;
+let levels = [];
+export function setDictationLevel(rms) { levels = [...levels, rms].slice(-BARS); sync(); }
+const barHeight = rms => 2 + Math.pow(Math.min(1, Math.max(0, rms - 0.0018) / 0.055), 0.68) * 14;
 async function implementation() {
   await Promise.all([ready, mediaStyles()]);
   feature ||= import('../media.js').then(module => { module.mount(); return module; }).catch(error => { feature = null; throw error; });
@@ -74,6 +83,13 @@ function sync() {
     control.setAttribute('aria-busy', String(dictation === 'starting' || dictation === 'transcribing'));
     // While it records it stays a button: a click finishes it.
     control.disabled = !recording && (busy || !available());
+    let meter = control.previousElementSibling?.classList.contains('media-level') ? control.previousElementSibling : null;
+    if (recording && !meter) control.before(meter = el('span', { class: 'media-level', 'aria-hidden': 'true' }, ...Array.from({ length: BARS }, () => el('i'))));
+    else if (!recording && meter) { meter.remove(); meter = null; }
+    meter?.querySelectorAll('i').forEach((bar, index) => {
+      const level = levels[index - (BARS - levels.length)];
+      bar.style.height = `${level === undefined ? 2 : barHeight(level)}px`;
+    });
   }
 }
 

@@ -9,6 +9,8 @@ export interface ScheduleInput {
   name: string; prompt: string; project: string; chatId: string | null; worktree: boolean;
   agent: string; model: string | null; effort: string | null; cadence: Cadence; paused: boolean;
   notifications: 'all' | 'failed' | 'important' | 'none';
+  /** An ACP agent's other picks, its mode and effort among them (`Selection.options`), which each run sends with. */
+  options?: Record<string, string>;
 }
 export interface ScheduledTask extends ScheduleInput { id: string; nextRunAt: string | null; createdAt: string }
 /** `important`, for a task with Important updates: whether its run asked to be told of, from the
@@ -75,7 +77,9 @@ function validate(input: ScheduleInput): void {
     || typeof input.project !== 'string' || !input.project || typeof input.agent !== 'string' || !input.agent
     || (input.chatId !== null && typeof input.chatId !== 'string') || typeof input.worktree !== 'boolean'
     || typeof input.paused !== 'boolean' || !['all', 'failed', 'important', 'none'].includes(input.notifications)
-    || [input.model, input.effort].some(value => value !== null && (typeof value !== 'string' || value.length > 200))) throw new Error('Invalid scheduled task.');
+    || [input.model, input.effort].some(value => value !== null && (typeof value !== 'string' || value.length > 200))
+    || (input.options !== undefined && (!input.options || typeof input.options !== 'object' || Array.isArray(input.options) || Object.keys(input.options).length > 50
+      || !Object.entries(input.options).every(([id, value]) => id.length <= 200 && typeof value === 'string' && value.length <= 1000)))) throw new Error('Invalid scheduled task.');
   const cadence = input.cadence;
   if (!cadence || !['once', 'interval', 'daily', 'weekly'].includes(cadence.kind)) throw new Error('Choose a schedule.');
   if (cadence.kind === 'once' && !Number.isFinite(Date.parse(cadence.at))) throw new Error('Choose a valid date and time.');

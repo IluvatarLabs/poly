@@ -5,7 +5,7 @@
 import { poly, shell, start } from './core.js';
 import { mount as mountKeys, sendMenuKeys } from './keys.js';
 import { mount as mountSidebar } from './sidebar.js';
-import { addFolders, agentName, chatMenu, importProjects, mount as mountProjects, notConnected, openChatInTerminal, resumeRefusal, runAction, setChatTitle } from './projects.js';
+import { addFolders, agentName, agentOn, chatMenu, importProjects, mount as mountProjects, notConnected, openChatInTerminal, resumeRefusal, resumesInTerminal, runAction, setChatTitle } from './projects.js';
 import { mount as mountPalette } from './palette.js';
 import { mount as mountSettings } from './settings.js';
 import { mount as mountNotify } from './notify.js';
@@ -273,11 +273,11 @@ function makeHeader(node) {
     const live = own.chat && own.chat.id === id ? own.chat : null;
     const chat = live ? { ...(summary || {}), ...live, empty: summary?.empty ?? !live.last } : summary;
     const agent = chat?.agent || (typeof chat?.last === 'object' ? chat?.last?.agent : null) || live?.turn?.agent || null;
-    const resumable = Boolean(id && chat && !chat.empty && (agent === 'claude' || agent === 'codex' || agent === 'antigravity'));
+    const resumable = Boolean(id && chat && !chat.empty && resumesInTerminal(chat, agent));
     button.hidden = !resumable;
     if (!resumable) return;
     const why = resumeRefusal(chat);
-    const label = `Resume ${agentName(agent)} session in terminal`;
+    const label = `Resume ${agentOn(chat, agent)?.name || agentName(agent)} session in terminal`;
     button.disabled = Boolean(why);
     button.setAttribute('aria-label', label);
     button.title = why || titleOf(label, poly.commands.keyLabel('chat.open-terminal'));
@@ -301,32 +301,36 @@ function makeHeader(node) {
   node.closest('.center').prepend(lead, end, corner);
   shell.tabs.setBar({ lead, end, corner });
   const chatTitle = () => { const own = shown(); return own.chatId ? own.chat?.title || shell.chatSummary(own.chatId)?.title || 'New chat' : 'New chat'; };
+  // The window's groups' controls shown, hidden or given words only where that changes: the panes measure the groups at
+  // every such write (`core.js` `watchBar`).
+  const hide = (node, hidden) => { if (node.hidden !== hidden) node.hidden = hidden; };
   function render() {
     const own = shown();
-    lead.hidden = !frame.classList.contains('sidebar-hidden');
+    hide(lead, !frame.classList.contains('sidebar-hidden'));
     // With no project the right panel and the terminal have nothing to show: their controls wait for one, the right
     // one kept while its panel is open so that it can be closed.
     const panelOpen = Boolean(shell.panelParts.right?.api.isOpen());
-    rightToggle.hidden = !own.project && !panelOpen;
+    hide(rightToggle, !own.project && !panelOpen);
     rightToggle.setAttribute('aria-pressed', String(panelOpen));
     const work = running();
     const badged = Boolean(work.count) && !panelOpen;
-    rightBadge.hidden = !badged;
-    rightBadge.textContent = badged ? String(work.count) : '';
+    hide(rightBadge, !badged);
+    const count = badged ? String(work.count) : '';
+    if (rightBadge.textContent !== count) rightBadge.textContent = count;
     rightBadge.dataset.tone = work.waiting ? 'warn' : 'busy';
     const ariaWords = badged ? `Agents · ${work.count} running${work.waiting ? ', one waiting for you' : ''}` : 'Toggle right panel';
     const tipWords = ariaWords;
     rightToggle.setAttribute('aria-label', ariaWords);
     rightToggle.title = badged ? tipWords : titleOf(tipWords, poly.commands.keyLabel('view.right'));
-    terminalToggle.hidden = !poly.store.get('bottom-panel-control', true) || !own.project;
+    hide(terminalToggle, !poly.store.get('bottom-panel-control', true) || !own.project);
     terminalToggle.setAttribute('aria-pressed', String(poly.tabs.kindInView('terminal')));
     for (const item of cliButtons) drawCli(item);
     const project = own.project;
     const title = chatTitle();
     document.title = project && own.chatId ? title : 'Poly';
     const first = project?.actions?.[0] || null;
-    actionButton.hidden = !first;
-    actionList.hidden = (project?.actions?.length || 0) < 2;
+    hide(actionButton, !first);
+    hide(actionList, (project?.actions?.length || 0) < 2);
     if (first) {
       const words = `Run ${first.name}`;
       actionButton.setAttribute('aria-label', words);
@@ -740,6 +744,8 @@ window.addEventListener('storage', event => {
   else if (event.key === 'poly:show-message-rail') applyJumpRail();
 });
 poly.on('connection', () => renderHeader());
+// A chat tab's resume button waits for its machine's agents (`AgentInfo.resume`).
+poly.on('agents', () => renderHeader());
 poly.on('tabs', () => { renderEmpty(); renderHeader(); fit(); });
 poly.on('cua', event => {
   const status = event?.status || event;

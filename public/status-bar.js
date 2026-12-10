@@ -409,8 +409,12 @@ export function mount(frame) {
 
   // ---- 3. Activity: chats needing attention and working chats across the workspace -----------------------------------
   // The words, and the figure alone that takes their place at narrow windows (`styles.css`), both drawn.
+  // Drawn again only where its counts changed: each write to the bar measures it again (`fitSoon`).
+  let attentionDrawn = '';
   function drawAttention() {
     const { needs, working } = items.attention ? attentionCounts() : { needs: 0, working: 0 };
+    if (attentionDrawn === `${needs} ${working}`) return;
+    attentionDrawn = `${needs} ${working}`;
     attention.hidden = !needs && !working;
     if (attention.hidden) return;
     const part = (tone, mark, words, count) => [mark, el('span', { class: 'status-words status-attn-words', dataset: { tone } }, words),
@@ -568,8 +572,11 @@ export function mount(frame) {
     let modelLabel = '';
     if (trigger) {
       mark = trigger.querySelector('.agent-mark')?.cloneNode(true) || null;
-      agentLabel = trigger.querySelector('.picker-agent')?.textContent?.trim() || '';
-      const picked = trigger.querySelector('.picker-model')?.textContent?.trim() || '';
+      // A control drawing its mark and model alone (an agent of providers, `model-picker.js` `update`): the agent by its
+      // mark's name, the model by its full words (`data-words`, "OpenCode Zen · Big Pickle").
+      agentLabel = trigger.querySelector('.picker-agent')?.textContent?.trim() || trigger.querySelector('.agent-mark')?.title || '';
+      const pickedNode = trigger.querySelector('.picker-model');
+      const picked = (pickedNode?.dataset.words || pickedNode?.textContent || '').trim();
       modelLabel = picked && picked !== 'Default model' ? picked : '';
     } else if (sel?.agent || chat?.agent) {
       const agentId = sel?.agent || chat?.agent;
@@ -581,17 +588,27 @@ export function mount(frame) {
     if (!primaryLabel) { model.hidden = true; return; }
 
     let effortLabel = '';
+    // The effort in the words the control uses: "High effort", an ACP agent's own ("Medium thinking", "Thinking off",
+    // `model-picker.js` `update`, its noun in `data-noun`).
+    let effortTitle = '';
     if (effortEl && !effortEl.hidden) {
       const level = effortEl.querySelector('.effort-level')?.textContent?.trim() || '';
       const speed = (effortEl.querySelector('.effort-speed')?.textContent || '').replace(/^\s*·\s*/, '').trim();
-      effortLabel = [level && level !== 'Effort' ? level : '', speed].filter(Boolean).join(' · ');
+      // The noun before the level where the control puts it there ("Thinking off").
+      const nounFirst = effortEl.querySelector('.effort-suffix + .effort-level') ? effortEl.querySelector('.effort-suffix').textContent.trim() : '';
+      const noun = effortEl.dataset.noun || 'effort';
+      const shownLevel = level && level !== 'Effort' && level.toLowerCase() !== noun ? (nounFirst ? `${nounFirst} ${level}` : level) : '';
+      effortLabel = [shownLevel, speed].filter(Boolean).join(' · ');
+      effortTitle = effortLabel ? (nounFirst ? effortLabel : `${effortLabel} ${noun}`) : '';
     } else if (!effortEl && sel?.effort) {
       effortLabel = formatEffort(sel.effort);
+      effortTitle = `${effortLabel} effort`;
     }
 
     let badge = null;
-    const planOn = planEl ? !planEl.hidden : Boolean(sel?.plan);
-    const readOnlyOn = readOnlyEl ? !readOnlyEl.hidden : sel?.access === 'read';
+    // A Read only or Plan chip the agent has no mode for is not applied (`composer.js` `drawCarried`): no badge for it.
+    const planOn = planEl ? !planEl.hidden && !planEl.classList.contains('unmet') : Boolean(sel?.plan);
+    const readOnlyOn = readOnlyEl ? !readOnlyEl.hidden && !readOnlyEl.classList.contains('unmet') : sel?.access === 'read';
     const fullOn = permEl ? (!permEl.hidden && permEl.classList.contains('full')) : sel?.approval === 'full';
     // Display the active permission mode in the composer's own terminology ("Bypass permissions (CLI)" for Claude Code,
     // "Full access" for Codex). Always shown; default/plain modes are muted and hidden first on narrow windows (`data-plain`).
@@ -614,7 +631,7 @@ export function mount(frame) {
     );
     const titleParts = [
       agentLabel && modelLabel && !modelLabel.toLowerCase().startsWith(agentLabel.toLowerCase()) ? `${agentLabel} · ${modelLabel}` : primaryLabel,
-      effortLabel ? `${effortLabel} effort` : '',
+      effortTitle,
       badge ? badge.label : '',
     ].filter(Boolean);
     model.title = `${titleParts.join(' · ')}\nClick to select model`;
@@ -827,8 +844,12 @@ export function mount(frame) {
     // A project's ports are read at once when it opens; the chats of one project share its reading.
     if (poly.state.project?.id !== portsProject) { portsProject = poly.state.project?.id || null; readPorts(); }
   });
-  // Refresh workspace-wide Activity counts when any chat summary updates.
-  poly.on('summary', () => { if (!bar.hidden) drawAttention(); });
+  // Refresh workspace-wide Activity counts when any chat summary updates, once a frame however many come in it.
+  let attentionFrame = 0;
+  poly.on('summary', () => {
+    if (bar.hidden || attentionFrame) return;
+    attentionFrame = requestAnimationFrame(() => { attentionFrame = 0; if (!bar.hidden) drawAttention(); });
+  });
   poly.on('chat', () => {
     const chatId = poly.state.chatId || null;
     const chat = focusedChat();

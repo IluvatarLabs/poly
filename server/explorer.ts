@@ -99,6 +99,46 @@ export async function readResource(folder: ExplorerFolder, relative: string, lim
 export const codexHome = (): string => path.resolve(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'));
 /** Claude Code's home as Claude Code finds it: `$CLAUDE_CONFIG_DIR`, else `~/.claude` (code.claude.com `docs/en/settings`). */
 export const claudeHome = (): string => path.resolve(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'));
+/** The XDG base folders as the Node CLIs that use `xdg-basedir` find them, on macOS too: `$XDG_CONFIG_HOME` and
+ *  `$XDG_DATA_HOME`, else `~/.config` and `~/.local/share`. */
+const xdgConfig = (): string => path.resolve(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'));
+const xdgData = (): string => path.resolve(process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share'));
+/** OpenCode's global configuration folder, `<XDG config>/opencode` (OpenCode 1.19.6 `global/index.ts`, `xdgConfig`/opencode;
+ *  its `config/config.ts` reads `opencode.jsonc`, `opencode.json` and `config.json` there). */
+export const opencodeHome = (): string => path.join(xdgConfig(), 'opencode');
+/** Kilo's, `<XDG config>/kilo` (Kilo `packages/core/src/global.ts`, `app = "kilo"`). */
+export const kiloHome = (): string => path.join(xdgConfig(), 'kilo');
+/** Pi's agent folder: `$PI_CODING_AGENT_DIR`, else `~/.pi/agent` (pi-coding-agent `src/config.ts`, `getAgentDir`). */
+export const piHome = (): string => path.resolve(process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), '.pi', 'agent'));
+/** Antigravity CLI's user configuration (`~/.gemini/config`: skills, sub-agents, hooks, rules) and its own folder
+ *  (`~/.gemini/antigravity-cli`: `settings.json`, its sessions in `brain`). */
+export const antigravityConfigHome = (): string => path.join(os.homedir(), '.gemini', 'config');
+export const antigravityCliHome = (): string => path.join(os.homedir(), '.gemini', 'antigravity-cli');
+/** Hermes Agent's home: `$HERMES_HOME`, else `~/.hermes` (hermes-agent 0.19.0 `hermes_constants.py`, `get_hermes_home`). */
+export const hermesHome = (): string => path.resolve(process.env.HERMES_HOME || path.join(os.homedir(), '.hermes'));
+/**
+ * An ACP agent's own global configuration files, in the order it reads them (the first that exists is the one its own
+ * writes change): OpenCode's `opencode.jsonc`, `opencode.json`, `config.json` (`config/config.ts` `globalConfigFile`);
+ * Kilo's `kilo.jsonc`, `kilo.json`, then OpenCode's names (Kilo `config/config.ts`); Pi's `settings.json`; Hermes Agent's
+ * `config.yaml`. Only those that exist; none for an agent whose file is not known.
+ */
+export function agentConfigFiles(agent: string): string[] {
+  const named: Record<string, string[]> = {
+    opencode: ['opencode.jsonc', 'opencode.json', 'config.json'].map(file => path.join(opencodeHome(), file)),
+    kilo: ['kilo.jsonc', 'kilo.json', 'opencode.jsonc', 'opencode.json', 'config.json'].map(file => path.join(kiloHome(), file)),
+    'pi-acp': [path.join(piHome(), 'settings.json')],
+    hermes: [path.join(hermesHome(), 'config.yaml')],
+  };
+  return (named[agent] || []).filter(file => { try { return fs.statSync(file).isFile(); } catch { return false; } });
+}
+/** The file "Edit config" opens for an agent: the first of its own that exists, else the one its own docs name. */
+export function agentConfigFile(agent: string): string | null {
+  const fallback: Record<string, string> = {
+    opencode: path.join(opencodeHome(), 'opencode.json'), kilo: path.join(kiloHome(), 'kilo.jsonc'),
+    'pi-acp': path.join(piHome(), 'settings.json'), hermes: path.join(hermesHome(), 'config.yaml'),
+  };
+  return agentConfigFiles(agent)[0] ?? fallback[agent] ?? null;
+}
 /** `name` the place's kind, `where` its path as the person reads it (the home folder written `~`); `kind` a folder Files
  *  lists as a root, or one file it opens (an instruction or settings file). */
 export interface CliFolder { id: string; name: string; path: string; where: string; kind?: 'file' }
@@ -129,6 +169,39 @@ export function cliFolders(): CliFolder[] {
     ['Codex instructions', path.join(codex, 'AGENTS.md'), 'file'],
     ['Codex hooks', path.join(codex, 'hooks.json'), 'file'],
     ['Codex generated images', path.join(codex, 'generated_images')],
+    // Antigravity CLI's, as its Customize reads them (`customize.ts` `antigravityItems`).
+    ['Antigravity skills', path.join(antigravityConfigHome(), 'skills')],
+    ['Antigravity sub-agents', path.join(antigravityConfigHome(), 'agents')],
+    ['Antigravity rules', path.join(antigravityConfigHome(), 'rules')],
+    ['Antigravity instructions', path.join(antigravityConfigHome(), 'GEMINI.md'), 'file'],
+    ['Antigravity settings', path.join(antigravityCliHome(), 'settings.json'), 'file'],
+    // OpenCode's and Kilo's global skills, commands, agents and plugins (`{skill,skills}/**/SKILL.md`,
+    // `{command,commands}/**/*.md`, `{agent,agents}/**/*.md`, `{plugin,plugins}/*.{ts,js}`, OpenCode 1.19.6
+    // `skill/index.ts` and `config/{command,agent,plugin}.ts`; Kilo's are its fork's), their instructions (`AGENTS.md`)
+    // and their configuration file. Their keys are in their data folders (`auth.json`), never listed here.
+    ...(['opencode', 'kilo'] as const).flatMap(id => {
+      const home = id === 'opencode' ? opencodeHome() : kiloHome();
+      const name = id === 'opencode' ? 'OpenCode' : 'Kilo';
+      return [
+        ...['skill', 'skills'].map(folder => [`${name} skills`, path.join(home, folder)] as [string, string]),
+        ...['command', 'commands'].map(folder => [`${name} commands`, path.join(home, folder)] as [string, string]),
+        ...['agent', 'agents'].map(folder => [`${name} agents`, path.join(home, folder)] as [string, string]),
+        ...['plugin', 'plugins'].map(folder => [`${name} plugins`, path.join(home, folder)] as [string, string]),
+        [`${name} instructions`, path.join(home, 'AGENTS.md'), 'file'] as [string, string, 'file'],
+        ...agentConfigFiles(id).map(file => [`${name} settings`, file, 'file'] as [string, string, 'file']),
+      ];
+    }),
+    // Pi's skills, prompt templates (its commands), extensions, instructions, settings, models and MCP servers (pi-coding-agent
+    // `src/config.ts`, `core/package-manager.ts`, `extensions/mcp/config.ts`); its keys (`auth.json`) and sessions never.
+    ['Pi skills', path.join(piHome(), 'skills')],
+    ['Pi prompts', path.join(piHome(), 'prompts')],
+    ['Pi extensions', path.join(piHome(), 'extensions')],
+    ['Pi instructions', path.join(piHome(), 'AGENTS.md'), 'file'],
+    ['Pi settings', path.join(piHome(), 'settings.json'), 'file'],
+    ['Pi MCP servers', path.join(piHome(), 'mcp.json'), 'file'],
+    // Hermes Agent's skills and configuration (`hermes_constants.py`: `skills`, `config.yaml`); its keys (`.env`) never.
+    ['Hermes Agent skills', path.join(hermesHome(), 'skills')],
+    ['Hermes Agent settings', path.join(hermesHome(), 'config.yaml'), 'file'],
   ];
   const seen = new Set<string>();
   return named.flatMap(([name, place, kind]) => {
@@ -160,7 +233,11 @@ let stores: string[] | null = null;
 const folded = (value: string): string => (isCaseInsensitivePathPlatform() ? value.toLowerCase() : value);
 function sessionStores(): string[] {
   if (!stores) {
-    const named = [path.join(claudeHome(), 'projects'), path.join(codexHome(), 'sessions'), path.join(codexHome(), 'archived_sessions')];
+    const named = [path.join(claudeHome(), 'projects'), path.join(codexHome(), 'sessions'), path.join(codexHome(), 'archived_sessions'),
+      // Antigravity CLI's conversations (`src/acp.ts`, `brain/<id>`), OpenCode's and Kilo's (`<XDG data>/<app>/storage`,
+      // OpenCode 1.19.6 `storage/storage.ts`), and Pi's (`<agent folder>/sessions`, pi-coding-agent `getSessionsDir`).
+      path.join(antigravityCliHome(), 'brain'), path.join(xdgData(), 'opencode', 'storage'), path.join(xdgData(), 'kilo', 'storage'),
+      path.join(piHome(), 'sessions')];
     stores = [...new Set(named.flatMap(folder => {
       try { return [folder, fs.realpathSync(folder)]; } catch { return [folder]; }
     }).map(folded))];

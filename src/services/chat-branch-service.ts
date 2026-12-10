@@ -34,6 +34,7 @@ export interface ChatBranchHost {
   wholeRecords: (entry: ChatEntry) => LogRecord[];
   pick: (d: Derived, input: Partial<Selection>) => Selection;
   append: (entry: ChatEntry, body: RecordBody) => void;
+  appendMany: (entry: ChatEntry, bodies: RecordBody[]) => void;
   setMeta: (entry: ChatEntry, patch: Partial<Meta>) => void;
   newChat: (folder: string, worktree: Worktree | null, chat?: string) => ChatEntry;
   notice: (entry: ChatEntry, text: string) => void;
@@ -150,22 +151,25 @@ export class ChatBranchService {
     type Imported = { type: 'message'; role: 'user' | 'assistant'; text: string }
       | { type: 'step'; kind: Of<'step'>['kind']; title: string; input: unknown; output: string | null; status: Of<'step'>['status']; exitCode: number | null; files: Of<'step'>['files']; server?: string };
     const records = (read as { records?: Imported[] }).records;
+    // Written at once, one fsync for all of them (`appendMany`): a long session has hundreds of thousands.
+    const bodies: RecordBody[] = [];
     if (!Array.isArray(records)) {
-      for (const message of read.messages) this.host.append(entry, { type: 'message', id: randomUUID(), turn, role: message.role, agent, text: message.text });
-      return;
-    }
-    for (const record of records) {
-      if (record.type === 'message') this.host.append(entry, { type: 'message', id: randomUUID(), turn, role: record.role, agent, text: record.text });
-      else if (record.type === 'step') {
-        this.host.append(entry, {
-          type: 'step', id: randomUUID(), turn, agent, kind: record.kind, title: record.title, input: record.input, output: record.output,
-          status: record.status, exitCode: record.exitCode, files: Array.isArray(record.files) ? record.files : [], ...(record.server ? { server: record.server } : {}),
-        } as RecordBody);
+      for (const message of read.messages) bodies.push({ type: 'message', id: randomUUID(), turn, role: message.role, agent, text: message.text });
+    } else {
+      for (const record of records) {
+        if (record.type === 'message') bodies.push({ type: 'message', id: randomUUID(), turn, role: record.role, agent, text: record.text });
+        else if (record.type === 'step') {
+          bodies.push({
+            type: 'step', id: randomUUID(), turn, agent, kind: record.kind, title: record.title, input: record.input, output: record.output,
+            status: record.status, exitCode: record.exitCode, files: Array.isArray(record.files) ? record.files : [], ...(record.server ? { server: record.server } : {}),
+          } as RecordBody);
+        }
       }
     }
+    this.host.appendMany(entry, bodies);
   }
 
-  private async importConversationFork(source: ChatEntry, agent: 'claude' | 'codex', session: string, side = false): Promise<ChatSummary> {
+  private async importConversationFork(source: ChatEntry, agent: Agent, session: string, side = false): Promise<ChatSummary> {
     const read = side ? { messages: [] } : (await this.host.reader.read('continueRead', agent, session, this.host.cwd(source))).read;
     if ('error' in read) throw raised(read.error);
     const entry = this.host.newChat(source.project, source.worktree ? { ...source.worktree, owner: source.worktree.owner ?? source.id } : null);
@@ -210,8 +214,11 @@ export class ChatBranchService {
     const agent = chosen ?? own ?? d.selection?.agent ?? null;
     if (!agent || !this.host.settings.known(agent)) throw invalid('Choose an agent Poly knows.');
     if (!d.turns.length) throw invalid('/side is unavailable until the current chat has started');
-    const session = agent === own && (agent === 'claude' || agent === 'codex') ? stateOf(d, agent).session : null;
-    const made = session ? await this.importConversationFork(source, agent as 'claude' | 'codex', session, true) : this.sideAnew(source, agent, d);
+    // A side chat on the chat's own agent forks its session at its first turn: Claude's and Codex's own fork, an ACP agent's
+    // `session/fork` where its last `initialize` offered it (`AgentInfo.session`, `acp.ts` `runAcp`).
+    const forks = agent === 'claude' || agent === 'codex' || this.host.settings.agents().find(info => info.id === agent)?.session?.fork === true;
+    const session = agent === own && forks ? stateOf(d, agent).session : null;
+    const made = session ? await this.importConversationFork(source, agent, session, true) : this.sideAnew(source, agent, d);
     this.host.touched(source);
     return made;
   }
@@ -330,7 +337,6 @@ export class ChatBranchService {
     } catch (error) {
       if (agent !== 'codex' || classifyError((error as Error).message) !== 'session-archived') throw error;
       await this.host.reader.read('archiveSession', 'codex', session, false);
-      this.host.reader.invalidateReadCache('history:');
       return this.host.reader.read('forkNative', 'codex', session, from, to, anchor, provider);
     }
   }

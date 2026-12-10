@@ -162,6 +162,26 @@ export function providerName(agent: string, ranOn: string | null | undefined): s
   try { return new URL(String(address)).host; } catch { return typeof address === 'string' ? address : null; }
 }
 
+/**
+ * The catalogue maker and option a turn ran on (`ranOn`, `log-derive.ts` `providerOf`): Codex's by its provider id (Kimi's
+ * plans share one id, the first option given), Claude Code's by its address; null for any other provider or agent.
+ */
+export function makerOptionOf(agent: string, ranOn: string | null | undefined): { maker: string; option: string } | null {
+  if (!ranOn) return null;
+  if (agent === 'codex') {
+    for (const maker of makers()) {
+      const option = maker.codex?.find(item => item.provider.id === ranOn);
+      if (option) return { maker: maker.id, option: option.id };
+    }
+    return null;
+  }
+  if (agent !== 'claude') return null;
+  let address: unknown = null;
+  try { [, address] = JSON.parse(ranOn) as unknown[]; } catch { return null; }
+  const found = matchAddress('claude', address);
+  return found && { maker: found.maker.id, option: found.option.id };
+}
+
 // ---- Codex: a maker's models in the model menu, and a chat on one ---------------------------------------------------------
 
 /** Each provider id a maker's Codex option uses, and its maker (Kimi's plans share one id). */

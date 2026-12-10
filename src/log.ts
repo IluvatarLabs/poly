@@ -178,15 +178,7 @@ export function scanLog(file: string, from: 'start' | 'end', visit: (line: Buffe
  */
 export function appendRecord(file: string, record: LogRecord): number {
   expandLog(file);
-  // A log that a user's message references (an `@` mention of a chat puts its log path in the text) is read
-  // by the agent itself: one compressed before is made plain as the message is kept, before any turn starts on it.
-  if (record.type === 'message' && record.role === 'user') {
-    const folder = path.dirname(file) + path.sep;
-    for (let at = record.text.indexOf(folder); at >= 0; at = record.text.indexOf(folder, at + folder.length)) {
-      const name = /^[\w-]+\.jsonl/.exec(record.text.slice(at + folder.length))?.[0];
-      if (name) expandLog(folder + name);
-    }
-  }
+  expandMentioned(file, record);
   const fd = fs.openSync(file, 'a', 0o600);
   try {
     const start = fs.fstatSync(fd).size;
@@ -199,6 +191,52 @@ export function appendRecord(file: string, record: LogRecord): number {
       }
       fs.fsyncSync(fd);
       return start + bytes.length;
+    } catch (error) {
+      try { fs.truncateSync(file, start); } catch { /* The original error is the one to report. */ }
+      throw error;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/**
+ * A log that a user's message references (an `@` mention of a chat puts its log path in the text) is read by the agent
+ * itself: one compressed before is made plain as the message is kept, before any turn starts on it.
+ */
+export function expandMentioned(file: string, record: LogRecord): void {
+  if (record.type !== 'message' || record.role !== 'user') return;
+  const folder = path.dirname(file) + path.sep;
+  for (let at = record.text.indexOf(folder); at >= 0; at = record.text.indexOf(folder, at + folder.length)) {
+    const name = /^[\w-]+\.jsonl/.exec(record.text.slice(at + folder.length))?.[0];
+    if (name) expandLog(folder + name);
+  }
+}
+
+/**
+ * Appends many records at once (an imported session's), each a line already made (`JSON.stringify` and `\n`): all of
+ * them or none, written in pieces of a few MiB, then one fsync. Returns the log's size after them.
+ */
+export function appendLines(file: string, lines: readonly string[]): number {
+  expandLog(file);
+  const fd = fs.openSync(file, 'a', 0o600);
+  try {
+    const start = fs.fstatSync(fd).size;
+    let size = start;
+    try {
+      for (let at = 0; at < lines.length;) {
+        let piece = '';
+        while (at < lines.length && (piece.length < 4_194_304 || !piece)) piece += lines[at++];
+        const bytes = Buffer.from(piece);
+        for (let offset = 0; offset < bytes.length;) {
+          const written = fs.writeSync(fd, bytes, offset, bytes.length - offset);
+          if (!written) throw new Error('The chat log write made no progress.');
+          offset += written;
+        }
+        size += bytes.length;
+      }
+      fs.fsyncSync(fd);
+      return size;
     } catch (error) {
       try { fs.truncateSync(file, start); } catch { /* The original error is the one to report. */ }
       throw error;

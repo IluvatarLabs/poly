@@ -57,13 +57,21 @@ const state = {
   projects: [], settings: null, agents: [], project: null, chatId: null, chat: null, records: [],
   usage: store.get('usage', {}) || {}, more: false, connected: false, failedChat: null, failedReason: null,
 };
-const projectById = id => state.projects.find(project => project.id === id) || null;
+// Each project and each chat of the list by its id, kept with `state.projects` (`takeProjects`, `applySummary`), so that a
+// lookup is one step however many chats there are. A side chat is in neither: it is its project's `sides`.
+const projectsById = new Map();
+const chatsById = new Map();
+const projectById = id => projectsById.get(id) || null;
 function chatSummary(id) {
+  return chatsById.get(id) || null;
+}
+function indexProjects() {
+  projectsById.clear();
+  chatsById.clear();
   for (const project of state.projects) {
-    const chat = (project.chats || []).find(item => item.id === id);
-    if (chat) return chat;
+    if (!projectsById.has(project.id)) projectsById.set(project.id, project);
+    for (const chat of project.chats || []) if (!chatsById.has(chat.id)) chatsById.set(chat.id, chat);
   }
-  return null;
 }
 // The sidebar's order: pinned projects first, then the project order the user chose (`project-order`): `manual` (the
 // user's order) or `recent` (most recently active project first, ties keeping the user's order).
@@ -423,10 +431,10 @@ function askToSave(names) {
   });
 }
 const prompt = options => hand().then(module => module.prompt(options));
-function menu(anchor, items) {
+function menu(anchor, items, options = {}) {
   let close = null;
   let closed = false;
-  hand().then(module => { if (!closed) close = module.menu(anchor, items); }, fail);
+  hand().then(module => { if (!closed) close = module.menu(anchor, items, options); }, fail);
   return () => { closed = true; close?.(); };
 }
 // One pop-up at a time: a menu, a popover (the model menu, the active list) or a dialog (⌘K, a confirmation) that
@@ -1469,6 +1477,8 @@ function refresh() {
 // can detect turn completions.
 function applySummary(summary) {
   if (!summary?.id) return;
+  // The list held is no longer the one last read as it came: the next read takes the engine's whole (`readProjects`).
+  listVersion = null;
   const project = projectById(summary.project);
   let previous = null;
   if (project) {
@@ -1485,32 +1495,50 @@ function applySummary(summary) {
         if (!previous) previous = removed;
       }
     }
-    if (summary.archived || String(summary.sideParent || '').startsWith('session:')) { if (at >= 0) list.splice(at, 1); }
+    const gone = summary.archived || String(summary.sideParent || '').startsWith('session:');
+    if (gone) { if (at >= 0) list.splice(at, 1); }
     else if (at >= 0) list[at] = summary;
     else list.push(summary);
+    if (!summary.sideParent) {
+      if (gone) chatsById.delete(summary.id);
+      else chatsById.set(summary.id, summary);
+    }
   }
   emit('summary', summary, previous);
 }
-// Full project/chat list refresh runs on startup, reconnect, `index` events, and window focus (no polling timer).
-// Coalesces overlapping requests so only the latest response applies and superseded callers await its outcome.
+// The whole list is read at startup, when the event stream opens again (`connect`, `ready`), on each `index` event, as the
+// window takes focus and where a change of the page's own asks for it (no timer). The events keep the chats current, but
+// what only a read tells does not come as one: a folder moved or deleted, a folder that became a repository, a chat's
+// branch, a connected machine's own list (`src/services/project-service.ts` `toProject`, `server/routes.ts`
+// `projectList`). A read names the version of the list last read (`listVersion`) while the page holds that list as it
+// came, and the engine answers 204 with nothing while its list is still that one (`listReply`): the list is sent, parsed
+// and drawn only when it changed. One read at a time: a read asked for while one is under way is made once, after it,
+// and every asker waits for that one, so a burst of `index` events reads the list twice at most.
 let projectsRead = null;
+let projectsAgain = null;
+let listVersion = null;
 // Connections already known to be `connected` when the latest completed `readProjects()` started.
 const remoteProjectsLoaded = new Set();
 // Count of `index` events received vs the count when the latest list refresh began.
 let indexSeq = 0;
 let listSeq = -1;
 function readProjects() {
+  if (projectsRead) {
+    projectsAgain ||= projectsRead.then(() => {}, () => {}).then(() => { projectsAgain = null; return readProjects(); });
+    return projectsAgain;
+  }
   listSeq = indexSeq;
   const connectedAtStart = state.connections.filter(status => status.state === 'connected').map(status => status.id);
-  const read = get('/api/projects').then(
-    projects => {
-      if (read !== projectsRead) return projectsRead;
-      remoteProjectsLoaded.clear();
-      for (const id of connectedAtStart) remoteProjectsLoaded.add(id);
-      return takeProjects(projects);
-    },
-    error => { if (read === projectsRead) throw error; return projectsRead; },
-  );
+  const read = call(listVersion ? `/api/projects?unless=${enc(listVersion)}` : '/api/projects').then(async response => {
+    const projects = response.status === 204 ? null : await parsed(response);
+    remoteProjectsLoaded.clear();
+    for (const id of connectedAtStart) remoteProjectsLoaded.add(id);
+    // Unchanged, the list's readers are still told it was read: some read beside it what no event tells (Worktrees'
+    // trees, `sidebar.js`; scheduled tasks, `notify.js`).
+    if (!projects) { emit('index'); return; }
+    listVersion = response.headers.get('X-Poly-List');
+    return takeProjects(projects);
+  }).finally(() => { if (projectsRead === read) projectsRead = null; });
   projectsRead = read;
   return read;
 }
@@ -1523,6 +1551,7 @@ function sidesApart(project) {
 }
 async function takeProjects(projects) {
   state.projects = Array.isArray(projects) ? projects.map(sidesApart) : [];
+  indexProjects();
   const shown = state.project && projectById(state.project.id);
   if (shown) state.project = shown;
   emit('index');
@@ -1665,8 +1694,9 @@ function setConnected(value) {
   if (changed) emit('chat', {});
 }
 const parse = event => { try { return JSON.parse(event.data); } catch { return null; } };
-// One event stream from the engine: `ready` when it opens (the server and the app's bridge both send it), then each
-// `EngineEvent` by its type.
+// One event stream from the engine: `ready` each time it opens (the server and the app's bridge both send it), then each
+// `EngineEvent` by its type. EventSource opens it again by itself after it drops (sleep, an engine restarted), and each
+// `ready` reads the lists again (`readAll`), so what changed while it was down is not missed.
 function connect() {
   const events = new EventSource(url('/api/events'));
   let opened = false;
@@ -1680,7 +1710,7 @@ function connect() {
   events.addEventListener('chat', event => { const data = parse(event); emit('chat-changed', data); if (data?.chat === state.chatId) scheduleRefresh(); });
   events.addEventListener('index', () => { indexSeq += 1; readProjects().catch(fail); });
   events.addEventListener('summary', event => applySummary(parse(event)?.summary));
-  for (const type of ['terminal', 'terminals', 'cua']) events.addEventListener(type, event => { const data = parse(event); if (data) emit(type, data); });
+  for (const type of ['terminal', 'terminals', 'cua', 'agent-lists']) events.addEventListener(type, event => { const data = parse(event); if (data) emit(type, data); });
   events.addEventListener('usage', event => {
     const data = parse(event);
     if (data?.agent && data.reading) keepUsage(data.agent, data.reading, typeof data.connection === 'string' ? data.connection : null, false);
@@ -2932,13 +2962,22 @@ function watchBar() {
     // After this observer's turn, so that what the new room moves is not measured again in the same frame.
     requestAnimationFrame(() => { placePanes(); emit('layout'); });
   };
-  const resized = new ResizeObserver(measure);
-  for (const node of [bar.lead, bar.end, bar.corner]) if (node) resized.observe(node);
-  // The left group keeps its size while hidden (frame.css), so that its showing or hiding is heard here, for the room
-  // its row leaves it (`--bar-lead`).
+  // What changes a group's width is measured at once, before the frame is laid out, so that the rows and the right
+  // panel's head under the groups take the room they leave in that same frame: a control put in a group or taken out
+  // (Compare, `compare.js`), a group or one of its controls shown or hidden (`shell.js` `makeHeader`; the left group
+  // keeps its size while hidden, frame.css, so that is heard only here), and the right panel shown or hidden, which gives
+  // the grid's group its right padding or takes it (frame.css). Their writers write only what changed.
   const shown = new MutationObserver(measure);
-  if (bar.lead) shown.observe(bar.lead, { attributes: true, attributeFilter: ['hidden'] });
-  barWatch = { disconnect: () => { resized.disconnect(); shown.disconnect(); } };
+  for (const node of [bar.lead, bar.end, bar.corner]) if (node) shown.observe(node, { attributes: true, attributeFilter: ['hidden'], childList: true, subtree: true });
+  const panel = document.getElementById('panel-right');
+  if (panel) shown.observe(panel, { attributes: true, attributeFilter: ['hidden'] });
+  // A size no write of the page's changes (a font as it loads) is measured in the next frame, never in this observer's
+  // turn: the room written there resizes the right panel's head, at the groups' own depth and already given its size in
+  // that turn, which the browser then holds to the next frame and reports as a ResizeObserver loop (`fitTabs` a frame late).
+  let later = 0;
+  const resized = new ResizeObserver(() => { later ||= requestAnimationFrame(() => { later = 0; measure(); }); });
+  for (const node of [bar.lead, bar.end, bar.corner]) if (node) resized.observe(node, { box: 'border-box' });
+  barWatch = { disconnect: () => { resized.disconnect(); shown.disconnect(); cancelAnimationFrame(later); later = 0; } };
   measure();
 }
 function placeBar(boxes) {
@@ -3994,7 +4033,7 @@ poly.usage = {
   lines(agent, connection = null) { throw new Error('not built'); },
   // The time of the reading shown, or null ("Checked {time}").
   checked(agent, connection = null) { throw new Error('not built'); },
-  // Fallback status line when no quota windows are shown ('Not reported', CLI reason, 'Refreshing…', 'Pay per token'),
+  // Fallback status line when no quota windows are shown (CLI reason, 'Refreshing…', 'Pay per token'), else null,
   // plus the last Refresh error if any.
   note(agent, connection = null) { throw new Error('not built'); },
   error(agent, connection = null) { throw new Error('not built'); },
@@ -4739,10 +4778,13 @@ export const shell = {
 };
 // Instant WKWebView hover tooltips — macOS WKWebView delays or drops native `title` tooltips, so interactive
 // toolbar/chrome controls use a single crisp floating tooltip (220ms open, 0ms when gliding across siblings), including
-// the "This chat" card (`.lower-section`) where MCP server counts and Reconnect details live.
+// the "This chat" card (`.lower-section`) where MCP server counts and Reconnect details live, and the window's own
+// controls over the top row (`.bar-lead`, `.bar-end`, `.bar-corner`: sidebar, New chat, Back/Forward, Run, Compare,
+// terminal, right panel), as VS Code's action bar gives every title-bar button its own hover (`actionViewItems.ts`
+// `updateTooltip` → `setupManagedHover`), never the native `title`.
 (function mountInstantTooltips() {
   if (typeof document === 'undefined' || !document.body) return;
-  const SCOPE = '.pane-row, #header, #status-bar, .sidebar-top, .side-head, .heading-tools, .composer, .message-rail, .row-tools, .browser-toolbar, .lower-section';
+  const SCOPE = '.pane-row, #header, .bar-lead, .bar-end, .bar-corner, #status-bar, .sidebar-top, .side-head, .heading-tools, .composer, .message-rail, .row-tools, .browser-toolbar, .lower-section';
   const tip = el('div', { class: 'poly-tooltip', role: 'tooltip', hidden: true });
   document.body.append(tip);
   let active = null;

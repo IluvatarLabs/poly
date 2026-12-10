@@ -390,7 +390,8 @@ export function mount(host, { showWorktree }) {
   poly.on('route', () => { pop.hidePopover(); draw(); });
   poly.on('index', () => draw());
   poly.on('chat', () => draw());
-  poly.on('summary', ifDrawn(draw));
+  // What the card shows is the open chat's alone: another chat's summary leaves it as it is.
+  poly.on('summary', summary => { if (drawnOnce && summary?.id === poly.state.chatId) draw(); });
   poly.on('worktree', ifDrawn(draw));
   poly.on('review', event => { if (drawnOnce && (!event?.chat || event.chat === poly.state.chatId)) draw(); });
   poly.on('connection', ifDrawn(draw));

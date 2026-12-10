@@ -68,6 +68,8 @@ export class WorktreeService {
   private counting = false;
   private readonly heads = new Map<string, ReturnType<typeof readHead>>();
   private readonly trees = new Map<string, { root: string; name: string; primary: boolean } | null>();
+  /** The folder each chat's agent asked to move its chat to as its running turn ends (`moveAsked`, `afterTurn`). */
+  private readonly asked = new Map<string, string>();
 
   constructor(host: WorktreeHost) {
     this.host = host;
@@ -581,8 +583,8 @@ export class WorktreeService {
    * otherwise start in the old folder. Moved back into its own worktree, the chat has it again as its own (its cleanup
    * counts it), with the project folder it had there.
    */
-  async moveChatFolder(chatId: string, given: string, options: { stop?: boolean } = {}): Promise<ChatSummary> {
-    const entry = this.host.entry(chatId);
+  /** The folder a move of the chat names, real and checked as every move checks it; refused in words otherwise. */
+  private moveTarget(entry: ChatEntry, given: string): { expanded: string; real: string } {
     const restoreId = entry.worktree ? (entry.worktree.owner || entry.id) : entry.id;
     if (this.removing.has(restoreId) || this.restoring.has(restoreId)) throw new PolyError('unavailable', CLEANUP);
     if (typeof given !== 'string' || !given.trim()) throw invalid('Choose a folder.');
@@ -593,6 +595,54 @@ export class WorktreeService {
     try { real = fs.realpathSync(expanded); } catch { throw new PolyError('unavailable', `There is no folder at ${raw}.`); }
     if (!isDirectory(real)) throw new PolyError('unavailable', `${raw} is not a folder.`);
     if (refusedPaths([expanded, real]).length) throw invalid(`${raw} is in a CLI’s own session store, which Poly leaves to its CLI.`);
+    return { expanded, real };
+  }
+
+  /**
+   * A chat's agent asks to move its own chat (`move_chat` of the `poly-chats` server, `mailbox-service.ts`), as Codex
+   * hands a chat off at another chat's asking, but for the asking chat: to a folder or working tree of its project, the
+   * check a new chat in a tree has (`createChatIn`). Its turn runs, and a move stops a turn, so the move is made as that
+   * turn ends (`afterTurn`), the next turn going on there as after the person's move (`log-derive.ts` `checkout`: Codex
+   * keeps its thread, others a new session given the switch note); at once if none runs. A later ask in the same turn
+   * replaces an earlier one. Answers the agent in plain words.
+   */
+  async moveAsked(chatId: string, given: string): Promise<string> {
+    const entry = this.host.entry(chatId);
+    const { expanded, real } = this.moveTarget(entry, given);
+    const project = this.host.projects.project(this.host.projects.projectOf(entry));
+    if (this.host.projects.holderFor(expanded, real) !== project && !foldersOf(project).includes(real)) {
+      throw invalid("That folder is not one of this project's folders or working trees.");
+    }
+    if (real === this.host.cwd(entry)) {
+      this.asked.delete(chatId);
+      return `This chat is in ${real} already.`;
+    }
+    if (!entry.run) {
+      await this.moveChatFolder(chatId, real);
+      return `This chat moved to ${real}.`;
+    }
+    this.asked.set(chatId, real);
+    return `This chat moves to ${real} when this turn ends: its next turn goes on there with this conversation. Until then this turn's folder is ${this.host.cwd(entry)}.`;
+  }
+
+  /** A turn ended: the move its agent asked for (`moveAsked`) is made, said in the chat; none after the person's Stop. */
+  afterTurn(entry: ChatEntry, stopped: boolean): void {
+    const folder = this.asked.get(entry.id);
+    if (folder === undefined) return;
+    this.asked.delete(entry.id);
+    if (stopped) {
+      this.host.notice(entry, `Not moved to ${folder}, as the agent asked: its turn was stopped.`);
+      return;
+    }
+    this.moveChatFolder(entry.id, folder).then(
+      () => this.host.notice(entry, `Moved to ${folder}, as the agent asked.`),
+      error => this.host.notice(entry, `Not moved to ${folder}, as the agent asked: ${(error as Error).message}`),
+    );
+  }
+
+  async moveChatFolder(chatId: string, given: string, options: { stop?: boolean } = {}): Promise<ChatSummary> {
+    const entry = this.host.entry(chatId);
+    const { expanded, real } = this.moveTarget(entry, given);
     if (real === this.host.cwd(entry)) {
       this.clearCaches();
       this.host.touched(entry);

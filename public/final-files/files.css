@@ -54,11 +54,30 @@
 .wb-quick-list { display: flex; flex-direction: column; min-height: 0; overflow: auto; }
 .wb-pick[aria-selected="true"] { background: var(--list-active); }
 .wb-pick .wb-name { flex: none; max-width: 60%; }
-/* Side-by-side Markdown preview rendered in a 768 px column matching conversation replies (`.item-tab`, `.markdown`);
-   live Preview renders directly inside the CodeMirror editor. */
-/* CodeMirror's base theme makes the editor `display: flex !important`; hide it only while an HTML file is previewed. */
+/* A Markdown file's drawn page (Preview alone, Split beside the text) in a 768 px column at a reply's size (`.item-tab`,
+   `.markdown`, `--text-base`, which the document's zoom scales); Live draws inside the CodeMirror editor. Its find bar
+   stays at its top. */
+/* CodeMirror's base theme makes the editor `display: flex !important`; hidden while a drawn view shows alone. */
 .wb-doc-body.wb-previewing > .cm-editor { display: none !important; }
+.wb-doc-body .wb-markdown { font-size: var(--text-base); line-height: 1.55; }
+.wb-markdown:focus { outline: none; }
 .wb-markdown > .markdown { width: 100%; max-width: 768px; margin: 0 auto; }
+/* The drawn page heads its sections as a document, GitHub's Markdown (`github-markdown-css`): h1 2em and h2 1.5em of the
+   body, each over a rule .3em below it, h3 1.25em, h4 1em; 24 px above and 16 px below, at line height 1.25, none above
+   the first. GitHub's h5 (.875em) and h6 (.85em) would fall under the page's 13 px floor for text; they stand at it, h6
+   muted as GitHub's. A reply's headings keep their own sizes (`chat.css`). */
+.wb-markdown .markdown :is(h1, h2, h3, h4, h5, h6) { margin: 24px 0 16px; color: var(--fg-strong); font-weight: var(--weight-bold); line-height: 1.25; }
+.wb-markdown .markdown :is(h1, h2) { padding-bottom: .3em; border-bottom: 1px solid var(--border); }
+.wb-markdown .markdown h1 { font-size: var(--text-h1); }
+.wb-markdown .markdown h2 { font-size: var(--text-h2); }
+.wb-markdown .markdown h3 { font-size: var(--text-h3); }
+.wb-markdown .markdown h4 { font-size: var(--text-base); }
+.wb-markdown .markdown :is(h5, h6) { font-size: var(--text-sm); }
+.wb-markdown .markdown h6 { color: var(--fg-muted); }
+.wb-markdown .md-preview > .markdown > :first-child { margin-top: 0; }
+.wb-markdown > .find-bar { position: sticky; top: 0; z-index: 1; flex: none; }
+::highlight(doc-find) { background-color: var(--search-match); }
+::highlight(doc-find-current) { background-color: var(--search-match-current); color: var(--search-match-current-text); }
 /* A pinch zooms the image, a drag pans it once zoomed. */
 .wb-doc-body.wb-zoom { overflow: hidden; touch-action: none; }
 .wb-zoomed { cursor: grab; }
@@ -148,7 +167,6 @@
 .wb-doc-body.wb-doc-zoomed .cm-editor.wb-md-live .cm-scroller { line-height: 1.54; }
 .wb-doc-body.wb-doc-zoomed .cm-editor.wb-md-live .wb-md-h1 { font-size: var(--text-doc-h1); }
 .wb-doc-body.wb-doc-zoomed .cm-editor.wb-md-live .wb-md-h2 { font-size: var(--text-doc-h2); }
-.wb-doc-body.wb-doc-zoomed .wb-markdown { font-size: var(--text-base); line-height: 1.55; }
 
 /* ---- Tree reveal highlight pulse ------------------------------------------------------------------------------------- */
 @keyframes wb-row-flash {

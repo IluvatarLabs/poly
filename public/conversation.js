@@ -54,6 +54,8 @@ export const copySelection = text => ({
 });
 // Whether a chat's waiting messages offer Send now (`waitingNode`) while its turn runs (`POST …/send-now`): supported
 // for Claude via Claude Code's send-now request; skipped for Antigravity (keeps steers across cancels) and Codex.
+// Agents whose providers' keys are their own, kept in Settings' key window (`agent-keys.md`): a refused key is that key's.
+const KEYED = new Set(['opencode', 'kilo', 'pi-acp']);
 const SENDS_NOW = new Set(['claude']);
 export const sendsNow = (chat, live = chat?.status === 'running' ? chat.turn : null) => chat?.status === 'running' && SENDS_NOW.has(live?.agent);
 // Whether a chat's summary (`ChatSummary`) says it holds a conversation: not `empty`, and for a chat in its own worktree
@@ -490,7 +492,7 @@ function createText(view, base = '', place = null) {
   const openFile = (path, options) => (view.openFile ? view.openFile(path, options) : poly.workbench?.openFile(path, options));
   const openFolder = (path, options) => (view.openFolder ? view.openFolder(path, options) : poly.workbench?.openFolder?.(path, options));
   // Open a file according to per-extension `file-viewers` overrides first, then Settings' "Open files in" (`open-files-in`).
-  // Built-in modes (`''`, `'source'`, `'preview'`, `'split'`, `'browser'`, `'browser-external'`) delegate uniformly to
+  // Built-in modes (`''`, `'source'`, `'preview'`, `'live'`, `'split'`, `'browser'`, `'browser-external'`) delegate uniformly to
   // `openFile` (and explicit line jumps open in the text editor at that line).
   const extOf = filePath => {
     const name = String(filePath || '').split('/').pop().toLowerCase();
@@ -913,21 +915,35 @@ function createText(view, base = '', place = null) {
         table.append(head, body); const wrap = make('div', 'md-table'); wrap.append(table); parent.append(wrap); continue;
       }
       if (token.type === 'html') { parent.append(token.raw); continue; }
-      const node = make(token.type === 'heading' ? `h${Math.min(6, token.depth + 2)}` : token.type === 'text' && !loose ? 'span' : 'p');
+      // A reply's `#` is an h3, so that its headings stay a reply's size; a file's drawn page keeps the document's levels
+      // (`renderMarkdown`'s `document`), `#` an h1, as GitHub and VS Code draw a README.
+      const node = make(token.type === 'heading' ? `h${view.document ? token.depth : Math.min(6, token.depth + 2)}` : token.type === 'text' && !loose ? 'span' : 'p');
       if (token.tokens) inlineTokens(node, token.tokens);
       else node.textContent = decode(token.text ?? token.raw);
       parent.append(node);
     }
   }
   // Third argument is retained for caller compatibility; all messages render as Markdown.
-  function markdown(body, text, _plain = false, live = false) {
+  // With `firstLine` (the file's line `text` starts on), each top-level block carries the line it starts on
+  // (`data-line`), as VS Code's preview marks its blocks for scroll sync (`markdown-it` `token.map`).
+  function markdown(body, text, _plain = false, live = false, firstLine = null) {
     const source = String(text || '');
-    if (!globalThis.marked) { deferMarkdown(body, source, node => markdown(node, source, false, live)); return; }
+    if (!globalThis.marked) { deferMarkdown(body, source, node => markdown(node, source, false, live, firstLine)); return; }
     if (!rich && /[$\\]|(?:^|\n)\s*(?:`{3,}|~{3,})(?:mermaid|math|latex)\b/i.test(source)) {
-      deferMarkdown(body, source, node => markdown(node, source, false, live), loadRich); return;
+      deferMarkdown(body, source, node => markdown(node, source, false, live, firstLine), loadRich); return;
     }
     writing = live;
-    try { appendProse(body, getLexer().lexer(source)); } finally { writing = false; }
+    try {
+      const tokens = getLexer().lexer(source);
+      if (firstLine === null) { appendProse(body, tokens); return; }
+      let line = firstLine;
+      for (const token of tokens) {
+        const before = body.children.length;
+        appendProse(body, [token]);
+        for (let index = before; index < body.children.length; index += 1) body.children[index].dataset.line = String(line);
+        line += (token.raw?.match(/\n/g) || []).length;
+      }
+    } finally { writing = false; }
   }
   // Incrementally patch a streaming reply container (`liveTail`): freeze finalized top-level blocks ended by a blank
   // line so Marked only lexes the active tail, keep DOM nodes for unchanged blocks untouched, and rebuild only the
@@ -1052,7 +1068,8 @@ function createText(view, base = '', place = null) {
   return { markdown, patchLiveMarkdown, appendImage, imageAddress, openReference, openFolderReference, openPath, locate, isFolderLink, shortPath, clickable, openStepFile, linkMenu };
 }
 
-// Shared Markdown preview renderer used by the Files editor preview (`renderMarkdown(text, { cwd, imageAddress })`).
+// Shared Markdown preview renderer used by the Files editor preview (`renderMarkdown(text, { cwd, imageAddress, document })`;
+// `document`: a file's own page, its headings at their own levels).
 // Reuses `createText` without a chat context: relative links resolve against `cwd`, files open through `poly.workbench`,
 // web links open in the user's browser (`poly.open`), `data:` images (or caller-provided `imageAddress`) display inline,
 // and code blocks include Copy. Wrapped in `.md-preview > .markdown` so `chat.css` styles apply.
@@ -1065,11 +1082,11 @@ const loadFront = () => {
   frontLoad.catch(() => { frontLoad = null; });
   return frontLoad;
 };
-export function renderMarkdown(text, { cwd = '' } = {}) {
+export function renderMarkdown(text, { cwd = '', document: whole = false } = {}) {
   const poly = mounted ? mounted.poly.root || mounted.poly : page;
   const copyButton = mounted ? mounted.copyButton : copyButtonOf(page.ui.icon, () => {});
   const fail = error => poly.ui.toast(typeof error === 'string' ? error : error?.message || String(error));
-  const preview = { poly, copyButton, fail, away: () => null };
+  const preview = { poly, copyButton, fail, away: () => null, document: whole };
   const node = make('div', 'md-preview');
   const body = make('div', 'markdown');
   // Optional `{ imageAddress }` resolver passed from `files.js` (`markdownOptions`) for local preview images.
@@ -1080,9 +1097,10 @@ export function renderMarkdown(text, { cwd = '' } = {}) {
     deferMarkdown(body, source, content => {
       const found = front.frontMatter(source);
       if (found) { const meta = make('div', 'wb-doc-meta'); front.drawMetadata(meta, found.entries, { all: false }); node.prepend(meta); }
-      view.markdown(content, found ? found.body : source);
+      const shown = found ? found.body : source;
+      view.markdown(content, shown, false, false, 1 + (source.endsWith(shown) ? (source.slice(0, source.length - shown.length).match(/\n/g) || []).length : 0));
     }, loadFront);
-  } else view.markdown(body, source);
+  } else view.markdown(body, source, false, false, 1);
   node.append(body);
   return node;
 }
@@ -2297,6 +2315,21 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
     }
     return runs;
   }
+  // An agent's own sign-in (`AgentInfo.signIn`): its line shown as Settings' Set up… shows one, then run in a terminal
+  // tab of the chat, on the chat's machine.
+  async function signInTo(agent, way) {
+    const line = make('pre', 'settings-command');
+    line.append(make('code', '', way.command));
+    const ok = await shell.dialog({ title: way.label || `Sign in to ${view.agentName(agent)}`, submit: 'Run', className: 'settings-dialog',
+      body: [line, make('p', 'setting-hint', 'Runs in a terminal tab.')] });
+    if (ok) await poly.workbench.terminal({ command: way.command });
+  }
+  // Settings' key window at an agent's provider (`poly.settings.editKey`), else Settings' Providers page.
+  async function changeKey(agent, provider) {
+    const connection = view.connection?.() || null;
+    if (poly.settings?.editKey) await poly.settings.editKey(agent, provider, connection);
+    else await poly.settings.open('providers');
+  }
   function drawTurn(turn, chat, live, isLast) {
     const running = live?.id === turn.id;
     const idle = chat?.status !== 'running';
@@ -2308,9 +2341,18 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
     const gone = category === 'session-gone';
     const archivedThread = failed && category === 'session-archived';
     const retryAt = !session && failed && !limit && !archivedThread && !gone && category !== 'session-busy' && isLast && idle ? turn.items.filter(item => item.type === 'message' && item.role === 'error').at(-1) || null : null;
+    // A last turn refused for want of a sign-in (`diagnose`: `auth`) offers its agent's own sign-in (`AgentInfo.signIn`)
+    // before Retry, where the agent names one on the chat's machine.
+    const refused = !session && failed && isLast && idle && turn.end.error?.diagnosis === 'auth';
+    // OpenCode's, Kilo's or Pi's key expired or refused: "Change key…" for the provider the turn ran on, opening Settings'
+    // key window at it (`poly.settings.editKey`), never the agent's whole login.
+    const keyed = refused && KEYED.has(turn.agent) ? poly.models?.provider?.(turn.agent, turn.model || turn.end?.effectiveModel || null, view.connection?.() || null) || null : null;
+    const signIn = refused && !keyed ? view.agents?.().find(agent => agent.id === turn.agent)?.signIn || null : null;
+    const signInActions = keyed?.id ? [{ label: 'Change key…', run: () => changeKey(turn.agent, keyed.id).catch(view.fail) }]
+      : signIn?.command ? [{ label: 'Sign in…', run: () => signInTo(turn.agent, signIn).catch(view.fail) }] : [];
     // Keep sub-agent rows updated in place as their task state changes after the parent turn finishes.
     const agentStates = turn.items.filter(item => item.type === 'step' && item.kind === 'agent').map(item => chat?.background?.find(task => task.id === item.id)?.state || '');
-    const signature = running ? null : JSON.stringify([agentStates, Boolean(chat?.archived), Boolean(opened.get(`fold:${turn.id}`)), turn.items.map(item => item.seq), turn.hooks?.map(item => item.seq), turn.generated?.map(item => item.seq), turn.end?.seq, turn.prompt?.seq, Boolean(turn.carried), Boolean(turn.under), turn.switched, turn.switched ? providerWords(turn.agent, turn.ranOn) : null, turn.modelChanged, turn.patch?.undone, isLast, idle, Boolean(turn.lastList) && Boolean(chat?.plan?.length),
+    const signature = running ? null : JSON.stringify([agentStates, Boolean(chat?.archived), Boolean(opened.get(`fold:${turn.id}`)), turn.items.map(item => item.seq), turn.hooks?.map(item => item.seq), turn.generated?.map(item => item.seq), turn.end?.seq, turn.prompt?.seq, Boolean(turn.carried), Boolean(turn.under), turn.switched, turn.switched ? providerWords(turn.agent, turn.ranOn) : null, turn.modelChanged, turn.patch?.undone, isLast, idle, signIn?.command || null, keyed?.id || null, Boolean(turn.lastList) && Boolean(chat?.plan?.length),
       isLast ? [composer.pending(), composer.busy(), composer.selection().agent, composer.selection().model, poly.prompts?.enabled?.('continue')] : null, composer.picker.names()]);
     const kept = blocks.get(turn.id);
     if (kept && signature && kept.signature === signature) return kept.node;
@@ -2393,7 +2435,7 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
     const lastError = turn.items.filter(item => item.type === 'message' && item.role === 'error').at(-1) || null;
     const diagnosed = failed && turn.end.error?.diagnosis ? { key: `diagnostics:${turn.id}`, node: make('div'), turn, chat } : null;
     const actionAt = retryAt || (setupWait || diagnosed ? lastError : null);
-    const actions = retryAt ? [{ label: 'Retry', run: retry }] : setupWait ? setupActions(chat, lastError) : [];
+    const actions = retryAt ? [...signInActions, { label: 'Retry', run: retry }] : setupWait ? setupActions(chat, lastError) : [];
     // Suppress duplicate raw CLI error lines when a callout or API-key failover divider (tooltip) already explains them.
     const callout = conflict || archivedThread || gone || Boolean(turn.carried);
     // A task list is shown once: over the box while it is live (`composer.js`, `createTaskList`: the running turn's, and
@@ -2467,8 +2509,9 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
       if (running || inside.length || completed || userStopped) parts.push(fold);
       parts.push(...drawItems(shownBefore, null, actionAt, actions, diagnosed));
       if (shownReply) parts.push(cached(shownReply, () => messageNode(shownReply)));
-      // Offer "Fork chat from here" ("Branch in new chat") on finished Claude or Codex replies.
-      const replyActions = !session && completed && shownReply && ['claude', 'codex'].includes(turn.agent) ? parts.at(-1).querySelector(':scope > .message-actions') : null;
+      // Offer "Fork chat from here" ("Branch in new chat") on every agent's finished reply; where its agent has no fork
+      // point of its own there, the Fork dialog continues it on another agent (`dialogs.js` `forkChat`).
+      const replyActions = !session && completed && shownReply && turn.agent ? parts.at(-1).querySelector(':scope > .message-actions') : null;
       if (replyActions && !replyActions.querySelector('.fork-btn')) {
         const fork = button('copy-btn fork-btn', '', () => import('./projects.js').then(m => m.forkChat(chat.id, turn.id)).catch(error => view.fail(error)));
         fork.append(svg('branch'));
@@ -2485,7 +2528,7 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
       if (conflict) parts.push(noteNode({ role: 'error', text: 'This conversation is open in another client (the Codex app, the Codex CLI or an editor), and Codex lets one write to it at a time. Quit that client, then send your message again.' }, session ? [] : [...(idle && !limit ? [{ label: 'Retry', run: retry }] : []), ...(turn.agent === 'codex' ? [{ label: 'Fork chat', run: fork }] : [])]));
       else if (archivedThread) parts.push(noteNode({ role: 'error', text: 'This conversation is archived in Codex.' }, !session && isLast && idle ? [{ label: 'Unarchive and resume', run: unarchive }] : []));
       // A failure the agent reported no message for still shows its error, as one line (a session gone is said under the head).
-      else if (failed && !turn.reported && !gone && !turn.carried) parts.push(noteNode({ role: 'error', text: turn.end.error.message }, !session && isLast && idle && !limit ? [{ label: 'Retry', run: retry }] : [], diagnosed));
+      else if (failed && !turn.reported && !gone && !turn.carried) parts.push(noteNode({ role: 'error', text: turn.end.error.message }, !session && isLast && idle && !limit ? [...signInActions, { label: 'Retry', run: retry }] : [], diagnosed));
       // How it ended, unless its fold's line says it already ("You stopped after").
       if (stoppedWords && !endSaid) parts.push(make('div', 'note note-end', stoppedWords));
       // Pre-acceptance CLI refusals (`session-archived`, `session-busy`) show only their callout actions (Unarchive and
@@ -2962,7 +3005,10 @@ export function mount(poly) {
     },
     // Filter quota windows applicable to a specific model (model-specific limits apply only to that model).
     // Antigravity splits quota into Gemini vs Claude/GPT pools; its default model is Gemini when none is chosen.
+    // None of the account's windows applies on a maker: Codex on a maker's model (`<model>@<provider id>`, read at the last
+    // `@`), Claude Code set to a maker (`ChatState.claudeMaker`); that maker's own limit message says what it says.
     windowsFor(agent, model, connection = view.connection()) {
+      if ((agent === 'codex' && String(model || '').lastIndexOf('@') > 0) || (agent === 'claude' && view.chat()?.claudeMaker)) return [];
       const name = String(model || (agent === 'antigravity' ? 'gemini' : '')).toLowerCase();
       return (view.usage(agent, connection)?.windows || []).filter(row => typeof row.used === 'number' && (!row.scope || (name && String(row.scope).toLowerCase().split(',').some(token => token && name.includes(token)))));
     },
@@ -4244,5 +4290,7 @@ export function mount(poly) {
   // Update the no-agent onboarding panel first so composer layout reflects its current visibility.
   poly.on('agents', updateNoAgent);
   for (const type of ['settings', 'agents', 'usage', 'usage-view', 'keys']) poly.on(type, () => composer.update());
+  // A failed turn's Sign in… waits for its agent's entry (`AgentInfo.signIn`).
+  poly.on('agents', () => render({ full: true }));
   route();
 }

@@ -65,7 +65,7 @@ interface Shell {
 let loaded: typeof Pty | null = null;
 // node-pty loads when a first terminal opens. On POSIX, npm installs its helper without the execute bit, and no shell
 // starts without it, so it is set here. Windows ConPTY uses its native DLL/agent directly without `spawn-helper`.
-function ptys(): typeof Pty {
+export function ptys(): typeof Pty {
   if (!loaded) {
     if (process.platform !== 'win32') {
       const helper = path.join(path.dirname(require.resolve('node-pty/package.json')), 'prebuilds', `${process.platform}-${process.arch}`, 'spawn-helper');

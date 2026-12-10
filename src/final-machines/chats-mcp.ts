@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // The "Poly chats" MCP server (stdio), which a CLI runs only where the person switched it on for that CLI (Settings,
 // Agents), written into the CLI's own MCP settings by the CLI's own means (`chats.ts`). It lets the chat that runs it
-// list the other chats of the same Poly, read one, and send one a message. It opens no port and starts no server: each
+// list the other chats of the same Poly, read one, send one a message, and move itself to another folder of its project
+// (`move_chat`, made as its turn ends). It opens no port and starts no server: each
 // request is a file in the mailbox of Poly's data folder, which the engine reads, answers into a file beside it, and
 // deletes (`src/services/mailbox-service.ts`). Which mailbox, and which chat it speaks for, it knows from the
 // environment the engine gives the process of a chat whose CLI has it switched on (`POLY_MAILBOX`; `POLY_CHAT`, the
@@ -68,6 +69,19 @@ const TOOLS = [
     },
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
   },
+  {
+    name: 'move_chat',
+    description: 'Moves this chat to another folder of its project, such as another worktree of its repository (make one first with git worktree add if you need a new one). The move is made when your current turn ends: your next turn goes on in that folder with this conversation, and the chat\'s files, changes and terminals follow it.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        folder: { type: 'string', description: 'The folder\'s absolute path on this machine: a worktree or checkout of this chat\'s project, or one of its folders.' },
+      },
+      required: ['folder'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
 ];
 
 function write(payload: Record<string, unknown>): void {
@@ -113,6 +127,12 @@ async function ask(request: Record<string, unknown>): Promise<{ ok: boolean; tex
 async function call(name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
   if (name === 'list_chats') {
     const answer = await ask({ op: 'list' });
+    return text(answer.text, !answer.ok);
+  }
+  if (name === 'move_chat') {
+    const folder = typeof args.folder === 'string' ? args.folder.trim() : '';
+    if (!folder) return text('Name the folder by its absolute path.', true);
+    const answer = await ask({ op: 'move', folder });
     return text(answer.text, !answer.ok);
   }
   const chat = typeof args.chat === 'string' ? args.chat.trim() : '';

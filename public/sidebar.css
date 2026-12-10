@@ -40,10 +40,11 @@
 /* Its right-click opens the lines' menu, so it is chrome, never selected text (as Pinned's heading, `.pinned-heading`). */
 #sidebar .lower-heading { display: flex; align-items: center; height: var(--row); user-select: none; -webkit-user-select: none; }
 /* A section's heading, VS Code's pane header (`.monaco-pane-view .pane > .pane-header`: the twisty first, then the title in
-   the heavier weight) in Poly's sizes: the chevron, then its title in the text colour, never the grey of metadata. */
+   the heavier weight) in Poly's sizes: the chevron, then its title in the text colour, never the grey of metadata, at
+   the rows' 14 px as Pinned's, never smaller than its lines. */
 #sidebar .lower-toggle {
   display: flex; align-items: center; gap: var(--space-2); flex: 1; min-width: 0; height: var(--row); padding: 0 var(--space-2);
-  border: 0; border-radius: var(--radius-lg); background: transparent; color: var(--fg); font-size: var(--text-sm); font-weight: var(--weight-bold); line-height: 18px; text-align: left;
+  border: 0; border-radius: var(--radius-lg); background: transparent; color: var(--fg); font-size: var(--text-base); font-weight: var(--weight-bold); line-height: 20px; text-align: left;
 }
 #sidebar .lower-toggle:hover { background: var(--hover); }
 #sidebar .lower-toggle .icon { flex: none; width: 14px; height: 14px; color: var(--fg-muted); transition: transform var(--basic) ease; }
@@ -587,12 +588,13 @@
 
 /* ---- The Pinned section under the filters/view controls ------------------------------------------------------------ */
 /* Styled as a section heading rather than a project row so Pinned is visually distinct from regular folders: sentence
-   case, no icon, secondary colour, 13 px medium weight (matching `.tag-bar-label`), aligned with the chat rows' logos.
+   case, no icon, secondary colour, bold, at the rows' own 14 px, never smaller than what it heads (the Codex app's
+   section title is `text-base`, its rows' size), aligned with the chat rows' logos.
    Its disclosure chevron sits after the word (shown on hover, focus, or whenever folded), with no hover row background.
    Shows its count and highest-priority waiting state only while folded, and its ⋯ action on hover. Uses its own class
    rather than `.project-row` so drag-and-drop and project ordering do not treat it as a project. */
 #sidebar .pinned-heading {
-  gap: var(--space-1); color: var(--fg-muted); font-size: var(--text-sm); font-weight: var(--weight-bold); line-height: 18px;
+  gap: var(--space-1); color: var(--fg-muted); font-size: var(--text-base); font-weight: var(--weight-bold); line-height: 20px;
   cursor: default; user-select: none; -webkit-user-select: none;
 }
 #sidebar .pinned-heading:hover { background: transparent; }
@@ -723,7 +725,10 @@
 .connection-mark[data-tone="off"] > .connection-badge { background: var(--mark-ground, var(--bg)); box-shadow: inset 0 0 0 1.5px var(--fg-muted), 0 0 0 1.5px var(--mark-ground, var(--bg)); }
 .connection-mark[data-tone="local"] > .connection-badge { display: none; }
 :is(.menu, .palette, .dialog) { --mark-ground: var(--overlay-bg); }
-.sidebar-selection { display: flex; gap: var(--space-1); align-items: center; height: var(--row); padding: 0 var(--space-2); position: sticky; top: 0; background: var(--bg); z-index: 2; color: var(--fg-muted); font-size: var(--text-sm); }
+/* The selection's bar in the sort row's own box (`sidebar.js` `render`): the row's controls give way while chats are
+   selected, its height and margins stay, so the list never moves for it. */
+#sidebar .projects-heading.selecting > :not(.sidebar-selection) { display: none; }
+.sidebar-selection { display: flex; gap: var(--space-1); align-items: center; flex: 1; align-self: stretch; min-width: 0; padding: 0 var(--space-2); background: var(--bg); color: var(--fg-muted); font-size: var(--text-sm); font-weight: var(--weight); }
 .chat-row.multi-selected { box-shadow: inset 2px 0 var(--accent); background: var(--active); }
 .chat-row.multi-selected .row-tools { opacity: 1; }
 

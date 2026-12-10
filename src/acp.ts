@@ -1,9 +1,10 @@
 // Any other agent, through the Agent Client Protocol, run as editors that host third-party agents
 // run them: its own command with its ACP arguments (`config.bin`, `config.args`), in the chat's folder, speaking JSON-RPC
 // one message a line on its stdio (the protocol's `docs/protocol/v1/transports.mdx`), as Poly's Codex client does
-// (`src/codex.ts`), so with no new dependency. Poly names itself, offers the agent no file system or terminal of its own
-// and no MCP servers, and never calls `authenticate`: the agent signs in as its own docs say, and one that is not signed
-// in refuses with its own words (H4). One session per process: a new one, or the chat's own loaded where the agent offers
+// (`src/codex.ts`), so with no new dependency. Poly names itself, offers the agent no file system or terminal of its own,
+// gives its session only the MCP servers the user switched on for it (Message other chats, computer use: `mcpServers`),
+// and never calls `authenticate`: the agent signs in as its own docs say (its terminal sign-in, `AgentInfo.signIn`), and
+// one that is not signed in refuses with its own words (H4). One session per process: a new one, or the chat's own loaded where the agent offers
 // `session/load`; then one `session/prompt` for each turn. Stop is `session/cancel`. The agent's updates go to the core
 // whole, as events of type `acp`; its selectors and its requests for permission go to the user as it sends them.
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -18,7 +19,7 @@ import { childProcesses } from './platform/index.ts';
 import type { AgentCommand, AgentSelector, ApprovalChoice, EndedSubagent, FileChange, ServerAuth, StepKind, SubagentRecord } from './contract.ts';
 import { PolyError } from './contract.ts';
 import type { SessionRecord } from './session-records.ts';
-import { offered } from './providers.ts';
+import { harnessAcp, offered, ownPlanPicked, type HarnessAcp } from './providers.ts';
 import { POLY_VERSION } from './version.ts';
 import type { ApprovalAnswer, ApprovalAsk, EventItem, TaskInfo, TurnInput, WorkerCallbacks, WorkerConfig } from './worker-types.ts';
 
@@ -60,21 +61,37 @@ interface SessionCapabilities {
   fork?: unknown;
   close?: unknown;
   load?: unknown;
+  /** `session/delete` (stable): pi-acp, goose, Kimi. */
+  delete?: unknown;
   additionalDirectories?: unknown;
   /** The protocol's Preview `session/options` (`docs/rfds/session-options.mdx`), with `configOptions` on a session's start. */
   options?: unknown;
+}
+interface AuthMethod {
+  id?: string; name?: string; description?: string | null;
+  /** `terminal`: the client runs the agent's own program with `args` in a terminal (`authentication.mdx`, "Terminal authentication"). */
+  type?: string; args?: unknown; env?: unknown;
+  /** Zed's `terminal-auth`: the whole command, `{ command, args, label }` (OpenCode, Kilo, pi-acp, Kimi). */
+  _meta?: Record<string, unknown> | null;
 }
 interface Initialized {
   protocolVersion?: unknown;
   agentCapabilities?: {
     loadSession?: boolean;
-    promptCapabilities?: { image?: boolean };
+    promptCapabilities?: { image?: boolean; embeddedContext?: boolean };
     sessionCapabilities?: SessionCapabilities | null;
     session_capabilities?: SessionCapabilities | null;
+    /** `logout`: the agent offers the protocol's `logout` (`docs/rfds/logout-method.mdx`). */
+    auth?: { logout?: unknown } | null;
   };
-  authMethods?: { id?: string; name?: string; description?: string | null }[];
+  authMethods?: AuthMethod[];
   /** The agent's own name and version (`initialization.mdx`, `agentInfo`), which `src/agent-server.ts` reads. */
   agentInfo?: { name?: unknown; version?: unknown } | null;
+  /**
+   * The agent's own additions: `steering` (`{ supported }`, pi-acp and OpenCode 2.x), Grok's `agentVersion` and `availableCommands`
+   * (its commands before any session, its `initialize` answer of 2026-12-09).
+   */
+  _meta?: Record<string, unknown> | null;
 }
 interface Opened { sessionId?: string; configOptions?: ConfigOption[]; modes?: ModeState | null; models?: ModelState | null }
 
@@ -84,8 +101,77 @@ function sessionCaps(init: Initialized | null | undefined): SessionCapabilities 
   return { ...(caps?.session_capabilities ?? {}), ...(caps?.sessionCapabilities ?? {}) };
 }
 
-/** Kilo intercepts `/compact` in `session/prompt` even though its `available_commands_update` omits it. */
-const KILO_COMPACT: AgentCommand = { name: 'compact', description: 'Compact conversation history', hint: '', aliases: [] };
+/** `/compact`, which OpenCode and Kilo run from `session/prompt` though their `available_commands_update` omits it (`HarnessAcp.compact`). */
+const COMPACT: AgentCommand = { name: 'compact', description: 'Compact conversation history', hint: '', aliases: [] };
+
+/** An agent's commands as the protocol names them (`AvailableCommand`, `{ name, description, input?: { hint } }`). */
+function commandsOf(list: unknown): AgentCommand[] {
+  return (Array.isArray(list) ? list as { name?: unknown; description?: unknown; input?: { hint?: unknown } | null }[] : [])
+    .filter(command => typeof command?.name === 'string' && command.name)
+    .map(command => ({
+      name: String(command.name), description: typeof command.description === 'string' ? command.description : '',
+      hint: typeof command.input?.hint === 'string' ? command.input.hint : '', aliases: [],
+    }));
+}
+
+/**
+ * What an agent's `initialize` says of it, kept for its row in Settings, the `/` menu and History before any of its
+ * sessions runs (`AgentInfo`, `agent-options.json`): its version, the session methods and prompt content it takes, its own
+ * way to sign in, whether it offers `logout`, whether it takes a message into a running turn (`_session/steering`), and
+ * Grok's commands before any session.
+ */
+export interface AcpFacts {
+  version: string | null;
+  session: { fork: boolean; delete: boolean; list: boolean; resume: boolean; load: boolean };
+  prompt: { image: boolean; embeddedContext: boolean };
+  /** `command` absent: the agent's own program with its arguments, then `args` (a `terminal` method). */
+  signIn: { command?: string; args: string[]; env: Record<string, string>; label: string } | null;
+  logout: boolean;
+  steering: boolean;
+  commands: AgentCommand[] | null;
+}
+
+const text = (value: unknown): string | null => (typeof value === 'string' && value.trim() ? value.trim() : null);
+const words = (value: unknown): string[] => (Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []);
+const envOf = (value: unknown): Record<string, string> => Object.fromEntries(Object.entries(value && typeof value === 'object' && !Array.isArray(value) ? value : {})
+  .filter((entry): entry is [string, string] => typeof entry[1] === 'string'));
+
+/** The facts of an `initialize` answer (`AcpFacts`). */
+export function factsOf(init: Initialized): AcpFacts {
+  const caps = sessionCaps(init);
+  const methods = Array.isArray(init.authMethods) ? init.authMethods : [];
+  // The command Zed's `terminal-auth` names first, whole; else a `terminal` method's arguments after the agent's own program
+  // (Qwen gives its `type` and `args` in `_meta`).
+  const own = methods.map(method => ({ method, auth: method?._meta?.['terminal-auth'] as { command?: unknown; args?: unknown; env?: unknown; label?: unknown } | undefined }))
+    .find(item => text(item.auth?.command));
+  const terminal = methods.find(method => (method?.type ?? method?._meta?.type) === 'terminal' && Array.isArray(method?.args ?? method?._meta?.args));
+  const signIn = own ? { command: text(own.auth!.command)!, args: words(own.auth!.args), env: envOf(own.auth!.env), label: text(own.auth!.label) ?? text(own.method.name) ?? 'Sign in' }
+    : terminal ? { args: words(terminal.args ?? terminal._meta?.args), env: envOf(terminal.env), label: text(terminal.name) ?? 'Sign in' } : null;
+  const meta = init._meta ?? {};
+  return {
+    version: text(init.agentInfo?.version) ?? text(meta.agentVersion),
+    session: { fork: Boolean(caps.fork), delete: Boolean(caps.delete), list: Boolean(caps.list), resume: Boolean(caps.resume), load: init.agentCapabilities?.loadSession === true },
+    prompt: { image: init.agentCapabilities?.promptCapabilities?.image === true, embeddedContext: init.agentCapabilities?.promptCapabilities?.embeddedContext === true },
+    signIn,
+    logout: Boolean(init.agentCapabilities?.auth?.logout),
+    steering: (meta.steering as { supported?: unknown } | undefined)?.supported === true,
+    commands: Array.isArray(meta.availableCommands) ? commandsOf(meta.availableCommands) : null,
+  };
+}
+
+/** Who hears each agent's `initialize` facts in this process: the engine keeps them, a worker or a reader passes them on. */
+const factListeners = new Set<(agent: string, facts: AcpFacts) => void>();
+export function onAcpFacts(listener: (agent: string, facts: AcpFacts) => void): () => void {
+  factListeners.add(listener);
+  return () => { factListeners.delete(listener); };
+}
+function heard(agent: string, init: Initialized): void {
+  if (init?.protocolVersion !== 1) return;
+  const facts = factsOf(init);
+  for (const listener of factListeners) {
+    try { listener(agent, facts); } catch (error) { console.error(`Poly could not keep what ${agent} said of itself:`, (error as Error).message); }
+  }
+}
 /** Human-readable detail carried in a JSON-RPC error's `data` field, including Google Cloud Code Assist error JSON. */
 function rpcErrorDetail(data: unknown): string {
   const raw = typeof data === 'string' ? data
@@ -105,25 +191,32 @@ function rpcErrorDetail(data: unknown): string {
 /** Antigravity ACP notices that signal a failed turn even when `session/prompt` answers `end_turn` (Orca `antigravity-dialect.ts`). */
 const AGY_TURN_FAILURE_NOTICE = /^\s*(?:\u26a0 (?:UNAUTHENTICATED \(code 401\)|agent executor error): [^\n]*|API key not valid\. Please pass a valid API key\.|Agent execution error: failed to create Gemini client: [^\n]*|Agent connection was lost and could not be re-established: Failed to rebuild agent: [\s\S]*)\s*$/;
 
-/** Maps Poly's permission/plan selection to Antigravity's native ACP `mode` config option; null keeps the session's own mode. */
-function antigravityModeFor(input: Pick<TurnInput, 'mode' | 'approvalPolicy' | 'plan'>): string | null {
-  if (input.mode === 'read' || input.plan === true) return 'plan';
-  if (input.approvalPolicy === 'ask') return 'default';
-  if (input.approvalPolicy === 'auto') return 'auto';
+/**
+ * Poly's permission choice as the agent's own mode id, by its table (`HarnessAcp.modes`): Read only wins, then plan, then
+ * the approval asked for; null where the agent has no mode for it (or none was chosen, the CLI's own settings), and its
+ * mode is then its own (`picked`), as the chat says once (`src/engine.ts` `modeMissing`).
+ */
+export function modeFor(modes: HarnessAcp['modes'] | undefined, input: Pick<TurnInput, 'mode' | 'approvalPolicy' | 'plan'>): string | null {
+  if (!modes) return null;
+  if (input.mode === 'read') return modes.read ?? null;
+  if (input.plan === true) return modes.plan ?? null;
+  if (input.approvalPolicy === 'ask' || input.approvalPolicy === 'auto' || input.approvalPolicy === 'full') return modes[input.approvalPolicy] ?? null;
   return null;
 }
 
 /**
- * True when Antigravity launches with `--dangerously-skip-permissions`: only where the user chose Full access in
- * Poly. Under the CLI's own settings Poly adds nothing: `agy acp` reads `~/.gemini/antigravity-cli/settings.json` itself
- * and applies its `toolPermission` (`always-proceed` included), as its 1.5.24 binary shows: its ACP server binds and reads
+ * True where the user chose Full access in Poly, neither Read only nor plan: Antigravity then launches with
+ * `--dangerously-skip-permissions`, and OpenCode and Kilo with their own allow-everything configuration (`HarnessAcp.fullEnv`),
+ * which would also lift their plan agent's ban on edits, so never with Read only or plan, nor with their own plan or
+ * read-only mode picked from their mode menu (`ownPlanPicked`, given `agent`). Under the CLI's own settings
+ * Poly adds nothing: `agy acp` reads `~/.gemini/antigravity-cli/settings.json` itself and applies its `toolPermission` (`always-proceed` included), as its 1.5.24 binary shows: its ACP server binds and reads
  * the CLI settings (`acp/server.(*Server).bindCLISettings`, `(*serverTurns).ReadCliSettings`), resolves each tool's
  * permission from them (`(*settingsProvider).EffectivePermissionMode`, `(*Server).resolveToolPermission`) before it asks
  * the client (`requestPermissionFromClient`), logs "CLI settings initialized: permissions=%+v, toolPermission=%s", and its
  * changelog (1.5.9) says "`agy acp` now loads your settings and authentication options instead of falling back to defaults".
  */
-function isAntigravityFull(input: Pick<TurnInput, 'mode' | 'approvalPolicy' | 'plan'>): boolean {
-  return input.mode !== 'read' && input.plan !== true && input.approvalPolicy === 'full';
+function wantsFull(input: Pick<TurnInput, 'mode' | 'approvalPolicy' | 'plan'> & { options?: TurnInput['options'] }, agent?: string): boolean {
+  return input.mode !== 'read' && input.plan !== true && input.approvalPolicy === 'full' && !(agent && ownPlanPicked(agent, input.options));
 }
 
 // ---- Antigravity CLI native sub-agent registry & transcripts ----------------------------------------------------------
@@ -528,7 +621,7 @@ export async function messageAntigravitySubagent(
 ): Promise<OfflineSubagentHandle> {
   if (!AGY_SAFE_ID.test(subId)) throw new Error('Invalid Antigravity sub-agent id.');
   if (!text.trim() && !images.length) throw new Error('Write a message.');
-  const launchArgs = isAntigravityFull({
+  const launchArgs = wantsFull({
     mode: options.mode ?? 'edit',
     approvalPolicy: options.approvalPolicy ?? 'cli',
     plan: options.plan ?? false,
@@ -598,12 +691,35 @@ export async function messageAntigravitySubagent(
 
 interface PermissionOption { optionId: string; name: string; kind: string; _meta?: Record<string, unknown> }
 
-/** What Poly sends in `initialize`, and as whom (`initialization.mdx`). */
+/**
+ * What Poly sends in `initialize`, and as whom (`initialization.mdx`). It can run an agent's own sign-in in a terminal tab
+ * (`AgentInfo.signIn`): the protocol's `auth.terminal` (`authentication.mdx`, "Terminal authentication"), and Zed's
+ * `_meta["terminal-auth"]`, for which OpenCode, Kilo and pi-acp name their login command (OpenCode 1.19.6
+ * `acp/service.ts:102-110`; pi-acp `src/acp/agent.ts:300-302`).
+ */
 const ACP_INIT_PARAMS = {
   protocolVersion: 1,
-  clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+  clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false, auth: { terminal: true }, _meta: { 'terminal-auth': true } },
   clientInfo: CLIENT_INFO,
 };
+
+/**
+ * An environment with the agent's own variables added (`HarnessAcp.fullEnv`). An inline JSON configuration the user's
+ * environment holds already (`OPENCODE_CONFIG_CONTENT`) keeps its own keys, the added ones over them; one that is not a JSON
+ * object is refused, as the CLI would refuse it.
+ */
+function withOwn(env: NodeJS.ProcessEnv, own: Record<string, string>): NodeJS.ProcessEnv {
+  const next = { ...env };
+  for (const [name, value] of Object.entries(own)) {
+    const theirs = env[name];
+    if (!theirs || !name.endsWith('_CONFIG_CONTENT')) { next[name] = value; continue; }
+    let parsed: unknown;
+    try { parsed = JSON.parse(theirs); } catch { parsed = null; }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error(`${name} in your environment is not a JSON object, so Full access cannot be added to it.`);
+    next[name] = JSON.stringify({ ...parsed, ...JSON.parse(value) });
+  }
+  return next;
+}
 
 /** The agent's process over stdio: JSON-RPC 2.0, one message a line, nothing else on stdout (`transports.mdx:14-24`). */
 class AcpClient extends EventEmitter {
@@ -624,9 +740,16 @@ class AcpClient extends EventEmitter {
   /** The process being replaced at `initialize`, whose output and end are no longer heard while it is ended (`endTree`). */
   private retiring: ChildProcessWithoutNullStreams | null = null;
 
-  constructor(agent: string, bin: string, args: string[], cwd: string) {
+  /** The agent's id, whose `initialize` facts are told (`heard`). */
+  private readonly agent: string;
+  /** Variables of the agent's own its process starts with besides (`HarnessAcp.fullEnv`, `withOwn`), on each start. */
+  private readonly own: Record<string, string>;
+
+  constructor(agent: string, bin: string, args: string[], cwd: string, own: Record<string, string> = {}) {
     super();
+    this.agent = agent;
     this.command = { bin, args, cwd };
+    this.own = own;
     this.start = startOf(agent, bin, args);
     this.spawn();
   }
@@ -638,7 +761,7 @@ class AcpClient extends EventEmitter {
     this.heard = '';
     this.buffered = '';
     const { bin, args, cwd } = this.command;
-    const child = spawn(bin, args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], shell: false, env: this.start.env });
+    const child = spawn(bin, args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], shell: false, env: withOwn(this.start.env, this.own) });
     this.child = child;
     const current = () => this.child === child && this.retiring !== child;
     // The last 16 KB, as Zed keeps an agent's stderr to show when its start fails (`crates/agent_servers/src/acp/transport.rs:120-136`).
@@ -702,7 +825,9 @@ class AcpClient extends EventEmitter {
       if (rest && !this.closed) receive(rest);
     });
     child.on('error', end);
-    child.on('close', (code, signal) => end(new Error(this.words() || `The agent's process ended (${code ?? signal}).`)));
+    // An end with no words of the agent's is marked `silent`, which `runAcp` names for what it is where nothing was answered.
+    child.on('close', (code, signal) => end(Object.assign(new Error(this.words() || `The agent's process ended (${code ?? signal}).`),
+      this.words() ? {} : { silent: true })));
     child.stdin.on('error', () => {});
   }
 
@@ -715,12 +840,16 @@ class AcpClient extends EventEmitter {
     const init = await this.request<Initialized>('initialize', ACP_INIT_PARAMS, timeout);
     const { report, again } = afterInitialize(init?.agentInfo, this.start);
     this.server = report;
-    if (!again) return init;
+    if (!again) {
+      heard(this.agent, init);
+      return init;
+    }
     this.start = again;
     await this.endTree(this.child);
     this.spawn();
     const second = await this.request<Initialized>('initialize', ACP_INIT_PARAMS, timeout);
     this.server = afterInitialize(second?.agentInfo, again).report;
+    heard(this.agent, second);
     return second;
   }
 
@@ -950,8 +1079,8 @@ export function selectorsIn(configOptions: unknown): AgentSelector[] {
 }
 
 /**
- * Reads an ACP session's conversation history by replaying `session/load`, or verifies the session via `session/resume`
- * when the agent offers resume without replay (such as DeepSeek Harness `dsh`).
+ * Reads an ACP session's conversation history by replaying `session/load` (its messages, tool calls and thoughts), or
+ * verifies the session via `session/resume` when the agent offers resume without replay (such as DeepSeek Harness `dsh`).
  */
 export async function readAcpSession(
   agent: string, bin: string, args: string[], sessionId: string, cwd: string,
@@ -962,10 +1091,13 @@ export async function readAcpSession(
   let title: string | null = null;
   const records: SessionRecord[] = [];
   const stepsById = new Map<string, Extract<SessionRecord, { type: 'step' }>>();
-  let pendingRole: 'user' | 'assistant' | null = null;
+  let pendingRole: 'user' | 'assistant' | 'thought' | null = null;
   let pendingText = '';
+  // A thought is kept as a live turn writes it (`src/turn.ts`, `acp`): a reasoning step with its whole text, in no brief.
   const flush = () => {
-    if (pendingRole && pendingText.trim()) records.push({ type: 'message', role: pendingRole, text: pendingText, at: null });
+    if (pendingRole === 'thought' && pendingText.trim()) {
+      records.push({ type: 'step', kind: 'reasoning', title: 'thinking', input: null, output: pendingText, status: 'ok', exitCode: null, files: [] });
+    } else if (pendingRole && pendingRole !== 'thought' && pendingText.trim()) records.push({ type: 'message', role: pendingRole, text: pendingText, at: null });
     pendingRole = null;
     pendingText = '';
   };
@@ -977,8 +1109,8 @@ export async function readAcpSession(
       title = update.title.trim();
       return;
     }
-    if (update.sessionUpdate === 'user_message_chunk' || update.sessionUpdate === 'agent_message_chunk') {
-      const role = update.sessionUpdate === 'user_message_chunk' ? 'user' : 'assistant';
+    if (update.sessionUpdate === 'user_message_chunk' || update.sessionUpdate === 'agent_message_chunk' || update.sessionUpdate === 'agent_thought_chunk') {
+      const role = update.sessionUpdate === 'user_message_chunk' ? 'user' : update.sessionUpdate === 'agent_thought_chunk' ? 'thought' : 'assistant';
       const content = update.content as { type?: unknown; text?: unknown } | undefined;
       if (content?.type !== 'text' || typeof content.text !== 'string') return;
       if (pendingRole !== role) { flush(); pendingRole = role; }
@@ -1029,6 +1161,23 @@ export async function readAcpSession(
     return { title, messages, records };
   } finally {
     client.close();
+  }
+}
+
+/**
+ * Deletes an ACP session by the agent's own `session/delete` (stable; pi-acp, goose, Kimi), at the user's act alone
+ * (History's Delete, a chat deleted with its sessions); refused in words where the agent does not offer it.
+ */
+export async function deleteAcpSession(agent: string, bin: string, args: string[], sessionId: string): Promise<void> {
+  const client = new AcpClient(agent, bin, args, os.homedir());
+  rejectClientRequests(client);
+  try {
+    const init = await client.initialize(15_000);
+    if (init?.protocolVersion !== 1) throw new PolyError('unavailable', `The agent speaks ACP version ${String(init?.protocolVersion)}, and Poly speaks version 1.`);
+    if (!sessionCaps(init).delete) throw new PolyError('invalid', 'This agent cannot delete its sessions: it does not offer session/delete.');
+    await client.request('session/delete', { sessionId }, 30_000);
+  } finally {
+    await client.end();
   }
 }
 
@@ -1169,23 +1318,32 @@ const noBackgroundWork = async (): Promise<never> => {
 export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): Promise<void> {
   const { event, approval, metadata, cancelled, turnEnded, selectors } = callbacks;
   const isAntigravity = config.provider === 'antigravity';
-  const isKilo = config.provider === 'kilo';
+  // What this agent does beyond the protocol, by its table (`HarnessAcp`): its modes, its hidden `/compact`, its task-list
+  // tool.
+  const own = harnessAcp(config.provider);
+  // The MCP servers the user switched on for this agent (`src/engine.ts`, `spawn`), on every session it opens or loads.
+  const mcpServers = config.mcpServers ?? [];
   let sawCommands = false;
+  // `/logout` signs the agent's account out for every chat on this machine, so it is withheld where the agent offers the
+  // protocol's `logout` (`agentCapabilities.auth.logout`: Antigravity, Kimi), as Orca withholds Antigravity's.
+  let logout = isAntigravity;
   const emitCommands = (raw: AgentCommand[]) => {
     sawCommands = true;
-    const withNative = isKilo && !raw.some(command => command.name.toLowerCase().replace(/^\//, '') === 'compact')
-      ? [...raw, KILO_COMPACT]
+    const withNative = own.compact && !raw.some(command => command.name.toLowerCase().replace(/^\//, '') === 'compact')
+      ? [...raw, COMPACT]
       : raw;
-    callbacks.commands(offered(withNative, isAntigravity ? ['logout'] : []));
+    callbacks.commands(offered(withNative, logout ? ['logout'] : []));
   };
   // Antigravity has no full-access session mode; `--dangerously-skip-permissions` is its own CLI launch flag for the Full
-  // access the person chose in Poly (`isAntigravityFull`); under the CLI's own settings `agy acp` applies them itself.
-  const launchArgs = isAntigravity && isAntigravityFull(config)
+  // access the person chose in Poly (`wantsFull`); under the CLI's own settings `agy acp` applies them itself.
+  const launchArgs = isAntigravity && wantsFull(config)
     && !config.args.includes('--dangerously-skip-permissions')
     ? [...config.args, '--dangerously-skip-permissions']
     : config.args;
   const skipPermissions = launchArgs.includes('--dangerously-skip-permissions');
-  const client = new AcpClient(config.provider, config.bin, launchArgs, config.workspace);
+  // OpenCode's and Kilo's Full access: their own permission configuration in the process's environment (`fullEnv`).
+  const fullLaunch = Boolean(own.fullEnv) && wantsFull(config, config.provider);
+  const client = new AcpClient(config.provider, config.bin, launchArgs, config.workspace, fullLaunch ? own.fullEnv : {});
   metadata({ cliStartedAt: new Date().toISOString() });
   // The agent's process closing, or a message this adapter could not handle, ends the process.
   let die!: (error: Error) => void;
@@ -1205,22 +1363,27 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
   const report = (opened = false) => selectors(current(), opened);
   // What the user picked for a selector, if anything: the model menu's model (an older chat's pick in `options` after it);
   // an ACP agent's effort in `options` under its thought level's id, which `effort` cannot carry (`log-derive.ts`
-  // `checkSelection` takes Poly's own effort names alone), else `effort`; any other in `options`. For Antigravity, model,
-  // thought level and mode come from the unified controls alone (`input.model`, `input.effort`, `antigravityModeFor`), so
-  // that stale `options` keys cannot hijack them.
+  // `checkSelection` takes Poly's own effort names alone), else `effort`; its mode, Poly's permission choice as the agent's
+  // own mode where its table has one (`modeFor`: Read only and plan win over a mode picked in `options`), else the pick;
+  // any other in `options`. For Antigravity, model, thought level and mode come from the unified controls alone
+  // (`input.model`, `input.effort`, `modeFor`), so that stale `options` keys cannot hijack them.
   const picked = (selector: AgentSelector, input: TurnInput): string | undefined => {
     const pick = input.options?.[selector.id] || undefined;
     if (selector.category === 'model') return input.model || (isAntigravity ? undefined : pick);
     if (isAntigravity && selector.category === 'thought_level') return input.effort || undefined;
-    if (isAntigravity && selector.category === 'mode') return antigravityModeFor(input) ?? undefined;
+    if (selector.category === 'mode') return modeFor(own.modes, input) ?? (isAntigravity ? undefined : pick);
     if (selector.category === 'thought_level') return pick ?? (input.effort || undefined);
     return pick;
   };
   // Each tool call as the agent last reported it, for the turn: a request for permission may name only its id
   // (`tool-calls.mdx:169-171`).
   const calls = new Map<string, Record<string, unknown>>();
-  // Antigravity's task list as each of its `update_steps` calls last gave it, so that a call reported again passes it on once.
+  // The task list as each of Antigravity's `update_steps` calls, or each call of the agent's task-list tool (`todowrite`),
+  // last gave it, so that a call reported again passes it on once.
   const agySteps = new Map<string, string>();
+  // The calls of the agent's task-list tool (`HarnessAcp.todos`), known by their first report's title (the tool's name:
+  // OpenCode names a call by its tool until it ends, then "N todos", `acp/tool.ts` `toolTitle`).
+  const todoCalls = new Set<string>();
   // Mid-turn steers for Antigravity (`agy acp`), which steers an active turn when another `session/prompt` arrives on
   // the same session: it immediately resolves the prior `session/prompt` with `end_turn` and transfers turn completion
   // to the new request. It puts the message into its conversation as it arrives ("Sending user message to
@@ -1237,6 +1400,11 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
   // Text chunks streamed in the current segment of the turn, so Antigravity fatal notice lines are detected on `end_turn`.
   let streamedText = '';
   let resetSegment = false;
+  // Whether the agent has shown anything for this turn (text, thinking, a tool call or a plan). A turn it ends, or a process
+  // that ends, with nothing of it shown and no words is said plainly (`unanswered`) rather than leaving the chat blank.
+  let answered = false;
+  const unanswered = () => new Error(`${config.name ?? 'The agent'} ended without answering.`);
+  const quiet = (error: unknown): unknown => (error as { silent?: unknown } | null)?.silent === true && !answered ? unanswered() : error;
 
   // Live Antigravity sub-agent tracking (`invoke_subagent` + `~/.gemini/antigravity-cli/brain/<session>/.system_generated/subagents/`).
   interface PendingAgySpawn {
@@ -1379,7 +1547,7 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
   };
   let steerHandler: ((text: string, id: string, joined?: boolean, images?: string[]) => Promise<void>) | null = null;
   const updateSteerable = () => {
-    if (!isAntigravity) return;
+    if (!steerHandler) return;
     callbacks.steerable(inTurn && !cancelled() && pendingPermissions === 0 ? steerHandler : null);
   };
 
@@ -1408,20 +1576,20 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     // (`AvailableCommand`, `{ name, description, input?: { hint } }`, the protocol's schema).
     // Antigravity's `/logout` clears the shared account across all chats on this host, so it is withheld (Orca `antigravity-dialect.ts`).
     if (update.sessionUpdate === 'available_commands_update' && Array.isArray(update.availableCommands)) {
-      emitCommands((update.availableCommands as { name?: unknown; description?: unknown; input?: { hint?: unknown } | null }[])
-        .filter(command => typeof command?.name === 'string' && command.name)
-        .map(command => ({
-          name: String(command.name), description: typeof command.description === 'string' ? command.description : '',
-          hint: typeof command.input?.hint === 'string' ? command.input.hint : '', aliases: [],
-        })));
+      emitCommands(commandsOf(update.availableCommands));
     }
     if ((update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') && typeof update.toolCallId === 'string') {
       calls.set(update.toolCallId, { ...calls.get(update.toolCallId), ...update });
     }
-    // Coincide also leaves out what an agent marks as replayed (`provider_acp.rs:558-566`).
+    // Coincide also leaves out what an agent marks as replayed (`provider_acp.rs:558-566`). A context reading is the
+    // session's state, not its history: the one an agent sends as it loads (pi-acp, `session.ts:84-95`) fills the meter.
     const replayed = (params._meta as { isReplay?: unknown } | undefined)?.isReplay === true
       || (update._meta as { isReplay?: unknown } | undefined)?.isReplay === true;
-    if (replaying || replayed) return;
+    if (replaying || replayed) {
+      if (update.sessionUpdate === 'usage_update') event({ type: 'acp', session_id: session, item: update as unknown as EventItem });
+      return;
+    }
+    if (['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update', 'plan'].includes(String(update.sessionUpdate))) answered = true;
     if (update.sessionUpdate === 'agent_message_chunk') {
       const content = update.content as { type?: string; text?: unknown } | undefined;
       if (content?.type === 'text' && typeof content.text === 'string') {
@@ -1490,6 +1658,33 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
         event({ type: 'acp', session_id: session, item: { sessionUpdate: 'plan', entries } as unknown as EventItem });
       }
     }
+    // OpenCode's and Kilo's task list is a tool of theirs, `todowrite` (`{ todos: [{ content, status, priority }] }`, the
+    // whole list each time, each `pending`, `in_progress`, `completed` or `cancelled`; OpenCode 1.19.6 `tool/todo.ts`,
+    // `@opencode-ai/schema` `session-todo.ts`), sent as an ordinary tool call and no ACP `plan`. Each list is passed on as
+    // the `plan` it stands for, as Claude's TodoWrite is (`claude.ts` `withoutTodos`), and the call is no step unless it
+    // failed. The list is read from the call's input, else from its result's `metadata.todos`; a cancelled item, which a
+    // plan has no state for, is left out.
+    if (own.todos && (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') && typeof update.toolCallId === 'string'
+      && !todoCalls.has(update.toolCallId) && typeof update.title === 'string' && update.title.trim().toLowerCase() === own.todos) {
+      todoCalls.add(update.toolCallId);
+    }
+    const isTodos = typeof update.toolCallId === 'string' && todoCalls.has(update.toolCallId);
+    if (isTodos) {
+      const merged = calls.get(update.toolCallId as string) ?? update;
+      const input = merged.rawInput as { todos?: unknown } | undefined;
+      const output = (merged.rawOutput as { metadata?: { todos?: unknown } } | undefined)?.metadata;
+      const todos = Array.isArray(input?.todos) ? input.todos : Array.isArray(output?.todos) ? output.todos : null;
+      if (todos) {
+        const entries = (todos as { content?: unknown; status?: unknown }[])
+          .filter(todo => typeof todo?.content === 'string' && todo.content.trim() && todo.status !== 'cancelled')
+          .map(todo => ({ content: String(todo.content), status: todo.status === 'completed' ? 'completed' : todo.status === 'in_progress' ? 'in_progress' : 'pending' }));
+        const key = JSON.stringify(entries);
+        if (agySteps.get(update.toolCallId as string) !== key) {
+          agySteps.set(update.toolCallId as string, key);
+          event({ type: 'acp', session_id: session, item: { sessionUpdate: 'plan', entries } as unknown as EventItem });
+        }
+      }
+    }
     // Antigravity ends every model reply with a `usage_update` of the tokens used (T3 Code's `replyEndsWithUsageUpdate`,
     // `AntigravityAdapterV2.ts`; agy 1.5.25 sends it after a reply, and its answer to a message sent mid-reply follows it
     // with no tool call between, 2026-12-06): the reply is whole there (`replyEnded`). Not where it is one of its fatal
@@ -1499,7 +1694,7 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     const replyEnded = isAntigravity && update.sessionUpdate === 'usage_update' && typeof update.used === 'number' && update.used > 0
       && !AGY_TURN_FAILURE_NOTICE.test(streamedText) && !cancelled();
     // Suppress the raw `invoke_subagent` tool call unless it failed; `syncAgySubagents` represents it as a `kind: 'agent'` step.
-    if ((!isAgySubagentCall || update.status === 'failed') && !isAgySteps) {
+    if ((!isAgySubagentCall || update.status === 'failed') && !isAgySteps && (!isTodos || update.status === 'failed')) {
       event({ type: 'acp', session_id: session, item: update as unknown as EventItem, ...(replyEnded ? { replyEnded: true as const } : {}) });
     }
     if (isAgySubagentCall || (isAntigravity && (callName === 'manage_subagents' || callName === 'send_message'))) {
@@ -1583,7 +1778,8 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
   // An answer of the agent's own, a JSON-RPC error (it carries its `code`), is shown as it is; an end of the connection
   // holds the agent's words already (`AcpClient`).
   const starting = (error: unknown): Error => {
-    const failure = error instanceof Error ? error : new Error(String(error));
+    const said = quiet(error);
+    const failure = said instanceof Error ? said : new Error(String(said));
     const words = client.words();
     if (Object.hasOwn(failure, 'code') || !words || failure.message.includes(words)) return failure;
     return new Error(`${words}\n${failure.message}`);
@@ -1600,6 +1796,8 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     callbacks.server(client.server);
     // A version Poly does not speak is said, and the connection closed (`initialization.mdx:95-101`).
     if (init?.protocolVersion !== 1) throw new Error(`The agent speaks version ${String(init?.protocolVersion)} of the Agent Client Protocol, and Poly speaks version 1.`);
+    const facts = factsOf(init);
+    logout ||= facts.logout;
     // The project's other folders, as the protocol's `additionalDirectories` on the session's start or its load, sent
     // only where the agent advertises `sessionCapabilities.additionalDirectories`, as a client must
     // (`docs/rfds/additional-directories.mdx:13-25`, `:112`, `:418`; stabilized, `docs/updates.mdx:190-194`); else the agent has the
@@ -1615,7 +1813,21 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     // The picks a new session was given as it started, and what `session/options` said it would open with before them.
     const initial: { configId: string; type: 'id'; value: string }[] = [];
     const ownValues = new Map<string, string>();
-    if (config.sessionId) {
+    // A side chat's first turn on the same agent forks its main chat's session by the agent's own `session/fork`
+    // (`sessionCapabilities.fork`; OpenCode, Kilo, Hermes, Kimi, Antigravity), the whole session as it stands, as Claude
+    // Code's `forkSession` and Codex's `thread/fork` fork theirs for one (`src/services/chat-branch-service.ts`). What it
+    // reports before its answer names the fork, which is not known yet: read as a load's replay is (`replaying`).
+    const forking = config.side === true && Boolean(config.sessionId);
+    if (forking) {
+      if (!caps.fork) throw new Error(`${config.name ?? 'This agent'} cannot fork its session for this side chat: it does not offer session/fork.`);
+      try {
+        opened = await client.request<Opened | null>('session/fork', { sessionId: config.sessionId, cwd: config.workspace, mcpServers, ...roots }, STARTUP_MS);
+      } catch (error) {
+        throw withSignIn(starting(error), init.authMethods);
+      }
+      if (typeof opened?.sessionId !== 'string' || !opened.sessionId) throw new Error('The agent forked no session: it sent no session id.');
+      sessionId = opened.sessionId;
+    } else if (config.sessionId) {
       // Load via `session/load` when advertised, or resume via `session/resume` for agents (such as `dsh`) that expose
       // `sessionCapabilities.resume` without replay. A session recorded before its agent's capability was (or an agent
       // that has stopped offering both) is refused here, in words `providers.ts` takes as a session gone.
@@ -1623,7 +1835,7 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
       sessionId = config.sessionId;
       replaying = canLoad;
       try {
-        opened = await client.request<Opened | null>(canLoad ? 'session/load' : 'session/resume', { sessionId, cwd: config.workspace, mcpServers: [], ...roots }, STARTUP_MS);
+        opened = await client.request<Opened | null>(canLoad ? 'session/load' : 'session/resume', { sessionId, cwd: config.workspace, mcpServers, ...roots }, STARTUP_MS);
       } catch (error) {
         throw withSignIn(starting(error), init.authMethods);
       } finally {
@@ -1646,7 +1858,7 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
         } catch { /* None sent: `apply` gives the picks after the session opens, as for any agent. */ }
       }
       try {
-        opened = await client.request<Opened | null>('session/new', { cwd: config.workspace, mcpServers: [], ...roots, ...(initial.length ? { configOptions: initial } : {}) }, STARTUP_MS);
+        opened = await client.request<Opened | null>('session/new', { cwd: config.workspace, mcpServers, ...roots, ...(initial.length ? { configOptions: initial } : {}) }, STARTUP_MS);
       } catch (error) {
         throw withSignIn(starting(error), init.authMethods);
       }
@@ -1666,9 +1878,17 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     if (Array.isArray(opened?.configOptions)) configOptions = opened.configOptions;
     if (opened?.modes && Array.isArray(opened.modes.availableModes)) modes = opened.modes;
     if (opened?.models && Array.isArray(opened.models.availableModels)) models = opened.models;
-    // Drain notifications received before `sessionId` was assigned (both new and resumed sessions) after `opened` state is populated.
-    for (const pending of earlyNotifications.splice(0)) handleNotification(pending);
-    if (isKilo && !sawCommands) emitCommands([]);
+    // Drain notifications received before `sessionId` was assigned (both new and resumed sessions) after `opened` state is
+    // populated; a fork's are its replay (`forking`).
+    replaying = forking;
+    try {
+      for (const pending of earlyNotifications.splice(0)) handleNotification(pending);
+    } finally {
+      replaying = false;
+    }
+    // Commands before the session names any: Grok's in its `initialize` (`_meta.availableCommands`); a hidden `/compact`
+    // alone where the agent has one (`HarnessAcp.compact`).
+    if (!sawCommands && (facts.commands || own.compact)) emitCommands(facts.commands ?? []);
     report(!config.sessionId && !initial.length);
     // Initial CLI defaults reported by the fresh session, so returning to "Default model", "Default" effort, or
     // "CLI settings" restores them in place without restarting or sticking on an earlier pick.
@@ -1681,7 +1901,7 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
       ...(text || !images.length ? [{ type: 'text', text }] : []),
       ...await Promise.all(images.map(imageBlock)),
     ];
-    // Poly gives the agent no MCP servers, and the protocol has no way for an agent to report its own to a client.
+    // The protocol has no way for an agent to report its MCP servers to a client, Poly's own among them (`mcpServers`).
     callbacks.controls({
       stopTask: isAntigravity
         ? async (id: string) => {
@@ -1732,7 +1952,7 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
             }
             // Live-verified on agy 1.5.24: loading a child conversationId on the same `agy acp` process succeeds
             // natively; our notification listener filters `params.sessionId !== session` so replay stays isolated.
-            await client.request<Opened | null>('session/load', { sessionId: id, cwd: subCwd, mcpServers: [] }, STARTUP_MS);
+            await client.request<Opened | null>('session/load', { sessionId: id, cwd: subCwd, mcpServers }, STARTUP_MS);
             loadedSubs.add(id);
           }
           stoppedSubs.delete(id);
@@ -1788,27 +2008,54 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
           );
           return { sessionId: id };
         },
-        setMode: async next => {
-          // `--dangerously-skip-permissions` is a launch flag on `agy acp`: neither dropping it nor enabling it can happen
-          // mid-process, so reject live changes to/from `full` so `engine.ts` restarts the process cleanly on the next turn.
-          if (skipPermissions || isAntigravityFull(next)) return false;
-          const target = antigravityModeFor(next);
-          const modeSelector = current().find(selector => selector.category === 'mode');
-          if (!modeSelector) return false;
-          const wanted = target ?? (explicitApplied.has(modeSelector.id) ? initialValues.get(modeSelector.id) ?? null : null);
-          if (!wanted || !modeSelector.options.some(opt => opt.value === wanted)) return false;
-          if (modeSelector.current !== wanted) await setOption(modeSelector.id, wanted);
-          if (target) explicitApplied.add(modeSelector.id);
-          else explicitApplied.delete(modeSelector.id);
-          return true;
-        },
       } : {}),
+      // A permission choice made while the agent works reaches its session at once, as its own mode (`modeFor`), by
+      // `session/set_config_option`, which the protocol lets a client send while the agent works
+      // (`session-config-options.mdx:268`). Antigravity's Full access is its launch flag, OpenCode's and Kilo's their
+      // permission configuration at launch: a change to or from it waits for a new process (false, `src/engine.ts` `select`).
+      setMode: async next => {
+        if (isAntigravity && (skipPermissions || wantsFull(next))) return false;
+        if (own.fullEnv && fullLaunch !== wantsFull({ ...(last ?? config), ...next }, config.provider)) return false;
+        await settle({ ...(last ?? config), mode: next.mode, approvalPolicy: next.approvalPolicy, plan: next.plan });
+        return true;
+      },
+      // The model, effort and other picks made while the agent works, the same way (`set-selection`); its own plan or
+      // read-only mode never in a process started with Full access, nor away from it in one started without, which the
+      // next turn's new process takes instead (`log-derive.ts` `inPlace`).
+      setSelection: async next => {
+        if (own.fullEnv && fullLaunch !== wantsFull({ ...(last ?? config), ...next }, config.provider)) {
+          throw new Error('This mode and Full access take a new process, which the next turn starts.');
+        }
+        await settle({ ...(last ?? config), ...next });
+      },
       mcpStatus: async () => [],
       reconnectMcp: async () => { throw new Error('This agent reports no MCP servers.'); },
       // Generic ACP agents take no message while working; Antigravity steers natively but takes back no sent steer.
       takeBack: async () => { throw new Error(isAntigravity ? 'Antigravity takes back no message sent into the turn.' : 'This agent takes no message while it works.'); },
       sendNow: async () => { throw new Error(isAntigravity ? 'Antigravity has no Send now for a message sent into the turn.' : 'This agent takes no message while it works.'); },
     });
+    // A message sent into a running turn, as the agent takes one: Antigravity's second `session/prompt`; else the
+    // `_session/steering` extension where the agent's `initialize` advertises it (`_meta.steering.supported`: pi-acp 0.0.36
+    // `src/acp/agent.ts:491-535`; OpenCode 2.x `packages/cli/src/acp/agent.ts`, `turn.ts` `steer`), asked to refuse when no
+    // turn runs (`idleBehavior: promptRequired`; OpenCode refuses then by itself) so that the message waits for the next
+    // turn instead of starting one detached from Poly's.
+    if (!isAntigravity && facts.steering) {
+      const runSteer = async (text: string, id: string, joined = false, images: string[] = []): Promise<void> => {
+        if (!inTurn || cancelled()) throw new Error('This turn has finished.');
+        if (images.length && !takesImages) throw new Error('This agent does not take images, so nothing was sent.');
+        const blocks = await buildPrompt(text, images);
+        const answer = await client.request<{ outcome?: unknown } | null>('_session/steering', {
+          sessionId: session, prompt: blocks, _meta: { steering: { idleBehavior: 'promptRequired' } },
+        }, 30_000);
+        if (answer?.outcome !== 'injected') throw new Error(`${config.name ?? 'The agent'} did not take the message into its turn (${String(answer?.outcome ?? 'no answer')}).`);
+        if (!joined) callbacks.taken([id]);
+      };
+      steerHandler = (text, id, joined = false, images = []) => {
+        const attempt = steerSerial.then(() => runSteer(text, id, joined, images));
+        steerSerial = attempt.then(() => {}, () => {});
+        return attempt;
+      };
+    }
     if (isAntigravity) {
       const runSteer = async (text: string, id: string, joined = false, images: string[] = []): Promise<void> => {
         if (!inTurn || !activePrompt || cancelled()) throw new Error('This turn has finished.');
@@ -1870,6 +2117,16 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
       const what = (seen.get(id) ?? id).toLowerCase();
       event({ type: 'relay.notice', text: `${config.name ?? 'The agent'} has no ${what} setting here, so “${value}” isn't used.`, displayOnly: true });
     };
+    // The turn's picks as last given (`turn`, `setMode`, `setSelection`), and one apply at a time: a pick made while the
+    // agent works may come while the turn's own is under way.
+    let last: TurnInput | null = null;
+    let applying: Promise<void> = Promise.resolve();
+    const settle = (input: TurnInput): Promise<void> => {
+      last = input;
+      const next = applying.then(() => apply(input));
+      applying = next.then(() => {}, () => {});
+      return next;
+    };
     const apply = async (input: TurnInput) => {
       for (const selector of current()) seen.set(selector.id, selector.name);
       const desired = (selector: AgentSelector): { value: string | undefined; explicit: boolean } => {
@@ -1921,6 +2178,7 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     const turn = async (input: TurnInput): Promise<Error | null> => {
       streamedText = '';
       resetSegment = false;
+      answered = false;
       let accumulatedUsage: Record<string, unknown> | null = null;
       const addUsage = (usage: Record<string, unknown> | undefined) => {
         if (!usage || typeof usage !== 'object') return;
@@ -1935,7 +2193,7 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
         }
       };
       try {
-        await apply(input);
+        await settle(input);
         const nowSelectors = current();
         const model = nowSelectors.find(selector => selector.category === 'model')?.current;
         const effort = nowSelectors.find(selector => selector.category === 'thought_level')?.current;
@@ -1979,6 +2237,8 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
           if (isAntigravity) syncAgySubagents(true);
           const usage = accumulatedUsage ?? finalResult?.usage;
           event({ type: 'acp', session_id: session, result: reason, ...(usage ? { usage } : {}) });
+          // A command may end in silence (OpenCode's `/compact` sends a context reading alone: `packages/opencode/src/acp/service.ts`).
+          if (reason === 'end_turn' && !answered && !input.prompt.trimStart().startsWith('/') && !cancelled()) return unanswered();
           if (reason === 'end_turn') return null;
           return new Error(reason === 'cancelled' ? 'Run interrupted.' : `The agent ended this turn: ${reason}.`);
         } finally {
@@ -1988,7 +2248,7 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
           callbacks.stopped(null);
         }
       } catch (error) {
-        return (error as { code?: unknown }).code === -32000 ? withSignIn(error, init.authMethods) : error as Error;
+        return (error as { code?: unknown }).code === -32000 ? withSignIn(error, init.authMethods) : quiet(error) as Error;
       }
     };
 
@@ -1998,7 +2258,7 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
       event({ type: 'acp', session_id: session, ...(canLoad || canResume ? {} : { unresumable: true as const }) });
       metadata({ transport: 'acp', ...(sessionReadyAt ? { sessionReadyAt } : {}) });
       sessionReadyAt = null;
-      const failure: Error | null = await Promise.race([turn(next), dead]);
+      const failure: Error | null = await Promise.race([turn(next), dead]).catch(error => { throw quiet(error); });
       calls.clear();
       next = await Promise.race([turnEnded(failure), dead]);
     }

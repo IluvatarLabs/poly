@@ -13,6 +13,7 @@ import { claudeProvider, claudeProviderKey, claudeTurnProvider } from '../final-
 import { codexModel, makerListFile } from '../final-machines/provider-catalogue.ts';
 import { parse as parseToml } from 'smol-toml';
 import { codexHome } from '../../server/explorer.ts';
+import { harnessAcp, ownPlanPicked } from '../providers.ts';
 import { cutOutput } from '../turn.ts';
 import type { WorkerConfig } from '../worker-types.ts';
 import {
@@ -165,8 +166,9 @@ export const scopeMatches = (scope: string | null | undefined, model: string | n
   !scope || Boolean(model && scope.toLowerCase().split(',').some(token => token && model.toLowerCase().includes(token)));
 
 export function inPlace(from: Selection, to: Selection): boolean {
-  if (to.agent === 'antigravity') {
-    const mode = (selection: Selection) => (selection.access === 'read' || selection.plan === true ? 'plan' : selection.approval);
+  // Full access as a launch setting (Antigravity's flag, OpenCode's and Kilo's `fullEnv`): a change to or from it takes a new process.
+  if (to.agent === 'antigravity' || harnessAcp(to.agent).fullEnv) {
+    const mode = (selection: Selection) => (selection.access === 'read' || selection.plan === true || ownPlanPicked(selection.agent, selection.options) ? 'plan' : selection.approval);
     const [was, next] = [mode(from), mode(to)];
     return (was === 'full') === (next === 'full');
   }
@@ -446,9 +448,18 @@ const settledTurn = (info: TurnInfo): boolean =>
 /**
  * What of the chat's processes and sessions the log does not say (`engine.ts` `reach`): `borrowed`, sessions the chat holds
  * only to fork, never to resume in place (a side chat's main chat's session); `live`, the agent whose live process of the
- * chat `give` would hand the turn as it is, on its own session (`keeps`).
+ * chat `give` would hand the turn as it is, on its own session (`keeps`); `fork`, a side chat's first turn, which forks its
+ * chat's session as it starts (`engine.ts` `forksAtStart`): it goes on from its chat's conversation, not from the import
+ * turn that names that session (`forkTurns`), and is given what of that conversation the fork lacks, as its chat's own
+ * next turn on that session would be (`decide`).
  */
-export interface Reach { borrowed?: ReadonlySet<string>; live?: ReadonlySet<Agent> }
+export interface Reach { borrowed?: ReadonlySet<string>; live?: ReadonlySet<Agent>; fork?: boolean }
+
+/** A side chat's import turn, which names its chat's session for its first turn to fork (`chat-branch-service.ts`). */
+const sideImport = (info: TurnInfo): boolean => info.rec.cause === 'import' && (info.rec as { earlier?: number }).earlier === undefined;
+
+/** The turns a session goes on from: for a fork (`Reach.fork`), its chat's and its own, without the import turn. */
+const forkTurns = (d: Pick<Derived, 'turns'>, fork: boolean | undefined): TurnInfo[] => (fork ? d.turns.filter(info => !sideImport(info)) : d.turns);
 
 /** Which session the agent's next turn uses, and what it is given. */
 export function sessionFor(d: Derived, selection: Selection, reach: Reach = {}): { session: SessionMode; why: string; brief: BriefKind; sessionId: string | null } {
@@ -465,8 +476,7 @@ export function sessionFor(d: Derived, selection: Selection, reach: Reach = {}):
   // ran on another provider than its next would (`providerChanged`), a new session starts with the full switch note.
   // Codex resumes a thread begun on a provider defined for one process only where that provider is defined (Codex
   // 0.167.0 `app-server/src/config_manager.rs:584-594`).
-  const last = d.lastTurn[selection.agent];
-  if (providerChanged(last, selection)) return { session: 'new', why: 'provider', brief: 'full', sessionId: null };
+  if (providerChanged(d.lastTurn[selection.agent], selection)) return { session: 'new', why: 'provider', brief: 'full', sessionId: null };
   // A Codex thread whose own settings are not known, where this turn gives them back ("Back to the CLI's own"): a new
   // session, whose start names them; on its own agent's turn and on a return alike.
   if (selection.agent === 'codex' && !d.own.codex && Object.values(toGiveBack(
@@ -474,8 +484,9 @@ export function sessionFor(d: Derived, selection: Selection, reach: Reach = {}):
   )).some(Boolean)) {
     return { session: 'new', why: 'own-settings', brief: 'full', sessionId: null };
   }
-  if (d.turns.at(-1)?.rec.agent === selection.agent) {
-    return { session: 'resume', why: 'same-agent', brief: isNative(selection.agent) && !settledTurn(d.turns.at(-1)!) ? 'delta' : 'none', sessionId: state.session };
+  const last = forkTurns(d, reach.fork).at(-1);
+  if (last?.rec.agent === selection.agent) {
+    return { session: 'resume', why: 'same-agent', brief: isNative(selection.agent) && !settledTurn(last) ? 'delta' : 'none', sessionId: state.session };
   }
   // A return after another agent: the agent's own session, resumed, warm or cold and whatever its model or effort, told
   // what it missed (`decide`): a switch never starts a new chat's session where the agent's own can go on.
@@ -486,7 +497,7 @@ export const carriedRecord = (record: LogRecord): boolean =>
   (record.type === 'message' && !record.displayOnly && (!record.autoReview || record.autoReview.approved === true))
   || (record.type === 'step' && record.kind !== 'plan' && record.kind !== 'reasoning' && !record.sub) || record.type === 'answer';
 
-export function lackedBy(records: LogRecord[], record: OwnRecord): Set<number> {
+export function lackedBy(records: LogRecord[], record: OwnRecord, fork = false): Set<number> {
   const own = record.messages;
   const shells = new Set(own.filter(item => item.shell).map(item => item.text));
   const ranHeld = new Set<string>();
@@ -516,7 +527,8 @@ export function lackedBy(records: LogRecord[], record: OwnRecord): Set<number> {
   }
   const held = new Set<string>();
   const openers = new Set<number>();
-  let before = 0;
+  // A side chat's parent's records are numbered below its own, from below 0 (`sideBefore`): a fork judges them too.
+  let before = fork ? -Infinity : 0;
   const compacted = record.compactedAt === null ? NaN : Date.parse(record.compactedAt);
   const times = (turn: Of<'turn'>) => [turn, ...(byTurn.get(turn.turn) ?? [])].map(item => Date.parse(item.at) <= compacted);
   for (const turn of records.filter((item): item is Of<'turn'> => item.type === 'turn')) {
@@ -540,8 +552,9 @@ export function lackedBy(records: LogRecord[], record: OwnRecord): Set<number> {
   const lacked = new Set<number>();
   for (const item of records) {
     // A side chat's parent's record (`earlier`; `src/engine.ts`, `sideBefore`) is never one its session lacks: the session
-    // took the parent's conversation by its fork or in its first note.
-    if (!carriedRecord(item) || item.seq < before || (item as { earlier?: number }).earlier !== undefined) continue;
+    // took the parent's conversation by its fork or in its first note. Its first turn's fork (`fork`) holds only what the
+    // parent's session held, and lacks the rest, as that session would.
+    if (!carriedRecord(item) || item.seq < before || (!fork && (item as { earlier?: number }).earlier !== undefined)) continue;
     const turn = (item as { turn?: unknown }).turn;
     const added = item.type === 'message' && item.role === 'user' && !openers.has(item.seq) && Boolean(item.text.trim() || item.images?.length);
     if (added && item.shell ? !ranHeld.has(String(turn)) : added ? !sent(item.text, 'whole', item.images?.length ?? 0) : typeof turn === 'string' && !held.has(turn)) lacked.add(item.seq);
@@ -579,18 +592,19 @@ export type Choice = { session: SessionMode; why: string; brief: BriefKind; sess
  * the turn that began the session, whichever agent ran them. An ACP agent's session, whose record Poly never reads, is
  * taken to hold every turn it ran (its own next turn is given no note), so for it the turns since its last.
  */
-export function unheldSince(d: Pick<Derived, 'turns'>, records: LogRecord[], agent: Agent): Set<number> {
+export function unheldSince(d: Pick<Derived, 'turns'>, records: LogRecord[], agent: Agent, fork = false): Set<number> {
   const native = isNative(agent);
   const since = new Set<string>();
-  for (let index = d.turns.length - 1; index >= 0; index--) {
-    const info = d.turns[index];
+  const turns = forkTurns(d, fork);
+  for (let index = turns.length - 1; index >= 0; index--) {
+    const info = turns[index];
     if (info.rec.agent === agent && (!native || settledTurn(info))) break;
     since.add(info.rec.turn);
     if (info.rec.agent === agent && info.rec.session === 'new') break;
   }
   return new Set(records.filter(record => {
     const turn = (record as { turn?: unknown }).turn;
-    return carriedRecord(record) && (record as { earlier?: number }).earlier === undefined && typeof turn === 'string' && since.has(turn);
+    return carriedRecord(record) && (fork || (record as { earlier?: number }).earlier === undefined) && typeof turn === 'string' && since.has(turn);
   }).map(record => record.seq));
 }
 
@@ -607,9 +621,9 @@ export function decide(d: Derived, records: LogRecord[], selection: Selection, o
   const point = d.rewind[selection.agent]?.keep;
   const kept = point ? d.turns.findLast(info => info.rec.agent === selection.agent && info.end?.anchor === point)?.end?.seq : undefined;
   const upTo = kept === undefined ? records : records.filter(record => record.seq <= kept);
-  const lacked = unread ? unheldSince(d, records, selection.agent) : lackedBy(upTo, own as OwnRecord);
+  const lacked = unread ? unheldSince(d, records, selection.agent, reach.fork) : lackedBy(upTo, own as OwnRecord, reach.fork);
   if (kept !== undefined) {
-    for (const record of records) if (record.seq > kept && carriedRecord(record) && (record as { earlier?: number }).earlier === undefined) lacked.add(record.seq);
+    for (const record of records) if (record.seq > kept && carriedRecord(record) && (reach.fork || (record as { earlier?: number }).earlier === undefined)) lacked.add(record.seq);
   }
   return { ...found, brief: lacked.size ? 'delta' : 'none', lacked, ...(unread ? { unread } : {}) };
 }

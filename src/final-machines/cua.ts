@@ -23,7 +23,10 @@ import {
   type CuaPresetStatus,
   type CuaState,
 } from '../contract.ts';
-import { callCuaSocket, CuaSocketError, cuaSocketPaths } from './cua-mcp.ts';
+import { harnessAcp } from '../providers.ts';
+import type { AcpMcpServer } from '../worker-types.ts';
+import { acpMcpAgents, setAcpMcp } from './acp-mcp.ts';
+import { callCuaSocket, CUA_HELPER_APP, CuaSocketError, cuaSocketPaths } from './cua-mcp.ts';
 import type { CodexRunner, IntegrationInput, IntegrationPrograms } from './integrations.ts';
 import {
   antigravityMcp,
@@ -97,6 +100,8 @@ export interface PolyCuaReading {
 export interface ExtendedCuaState extends Omit<CuaState, 'presets'> {
   permissions: CuaPermissions;
   presets: ExtendedCuaPresetStatus[];
+  /** The ACP agents with `poly-cua` switched on, given it in their sessions' `mcpServers` (`acp-mcp.ts`); one absent is off. */
+  acpAgents: string[];
 }
 
 export interface CuaHostStatus {
@@ -351,8 +356,25 @@ export async function cuaHostControl(action: CuaControlAction, opts: CuaControlO
   return status;
 }
 
+/**
+ * What a CLI starts for the `poly-cua` preset. In the Mac app, PolyCUA's own binary (`--mcp`, `macos/PolyCUA/CuaMcp.swift`):
+ * a few MiB for each agent, where Node held 17-82 (15 idle measured at 523 MiB); elsewhere (the browser
+ * backup) the Node bridge, `cua-mcp.ts`, with the same tools. Codex passes few variables to a server, so it is told the
+ * three that name the data folder's socket (`cuaSocketPaths`); without them a test copy's agents would reach the Mac's
+ * own helper.
+ */
+const CUA_ENV = ['POLY_DATA', 'POLY_CUA_SOCK', 'POLY_CUA_TOKEN_FILE'];
+const POLY_CUA_MCP = CUA_HELPER_APP
+  ? { command: path.join(CUA_HELPER_APP, 'Contents', 'MacOS', 'PolyCUA'), args: ['--mcp'], env_vars: CUA_ENV }
+  : { command: MCP_NODE, args: [CUA_MCP_SCRIPT], env_vars: CUA_ENV };
+/** `poly-cua` as an ACP session is given it (`mcpServers`), with the variables naming the data folder's socket that are set. */
+export function cuaServer(): AcpMcpServer {
+  return { name: MCP_PRESETS['poly-cua'].serverName, command: POLY_CUA_MCP.command, args: [...POLY_CUA_MCP.args],
+    env: CUA_ENV.flatMap(name => (process.env[name] ? [{ name, value: process.env[name]! }] : [])) };
+}
+
 interface McpPresetSpec {
-  id: 'poly-cua' | 'chrome-devtools' | 'peekaboo';
+  id: 'poly-cua' | 'chrome-devtools' | 'playwright-mcp' | 'peekaboo';
   name: string;
   target: 'browser' | 'desktop';
   description: string;
@@ -370,7 +392,7 @@ const MCP_PRESETS: Record<McpPresetSpec['id'], McpPresetSpec> = {
     description: 'Desktop apps in the background, through Poly’s helper PolyCUA; Esc stops it',
     tokenNote: 'Background input · zero TCP ports · stdio MCP',
     serverName: 'poly-cua',
-    mcpConfig: { command: MCP_NODE, args: [CUA_MCP_SCRIPT] },
+    mcpConfig: POLY_CUA_MCP,
   },
   'chrome-devtools': {
     id: 'chrome-devtools',
@@ -381,6 +403,17 @@ const MCP_PRESETS: Record<McpPresetSpec['id'], McpPresetSpec> = {
     tokenNote: '~17k upfront MCP schema tokens · opt-in',
     serverName: 'chrome-devtools',
     mcpConfig: { command: 'npx', args: ['-y', 'chrome-devtools-mcp@latest', '--autoConnect'] },
+  },
+  // Headless, as a Mac would otherwise open a visible Chrome, and isolated,
+  // since a persistent profile serves one browser at a time and Poly runs several chats in one folder (its README).
+  'playwright-mcp': {
+    id: 'playwright-mcp',
+    name: 'Playwright MCP (Headless)',
+    target: 'browser',
+    description: 'Headless Chrome for each chat, its own clean profile, over stdio MCP; no sign-ins kept.',
+    tokenNote: 'stdio MCP · opt-in · needs Google Chrome',
+    serverName: 'playwright',
+    mcpConfig: { command: 'npx', args: ['-y', '@playwright/mcp@latest', '--headless', '--isolated'] },
   },
   peekaboo: {
     id: 'peekaboo',
@@ -539,6 +572,7 @@ async function listCua(
   });
   const polyCuaAgents = mcpAgents(MCP_PRESETS['poly-cua'].serverName);
   const chromeAgents = mcpAgents(MCP_PRESETS['chrome-devtools'].serverName);
+  const playwrightAgents = mcpAgents(MCP_PRESETS['playwright-mcp'].serverName);
   const peekabooAgents = mcpAgents(MCP_PRESETS.peekaboo.serverName);
 
   const presets: ExtendedCuaPresetStatus[] = [
@@ -550,8 +584,9 @@ async function listCua(
       description: MCP_PRESETS['poly-cua'].description,
       tokenNote: MCP_PRESETS['poly-cua'].tokenNote,
       recommended: process.platform === 'darwin',
-      ready: process.platform === 'darwin' && fs.existsSync(CUA_MCP_SCRIPT),
-      installed: Object.values(polyCuaAgents).some(value => value === true),
+      ready: process.platform === 'darwin' && fs.existsSync(POLY_CUA_MCP.command === MCP_NODE ? CUA_MCP_SCRIPT : POLY_CUA_MCP.command),
+      // On for an ACP agent too (`acp-mcp.json`), so the helper starts and stays for it alone (`cua-stream.ts` `follow`).
+      installed: Object.values(polyCuaAgents).some(value => value === true) || acpMcpAgents('cua').length > 0,
       installCommand: null,
       serverName: MCP_PRESETS['poly-cua'].serverName,
       agents: polyCuaAgents,
@@ -598,6 +633,19 @@ async function listCua(
       agents: { claude: null, codex: null, antigravity: null },
     },
     {
+      id: 'playwright-mcp',
+      name: MCP_PRESETS['playwright-mcp'].name,
+      target: MCP_PRESETS['playwright-mcp'].target,
+      kind: 'mcp',
+      description: MCP_PRESETS['playwright-mcp'].description,
+      tokenNote: MCP_PRESETS['playwright-mcp'].tokenNote,
+      ready: prerequisites.npx && prerequisites.chrome.installed,
+      installed: Object.values(playwrightAgents).some(value => value === true),
+      installCommand: null,
+      serverName: MCP_PRESETS['playwright-mcp'].serverName,
+      agents: playwrightAgents,
+    },
+    {
       id: 'peekaboo',
       name: MCP_PRESETS.peekaboo.name,
       target: MCP_PRESETS.peekaboo.target,
@@ -612,7 +660,7 @@ async function listCua(
     },
   ];
 
-  return { prerequisites, permissions, codexPolicy: codexState.policy, presets };
+  return { prerequisites, permissions, codexPolicy: codexState.policy, presets, acpAgents: acpMcpAgents('cua') };
 }
 
 export async function applyPresetToHarness(
@@ -754,12 +802,16 @@ export async function cuaAction(
       throw new PolyError('invalid', 'Install CLI presets from a terminal tab rather than registering an MCP server.');
     }
     if (!Object.hasOwn(MCP_PRESETS, presetId)) {
-      throw new PolyError('invalid', 'Choose poly-cua, chrome-devtools, or peekaboo.');
+      throw new PolyError('invalid', 'Choose poly-cua, chrome-devtools, playwright-mcp, or peekaboo.');
     }
     if (typeof input.enabled !== 'boolean') throw new PolyError('invalid', 'Choose Enable or Disable.');
-    const target = input.agent ?? 'all';
+    const target = (input.agent as string | undefined) ?? 'all';
+    // An ACP agent takes `poly-cua` in its sessions' own `mcpServers`, its switch kept in the data folder (`acp-mcp.ts`).
     if (!['claude', 'codex', 'antigravity', 'all'].includes(target)) {
-      throw new PolyError('invalid', 'Choose Claude Code, Codex, Antigravity, or All.');
+      if (presetId !== 'poly-cua' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(target)) throw new PolyError('invalid', 'Choose Claude Code, Codex, Antigravity, or All.');
+      if (input.enabled && harnessAcp(target).clientMcp === false) throw new PolyError('invalid', 'Pi takes no MCP servers from Poly, so it cannot use computer use.');
+      setAcpMcp('cua', target, input.enabled);
+      return listCua(safeCwd, programs, withCodex);
     }
     const spec = MCP_PRESETS[presetId as McpPresetSpec['id']];
     const targets: ('claude' | 'codex' | 'antigravity')[] =
@@ -793,5 +845,5 @@ export async function cuaAction(
     return listCua(safeCwd, programs, withCodex);
   }
 
-  throw new PolyError('invalid', 'Choose list, toggle-preset, codex-policy, or open-permissions.');
+  throw new PolyError('invalid', 'Choose list, enabled, toggle-preset, codex-policy, or open-permissions.');
 }

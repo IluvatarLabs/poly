@@ -13,14 +13,36 @@ import os from 'node:os';
 import path from 'node:path';
 import { readAcpSettings, selectorsIn } from './acp.ts';
 import { startOf } from './agent-server.ts';
+import { listIn, loaded, majorVersion, SERVERS, textOf, withServer, type ServerKind } from './cli-server.ts';
 import { findCommand } from './binaries.ts';
-import type { AgentInfo, AgentSelector } from './contract.ts';
+import type { AgentCommand, AgentInfo, AgentSelector } from './contract.ts';
+import type { AcpFacts } from './acp.ts';
 import { childProcesses } from './platform/index.ts';
+import { providerName, providerTitle } from './final-machines/agent-keys.ts';
 import { harnessSettings, type HarnessSettings } from './providers.ts';
 
+/** A provider an agent has connected, by the agent's own id and name; `plan`, a subscription plan's (`isPlan`). */
+export interface AcpProvider { id: string; name: string; plan?: true }
 /** A model as the model menu lists it, in the shape of Claude's and Codex's lists (`model-picker.js` `rowsOf`, `levels`). */
+/**
+ * The maker of a model a gateway serves, by its id within the gateway (`anthropic/claude-…`): its first part, less the
+ * mark of an alias that follows the maker's latest (Kilo's and OpenRouter's `~anthropic/claude-opus-latest`); null for a
+ * model of the provider's own.
+ */
+const familyOf = (inner: string): string | null => {
+  const slash = inner.indexOf('/');
+  return slash > 0 ? inner.slice(0, slash).replace(/^~/, '') || null : null;
+};
 export interface AcpModel {
   id: string; value: string; model: string; displayName: string; description?: string;
+  /** Whose account or models it runs on, by the agent's own id and name, where the agent says; `displayName` is then the model's own name. */
+  provider?: AcpProvider;
+  /** As the menu reads them (`acpModels`): `provider`'s name, and true where it is a plan. */
+  providerName?: string; plan?: true;
+  /** The maker of a model a gateway serves (OpenRouter's `anthropic/…`): its id's first part, for the menu's grouping. */
+  family?: string;
+  /** The agent's own price of it is nothing, on a provider that is no plan (OpenCode's free models). */
+  free?: true;
   /** Its own effort values, where known; empty where it has none. */
   supportedEffortLevels?: string[];
   /** The effort value it runs at with none picked, where known. */
@@ -36,6 +58,117 @@ export interface AcpSettings {
   effort: { id: string; name: string; labels: Record<string, string> } | null;
   /** The agent's mode and other select options, `current` what it starts with where known, else ''. */
   selectors: AgentSelector[];
+  /** The providers the agent has connected, where its own list says (OpenCode, Kilo, Pi). */
+  providers?: AcpProvider[];
+}
+
+/**
+ * A subscription plan's provider, by the names its makers give them (models.dev's, which OpenCode and Kilo use, carry no
+ * plan field): ids ending `-coding-plan`, `-token-plan` or `-step-plan`, Kimi's `kimi-code-plan-*` and `kimi-coding`,
+ * `google-ai-plan`, `opencode-go`; names with "Coding Plan", "Token Plan", "Step Plan", "For Coding" or "AI Ultra plan".
+ */
+export function isPlan(id: string, name = ''): boolean {
+  // OpenCode Go is a subscription by its own page (https://opencode.ai/docs/console/go), whatever its name says.
+  return /-(?:coding|token|step)-plan(?:-|$)|^kimi-code-plan-|^kimi-coding$|^google-ai-plan$|^opencode-go$/i.test(id)
+    || /\b(?:coding|token|step) plan\b|\bfor coding\b|\bai ultra plan\b/i.test(name);
+}
+/**
+ * The catalogue's plan options for Claude Code and Codex by the same providers' names (models.dev's; MiniMax's own, "M Plan",
+ * which its pages give the key OpenCode's "MiniMax Token Plan (minimax.io)" takes, `agent-keys.ts` `NAMES`), so that a plan
+ * has one name whichever agent runs on it ("Claude Code · Z.AI Coding Plan").
+ */
+const MAKER_PLANS: Record<string, string> = {
+  'zai/coding-plan': 'Z.AI Coding Plan', 'minimax/m-plan': 'MiniMax M Plan',
+  'kimi/code-256k': 'Kimi For Coding (kimi.ai)', 'kimi/code-1m': 'Kimi For Coding (kimi.ai)', 'kimi/code': 'Kimi For Coding (kimi.ai)',
+  'kimi/code-china': 'Kimi For Coding (kimi.com)', 'alibaba/coding-plan': 'Alibaba Coding Plan', 'opencode-go/go': 'OpenCode Go',
+};
+/** A catalogue maker option's plan, by its provider's models.dev name, else null (a key paid as it is used). */
+export function makerPlan(maker: string, option: string): string | null {
+  return MAKER_PLANS[`${maker}/${option}`] ?? null;
+}
+/** A provider by the agent's id for it and one name across agents (`providerName`), a plan marked. */
+const providerOf = (agent: string, id: string, own: string): AcpProvider => {
+  const name = providerName(agent, id, own || id);
+  return { id, name, ...(isPlan(id, name) ? { plan: true as const } : {}) };
+};
+
+/**
+ * The plan an ACP agent's model runs on, by its provider's name (`isPlan`), else null: the model given, or the one the agent
+ * starts with, as its last settings reading on this machine has it (its provider's own name there, else models.dev's,
+ * `agent-keys.ts`). A plan's cost figure is the agent's estimate at list price, not what the person pays.
+ */
+export function planOf(agent: string, model: string | null, memory?: RememberedSettings): string | null {
+  const provider = modelProvider(agent, model, memory);
+  return provider?.plan ? provider.name : null;
+}
+/** An agent's latest settings reading on this machine, in any folder; null where none has ended. */
+const latestRead = (agent: string): AcpSettings | null => [...readings.entries()]
+  .filter(([key, reading]) => key.startsWith(`${agent}\0`) && reading.done?.value).map(([, reading]) => reading.done!)
+  .sort((a, b) => b.at - a.at)[0]?.value ?? null;
+const providerIdOf = (value: string): string | null => (value.indexOf('/') > 0 ? value.slice(0, value.indexOf('/')) : null);
+/**
+ * An agent's models as its menu holds them now, with nothing read anew: its last reading on this machine with what its
+ * sessions reported (`memory`, `settingsAnswer`), each with its provider apart where its label names it.
+ */
+function menuModels(agent: string, memory: RememberedSettings | undefined): AcpModel[] {
+  const read = latestRead(agent);
+  // Made again only when the reading or the report changed: each chat's state asks it (`planOf`).
+  const key = `${memory?.at ?? ''}\0${memory?.selectors.length ?? 0}`;
+  const kept = menus.get(agent);
+  if (kept && kept.key === key && kept.read === read) return kept.models;
+  const list = harnessSettings(agent)?.list;
+  const split = list === 'opencode' || list === 'kilo' ? ' / ' : list === 'pi' ? '/' : null;
+  const models = (settingsAnswer(read, memory, 0)?.models ?? []).map(row => apart(row, split, agent));
+  menus.set(agent, { key, read, models });
+  return models;
+}
+const menus = new Map<string, { key: string; read: AcpSettings | null; models: AcpModel[] }>();
+/**
+ * The provider an ACP agent's model runs on (`provider/model`; null, the one it starts with), as its last settings reading
+ * on this machine names it (its provider's own name there, else models.dev's, `agent-keys.ts`), else null.
+ */
+export function modelProvider(agent: string, model: string | null, memory?: RememberedSettings): AcpProvider | null {
+  const models = menuModels(agent, memory);
+  const value = model ?? models.find(row => row.isDefault)?.value ?? null;
+  const id = value ? providerIdOf(value) : null;
+  if (!value || !id) return null;
+  const name = models.find(row => row.value === value)?.provider?.name ?? latestRead(agent)?.providers?.find(item => item.id === id)?.name
+    ?? providerTitle(agent === 'pi-acp' ? 'pi-acp' : 'opencode', id);
+  return providerOf(agent, id, name);
+}
+/** An ACP agent's model by the name its last settings reading on this machine gives it, else its id. */
+export const modelLabel = (agent: string, value: string, memory?: RememberedSettings): string =>
+  menuModels(agent, memory).find(row => row.value === value)?.displayName || value;
+/**
+ * Where an ACP agent goes on after limits on its providers (`spent`: the models that reached them, null the one it starts
+ * with): one model of each other provider it has connected, as its last settings reading on this machine lists them, plans
+ * first (already paid for), then free ones, then those paid by the token, each kind in the agent's own order; none where it
+ * was not read. On each provider, the first of `used` it still lists (the chat's own models of the agent, the last first,
+ * then its Settings default; null, the one it starts with), else that provider's first free model, else its first.
+ */
+export function otherProviders(agent: string, spent: (string | null)[], used: (string | null)[], memory?: RememberedSettings): string[] {
+  const models = menuModels(agent, memory);
+  const out = new Set(spent.map(model => modelProvider(agent, model, memory)?.id).filter(Boolean));
+  if (!out.size) return [];
+  const idOf = (row: AcpModel) => row.provider?.id ?? providerIdOf(row.value);
+  const first = new Map<string, AcpModel>();
+  for (const row of models) {
+    const id = idOf(row);
+    if (!id || out.has(id)) continue;
+    const had = first.get(id);
+    if (!had || (row.free && !had.free)) first.set(id, row);
+  }
+  const start = models.find(row => row.isDefault)?.value ?? null;
+  const chosen = new Set<string>();
+  for (const value of used) {
+    const row = models.find(item => item.value === (value ?? start));
+    const id = row ? idOf(row) : null;
+    if (!row || !id || !first.has(id) || chosen.has(id)) continue;
+    first.set(id, row);
+    chosen.add(id);
+  }
+  const rank = (row: AcpModel) => (row.provider?.plan ? 0 : row.free ? 1 : 2);
+  return [...first.values()].sort((a, b) => rank(a) - rank(b)).map(row => row.value);
 }
 /** What a real session of an agent last reported on this machine (`agent-options.json`, one entry an agent). */
 export interface RememberedSettings {
@@ -48,6 +181,10 @@ export interface RememberedSettings {
   efforts: Record<string, { value: string; name: string }[]>;
   /** Its effort selector's id and name, as last seen, for a model that has none now. */
   effort?: { id: string; name: string };
+  /** What its last `initialize` on this machine said of it (`acp.ts` `AcpFacts`), with when. */
+  facts?: Omit<AcpFacts, 'commands'> & { at: string };
+  /** The `/` commands its last session listed (`available_commands_update`, as the worker passes them on), for the menu before a session runs. */
+  commands?: AgentCommand[];
 }
 
 /** A remembered entry as `agent-options.json` holds it, where it has exactly that shape; else null (read as absent). */
@@ -61,8 +198,16 @@ export function rememberedOf(value: unknown): RememberedSettings | null {
   if (!plain(value.opened) || !Object.values(value.opened).every(text)) return null;
   if (!plain(value.efforts) || !Object.values(value.efforts).every(list => Array.isArray(list) && list.every(named))) return null;
   if (value.effort !== undefined && !(plain(value.effort) && text(value.effort.id) && text(value.effort.name))) return null;
+  const facts = value.facts;
+  if (facts !== undefined && !(plain(facts) && text(facts.at) && plain(facts.session) && plain(facts.prompt) && (facts.version === null || text(facts.version))
+    && (facts.signIn === null || (plain(facts.signIn) && Array.isArray(facts.signIn.args) && text(facts.signIn.label))))) return null;
+  if (value.commands !== undefined && !(Array.isArray(value.commands) && value.commands.every(item => plain(item) && text(item.name) && text(item.description)
+    && text(item.hint) && Array.isArray(item.aliases)))) return null;
   return value as unknown as RememberedSettings;
 }
+
+/** An entry with no session's report yet, for what an `initialize` or a command list says first. */
+export const unreported = (): RememberedSettings => ({ at: '', selectors: [], opened: {}, efforts: {} });
 
 /** A remembered entry after one more report of a session's selectors (`opened`: a new session's, before any pick). */
 export function remember(previous: RememberedSettings | undefined, list: AgentSelector[], opened: boolean): RememberedSettings {
@@ -80,6 +225,7 @@ export function remember(previous: RememberedSettings | undefined, list: AgentSe
     opened: opened ? Object.fromEntries(list.map(selector => [selector.id, selector.current])) : previous?.opened ?? {},
     efforts: Object.fromEntries(kept),
     ...(thought ? { effort: { id: thought.id, name: thought.name } } : previous?.effort ? { effort: previous.effort } : {}),
+    ...(previous?.facts ? { facts: previous.facts } : {}), ...(previous?.commands ? { commands: previous.commands } : {}),
   };
 }
 
@@ -121,11 +267,13 @@ function fromSelectors(list: AgentSelector[], from: AcpSettings['from'], memory:
  * a model the list has none for, the selectors as a session reports them); the remembered one alone where nothing was read.
  */
 export function settingsAnswer(read: AcpSettings | null, memory: RememberedSettings | undefined, readAt = 0): AcpSettings | null {
-  const known = memory ? fromSelectors(memory.selectors, 'remembered', memory) : null;
+  // An entry no session has reported to (`unreported`: an `initialize`'s facts alone) holds no settings.
+  const known = memory?.selectors.length ? fromSelectors(memory.selectors, 'remembered', memory) : null;
   if (!read || !read.models.length) return known && (known.models.length || known.selectors.length || !read) ? known : read;
   if (!known) return read;
-  // A session's report made after the list was read is the newer word: its models the list lacks (a provider signed in
-  // since) are added, and its selectors' values stand; an older report only names what the list leaves out.
+  // A session's report is the agent's own word on what it runs: its models and values the list lacks (a provider signed in
+  // since, a project's own configuration, which a list read in the home folder does not see) are kept, never dropped by a
+  // later read, so that a saved pick of one stays offered; where the report is the newer, its values stand.
   const newer = Date.parse(memory!.at) > readAt;
   const theirs = new Map(known.models.map(row => [row.value, row]));
   const hasDefault = read.models.some(row => row.isDefault);
@@ -134,13 +282,14 @@ export function settingsAnswer(read: AcpSettings | null, memory: RememberedSetti
     if (!mine) return row;
     const runs = mine.defaultReasoningEffort ?? row.defaultReasoningEffort;
     return {
-      ...row, displayName: mine.displayName || row.displayName,
+      ...row, displayName: row.provider ? row.displayName : mine.displayName || row.displayName,
       ...(row.supportedEffortLevels === undefined && mine.supportedEffortLevels ? { supportedEffortLevels: mine.supportedEffortLevels } : {}),
       ...(!hasDefault && mine.isDefault ? { isDefault: true as const } : {}),
       ...((row.isDefault || (!hasDefault && mine.isDefault)) && runs ? { defaultReasoningEffort: runs } : {}),
     };
   });
-  if (newer) models.push(...known.models.filter(row => !read.models.some(item => item.value === row.value)));
+  const listed = new Set(read.models.map(row => row.value));
+  models.push(...known.models.filter(row => !listed.has(row.value)));
   const effort = read.effort || known.effort ? {
     id: read.effort?.id ?? known.effort!.id, name: known.effort?.name ?? read.effort!.name,
     labels: { ...(read.effort?.labels ?? {}), ...(known.effort?.labels ?? {}) },
@@ -148,10 +297,11 @@ export function settingsAnswer(read: AcpSettings | null, memory: RememberedSetti
   // A selector as the newer of the two gives it; what it starts with, the session's where known.
   const selectors = [...known.selectors.map(selector => {
     const listed = read.selectors.find(item => item.id === selector.id);
-    const values = newer || !listed ? selector.options : listed.options;
+    const [first, second] = newer || !listed ? [selector.options, listed?.options ?? []] : [listed.options, selector.options];
+    const values = [...first, ...second.filter(option => !first.some(item => item.value === option.value))];
     return { ...selector, options: values, current: selector.current || listed?.current || '' };
   }), ...read.selectors.filter(selector => !known.selectors.some(item => item.id === selector.id))];
-  return { from: read.from, models, effort, selectors };
+  return { from: read.from, models, effort, selectors, ...(read.providers ? { providers: read.providers } : {}) };
 }
 
 // ---- The agents' own list commands ---------------------------------------------------------------------------------
@@ -163,9 +313,9 @@ const variantName = (variant: string): string => variant.split(/[_-]/).map(part 
  * A program's output, run in the home folder with the agent's own environment (`startOf`: as its ACP process has it), its
  * whole process tree ended at `timeout`; rejected with its own words where it fails.
  */
-function output(bin: string, args: string[], env: NodeJS.ProcessEnv, timeout: number): Promise<string> {
+function output(bin: string, args: string[], env: NodeJS.ProcessEnv, timeout: number, folder = os.homedir()): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn(bin, args, { cwd: os.homedir(), env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(bin, args, { cwd: folder, env, stdio: ['ignore', 'pipe', 'pipe'] });
     const out: Buffer[] = [];
     let size = 0;
     let said = '';
@@ -202,14 +352,14 @@ function output(bin: string, args: string[], env: NodeJS.ProcessEnv, timeout: nu
  * `<provider>/<model>` lines, each followed by its JSON (`models --verbose`, OpenCode 1.x and its forks, as Orca reads
  * them, `opencode-model-catalog-listing.ts`): its name and its `variants`, whose keys are its effort values.
  */
-function modelListing(text: string): { id: string; name: string | null; variants: string[] }[] {
+function modelListing(text: string): { id: string; name: string | null; variants: string[]; cost: unknown }[] {
   const lines = text.split(/\r?\n/);
-  const found = new Map<string, { id: string; name: string | null; variants: string[] }>();
+  const found = new Map<string, { id: string; name: string | null; variants: string[]; cost: unknown }>();
   for (let at = 0; at < lines.length; at++) {
     const id = lines[at].trim();
     const slash = id.indexOf('/');
     if (slash <= 0 || slash === id.length - 1 || /\s/.test(id) || id.startsWith('{')) continue;
-    let meta: { name?: unknown; variants?: unknown } | null = null;
+    let meta: { name?: unknown; variants?: unknown; cost?: unknown } | null = null;
     if (lines[at + 1]?.startsWith('{')) {
       const from = at + 1;
       let to = from;
@@ -218,7 +368,7 @@ function modelListing(text: string): { id: string; name: string | null; variants
       at = to;
     }
     const variants = meta?.variants && typeof meta.variants === 'object' && !Array.isArray(meta.variants) ? Object.keys(meta.variants) : [];
-    if (!found.has(id)) found.set(id, { id, name: typeof meta?.name === 'string' && meta.name ? meta.name : null, variants });
+    if (!found.has(id)) found.set(id, { id, name: typeof meta?.name === 'string' && meta.name ? meta.name : null, variants, cost: meta?.cost });
   }
   return [...found.values()];
 }
@@ -228,21 +378,26 @@ function modelListing(text: string): { id: string; name: string | null; variants
  * model's variants, OpenCode adding its `default`; it runs `default` where listed, else the first: Orca's
  * `opencode-model-catalog-listing.ts`); and `agent list`'s primary agents, their modes, less the ones both keep hidden
  * (`compaction`, `title`, `summary`, `agent/agent.ts`), the line `<name> (<mode>)` naming no other that is hidden. Ids and
- * names as their ACP side gives them (`acp/config-option.ts`): `model`, `effort` ("Effort"), `mode` ("Session Mode").
+ * names as their ACP side gives them (`acp/config-option.ts`): `model`, `effort` ("Effort"), `mode` ("Session Mode"). The
+ * model it starts with and each provider's name from its own server (`openCode1Server`).
  */
-async function openCodeLike(bin: string, env: NodeJS.ProcessEnv, appendDefault: boolean, startMode: string): Promise<AcpSettings> {
+async function openCodeLike(bin: string, env: NodeJS.ProcessEnv, appendDefault: boolean, startMode: string, folder: string, kind: ServerKind, own: string): Promise<AcpSettings> {
   // One after the other: each opens the CLI's own database, which two first runs at once found locked.
-  const listing = await output(bin, ['models', '--verbose'], env, 90_000);
-  const agents = await output(bin, ['agent', 'list'], env, 30_000).catch(() => '');
+  const listing = await output(bin, ['models', '--verbose'], env, 90_000, folder);
+  const agents = await output(bin, ['agent', 'list'], env, 30_000, folder).catch(() => '');
+  const server = await openCode1Server(kind, own, bin, env, folder).catch(() => ({ first: '', names: new Map<string, string>() }));
   const labels: Record<string, string> = {};
   const models = modelListing(listing).map((item): AcpModel => {
     const levels = item.variants.length ? [...new Set([...item.variants, ...(appendDefault ? ['default'] : [])])] : [];
     for (const level of levels) labels[level] = variantName(level);
     const runs = item.variants.includes('default') ? 'default' : item.variants[0];
-    const provider = item.id.slice(0, item.id.indexOf('/'));
+    const slash = item.id.indexOf('/');
+    const provider = providerOf(own, item.id.slice(0, slash), server.names.get(item.id.slice(0, slash)) ?? '');
+    const inner = item.id.slice(slash + 1);
     return {
-      id: item.id, value: item.id, model: item.id, displayName: item.name ? `${provider}/${item.name}` : item.id,
-      supportedEffortLevels: levels, ...(runs ? { defaultReasoningEffort: runs } : {}),
+      id: item.id, value: item.id, model: item.id, displayName: item.name ?? inner, provider,
+      ...(familyOf(inner) ? { family: familyOf(inner)! } : {}), ...(!provider.plan && costless(item.cost) ? { free: true as const } : {}),
+      supportedEffortLevels: levels, ...(runs ? { defaultReasoningEffort: runs } : {}), ...(item.id === server.first ? { isDefault: true as const } : {}),
     };
   });
   const hidden = new Set(['compaction', 'title', 'summary']);
@@ -255,7 +410,84 @@ async function openCodeLike(bin: string, env: NodeJS.ProcessEnv, appendDefault: 
   return {
     from: 'list', models, effort: { id: 'effort', name: 'Effort', labels },
     selectors: modes.length ? [{ id: 'mode', name: 'Session Mode', category: 'mode', current: listed.includes(startMode) ? startMode : '', options: modes.map(name => ({ value: name, name, description: null })) }] : [],
+    providers: [...new Map(models.map(row => [row.provider!.id, row.provider!])).values()],
   };
+}
+
+// ---- OpenCode's and Kilo's own servers (`cli-server.ts`) ----------------------------------------------------------
+
+/** No price: each of its cost entries (2.x a list, 1.x one) is nothing for input and output. */
+const costless = (cost: unknown): boolean => {
+  const entries = Array.isArray(cost) ? cost : cost && typeof cost === 'object' ? [cost] : [];
+  return entries.length > 0 && entries.every(entry => (entry as { input?: unknown }).input === 0 && (entry as { output?: unknown }).output === 0);
+};
+
+/**
+ * OpenCode 2.x, from its own server (`opencode serve`): the models it has turned on (`GET /api/model`, enabled models of
+ * the providers it can use; one turned off in its configuration is absent: `packages/core/src/model.ts`), each one's
+ * provider by name (`GET /api/provider`), effort values (`variants`, with the `default` its ACP side adds,
+ * `packages/cli/src/acp/catalog.ts`) and price; the model it starts with (`GET /api/model/default`, as its ACP side takes
+ * it); its primary agents as modes (`GET /api/agent`, the default first, hidden ones left out), once its catalogue has
+ * loaded (`loaded`). In the folder given: a project's own configuration counts.
+ */
+async function openCode2(bin: string, env: NodeJS.ProcessEnv, folder: string): Promise<AcpSettings> {
+  return withServer(SERVERS.opencode2, bin, env, folder, async get => {
+    await loaded(get);
+    const [models, fallback, providers, agents] = await Promise.all([get('/api/model'), get('/api/model/default'), get('/api/provider'), get('/api/agent')]);
+    const names = new Map(listIn(providers).map(item => [textOf(item.id), textOf(item.name)]));
+    const start = (fallback as { data?: { id?: unknown; providerID?: unknown } | null } | null)?.data;
+    const first = start && typeof start.id === 'string' && typeof start.providerID === 'string' ? `${start.providerID}/${start.id}` : '';
+    const labels: Record<string, string> = {};
+    const rows = listIn(models).flatMap((item): AcpModel[] => {
+      const id = textOf(item.id);
+      const providerId = textOf(item.providerID);
+      if (!id || !providerId || item.enabled === false || (item.type !== undefined && item.type !== 'chat')) return [];
+      const value = `${providerId}/${id}`;
+      const provider = providerOf('opencode', providerId, names.get(providerId) ?? '');
+      const variants = (Array.isArray(item.variants) ? item.variants : []).map(variant => textOf((variant as { id?: unknown } | null)?.id)).filter(Boolean);
+      const levels = variants.length ? [...new Set([...variants, 'default'])] : [];
+      for (const level of levels) labels[level] = variantName(level);
+      return [{
+        id: value, value, model: value, displayName: textOf(item.name) || id, provider,
+        ...(familyOf(id) ? { family: familyOf(id)! } : {}), ...(!provider.plan && costless(item.cost) ? { free: true as const } : {}),
+        supportedEffortLevels: levels, ...(levels.length ? { defaultReasoningEffort: 'default' } : {}),
+        ...(value === first ? { isDefault: true as const } : {}),
+      }];
+    });
+    // Its ACP side starts with the first model where the default is none of its list (`catalog.ts`).
+    if (rows.length && !rows.some(row => row.isDefault)) rows[0] = { ...rows[0], isDefault: true };
+    const modes = listIn(agents).filter(agent => agent.mode === 'primary' && agent.hidden !== true && textOf(agent.id));
+    const used = [...new Set(rows.map(row => row.provider!.id))];
+    return {
+      from: 'list', models: rows, effort: { id: 'effort', name: 'Effort', labels },
+      selectors: modes.length ? [{ id: 'mode', name: 'Session Mode', category: 'mode', current: textOf(modes[0].id),
+        options: modes.map(agent => ({ value: textOf(agent.id), name: textOf(agent.name) || textOf(agent.id), description: textOf(agent.description) || null })) }] : [],
+      providers: [...new Set([...names.keys(), ...used])].filter(Boolean).map(id => providerOf('opencode', id, names.get(id) ?? '')),
+    };
+  });
+}
+
+/**
+ * OpenCode 1.x's or Kilo's own server, for what their list commands leave out: the model their ACP side starts with (the
+ * configured `model` where it lists it, else the best of their own provider, `default` of `GET /config/providers`, OpenCode
+ * 1.19.6 and Kilo `acp/service.ts` `defaultModelFromConfig`), and each provider's name. Their best model overall, the last
+ * fallback, is left to a session's report. Only those fields are read.
+ */
+async function openCode1Server(kind: ServerKind, own: string, bin: string, env: NodeJS.ProcessEnv, folder: string): Promise<{ first: string; names: Map<string, string> }> {
+  return withServer(kind, bin, env, folder, async get => {
+    const [config, catalogue] = await Promise.all([get('/config'), get('/config/providers')]);
+    const configured = textOf((config as { model?: unknown } | null)?.model);
+    const answer = catalogue as { providers?: unknown; default?: unknown } | null;
+    const providers = (Array.isArray(answer?.providers) ? answer.providers : []) as { id?: unknown; name?: unknown; models?: unknown }[];
+    const names = new Map(providers.map(item => [textOf(item.id), textOf(item.name)]));
+    const has = (value: string) => {
+      const slash = value.indexOf('/');
+      const models = providers.find(item => item.id === value.slice(0, slash))?.models;
+      return slash > 0 && Boolean(models && typeof models === 'object' && Object.hasOwn(models, value.slice(slash + 1)));
+    };
+    const best = textOf((answer?.default as Record<string, unknown> | undefined)?.[own]);
+    return { first: configured && has(configured) ? configured : best ? `${own}/${best}` : '', names };
+  });
 }
 
 /** Pi's thinking levels, in its order (Orca's `PI_THINKING_LEVELS`). */
@@ -268,11 +500,11 @@ const PI_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
  * offers it), and `get_state`, the model and level it starts with. Ids, names and value names as pi-acp gives them
  * (`src/acp/agent.ts`): `model`, `<provider>/<name>`; `thought_level` "Thinking", `Thinking: <level>`.
  */
-async function pi(acp: string, env: NodeJS.ProcessEnv): Promise<AcpSettings> {
+async function pi(acp: string, env: NodeJS.ProcessEnv, folder: string): Promise<AcpSettings> {
   const beside = path.join(path.dirname(acp), 'pi');
   const bin = env.PI_ACP_PI_COMMAND || (fs.existsSync(beside) ? beside : findCommand('pi'));
   if (!bin) throw new Error('Pi\'s own program, `pi`, was not found.');
-  const answers = await rpc(bin, ['--mode', 'rpc', '--no-session', '--no-themes'], env, ['get_state', 'get_available_models'], 20_000);
+  const answers = await rpc(bin, ['--mode', 'rpc', '--no-session', '--no-themes'], env, ['get_state', 'get_available_models'], 20_000, folder);
   const state = answers.get('get_state') as { model?: { provider?: unknown; id?: unknown }; thinkingLevel?: unknown } | undefined;
   const listed = (answers.get('get_available_models') as { models?: unknown } | undefined)?.models;
   const first = state?.model && typeof state.model.provider === 'string' && state.model.provider !== 'unknown' && typeof state.model.id === 'string'
@@ -289,21 +521,25 @@ async function pi(acp: string, env: NodeJS.ProcessEnv): Promise<AcpSettings> {
     });
     for (const level of levels) labels[level] = `Thinking: ${level}`;
     const runs = id === first && typeof state?.thinkingLevel === 'string' && levels.includes(state.thinkingLevel) ? state.thinkingLevel : '';
+    const provider = providerOf('pi-acp', item.provider, providerTitle('pi-acp', item.provider));
     return [{
-      id, value: id, model: id, displayName: name === item.id ? `${item.id} (${item.provider})` : `${item.provider}/${name}`,
+      id, value: id, model: id, displayName: name, provider, ...(familyOf(item.id) ? { family: familyOf(item.id)! } : {}),
       supportedEffortLevels: levels, ...(id === first ? { isDefault: true as const, ...(runs ? { defaultReasoningEffort: runs } : {}) } : {}),
     }];
   });
-  return { from: 'list', models, effort: { id: 'thought_level', name: 'Thinking', labels }, selectors: [] };
+  return {
+    from: 'list', models, effort: { id: 'thought_level', name: 'Thinking', labels }, selectors: [],
+    providers: [...new Map(models.map(row => [row.provider!.id, row.provider!])).values()],
+  };
 }
 
 /**
  * Commands to a program speaking Pi's RPC (one JSON object a line, its answers `{ type: 'response', id, data }`), each
  * answer by its command; the program and everything under it ended once all are answered or at `timeout`.
  */
-function rpc(bin: string, args: string[], env: NodeJS.ProcessEnv, commands: string[], timeout: number): Promise<Map<string, unknown>> {
+function rpc(bin: string, args: string[], env: NodeJS.ProcessEnv, commands: string[], timeout: number, folder = os.homedir()): Promise<Map<string, unknown>> {
   return new Promise((resolve, reject) => {
-    const child = spawn(bin, args, { cwd: os.homedir(), env, stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(bin, args, { cwd: folder, env, stdio: ['pipe', 'pipe', 'pipe'] });
     const answers = new Map<string, unknown>();
     let buffered = '';
     let said = '';
@@ -389,11 +625,13 @@ function cursorModels(answer: unknown): AcpSettings {
 }
 
 /** Each list command or RPC by its name (`HarnessSettings.list`); Cursor's is a method of its ACP process (`readSources`). */
-const LISTS: Record<Exclude<NonNullable<HarnessSettings['list']>, 'cursor'>, (bin: string, env: NodeJS.ProcessEnv) => Promise<AcpSettings>> = {
-  opencode: (bin, env) => openCodeLike(bin, env, true, 'build'),
-  kilo: (bin, env) => openCodeLike(bin, env, false, 'code'),
+const LISTS: Record<Exclude<NonNullable<HarnessSettings['list']>, 'cursor'>, (bin: string, env: NodeJS.ProcessEnv, folder: string) => Promise<AcpSettings>> = {
+  // OpenCode 2.x has no `models --verbose` ("Unrecognized flag"); its own server answers instead (`openCode2`).
+  opencode: async (bin, env, folder) => ((await majorVersion(bin, env) ?? 0) >= 2
+    ? openCode2(bin, env, folder) : openCodeLike(bin, env, true, 'build', folder, SERVERS.opencode1, 'opencode')),
+  kilo: (bin, env, folder) => openCodeLike(bin, env, false, 'code', folder, SERVERS.kilo, 'kilo'),
   pi,
-  kiro,
+  kiro: (bin, env) => kiro(bin, env),
 };
 
 /**
@@ -401,10 +639,10 @@ const LISTS: Record<Exclude<NonNullable<HarnessSettings['list']>, 'cursor'>, (bi
  * command's answer where it names any model; else the probe, for an agent declared for one.
  * Null where none gives one, with what failed.
  */
-async function readSources(info: AgentInfo): Promise<{ value: AcpSettings | null; error: string | null }> {
+async function readSources(info: AgentInfo, folder: string): Promise<{ value: AcpSettings | null; error: string | null }> {
   const bin = info.command!;
   const own = info.custom ? null : harnessSettings(info.id);
-  const home = os.homedir();
+  const home = folder;
   const list = own?.list && own.list !== 'cursor' ? LISTS[own.list] : null;
   const extension = own?.list === 'cursor' ? 'cursor/list_available_models' : undefined;
   const probe = Boolean(own?.probe) && !list;
@@ -419,7 +657,7 @@ async function readSources(info: AgentInfo): Promise<{ value: AcpSettings | null
   if (first && first.from !== 'options') noOptions.add(program);
   if (first?.from === 'options') return { value: fromSelectors(first.selectors, 'options', null), error: null };
   let listed = first?.from === 'extension' ? cursorModels(first.answer) : null;
-  if (!listed?.models.length && list) listed = await list(bin, startOf(info.id, bin, info.args).env).catch(said);
+  if (!listed?.models.length && list) listed = await list(bin, startOf(info.id, bin, info.args).env, folder).catch(said);
   if (listed?.models.length) return { value: listed, error: null };
   if (first?.from === 'probe') return { value: fromSelectors(first.selectors, 'probe', null), error: null };
   if (list && own?.probe) {
@@ -435,10 +673,83 @@ async function readSources(info: AgentInfo): Promise<{ value: AcpSettings | null
 
 /** The programs (agent, command, arguments) whose `initialize` advertised no `session/options` this run. */
 const noOptions = new Set<string>();
-/** Each agent's reading, or the one under way, with the last that finished before it. */
+/**
+ * Each agent's reading in a folder (`agent\0folder`: the home folder, or a project's whose own configuration of the agent
+ * counts), or the one under way, with the last that finished before it; `stamp`, its own files' modification times as it
+ * ended (`stampOf`), so the reading's own writes are not taken for a change.
+ */
 type Read = { value: AcpSettings | null; error: string | null; at: number };
-interface Reading { at: number; read: Promise<Read>; done?: Read; last?: Read }
+interface Reading { at: number; stamp: string; read: Promise<Read>; done?: Read; last?: Read }
 const readings = new Map<string, Reading>();
+
+// ---- The agents' own files, by modification time only ---------------------------------------------------------------
+
+const xdg = (variable: string, fallback: string): string => process.env[variable] || path.join(os.homedir(), fallback);
+/**
+ * The files an agent keeps its sign-ins, providers and model choices in, by path alone: Poly never opens them, it only
+ * reads when they were last changed, so that a provider signed in or a model turned on anywhere (its own terminal too) is
+ * read again. `watched`, files a change of which is told to open views at once (`settings-service.ts`); `asked`, files
+ * that change with every turn as well (OpenCode 2.x's database, which holds its sign-ins), compared only when a view asks.
+ * OpenCode: `opencode.json`, `opencode.jsonc`, `config.json`, its CLI's `cli.json` in `$OPENCODE_CONFIG_DIR` or
+ * `$XDG_CONFIG_HOME/opencode`, `$OPENCODE_CONFIG`; 1.x's `auth.json`, 2.x's `opencode.db` in `$XDG_DATA_HOME/opencode`
+ * (`packages/cli/src/database-path.ts`, `config/discovery.ts`); `model.json`, its recent models, in `$XDG_STATE_HOME/opencode`.
+ * Kilo: the same of `kilo` with `kilo.json` and `kilo.jsonc` (`config/config.ts`, `auth/index.ts`). Pi: `auth.json`,
+ * `settings.json` (its `enabledModels`) and `models.json` in `$PI_CODING_AGENT_DIR` or `~/.pi/agent` (`src/config.ts`).
+ */
+export function agentFiles(agent: string): { watched: string[]; asked: string[] } {
+  const config = (name: string, own?: string) => (own ? process.env[own] : undefined) || path.join(xdg('XDG_CONFIG_HOME', '.config'), name);
+  const data = (name: string) => path.join(xdg('XDG_DATA_HOME', path.join('.local', 'share')), name);
+  const state = (name: string) => path.join(xdg('XDG_STATE_HOME', path.join('.local', 'state')), name);
+  if (agent === 'opencode') {
+    const folder = config('opencode', 'OPENCODE_CONFIG_DIR');
+    const db = process.env.OPENCODE_DB || path.join(data('opencode'), 'opencode.db');
+    return {
+      watched: [...['opencode.json', 'opencode.jsonc', 'config.json', 'cli.json'].map(name => path.join(folder, name)),
+        ...(process.env.OPENCODE_CONFIG ? [process.env.OPENCODE_CONFIG] : []), path.join(data('opencode'), 'auth.json')],
+      asked: [db, `${db}-wal`, path.join(state('opencode'), 'model.json')],
+    };
+  }
+  if (agent === 'kilo') {
+    const folder = config('kilo', 'KILO_CONFIG_DIR');
+    return {
+      watched: [...['kilo.json', 'kilo.jsonc', 'opencode.json', 'opencode.jsonc', 'config.json'].map(name => path.join(folder, name)),
+        ...(process.env.KILO_CONFIG ? [process.env.KILO_CONFIG] : []), path.join(data('kilo'), 'auth.json')],
+      asked: [path.join(state('kilo'), 'model.json')],
+    };
+  }
+  if (agent === 'pi-acp') {
+    const folder = process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), '.pi', 'agent');
+    return { watched: ['auth.json', 'settings.json', 'models.json'].map(name => path.join(folder, name)), asked: [] };
+  }
+  return { watched: [], asked: [] };
+}
+/** The names of an agent's own configuration in a project's folder (OpenCode's and Kilo's `opencode.json`, Pi's `.pi`). */
+const PROJECT_FILES: Record<string, string[]> = {
+  opencode: ['opencode.json', 'opencode.jsonc', '.opencode'],
+  kilo: ['kilo.json', 'kilo.jsonc', 'opencode.json', 'opencode.jsonc', '.kilo', '.kilocode', '.opencode'],
+  'pi-acp': [path.join('.pi', 'settings.json'), path.join('.pi', 'models.json')],
+};
+/**
+ * The folder of a project's own configuration of the agent: the workspace or the nearest folder above it, short of the home
+ * folder, that holds one (as OpenCode looks up to its worktree's root); null where none does.
+ */
+export function projectFolder(agent: string, workspace: string | undefined): string | null {
+  const names = PROJECT_FILES[agent];
+  if (!names || !workspace || !path.isAbsolute(workspace)) return null;
+  const home = os.homedir();
+  for (let folder = path.resolve(workspace); folder !== home && folder !== path.dirname(folder); folder = path.dirname(folder)) {
+    if (names.some(name => fs.existsSync(path.join(folder, name)))) return folder;
+  }
+  return null;
+}
+/** Each file's modification time, 0 where it is not there: by `stat` alone. */
+function stampOf(files: string[]): string {
+  return files.map(file => { try { return String(fs.statSync(file).mtimeMs); } catch { return '0'; } }).join(',');
+}
+const filesFor = (agent: string, folder: string | null): string[] => {
+  const own = agentFiles(agent);
+  return [...own.watched, ...own.asked, ...(folder ? (PROJECT_FILES[agent] ?? []).map(name => path.join(folder, name)) : [])];
+};
 /** How long a reading stands before the next request reads again (T3 Code's 5 minutes), still answering meanwhile. */
 const FRESH_MS = 5 * 60_000;
 /** How long a request waits for a reading under way before it answers with what is known, marked `pending`. */
@@ -446,27 +757,49 @@ const WAIT_MS = 1500;
 
 /** Forgets the readings, an agent's or all: a program or an added agent changed in Settings (`invalidateAgentProbes`). */
 export function forgetAcpSettings(agent?: string): void {
-  if (agent) readings.delete(agent);
-  else readings.clear();
+  for (const key of [...readings.keys()]) if (!agent || key.startsWith(`${agent}\0`)) readings.delete(key);
   for (const program of noOptions) if (!agent || program.startsWith(`${agent}\0`)) noOptions.delete(program);
 }
 
 /**
- * An ACP agent's settings for the model menu, the message box and Settings (`GET /api/providers/:agent/models`): read
- * again where none was, at `refresh`, or once 5 minutes old, the last answering meanwhile; a request waits for a reading
- * under way 1.5 s at most (`wait`: until it ends), then answers with what is known, `pending` (Kilo's `models` takes 13 s),
- * and the page asks once more with `wait`. Its models carry each one's effort values; `effort` names the selector a pick of
- * effort goes under; `selectors`, the mode and other choices. `error`: what failed, where nothing was found.
+ * A model of the agent's own session report, which names its provider in its label (OpenCode's and Kilo's
+ * `<provider name> / <model name>`, `acp/config-option.ts`; pi-acp's `<provider>/<model name>`), with that provider apart.
  */
-export async function acpModels(info: AgentInfo, memory: RememberedSettings | undefined, { refresh = false, wait = false }: { refresh?: boolean; wait?: boolean } = {}): Promise<Record<string, unknown>> {
-  let reading = readings.get(info.id);
-  if (info.command && (!reading || (refresh && reading.done) || Date.now() - reading.at > FRESH_MS)) {
+function apart(row: AcpModel, split: string | null, agent: string): AcpModel {
+  const slash = row.value.indexOf('/');
+  const at = split ? row.displayName.indexOf(split) : -1;
+  if (row.provider || !split || slash <= 0 || at <= 0) return row;
+  const id = row.value.slice(0, slash);
+  const said = row.displayName.slice(0, at);
+  return { ...row, displayName: row.displayName.slice(at + split.length), provider: providerOf(agent, id, said === id ? providerTitle('pi-acp', id) : said) };
+}
+
+/**
+ * An ACP agent's settings for the model menu, the message box and Settings (`GET /api/providers/:agent/models`): read
+ * again where none was, at `refresh`, once 5 minutes old, or once one of its own files changed since (`agentFiles`, by
+ * modification time), the last answering meanwhile; a request waits for a reading under way 1.5 s at most (`wait`: until
+ * it ends), then answers with what is known, `pending` (Kilo's `models` takes 13 s), and the page asks once more with
+ * `wait`. Read in the home folder, or in `workspace`'s project where that holds the agent's own configuration
+ * (`projectFolder`). Its models carry each one's provider, effort values and price; `effort` names the selector a pick of
+ * effort goes under; `selectors`, the mode and other choices; `providers`, those it has connected. `error`: what failed,
+ * where nothing was found.
+ */
+export async function acpModels(info: AgentInfo, memory: RememberedSettings | undefined,
+  { refresh = false, wait = false, workspace }: { refresh?: boolean; wait?: boolean; workspace?: string } = {}): Promise<Record<string, unknown>> {
+  const project = projectFolder(info.id, workspace);
+  const folder = project ?? os.homedir();
+  const key = `${info.id}\0${folder}`;
+  const stamp = stampOf(filesFor(info.id, project));
+  let reading = readings.get(key);
+  if (info.command && (!reading || (refresh && reading.done) || Date.now() - reading.at > FRESH_MS || (reading.done && reading.stamp !== stamp))) {
     const last = reading ? reading.done ?? reading.last : undefined;
-    const read = readSources(info).catch(error => ({ value: null, error: (error as Error).message }))
+    const read = readSources(info, folder).catch(error => ({ value: null, error: (error as Error).message }))
       .then((done): Read => ({ ...done, at: Date.now() }));
-    const next: Reading = { at: Date.now(), read, ...(last ? { last } : {}) };
-    next.read.then(done => { next.done = done; });
-    readings.set(info.id, next);
+    const next: Reading = { at: Date.now(), stamp, read, ...(last ? { last } : {}) };
+    // Its files' times are taken again once the reading is done: reading starts the agent's own server, which writes its
+    // own files (OpenCode 2.x's `opencode.db` at every start), and that is no change of the user's to read again for.
+    next.read.then(done => { next.stamp = stampOf(filesFor(info.id, project)); next.done = done; });
+    readings.set(key, next);
     reading = next;
   }
   const later = Symbol('later');
@@ -476,8 +809,14 @@ export async function acpModels(info: AgentInfo, memory: RememberedSettings | un
   const pending = settled === later;
   const got = pending ? reading?.last ?? null : settled as Read | null;
   const answer = settingsAnswer(got?.value ?? null, memory, got?.at ?? 0);
+  const list = info.custom ? undefined : harnessSettings(info.id)?.list;
+  const split = list === 'opencode' || list === 'kilo' ? ' / ' : list === 'pi' ? '/' : null;
+  const models = (answer?.models ?? []).map(row => apart(row, split, info.id))
+    .map(row => (row.provider ? { ...row, providerName: row.provider.name, ...(row.provider.plan ? { plan: true as const } : {}) } : row));
+  const providers = [...new Map([...(answer?.providers ?? []), ...models.flatMap(row => (row.provider ? [row.provider] : []))].map(item => [item.id, item])).values()];
   return {
-    models: answer?.models ?? [], effort: answer?.effort ?? null, selectors: answer?.selectors ?? [], from: answer?.from ?? null, source: 'provider',
+    models, effort: answer?.effort ?? null, selectors: answer?.selectors ?? [], from: answer?.from ?? null, source: 'provider',
+    ...(providers.length ? { providers } : {}),
     ...(pending ? { pending: true } : {}),
     ...(!answer?.models.length && !pending && got?.error ? { error: got.error } : {}),
     ...(!info.command ? { error: `${info.name}'s program was not found.` } : {}),

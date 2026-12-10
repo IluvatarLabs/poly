@@ -14,6 +14,7 @@ import { findCommand, namedProgram, onPath, resolveBinary, searchBinary, NATIVE_
 import { CODEX_COMPACT, CodexClient, codexCredits, codexUsageWindows, enabledSkills } from './codex.ts';
 import { AGENTS, PolyError, type Agent, type AgentInfo, type CustomAgent, type Diagnosis, type NativeAgent, type PlanUsage, type UsageAnswer } from './contract.ts';
 import { claudeProvider } from './final-machines/permissions.ts';
+import { readJson } from './log.ts';
 import { makerModels, matchAddress } from './final-machines/provider-catalogue.ts';
 import { codexHome } from '../server/explorer.ts';
 import type { AgentCommand } from './worker-types.ts';
@@ -65,19 +66,62 @@ const antigravityBinary = (override?: string | null): string | null => {
  * in the same way.
  */
 export interface HarnessSettings { list?: 'opencode' | 'kilo' | 'pi' | 'cursor' | 'kiro'; probe?: true }
+/**
+ * What an offered agent does over ACP beyond the protocol's own, each read from its own source or a probe of it:
+ * - `modes`: for each Poly permission choice, the agent's own mode id that matches it (`AgentInfo.modes`), set through its
+ *   mode selector as any pick is (`acp.ts` `modeFor`); `fullModes`, its mode ids that run without asking.
+ * - `compact`: it runs `/compact` sent as a prompt though its `available_commands_update` leaves it out, so the `/` menu
+ *   lists it (OpenCode 1.19.6 `acp/service.ts:570-585`, `session.summarize`; Kilo the same, `acp/service.ts:813`).
+ * - `todos`: the name of its task-list tool, whose calls are the turn's plan as Claude's TodoWrite is (`todowrite`, OpenCode
+ *   1.19.6 `tool/todo.ts`, input `{ todos: [{ content, status, priority }] }`; Kilo the same).
+ * - `clientMcp: false`: it ignores the MCP servers a client gives its session (pi-acp: `mcpCapabilities` off, and its
+ *   `session/new` drops `mcpServers`), so Message other chats and computer use cannot reach it.
+ * - `resume`: its own terminal command resuming a session by id, `{session}` where the id goes.
+ * - `fullEnv`: Full access as the agent's own permission configuration, given in its process's environment at launch (its
+ *   ACP side has no mode or option for it): OpenCode's inline configuration, `{"permission":"allow"}`, which 2.x reads as
+ *   `[{action:"*",resource:"*",effect:"allow"}]` after its agents' own rules (`packages/core/src/config/normalize.ts`,
+ *   `config/plugin/agent.ts`; `OPENCODE_CONFIG_CONTENT`, `packages/cli/src/server-process.ts`) and 1.x as `{"*":"allow"}`,
+ *   with 1.x's own `OPENCODE_PERMISSION` (`flag/flag.ts`, merged last, `config/config.ts`); Kilo's `KILO_PERMISSION`
+ *   (`core/src/flag/flag.ts`), the rule its own `/auto-approve` writes (`kilocode/permission/allow-everything.ts`), for this
+ *   process alone instead of every client. A change to or from it starts a new process on the same session.
+ */
+export interface HarnessAcp {
+  modes?: { read?: string; plan?: string; ask?: string; auto?: string; full?: string };
+  fullModes?: string[];
+  compact?: true;
+  todos?: string;
+  clientMcp?: false;
+  resume?: string;
+  fullEnv?: Record<string, string>;
+}
 /** `cycle`: the setting the agent's own app cycles with ⇧Tab, which the message box's ⇧Tab cycles too; its mode where absent. */
-interface Harness { id: string; name: string; commands: string[]; args: string[]; install: string; connect?: { line: string; then?: string }; freeAllowance?: true; freeModels?: true; settings?: HarnessSettings; cycle?: 'thought_level' }
+interface Harness extends HarnessAcp { id: string; name: string; commands: string[]; args: string[]; install: string; connect?: { line: string; then?: string }; freeAllowance?: true; freeModels?: true; settings?: HarnessSettings; cycle?: 'thought_level' }
 const HARNESSES: Harness[] = [
-  { id: 'antigravity', name: 'Antigravity', commands: ['agy'], args: ['acp'], install: 'curl -fsSL https://antigravity.google/cli/install.sh | bash', freeAllowance: true },
+  // Its modes `default` (asks), `auto` and `plan` (agy 1.5.24's `mode` option); Full access is its own launch flag,
+  // `--dangerously-skip-permissions` (`acp.ts` `isAntigravityFull`), not a mode.
+  { id: 'antigravity', name: 'Antigravity', commands: ['agy'], args: ['acp'], install: 'curl -fsSL https://antigravity.google/cli/install.sh | bash', freeAllowance: true,
+    modes: { read: 'plan', plan: 'plan', ask: 'default', auto: 'auto' }, resume: 'agy --resume {session}' },
   { id: 'opencode', name: 'OpenCode', commands: ['opencode'], args: ['acp'], install: 'curl -fsSL https://opencode.ai/install | bash', freeAllowance: true, freeModels: true,
     connect: { line: 'opencode auth login' }, // https://opencode.ai/docs/cli/providers/
-    settings: { list: 'opencode' } }, // `opencode models --verbose`, `opencode agent list`
+    settings: { list: 'opencode' }, // 1.x: `opencode models --verbose`, `opencode agent list` and its server; 2.x: its server alone (`acp-settings.ts` `LISTS`)
+    // `build` and `plan` ("Plan mode. Disallows all edit tools.", its session's `mode` option, probe 2026-12-08).
+    modes: { read: 'plan', plan: 'plan' }, compact: true, todos: 'todowrite', resume: 'opencode --session {session}',
+    fullEnv: { OPENCODE_CONFIG_CONTENT: '{"permission":"allow"}', OPENCODE_PERMISSION: '{"*":"allow"}' } },
   { id: 'dsh', name: 'DeepSeek Harness', commands: ['dsh'], args: ['--profile', 'acp'], install: 'npm install -g @deepseek-ai/dsh',
     connect: { line: 'dsh web' } }, // https://github.com/deepseek-ai/dsh
-  { id: 'github-copilot-cli', name: 'GitHub Copilot CLI', commands: ['copilot'], args: ['--acp'], install: 'curl -fsSL https://gh.io/copilot-install | bash', freeAllowance: true },
+  { id: 'github-copilot-cli', name: 'GitHub Copilot CLI', commands: ['copilot'], args: ['--acp'], install: 'curl -fsSL https://gh.io/copilot-install | bash', freeAllowance: true,
+    // Its ACP sessions are in its session history (`github/copilot-cli` changelog 1.0.107), which `--resume` opens
+    // (docs.github.com, "Work with multiple sessions").
+    resume: 'copilot --resume {session}' },
   { id: 'cursor', name: 'Cursor', commands: ['cursor-agent', 'agent'], args: ['acp'], install: 'curl https://cursor.com/install -fsS | bash', freeAllowance: true,
     // Its ACP extension `cursor/list_available_models`, answered before any session (Orca `cursor-model-catalog.ts`).
     settings: { list: 'cursor' } },
+  // xAI's Grok Build: its installer (https://docs.x.ai/build/overview), `grok agent stdio` ("Run the
+  // agent over stdio", the ACP Registry's `grok-build`, answered `initialize` 2026-12-09), `grok login` ("Sign in",
+  // https://docs.x.ai/build/cli/reference). Its settings: its last session's (no list command of its own known).
+  { id: 'grok', name: 'Grok Build', commands: ['grok'], args: ['agent', 'stdio'], install: 'curl -fsSL https://x.ai/cli/unified/install.sh | bash',
+    // Sessions "work the same in the TUI, headless mode, and over ACP" (docs.grok.com/build/features/sessions).
+    connect: { line: 'grok login' }, resume: 'grok --resume {session}' },
   { id: 'pi-acp', name: 'Pi', commands: ['pi-acp'], args: [], install: 'npm install -g @earendil-works/pi-coding-agent pi-acp',
     // pi-acp's README ("Launch pi in a terminal for interactive login/setup"), and Pi's ("run /login inside Pi to connect a
     // subscription or API key"): https://github.com/svkozak/pi-acp, https://github.com/badlogic/pi-mono
@@ -85,26 +129,69 @@ const HARNESSES: Harness[] = [
     // `pi --mode rpc --no-session`; a session pi-acp opens writes no session file and `session/list` stays empty (audit 2026-12-09).
     settings: { list: 'pi', probe: true },
     // Pi's own ⇧Tab cycles its thinking level (`app.thinking.cycle`, pi-coding-agent 1.8.0 `core/keybindings.ts`).
-    cycle: 'thought_level' },
+    cycle: 'thought_level', clientMcp: false,
+    // pi-acp's session id is Pi's own (pi-acp `src/acp/session.ts`), which `pi --session` opens in the session's folder
+    // (pi-coding-agent `cli/args.ts`, `main.ts`) once its first message is written.
+    resume: 'pi --session {session}' },
   { id: 'hermes', name: 'Hermes Agent', commands: ['hermes'], args: ['acp'], install: 'curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash',
     // No list command of its own (`hermes model` asks), and no probe: a session it opens and leaves unused is in its own
     // `hermes sessions list` (0.19.0, seen 2026-12-09), though not in its ACP `session/list`. Its last session's settings show.
-    connect: { line: 'hermes model' } }, // https://hermes-agent.nousresearch.com/docs/integrations/providers
+    connect: { line: 'hermes model' }, // https://hermes-agent.nousresearch.com/docs/integrations/providers
+    // Its legacy `modes` (0.19.0 probe): `default` "Ask before edits.", `accept_edits` "Auto-allow workspace and /tmp edits;
+    // still asks for sensitive paths.", `dont_ask` "Auto-allow file edits for this session except sensitive paths."
+    modes: { ask: 'default', auto: 'accept_edits', full: 'dont_ask' }, fullModes: ['dont_ask'],
+    // Its ACP session is one of `~/.hermes/state.db` under the same id (`acp_adapter/session.py`), which `--resume` opens.
+    resume: 'hermes --resume {session}' },
   { id: 'kiro', name: 'Kiro CLI', commands: ['kiro-cli'], args: ['acp', '--agent-engine=v3'], install: 'curl -fsSL https://cli.kiro.dev/install | bash', freeAllowance: true,
     // `kiro-cli chat --list-models --format json` (https://kiro.dev/docs/reference/cli-commands/; Orca `kiro-model-listing.ts`).
     settings: { list: 'kiro' } },
   { id: 'junie', name: 'Junie', commands: ['junie'], args: ['--acp=true'], install: 'curl -fsSL https://junie.jetbrains.com/install.sh | bash', freeAllowance: true },
   { id: 'kilo', name: 'Kilo', commands: ['kilo'], args: ['acp'], install: 'curl -fsSL https://kilo.ai/cli/install | bash', freeAllowance: true, freeModels: true,
     connect: { line: 'kilo auth login' }, // https://kilo.ai/docs/code-with-ai/platforms/cli-reference ("kilo auth login [url] log in to a provider")
-    settings: { list: 'kilo' } }, // `kilo models --verbose`, `kilo agent list` (an OpenCode fork's same commands)
-  { id: 'devin', name: 'Devin', commands: ['devin'], args: ['acp'], install: 'curl -fsSL https://cli.devin.ai/install.sh | bash', freeAllowance: true },
+    settings: { list: 'kilo' }, // `kilo models --verbose`, `kilo agent list` and its server (an OpenCode 1.x fork's same, `acp-settings.ts` `openCodeLike`)
+    // `ask` "Get answers and explanations without making changes to the codebase." (every tool but reading denied,
+    // `kilocode/agent/index.ts` `askGuard`) and `plan`, of `code`, `ask`, `debug`, `orchestrator`, `plan` (probe 2026-12-08).
+    modes: { read: 'ask', plan: 'plan' }, compact: true, todos: 'todowrite', resume: 'kilo --session {session}',
+    fullEnv: { KILO_PERMISSION: '{"*":"allow"}' } },
+  { id: 'devin', name: 'Devin', commands: ['devin'], args: ['acp'], install: 'curl -fsSL https://cli.devin.ai/install.sh | bash', freeAllowance: true,
+    // One sessions database for the CLI, its ACP side and Devin Desktop (docs.devin.ai/cli/changelog), opened by `--resume`.
+    resume: 'devin --resume {session}' },
   { id: 'autohand', name: 'Autohand Code', commands: ['autohand'], args: ['--acp'], install: 'curl -fsSL https://autohand.ai/install.sh | bash', freeAllowance: true,
-    connect: { line: 'autohand --setup' } }, // https://github.com/autohandai/code-cli/blob/main/docs/guides/ACP.md
+    connect: { line: 'autohand --setup' }, // https://github.com/autohandai/code-cli/blob/main/docs/guides/ACP.md
+    // Its ACP session id is the saved session's own (`src/modes/acp/adapter.ts`), which `--resume` finds (`src/startup/resumeCommand.ts`).
+    resume: 'autohand --resume {session}' },
   { id: 'sigit', name: 'siGit Code', commands: ['sigit'], args: [], install: 'npm install -g @getsigit/sigit', freeAllowance: true },
 ];
 /** Where an offered agent's settings list is read before its sessions run (`Harness.settings`); none for any other. */
 export function harnessSettings(id: string): HarnessSettings | null {
   return HARNESSES.find(harness => harness.id === id)?.settings ?? null;
+}
+/** The program names an offered agent is known by (`Harness.commands`), for a command line it gives that starts with one. */
+export function harnessCommands(id: string): string[] {
+  return [...(HARNESSES.find(item => item.id === id)?.commands ?? [])];
+}
+/** What an offered agent does over ACP beyond the protocol (`HarnessAcp`); nothing for an added agent or a native one. */
+export function harnessAcp(id: string): HarnessAcp {
+  const harness = HARNESSES.find(item => item.id === id);
+  if (!harness) return {};
+  const { modes, fullModes, compact, todos, clientMcp, resume, fullEnv } = harness;
+  return { ...(modes ? { modes: { ...modes } } : {}), ...(fullModes ? { fullModes: [...fullModes] } : {}), ...(compact ? { compact } : {}),
+    ...(todos ? { todos } : {}), ...(clientMcp === false ? { clientMcp } : {}), ...(resume ? { resume } : {}), ...(fullEnv ? { fullEnv: { ...fullEnv } } : {}) };
+}
+/**
+ * The agent's own plan or read-only mode where `options` pick it from its mode menu (`mode`, OpenCode's and Kilo's config
+ * option, probe of 2.5.1 and 7.8.40; `modes` where an agent reports session modes) and its Full access is a launch setting
+ * (`fullEnv`), else null: that configuration's allow-everything rule outranks the mode's own ban on edits, so the two are
+ * never combined (`acp.ts` `wantsFull`, `log-derive.ts` `inPlace`, the engine's notice and chat-to-chat access).
+ */
+export function ownPlanPicked(id: string, options: Record<string, string> | undefined): string | null {
+  const { modes, fullEnv } = harnessAcp(id);
+  const picked = options?.mode ?? options?.modes;
+  return fullEnv && modes && picked && (picked === modes.plan || picked === modes.read) ? picked : null;
+}
+/** Whether `command` is the program of an offered agent other than `id` (Kilo's sign-in naming `opencode`, its upstream's). */
+export function othersProgram(id: string, command: string): boolean {
+  return HARNESSES.some(harness => harness.id !== id && harness.commands.includes(command));
 }
 /** Claude Code's and Codex's own installers. */
 const NATIVE_INSTALL: Record<string, string> = {
@@ -127,7 +214,7 @@ const samePath = (a: string | null, b: string): boolean => {
  * where it is not all plain characters, as `remote.ts` `shellWord`. Never on Windows, whose terminals (PowerShell, cmd)
  * would not run a quoted path as a command: there the line stays as written.
  */
-function connectLine(line: string, commands: string[], program: string | null): string {
+export function connectLine(line: string, commands: string[], program: string | null): string {
   const first = line.split(' ', 1)[0];
   if (!program || !commands.includes(first) || process.platform === 'win32' || samePath(onPath(first), program)) return line;
   const word = /^[A-Za-z0-9@%_+=:,./-]+$/.test(program) ? program : `'${program.replace(/'/g, `'\\''`)}'`;
@@ -149,10 +236,16 @@ export function agentInfos(custom: CustomAgent[]): AgentInfo[] {
   const offered = HARNESSES.map((harness): AgentInfo => {
     const found = harness.commands.map(name => findCommand(name)).find(program => program !== null) ?? null;
     const command = namedProgram(harness.id) ?? found;
+    const { modes, fullModes, resume, clientMcp, fullEnv } = harnessAcp(harness.id);
     return {
       id: harness.id, name: harness.name, kind: 'acp', installed: command !== null, command, args: [...harness.args], custom: false,
       install: harness.install, connect: harness.connect ? { line: connectLine(harness.connect.line, harness.commands, command), then: harness.connect.then ?? null } : null,
       freeAllowance: harness.freeAllowance === true, freeModels: harness.freeModels === true, found, cycle: harness.cycle ?? 'mode',
+      ...(modes ? { modes } : {}), ...(fullModes ? { fullModes } : {}),
+      // Its resume line runs the program Poly runs for it, as its connect line does.
+      ...(resume ? { resume: connectLine(resume, harness.commands, command) } : {}), ...(clientMcp === false ? { clientMcp } : {}),
+      // Full access as a launch setting of its own: Antigravity's flag (`acp.ts` `wantsFull`), OpenCode's and Kilo's `fullEnv`.
+      ...(fullEnv || harness.id === 'antigravity' ? { fullLaunch: true as const } : {}),
     };
   });
   const own = custom.map((agent): AgentInfo => {
@@ -207,6 +300,8 @@ const DIAGNOSES: [Diagnosis, [RegExp, number][]][] = [
   ['auth', [
     [/\b401\b|unauthori[sz]ed/i, 130], [/(?:expired|invalid)\s+(?:(?:access|refresh|id)\s+)?token|token\s+(?:has\s+)?expired|invalid_api_key|MISSING_CREDENTIAL|INVALID_CREDENTIAL/i, 140],
     [/failed refresh|refresh token|sign in/i, 120], [/account mismatch|wrong account/i, 120],
+    // ACP's own refusal for want of a sign-in (`RequestError.authRequired`, code -32000, "Authentication required").
+    [/\bauthentication required\b|\bauth_required\b|\bunauthenticated\b|\bnot (?:authenticated|signed in|logged in)\b/i, 130],
   ]],
   ['permissions', [
     [/\b403\b|forbidden/i, 130], [/rbac|missing workspace access/i, 140], [/permission denied/i, 120], [/access denied/i, 120], [/not allowed|requires[^\n]{0,80}access/i, 110],
@@ -346,7 +441,7 @@ function codexRunsOn(provider: CodexProvider | null, account: CodexAccount | nul
 /** What a probe read: the reading's parts, why there is no window, and what the CLI says it runs on. */
 interface Read {
   windows: UsageWindow[]; reason: string; extra?: PlanUsage['extra']; credits?: PlanUsage['credits'];
-  runsOn?: string; offPlan?: boolean; errorKind?: 'unreachable' | 'account'; detail?: string;
+  runsOn?: string; offPlan?: boolean; plan?: string; errorKind?: 'unreachable' | 'account'; detail?: string;
 }
 
 /**
@@ -391,12 +486,13 @@ export function providerUsage(provider: Agent, { bin, workspace = os.homedir(), 
   if (!refresh && !(first && !known)) return known ?? noReading('No reading yet.');
   const executable = bin === undefined ? (isNative(provider) ? resolveBinary(provider) : antigravityBinary()) : bin;
   const promise = (isNative(provider) ? readUsage(provider, executable, workspace) : readAntigravityUsage(executable, workspace))
-    .then(({ windows, reason, extra, credits, runsOn, offPlan, errorKind, detail }): UsageAnswer => ({
+    .then(({ windows, reason, extra, credits, runsOn, offPlan, plan, errorKind, detail }): UsageAnswer => ({
       ...(windows.length || extra || credits
         ? { available: true, reason: null, reading: { at: new Date().toISOString(), windows, ...(extra ? { extra } : {}), ...(credits ? { credits } : {}) } }
         : { available: false, reason, reading: null, ...(errorKind ? { errorKind } : {}), ...(detail ? { detail } : {}) }),
       ...(runsOn ? { runsOn } : {}),
       ...(offPlan ? { offPlan: true } : {}),
+      ...(plan ? { plan } : {}),
     }))
     .catch((error): UsageAnswer => ({
       available: false, reading: null, ...usageFailure(provider, (error as Error)?.message || 'Usage could not be read.'),
@@ -495,7 +591,17 @@ async function readAntigravityUsage(bin: string | null, workspace: string): Prom
  */
 async function readAntigravityModels(bin: string | null, workspace: string): Promise<Record<string, unknown>> {
   if (!bin) throw new PolyError('not-installed', "Antigravity's CLI was not found. Install it, or configure its path in Settings › Agents.");
-  const { stdout } = await execFileAsync(bin, ['models'], { cwd: workspace, timeout: 15_000, maxBuffer: 512 * 1024 });
+  let stdout: string;
+  try {
+    ({ stdout } = await execFileAsync(bin, ['models'], { cwd: workspace, timeout: 15_000, maxBuffer: 512 * 1024 }));
+  } catch (error) {
+    // Not signed in (agy 1.5: "Error: Please sign in to view available models. Launch the CLI without arguments to sign
+    // in."): no models, a sign-in to make in its own words, not a failure of the request.
+    const said = [(error as { stdout?: unknown }).stdout, (error as { stderr?: unknown }).stderr].filter(text => typeof text === 'string').join('\n');
+    const words = said.split(/\r?\n/).map(line => line.trim()).filter(line => line && !/^Fetching\b/i.test(line)).map(line => line.replace(/^Error:\s*/, '')).join(' ');
+    if (words && diagnose(words) === 'auth') return { models: [], source: 'provider', manualSelection: false, signedIn: false, error: words };
+    throw error;
+  }
   const raw: { id: string; name: string }[] = [];
   for (const line of stdout.split(/\r?\n/)) {
     const parts = line.split('\t').map(part => part.trim());
@@ -570,7 +676,11 @@ async function readUsage(provider: NativeAgent, bin: string | null, workspace: s
       const limits = result?.rate_limits_available ? result.rate_limits ?? null : null;
       const plan = typeof result?.subscription_type === 'string' && result.subscription_type ? result.subscription_type : null;
       const runsOn = claudeRunsOn(credential, plan);
-      const offPlan = result?.rate_limits_available === false && plan === null && runsOn !== undefined;
+      // Set to a maker's plan (Z.AI Coding Plan, `makerPlan`), as the engine's `Spend.plan` says it: a plan, never pay per token.
+      const named = claudeProvider().named;
+      const { makerPlan } = await import('./acp-settings.ts');
+      const makerOn = named ? makerPlan(named.maker, named.option) : null;
+      const offPlan = result?.rate_limits_available === false && plan === null && runsOn !== undefined && makerOn === null;
       const windows = limits ? claudeUsageWindows(limits) : [];
       const extra = claudeExtra(limits?.extra_usage);
       // When plan rate limits apply (`rate_limits_available`) yet the endpoint returned no data, report unreachable.
@@ -585,6 +695,7 @@ async function readUsage(provider: NativeAgent, bin: string | null, workspace: s
         // (`tokenSource` "none" on `firstParty`), which is not paying per token: its answer carries its reason, as one
         // with no reading does. A plan whose limits could not be read is still a plan.
         offPlan,
+        ...(makerOn ? { plan: makerOn } : {}),
       };
     } finally {
       clearTimeout(timeout);
@@ -759,6 +870,30 @@ export function knownModels(provider: Agent): string[] {
   return readLists.get(provider) ?? [];
 }
 
+/** Claude Code's model classes, each one's model set by `ANTHROPIC_DEFAULT_<CLASS>_MODEL` on a gateway. */
+const CLAUDE_TIERS = ['opus', 'sonnet', 'haiku', 'fable'];
+/**
+ * The model classes Claude Code lists that the maker it runs on does not serve: where its settings name a maker of the
+ * catalogue (`claudeProvider().named`) and map one class or more to the maker's own models (each maker's page,
+ * `provider-catalogue.json`), every class left unmapped, which Claude Code would send under Anthropic's own name (the
+ * Fable class, added to Claude Code after most makers' pages were written, sends `claude-fable-5-2` to Z.ai). A gateway that maps none
+ * serves Claude Code's own names (OpenRouter, Vercel): nothing is left out there. Mappings are the settings' own; none is made.
+ */
+function unmappedTiers(): Set<string> {
+  const provider = claudeProvider();
+  if (provider.kind !== 'gateway' || !provider.named) return new Set();
+  let settings: unknown = null;
+  try { settings = readJson(provider.file); } catch { return new Set(); }
+  const own = (settings && typeof settings === 'object' && 'env' in settings && settings.env && typeof settings.env === 'object' ? settings.env : {}) as Record<string, unknown>;
+  const set = (tier: string) => {
+    const name = `ANTHROPIC_DEFAULT_${tier.toUpperCase()}_MODEL`;
+    const value = Object.hasOwn(own, name) ? own[name] : process.env[name];
+    return typeof value === 'string' && value.trim() !== '';
+  };
+  const mapped = CLAUDE_TIERS.filter(set);
+  return new Set(mapped.length ? CLAUDE_TIERS.filter(tier => !mapped.includes(tier)) : []);
+}
+
 async function readModels(provider: NativeAgent, bin: string | null, workspace: string): Promise<Record<string, unknown>> {
   // An agent whose CLI is not found is refused as a turn on it is (`engine.ts`, 'not-installed'), in the same words: its
   // models are never read from the SDK's own bundled program, which another machine's install leaves out (`remote.ts`).
@@ -770,7 +905,11 @@ async function readModels(provider: NativeAgent, bin: string | null, workspace: 
     const timeout = setTimeout(() => controller.abort(), 6000);
     try {
       const models = await stream.supportedModels();
-      return { models: models.map(model => ({ ...model, id: model.value, model: model.value })), source: 'provider', manualSelection: true };
+      const unserved = unmappedTiers();
+      return {
+        models: models.filter(model => !unserved.has(model.value.replace(/\[1m\]$/i, '').toLowerCase())).map(model => ({ ...model, id: model.value, model: model.value })),
+        source: 'provider', manualSelection: true,
+      };
     } finally {
       clearTimeout(timeout);
       controller.abort();

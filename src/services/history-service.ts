@@ -1,10 +1,12 @@
 // Multi-harness History service (Claude Code, Codex, Antigravity, and ACP agents exposing `session/list`):
 // session listing, preview, open-in-tab, continue/import, delete, archive, reveal log, and resume command generation.
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { PolyError, type Agent, type ChatSummary, type HistorySession, type LogRecord, type RecordBody } from '../contract.ts';
-import type { AcpLaunch, Calls } from '../importer.ts';
+import { PolyError, type Agent, type AgentInfo, type ChatSummary, type HistoryList, type HistoryListParams, type HistorySession, type LogRecord, type RecordBody } from '../contract.ts';
+import type { AcpLaunch, HistoryAgentAsk } from '../importer.ts';
+import type { IndexRow, Scope } from '../session-index.ts';
+import type { ChatLog, LogHit, SearchedLog } from '../chat-logs.ts';
 import { decodeLog } from '../log.ts';
 import { revealInFileManager } from '../platform/index.ts';
 import { shellWord } from '../remote.ts';
@@ -45,15 +47,51 @@ export interface HistoryHost {
   load: (entry: ChatEntry) => LogRecord[];
   program: (agent: Agent) => string | null;
   agentLaunch: (agent: Agent) => { known: boolean; bin: string | null; args: string[] };
+  /** An ACP agent's `AgentInfo` as Settings has it (its `resume` line, its `session` methods), else null. */
+  agentInfo: (agent: Agent) => AgentInfo | null;
+  /** The data folder, whose `cache/history.db` is History's index (`session-index.ts`). */
+  root: string;
+  /** The installed agents History lists, by id. */
+  installed: () => Agent[];
+  /** Each project folder and the project holding it (`ProjectService.holding`). */
+  projectFolders: () => [string, StoredProject][];
+}
+
+/**
+ * The sessions each chat log holds, read from the logs themselves, as `chat-logs.ts` `heldIn` gives them from the index:
+ * `[id, agent, at]` by log, a session's agent and time those of its last record with a time. A log not read is left out.
+ */
+async function heldInLogs(files: string[]): Promise<Record<string, [string, string, string | null][]>> {
+  const found: Record<string, [string, string, string | null][]> = {};
+  for (const file of files) {
+    let bytes: Buffer;
+    try { bytes = await fs.promises.readFile(file); } catch { continue; }
+    const byId = new Map<string, [string, string, string | null]>();
+    for (const line of decodeLog(bytes).toString('utf8').split('\n')) {
+      // A fork opened by Remote Control belongs to the chat too (`remote-fork`), never an orphaned session.
+      if (!line.startsWith('{"type":"session"') && !line.startsWith('{"type":"remote-fork"')) continue;
+      try {
+        const record = JSON.parse(line) as Of<'session' | 'remote-fork'> & { at?: unknown };
+        if (typeof record.id !== 'string' || typeof record.agent !== 'string') continue;
+        const at = typeof record.at === 'string' ? record.at : null;
+        const before = byId.get(record.id);
+        byId.set(record.id, at === null && before ? before : [record.id, record.agent, at ?? before?.[2] ?? null]);
+      } catch { /* Not a whole record. */ }
+    }
+    if (byId.size) found[file] = [...byId.values()];
+  }
+  return found;
 }
 
 const CORE_HISTORY = new Set<Agent>(['claude', 'codex', 'antigravity']);
+// The CLIs' names as History shows them (`public/final-sidebar/history.js` `CLI_NAMES`), which its search finds them by.
+const CLI_NAMES: Record<string, string> = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity' };
+// How long a page waits on an agent's index being brought up to date before it answers with the rows so far.
+const LIST_WAIT = 250;
+/** Claude Code's and Codex's own resume lines; every other agent's is its `AgentInfo.resume` (`providers.ts` `HARNESSES`). */
 const TERMINAL_RESUME: Record<string, string> = {
-  claude: 'claude --resume',
-  codex: 'codex resume',
-  antigravity: 'agy --resume',
-  opencode: 'opencode --session',
-  kilo: 'kilo --session',
+  claude: 'claude --resume {session}',
+  codex: 'codex resume {session}',
 };
 
 export class HistoryService {
@@ -61,7 +99,8 @@ export class HistoryService {
   private held: Map<string, string> | null = null;
   private heldRead: Promise<Map<string, string>> | null = null;
   private heldFacts: Map<string, { agent: Agent; at: string }> | null = null;
-  private readonly listed = new Map<string, Awaited<ReturnType<Calls['history']>>>();
+  /** The sessions tracked while the held set is being read, which the read does not overwrite. */
+  private tracked: Set<string> | null = null;
 
   constructor(host: HistoryHost) {
     this.host = host;
@@ -73,53 +112,83 @@ export class HistoryService {
     return launch.bin ? { bin: launch.bin, args: launch.args } : null;
   }
 
+  /** The agent's own line resuming a session in a terminal, `{session}` where its id goes; null where it has none. */
+  private resumeLine(agent: Agent): string | null {
+    return Object.hasOwn(TERMINAL_RESUME, agent) ? TERMINAL_RESUME[agent] : this.host.agentInfo(agent)?.resume ?? null;
+  }
+
   canResumeInTerminal(agent: Agent): boolean {
-    return Object.hasOwn(TERMINAL_RESUME, agent);
+    return this.resumeLine(agent) !== null;
   }
 
   trackSession(id: string, chatId: string, agent: Agent, at: string): void {
     this.held?.set(id, chatId);
     this.heldFacts?.set(id, { agent, at });
-    this.host.reader.invalidateReadCache(`history:${agent}:`);
+    this.tracked?.add(id);
   }
 
   invalidateHeld(): void {
     this.held = null;
     this.heldRead = null;
     this.heldFacts = null;
+    this.tracked = null;
   }
 
-  removeListedIds(ids: ReadonlySet<string>): void {
-    for (const listing of this.listed.values()) {
-      listing.sessions = listing.sessions.filter(item => !ids.has(item.id));
-    }
+  private get db(): string { return path.join(this.host.root, 'cache', 'history.db'); }
+
+  /** Sessions deleted or archived here: their agents' index is read again at the next listing, not up to 2 s later. */
+  forget(agents: Iterable<Agent>): Promise<void> {
+    return Promise.all([...new Set(agents)].map(agent => this.host.reader.read('historyStale', this.db, agent))).then(() => undefined);
   }
 
+  /** Every chat's log at the size the engine last wrote it, which the index reads only where that changed (`chat-logs.ts`). */
+  private logs(): ChatLog[] {
+    return [...this.host.entries.values()].map(entry => ({ file: entry.file, size: entry.size }));
+  }
+
+  /**
+   * Which chat holds each session, from the `session` (and `remote-fork`) records of every chat's log, read through
+   * the index once a run (`chat-logs.ts`, a log read again only where it grew), then kept as such records are written
+   * (`trackSession`); a session written while the read was under way is the write's. Where the index cannot be read or
+   * written (a full disk), from the logs themselves (`heldInLogs`), as before the index: History, Import, Resume and a
+   * chat's deletion with its sessions all go by it.
+   */
   heldSessions(): Promise<Map<string, string>> {
     if (!this.heldRead) {
       const held = new Map<string, string>();
       const facts = new Map<string, { agent: Agent; at: string }>();
+      const tracked = new Set<string>();
       this.held = held;
       this.heldFacts = facts;
+      this.tracked = tracked;
       const logs = [...this.host.entries.values()].map(entry => [entry.file, entry.id] as const);
-      this.heldRead = (async () => {
+      const fromIndex = this.host.reader.read('chatHeld', this.db, this.logs()).catch((error: unknown) => {
+        console.error('Poly could not read its chats\' sessions from History\'s index, so it reads the chat logs:', (error as Error)?.message ?? error);
+        return heldInLogs(logs.map(([file]) => file));
+      });
+      const read: Promise<Map<string, string>> = fromIndex.then(byFile => {
         for (const [file, chat] of logs) {
-          let bytes: Buffer;
-          try { bytes = await fs.promises.readFile(file); } catch { continue; }
-          for (const line of decodeLog(bytes).toString('utf8').split('\n')) {
-            // A fork opened by Remote Control belongs to the chat too (`remote-fork`), never an orphaned session.
-            if (!line.startsWith('{"type":"session"') && !line.startsWith('{"type":"remote-fork"')) continue;
-            try {
-              const record = JSON.parse(line) as Of<'session' | 'remote-fork'> & { at?: unknown };
-              held.set(record.id, chat);
-              if (typeof record.at === 'string') facts.set(record.id, { agent: record.agent, at: record.at });
-            } catch { /* Not a whole record. */ }
+          for (const [id, agent, at] of byFile[file] ?? []) {
+            if (tracked.has(id)) continue;
+            held.set(id, chat);
+            if (at !== null) facts.set(id, { agent: agent as Agent, at });
           }
         }
+        if (this.tracked === tracked) this.tracked = null;
         return held;
-      })();
+      }, error => {
+        // A failed read is not kept: the next asks again.
+        if (this.heldRead === read) this.invalidateHeld();
+        throw error;
+      });
+      this.heldRead = read;
     }
     return this.heldRead;
+  }
+
+  /** ⌘K's search of the chats' messages (`chats` newest first), from the index of their logs (`chat-logs.ts` `searchIn`). */
+  searchChats(chats: SearchedLog[], query: string, limit: number): Promise<LogHit[]> {
+    return this.host.reader.read('chatSearch', this.db, this.logs(), chats, query, limit);
   }
 
   // `folderless`: also a Claude session whose folder is unknown, named with folder '' (History's "Folder unknown"), for
@@ -141,35 +210,73 @@ export class HistoryService {
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
-  async historySessions(agent: HistoryAgent, options: { kept?: boolean; fresh?: boolean } = {}): Promise<HistorySession[]> {
-    const launch = this.host.agentLaunch(agent);
-    if (!launch.known) throw invalid(`Unknown agent "${agent}".`);
-    const acp = this.acpFor(agent);
-    if (!CORE_HISTORY.has(agent) && !acp && options?.kept !== true) return [];
-    let listing = this.listed.get(agent) ?? { sessions: [], looks: {} };
-    let held: Map<string, string>;
-    if (options?.kept === true) held = await this.heldSessions();
-    else {
-      [held, listing] = await Promise.all([
-        this.heldSessions(),
-        this.host.reader.cachedRead(`history:${agent}`, () => this.host.reader.read('history', agent, { fresh: options?.fresh === true, acp }), { fresh: options?.fresh === true }),
-      ]);
-      this.listed.set(agent, listing);
+  /** The sessions the listed Poly chats hold (⌘K's lookup of a session ID), from their own logs; nothing is listed. */
+  async historySessions(agent: HistoryAgent): Promise<HistorySession[]> {
+    if (!this.host.agentLaunch(agent).known) throw invalid(`Unknown agent "${agent}".`);
+    return this.heldListed(agent, await this.heldSessions());
+  }
+
+  /**
+   * One page of History's CLI sessions from this machine's index (`importer.ts` `historyList`), each agent's rows brought
+   * up to date first: filtered, scoped and sorted as History shows them, those the listed Poly chats hold apart (`held`),
+   * each row with its project and holding chat. `version` names the answer: asked again with it, an answer that would be
+   * the same is only `{ version, unchanged }` (Orca's `session-list-fingerprint.ts`), so History asks every few seconds
+   * and a machine over SSH sends a few bytes.
+   */
+  async historyList(params: HistoryListParams): Promise<HistoryList> {
+    const held = await this.heldSessions();
+    const listed = new Set([...this.host.entries.values()].filter(entry => this.host.listedEntry(entry) && !this.host.unsent(entry) && !ofSession(entry)).map(entry => entry.id));
+    const holding = [...held].filter(([, chat]) => listed.has(chat)).map(([id]) => id);
+    const words = params.q.toLowerCase().split(/\s+/).filter(Boolean);
+    // The projects' folders as `worktree.ts` `holderFinder` matches them: as given, and real.
+    const candidates = this.host.projectFolders().flatMap(([folder, project]) => {
+      const resolved = path.resolve(folder);
+      let real = resolved;
+      try { real = fs.realpathSync(folder); } catch { /* Gone. */ }
+      return [...new Set([resolved, real])].map(root => ({ root, id: this.host.idOf(project), name: project.name.toLowerCase() }));
+    });
+    const inside = (folder: string, root: string) => folder === root || folder.startsWith(`${root}/`);
+    let scope: Scope = { kind: 'all' };
+    if (params.scope === 'none') scope = { kind: 'none' };
+    else if (params.scope === 'folder') scope = params.folder ? { kind: 'folder', folder: params.folder.replace(/\/+$/, '') } : { kind: 'none' };
+    else if (params.scope === 'project') {
+      const roots = candidates.filter(item => item.id === params.project).map(item => item.root);
+      // A folder of another project inside this one's is that project's (the deepest holds it).
+      const except = candidates.filter(item => item.id !== params.project && roots.some(root => item.root !== root && inside(item.root, root))).map(item => item.root);
+      scope = { kind: 'project', roots, except };
     }
-    // The projects' folders resolved once for the whole listing, and each session folder's project found once.
+    const agents: HistoryAgentAsk[] = this.host.installed().flatMap(agent => {
+      const acp = this.acpFor(agent);
+      return CORE_HISTORY.has(agent) || acp ? [{ id: agent, name: CLI_NAMES[agent] ?? this.host.name(agent), acp }] : [];
+    });
+    const reply = await this.host.reader.read('historyList', {
+      db: this.db, agents, fresh: params.fresh, wait: params.wait ? LIST_WAIT : 0,
+      query: {
+        agents: agents.map(agent => agent.id), held: holding, words,
+        wordRoots: words.map(word => candidates.filter(item => item.name.includes(word)).map(item => item.root)),
+        sessions: params.sessions, scope, hiddenAgents: params.hiddenAgents, hiddenKinds: params.hiddenKinds, hideEmpty: params.hideEmpty,
+        sort: params.sort, offset: params.offset, limit: params.limit,
+      },
+    });
+    // Each folder's project found once for the page (`ProjectService.holderResolver`).
     const holderFor = this.host.holderResolver();
-    const answer = listing.sessions.map((session): HistorySession => {
-      // A session whose folder is unknown (Claude's, `listAllSessions`) has no folder to look at, nor a project.
-      const look = session.folder === null ? undefined : listing.looks[session.folder] as { real?: string | null; main?: string | null } | undefined;
-      const gone = look !== undefined && look.real === null;
+    const shape = ({ real: _real, there: _there, words: _words, ...session }: IndexRow): HistorySession => {
+      const look = session.folder === null ? undefined : reply.looks[session.folder] as { real?: string | null; main?: string | null } | undefined;
       const holder = session.folder === null ? undefined : holderFor(session.folder, look?.real ?? null) ?? (look?.main ? holderFor(look.main) : undefined);
       const chat = held.get(session.id) ?? null;
-      const holding = chat !== null && !ofSession(this.host.entries.get(chat) ?? { meta: {} }) ? chat : null;
-      return { ...session, title: ownWords(session.title), project: holder ? this.host.idOf(holder) : null, chat: holding, gone };
-    });
-    if (options?.kept !== true) return answer;
-    const listed = new Set(answer.map(session => session.id));
-    return [...answer, ...this.heldListed(agent, held).filter(session => !listed.has(session.id))];
+      const holds = chat !== null && !ofSession(this.host.entries.get(chat) ?? { meta: {} }) ? chat : null;
+      return { ...session, title: ownWords(session.title), project: holder ? this.host.idOf(holder) : null, chat: holds, gone: look !== undefined && look.real === null };
+    };
+    const rows = reply.rows.map(shape);
+    const answer = {
+      // The project scope's rows, each the project's as `holderFor` finds it (a session a whole ID finds stays).
+      rows: scope.kind === 'project' ? rows.filter(row => row.project === params.project || words.includes(row.id.toLowerCase())) : rows,
+      held: reply.held.map(shape), children: reply.children.map(shape), next: reply.next, count: reply.count, more: reply.more,
+      total: reply.total, kinds: reply.kinds, indexing: reply.indexing, failed: reply.failed,
+    };
+    // `syncing`, which agents are being brought up to date as it answers, is no part of what the version names.
+    const version = createHash('sha256').update(JSON.stringify(answer)).digest('base64url').slice(0, 22);
+    return params.version === version ? { version, unchanged: true, syncing: reply.syncing } : { ...answer, version, syncing: reply.syncing };
   }
 
   private heldListed(agent: HistoryAgent, held: Map<string, string>): HistorySession[] {
@@ -186,13 +293,16 @@ export class HistoryService {
     return found;
   }
 
-  private listedSession(session: { agent: HistoryAgent; id: string }): (HistorySession & { log?: string | null }) | undefined {
-    return this.listed.get(session.agent)?.sessions.find(item => item.id === session.id) as (HistorySession & { log?: string | null }) | undefined;
+  /** A session's row in this machine's index, or null where it has none. */
+  private indexed(session: { agent: HistoryAgent; id: string }): Promise<IndexRow | null> {
+    return this.host.reader.read('historyRow', this.db, session.agent, session.id);
   }
 
   async deleteSession(session: { agent: HistoryAgent; id: string; folder: string }): Promise<void> {
     const { agent, id, folder } = this.checkSession(session, { folderless: true });
-    if (!CORE_HISTORY.has(agent)) throw invalid(`Poly cannot delete ${this.host.name(agent)} sessions. Delete them from ${this.host.name(agent)} directly.`);
+    // An ACP agent's through its own `session/delete`, where its last `initialize` offered it (`AgentInfo.session`).
+    const acp = CORE_HISTORY.has(agent) ? null : this.host.agentInfo(agent)?.session?.delete ? this.acpFor(agent) : null;
+    if (!CORE_HISTORY.has(agent) && !acp) throw invalid(`${this.host.name(agent)} offers no way to delete its sessions. Delete them from ${this.host.name(agent)} directly.`);
     const live = new Set([...this.host.procs].filter(proc => proc.agent === agent && !proc.exiting).map(proc => proc.chat));
     const holders = [...this.host.entries.values()].filter(entry => (entry.run?.agent === agent || live.has(entry.id)) && stateOf(derive(this.host.load(entry)), agent).session === id);
     const runningEntry = holders.find(entry => entry.run?.agent === agent);
@@ -200,28 +310,21 @@ export class HistoryService {
     const idle = [...this.host.procs].filter(proc => proc.agent === agent && !proc.run && holders.some(entry => entry.id === proc.chat));
     for (const proc of idle) this.host.retire(proc);
     await Promise.all(idle.map(proc => proc.done));
-    this.host.reader.invalidateReadCache('history:');
-    await this.host.reader.read('deleteSession', agent, id, folder, agent === 'antigravity' ? this.host.program('antigravity') : undefined);
-    this.host.reader.invalidateReadCache('history:');
-    this.removeListedIds(new Set([id]));
+    await this.host.reader.read('deleteSession', agent, id, folder, agent === 'antigravity' ? this.host.program('antigravity') : undefined, acp);
+    await this.forget([agent]);
   }
 
   async archiveSession(session: { agent: HistoryAgent; id: string; folder: string }, archived: boolean): Promise<void> {
     const { agent, id } = this.checkSession(session);
     if (agent !== 'codex') throw invalid(`${this.host.name(agent)} has no archive for its sessions.`);
     if (typeof archived !== 'boolean') throw invalid('A session is archived or not.');
-    this.host.reader.invalidateReadCache('history:');
     await this.host.reader.read('archiveSession', agent, id, archived);
-    this.host.reader.invalidateReadCache('history:');
-    for (const listing of this.listed.values()) {
-      const found = listing.sessions.find(item => item.id === id) as { archived?: boolean } | undefined;
-      if (found) found.archived = archived;
-    }
+    await this.forget([agent]);
   }
 
   async revealSessionLog(session: { agent: HistoryAgent; id: string; folder: string }): Promise<void> {
     const { agent, id } = this.checkSession(session, { folderless: true });
-    const log = this.listedSession({ agent, id })?.log;
+    const log = (await this.indexed({ agent, id }))?.log;
     if (typeof log !== 'string' || !path.isAbsolute(log) || !fs.existsSync(log)) throw new PolyError('not-found', "This session's file was not found. Refresh History.");
     try {
       await revealInFileManager(log);
@@ -232,6 +335,10 @@ export class HistoryService {
 
   async historyPreview(session: { agent: HistoryAgent; id: string; folder: string }): Promise<{ lastMessage: string | null; lastReply: string | null }> {
     const { agent, id, folder } = this.checkSession(session, { folderless: true });
+    // A very large session's from its end, without reading it whole (`importer.ts` `previewTail`).
+    const log = (await this.indexed({ agent, id }))?.log;
+    const tail = log ? await this.host.reader.read('previewTail', agent, log) : null;
+    if (tail) return { lastMessage: tail.lastMessage, lastReply: tail.lastReply === null ? null : tail.lastReply.slice(0, 400) };
     const { messages } = await this.host.reader.read('readSession', agent, id, folder, this.acpFor(agent));
     const lastReply = messages.findLast(message => message.role === 'assistant')?.text ?? null;
     return { lastMessage: messages.findLast(message => message.role === 'user')?.text ?? null, lastReply: lastReply === null ? null : lastReply.slice(0, 400) };
@@ -281,7 +388,7 @@ export class HistoryService {
       type: 'turn-end', turn, status: 'completed', error: null, usage: null, totals: null, context: null, cache: null, effectiveModel: null, effectiveEffort: null,
     });
     this.host.append(entry, { type: 'selection', agent, model: null, effort: null, access: 'edit', approval: 'cli' });
-    const title = read.title?.trim() || this.listedSession({ agent, id })?.title?.trim() || '';
+    const title = read.title?.trim() || (await this.indexed({ agent, id }))?.title?.trim() || '';
     if (title) this.host.setMeta(entry, { title: { text: title.slice(0, 200), by: 'agent' } });
     if (tab) await this.host.discardChat(tab.id);
     return this.host.summary(entry);
@@ -315,15 +422,15 @@ export class HistoryService {
       type: 'turn-end', turn, status: 'completed', error: null, usage: null, totals: null, context: null, cache: null, effectiveModel: null, effectiveEffort: null,
     });
     this.host.append(entry, { type: 'selection', agent, model: null, effort: null, access: 'edit', approval: 'cli' });
-    const title = read.title?.trim() || this.listedSession({ agent, id })?.title?.trim() || '';
+    const title = read.title?.trim() || (await this.indexed({ agent, id }))?.title?.trim() || '';
     this.host.setMeta(entry, { sideParent: key, title: { text: title.slice(0, 200) || `${this.host.name(agent)} session`, by: 'agent' } });
     return this.host.summary(entry);
   }
 
   formatResumeCommand(agent: HistoryAgent, id: string, folder: string | null): string {
-    const cli = TERMINAL_RESUME[agent];
-    if (!cli) throw invalid(`${this.host.name(agent)} has no command-line resume command.`);
-    const resume = `${cli} ${shellWord(id)}`;
+    const line = this.resumeLine(agent);
+    if (!line) throw invalid(`${this.host.name(agent)} has no command-line resume command.`);
+    const resume = line.includes('{session}') ? line.split('{session}').join(shellWord(id)) : `${line} ${shellWord(id)}`;
     return folder === null ? resume : `cd ${quoted(folder)} && ${resume}`;
   }
 

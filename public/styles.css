@@ -38,7 +38,8 @@
   /* Typography scale (`--text-xs: 12px`, `--text-sm: 13px`, `--text-base: 14px`): 12 px only for ages, times, counts,
      badges, ids and key caps; 13 px for secondary text, menus, tooltips, list headings and row second lines; 14 px for
      body, chat text and rows; plus sub-heading and heading steps. Appearance › UI font size scales them together while
-     keeping a 12 px floor (`theme.js`). `--text-xl` aliases `--text-heading`. */
+     keeping a 12 px floor (`theme.js`). `--text-xl` aliases `--text-heading`. A Markdown file's drawn page heads its
+     sections as a document does (`final-files/files.css`): GitHub's 2, 1.5 and 1.25 times the body (`--text-h1`…`h3`). */
   --text-xs: 12px;
   --text-sm: 13px;
   --text-base: 14px;
@@ -46,6 +47,9 @@
   --text-lg: 16px;
   --text-heading: 18px;
   --text-xl: var(--text-heading);
+  --text-h1: 28px;
+  --text-h2: 21px;
+  --text-h3: 17.5px;
   --chat-width: 768px;
   --chat-outer-width: calc(768px + 48px);
   --weight: 430;
@@ -140,6 +144,12 @@
   --claude-bg: #e3a47a1f;
   --gemini: #8ab4f8;
   --gemini-bg: #8ab4f81f;
+  /* Each agent's own colour, for "Mark agents by" Color (below), and the one grey of an agent Poly does not offer, the
+     same in every theme as the agents' are; `check:tokens` holds them apart and >= 3:1. */
+  --agent-claude: #e48e5e; --agent-codex: #4ec9b0; --agent-antigravity: #6bc8ff; --agent-cursor: #8afdb0;
+  --agent-kiro: #ce98ff; --agent-opencode: #ff5e65; --agent-github-copilot-cli: #fe5eb7; --agent-pi-acp: #fcbf42;
+  --agent-kilo: #faf74f; --agent-hermes: #fdb1bf; --agent-devin: #ba85a8; --agent-autohand: #e2d8b7;
+  --agent-junie: #7ebf2e; --agent-sigit: #e5e0f9; --agent-dsh: #6e8ffe; --agent-grok: #84faff; --unknown-agent: #beb6a9;
   --success: #73c991;
   --success-bg: #73c9911a;
   --warning: #e2c08d;
@@ -204,6 +214,10 @@
   --claude-bg: #a4552a14;
   --gemini: #1a63c7;
   --gemini-bg: #1a63c714;
+  --agent-claude: #c15f3c; --agent-codex: #0b7a62; --agent-antigravity: #11629e; --agent-cursor: #054c25;
+  --agent-kiro: #9046ff; --agent-opencode: #a02926; --agent-github-copilot-cli: #750985; --agent-pi-acp: #976a2a;
+  --agent-kilo: #615b1b; --agent-hermes: #ad3f74; --agent-devin: #763a64; --agent-autohand: #4b2f19;
+  --agent-junie: #52832f; --agent-sigit: #4a438d; --agent-dsh: #4d6bfe; --agent-grok: #1b5666; --unknown-agent: #6d6863;
   --success: #28732e;
   --success-bg: #2b753014;
   --warning: #8a5d00;
@@ -212,11 +226,13 @@
   --danger: #b51f45;
   --danger-bg: #b51f4510;
   --danger-border: #b51f4540;
+  /* VS Code Light+'s code colours; its number and comment greens a step darker, as they read 4.02 and 4.49:1 on this
+     warmer code ground (4.60 and 5.14:1 on Light+'s white), now 4.69 and 4.97:1 (`check:tokens`). */
   --syntax-text: #1f1f1f;
   --syntax-keyword: #0000ff;
   --syntax-string: #a31515;
-  --syntax-comment: #008000;
-  --syntax-number: #098658;
+  --syntax-comment: #007800;
+  --syntax-number: #077a50;
   --syntax-function: #795e26;
   --syntax-property: #0451a5;
   --step-read: #0b65c2;
@@ -334,17 +350,32 @@
    mark falls back to the agent's colour square. */
 .agent-mark { display: inline-grid; place-items: center; flex: none; width: 16px; height: 16px; color: var(--fg); }
 .agent-mark > svg, .agent-mark > img { display: block; width: 14px; height: 14px; }
-.agent-mark:empty { width: 14px; height: 14px; border-radius: var(--radius-xs); background: var(--fg-muted); }
-.agent-mark.agent-claude:empty { background: var(--claude); }
-.agent-mark.agent-codex:empty { background: var(--codex); }
-.agent-mark.agent-antigravity:empty { background: var(--gemini); }
+.agent-mark:empty { width: 14px; height: 14px; border-radius: var(--radius-xs); background: var(--unknown-agent); }
+/* On a primary button ("Continue with Codex") a mark takes the button's own ink, as its words do, which every theme keeps
+   readable on the button (a mark of --fg vanished there); a colour square, its agent's colour, gets a rim of that ink. */
+.btn-primary .agent-mark { color: inherit; }
+:root[data-agent-marks="color"] .btn-primary .agent-logo, .btn-primary .agent-mark:empty { box-shadow: 0 0 0 1px currentColor; }
 /* Settings › Appearance › "Mark agents by" Color: each logo gives way to its agent's colour square; one rule handles
    both `.agent-mark` and standalone `.agent-logo` (`marks.js`). */
-:root[data-agent-marks="color"] .agent-logo { border-radius: var(--radius-xs); background: var(--fg-muted); }
+:root[data-agent-marks="color"] .agent-logo { border-radius: var(--radius-xs); background: var(--unknown-agent); }
 :root[data-agent-marks="color"] .agent-logo > * { visibility: hidden; }
-:root[data-agent-marks="color"] .agent-logo[data-agent="claude"] { background: var(--claude); }
-:root[data-agent-marks="color"] .agent-logo[data-agent="codex"] { background: var(--codex); }
-:root[data-agent-marks="color"] .agent-logo[data-agent="antigravity"] { background: var(--gemini); }
+/* Every agent Poly offers has its own colour (`--agent-*`), the same for an empty mark and a colour square. */
+:is(.agent-mark.agent-claude:empty, :root[data-agent-marks="color"] .agent-logo[data-agent="claude"]) { background: var(--agent-claude); }
+:is(.agent-mark.agent-codex:empty, :root[data-agent-marks="color"] .agent-logo[data-agent="codex"]) { background: var(--agent-codex); }
+:is(.agent-mark.agent-antigravity:empty, :root[data-agent-marks="color"] .agent-logo[data-agent="antigravity"]) { background: var(--agent-antigravity); }
+:is(.agent-mark.agent-cursor:empty, :root[data-agent-marks="color"] .agent-logo[data-agent="cursor"]) { background: var(--agent-cursor); }
+:is(.agent-mark.agent-kiro:empty, :root[data-agent-marks="color"] .agent-logo[data-agent="kiro"]) { background: var(--agent-kiro); }
+:is(.agent-mark.agent-opencode:empty, :root[data-agent-marks="color"] .agent-logo[data-agent="opencode"]) { background: var(--agent-opencode); }
+:is(.agent-mark.agent-github-copilot-cli:empty, :root[data-agent-marks="color"] .agent-logo[data-agent="github-copilot-cli"]) { background: var(--agent-github-copilot-cli); }
+:is(.agent-mark.agent-pi-acp:empty, :root[data-agent-marks="color"] .agent-logo[data-agent="pi-acp"]) { background: var(--agent-pi-acp); }
+:is(.agent-mark.agent-kilo:empty, :root[data-agent-marks="color"] .agent-logo[data-agent="kilo"]) { background: var(--agent-kilo); }
+:is(.agent-mark.agent-hermes:empty, :root[data-agent-marks="color"] .agent-logo[data-agent="hermes"]) { background: var(--agent-hermes); }
+:is(.agent-mark.agent-devin:empty, :root[data-agent-marks="color"] .agent-logo[data-agent="devin"]) { background: var(--agent-devin); }
+:is(.agent-mark.agent-autohand:empty, :root[data-agent-marks="color"] .agent-logo[data-agent="autohand"]) { background: var(--agent-autohand); }
+:is(.agent-mark.agent-junie:empty, :root[data-agent-marks="color"] .agent-logo[data-agent="junie"]) { background: var(--agent-junie); }
+:is(.agent-mark.agent-sigit:empty, :root[data-agent-marks="color"] .agent-logo[data-agent="sigit"]) { background: var(--agent-sigit); }
+:is(.agent-mark.agent-dsh:empty, :root[data-agent-marks="color"] .agent-logo[data-agent="dsh"]) { background: var(--agent-dsh); }
+:is(.agent-mark.agent-grok:empty, :root[data-agent-marks="color"] .agent-logo[data-agent="grok"]) { background: var(--agent-grok); }
 .count-added, .count-removed { font-family: var(--mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 .count-added { color: var(--success); }
 .count-removed { color: var(--danger); }
@@ -810,6 +841,10 @@
 .setting-text { display: flex; flex-direction: column; flex: 1; min-width: 0; }
 .setting-name { color: var(--fg-strong); font-size: var(--text-base); font-weight: var(--weight-medium); line-height: 20px; }
 .setting-hint { color: var(--fg-muted); font-size: var(--text-sm); line-height: 18px; }
+/* A command shown before it runs, as Settings shows one (`final-settings/pages.css`), here for a dialog drawn before
+   Settings' own look has loaded: a chat's Sign in… (`conversation.js`, `signInTo`). */
+.settings-command { margin: 0 0 var(--space-2); padding: var(--space-2) var(--space-3); overflow: auto; border-radius: var(--radius); background: var(--code-bg); color: var(--fg); font: var(--code-size)/1.5 var(--mono); white-space: pre-wrap; word-break: break-all; user-select: text; -webkit-user-select: text; }
+.settings-command + .setting-hint { margin: 0; }
 .setting-error { color: var(--danger); font-size: var(--text-sm); line-height: 18px; }
 .setting-control { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-2); flex: none; max-width: 60%; flex-wrap: wrap; }
 /* A select is drawn like `.btn`, filled rather than native WebKit chrome, with its chevron at its right. */

@@ -395,6 +395,110 @@ const quoteLine = Decoration.line({ class: 'wb-md-quote' });
 const ruleLine = Decoration.line({ class: 'wb-md-rule' });
 const listLine = Decoration.line({ class: 'wb-md-list' });
 const separatorLine = Decoration.line({ class: 'wb-md-separator' });
+
+// ---- Lists: a bullet for `-`/`*`/`+`, the number kept in the same slot, a task's `[ ]`/`[x]` a box a click ticks, and
+// each item's lines hung at its depth. Copied from atomic-editor (https://github.com/kenforthewin/atomic-editor at
+// b6ed65f, `src/inline-preview.ts`: `BulletWidget`, `TaskCheckboxWidget`, `LIST_*_EM`, `nearestListItem`,
+// `listItemDepth`, `sameListItem` and its `ListMark` and `TaskMarker` cases; `src/styles/inline-preview.css`: the list
+// rules), its types taken out, its box not ticked in a read-only file. MIT License, Copyright (c) 2026 Kenny Bergquist:
+// Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+// documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
+// rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+// permit persons to whom the Software is furnished to do so, subject to the following conditions: The above copyright
+// notice and this permission notice shall be included in all copies or substantial portions of the Software. THE
+// SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+// WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+// COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+// OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+class BulletWidget extends WidgetType {
+  eq() { return true; }
+  toDOM() {
+    const span = document.createElement('span');
+    span.className = 'wb-md-list-marker wb-md-bullet';
+    span.textContent = '•';
+    return span;
+  }
+  ignoreEvent() { return false; }
+}
+const BULLET_WIDGET = new BulletWidget();
+class TaskCheckboxWidget extends WidgetType {
+  constructor(checked) { super(); this.checked = checked; }
+  eq(other) { return other.checked === this.checked; }
+  toDOM(view) {
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.checked = this.checked;
+    input.className = 'wb-md-list-marker wb-md-task';
+    input.setAttribute('contenteditable', 'false');
+    input.setAttribute('aria-label', this.checked ? 'Done' : 'To do');
+    input.addEventListener('mousedown', event => { event.preventDefault(); event.stopPropagation(); });
+    input.addEventListener('click', event => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (view.state.readOnly) return;
+      const pos = view.posAtDOM(input);
+      if (pos < 0) return;
+      const current = view.state.doc.sliceString(pos, pos + 3);
+      const next = /\[x\]/i.test(current) ? '[ ]' : '[x]';
+      if (current === next) return;
+      view.dispatch({ changes: { from: pos, to: pos + 3, insert: next } });
+    });
+    return input;
+  }
+  ignoreEvent(event) { return event.type === 'mousedown' || event.type === 'click'; }
+}
+const LIST_BASE_EM = 0.8;
+const LIST_ALCOVE_EM = 1.2;
+const LIST_LEVEL_EM = 0.6;
+function nearestListItem(node) {
+  for (let current = node; current; current = current.parent) if (current.name === 'ListItem') return current;
+  return null;
+}
+function listItemDepth(item) {
+  let depth = 0;
+  for (let parent = item.parent; parent; parent = parent.parent) if (parent.name === 'ListItem') depth++;
+  return depth;
+}
+const sameListItem = (a, b) => a?.name === 'ListItem' && a.from === b.from && a.to === b.to;
+const replaceOn = (found, from, to, spec = {}) => { if (from < to) found.push(Decoration.replace(spec).range(from, to)); };
+// A list mark: its item's lines hung at its depth, their leading spaces hidden; a bullet drawn as `•`, a number kept in
+// the marker's slot, a task's `- ` hidden (its box is the `TaskMarker`'s).
+function listMark(state, tree, node, found) {
+  const { doc } = state;
+  const line = doc.lineAt(node.from);
+  const taskLead = line.text.match(/^(\s*[-*+]\s+)\[[ xX]\]/);
+  const taskFrom = taskLead != null ? line.from + taskLead[1].length : undefined;
+  const listItem = nearestListItem(node.node);
+  if (listItem) {
+    const padding = LIST_BASE_EM + LIST_ALCOVE_EM + listItemDepth(listItem) * LIST_LEVEL_EM;
+    const lastLine = doc.lineAt(listItem.to);
+    for (let number = doc.lineAt(listItem.from).number; number <= lastLine.number; number++) {
+      const ownedLine = doc.line(number);
+      const contentOffset = ownedLine.text.search(/\S/);
+      if (contentOffset < 0) continue;
+      const contentFrom = ownedLine.from + contentOffset;
+      if (!sameListItem(nearestListItem(tree.resolve(contentFrom, 1)), listItem)) continue;
+      const markerLine = ownedLine.number === line.number;
+      found.push(Decoration.line({ attributes: { style: `padding-left: ${padding}em; text-indent: ${markerLine ? `-${LIST_ALCOVE_EM}` : '0'}em` } }).range(ownedLine.from));
+      replaceOn(found, ownedLine.from, contentFrom);
+    }
+  }
+  const hasTrailingSpace = doc.sliceString(node.to, node.to + 1) === ' ';
+  const markEnd = hasTrailingSpace ? node.to + 1 : node.to;
+  if (taskFrom !== undefined) { replaceOn(found, node.from, taskFrom); return; }
+  const markText = doc.sliceString(node.from, node.to);
+  if (markText === '-' || markText === '*' || markText === '+') { replaceOn(found, node.from, markEnd, { widget: BULLET_WIDGET }); return; }
+  found.push(Decoration.mark({ class: 'wb-md-list-marker' }).range(node.from, node.to));
+  if (hasTrailingSpace) replaceOn(found, node.to, markEnd);
+}
+// A task's `[ ]`/`[x]` and the space after it: a box, its line struck through once done.
+function taskMarker(state, node, found) {
+  const { doc } = state;
+  const checked = /\[x\]/i.test(doc.sliceString(node.from, node.to));
+  const replaceTo = node.to < doc.length && doc.sliceString(node.to, node.to + 1) === ' ' ? node.to + 1 : node.to;
+  replaceOn(found, node.from, replaceTo, { widget: new TaskCheckboxWidget(checked) });
+  if (checked) found.push(Decoration.line({ class: 'wb-md-task-done' }).range(doc.lineAt(node.from).from));
+}
 const cellMark = Decoration.mark({ class: 'wb-md-cell' });
 const codeLine = (state, number, first, last, info, found) => found.push(Decoration.line({
   class: ['wb-md-code', first ? 'wb-md-code-first' : '', last ? 'wb-md-code-last' : ''].filter(Boolean).join(' '),
@@ -448,6 +552,8 @@ function drawn(view, address) {
         found.push(Decoration.replace({ widget: new InlineWidget(shown, source, title) }).range(node.from, node.to));
         return false;
       }
+      if (name === 'ListMark' && node.from < node.to) { listMark(state, tree, node, found); return undefined; }
+      if (name === 'TaskMarker' && node.from < node.to) { taskMarker(state, node, found); return undefined; }
       const line = (name === 'Blockquote' && parent?.name !== 'Blockquote') ? quoteLine
         : ((name === 'BulletList' || name === 'OrderedList') && parent?.name !== 'ListItem') ? listLine : null;
       if (line) {
@@ -533,6 +639,16 @@ const look = EditorView.theme({
   '.wb-md-h1': { fontSize: '18px', fontWeight: '600', color: 'var(--fg-strong)' },
   '.wb-md-h2': { fontSize: '16px', fontWeight: '600', color: 'var(--fg-strong)' },
   '&.wb-md-live .cm-line.wb-md-list': { paddingLeft: '12px' },
+  // A list's marker slot, bullet, task box and done task, as atomic-editor draws them (`inline-preview.css`), in Poly's
+  // colours: the slot and the box together 1.2em, the hang `listMark` sets.
+  '.wb-md-list-marker': { display: 'inline-block', width: '0.9em', marginRight: '0.3em', textAlign: 'right', textIndent: '0' },
+  '.wb-md-bullet': { color: 'var(--fg-muted)', fontWeight: '700' },
+  '.wb-md-task': { width: '1.05em', height: '1.05em', margin: '0 0.31em 0 -0.16em', fontSize: 'inherit', verticalAlign: '0.1em', appearance: 'none', WebkitAppearance: 'none', boxSizing: 'border-box', border: '1.5px solid var(--fg-muted)', borderRadius: '0.22em', background: 'transparent', cursor: 'pointer', position: 'relative', display: 'inline-grid', placeContent: 'center', transform: 'translateY(-0.04em)' },
+  '.wb-md-task::after': { content: '""', width: '0.26em', height: '0.5em', borderRight: '0.12em solid var(--accent-fg)', borderBottom: '0.12em solid var(--accent-fg)', transform: 'rotate(45deg) translate(-0.03em, -0.04em)', opacity: '0' },
+  '.wb-md-task:checked': { background: 'var(--accent)', borderColor: 'var(--accent)' },
+  '.wb-md-task:checked::after': { opacity: '1' },
+  '.wb-md-task:focus-visible': { outline: 'none', boxShadow: '0 0 0 2px color-mix(in srgb, var(--accent) 28%, transparent 72%)' },
+  '&.wb-md-live .cm-line.wb-md-task-done': { color: 'var(--fg-faint)', textDecoration: 'line-through' },
   '&.wb-md-live .cm-line.wb-md-quote': { borderLeft: '2px solid var(--border)', paddingLeft: '12px', color: 'var(--fg-muted)' },
   '&.wb-md-live .cm-line.wb-md-rule': { background: 'linear-gradient(var(--border), var(--border)) center / 100% 1px no-repeat' },
   '&.wb-md-live .cm-line.wb-md-code': { backgroundColor: 'var(--code-bg)', fontFamily: 'var(--mono)', fontSize: 'var(--code-size)', padding: '0 12px' },

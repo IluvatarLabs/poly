@@ -1,6 +1,6 @@
 // Provider context readings (context-state.mjs). A reading is a snapshot of one request, never the outbound prompt or
 // cumulative token use.
-import type { Agent } from './contract.ts';
+import type { Agent, ContextReading, Spend } from './contract.ts';
 import type { ContextObservation, RunMetadata } from './worker-types.ts';
 
 const tokenCount = (value: unknown): number | null =>
@@ -64,4 +64,20 @@ export function claudeRequestContext(usage: ClaudeUsage | null | undefined): Omi
     windowKind: 'model',
     ...(cacheTtlMs ? { cacheTtlMs } : {}),
   } as Omit<ContextObservation, 'observedAt'>;
+}
+
+/**
+ * An ACP agent's `usage_update` as the meter reads it: `used` of `size` tokens, the percentage used computed from them (the
+ * protocol gives no figure of its own), and its cost where it sends one; null where it names no counts.
+ */
+export function acpContext(update: { used?: unknown; size?: unknown; cost?: unknown }): { context: ContextReading | null; spend: Spend | null } {
+  const used = tokenCount(update.used);
+  const size = tokenCount(update.size);
+  const context = used !== null && size !== null
+    ? { used, window: size, percent: size > 0 ? Math.min(100, Math.round((used / size) * 1000) / 10) : null, sense: size > 0 ? 'used' as const : null }
+    : null;
+  const cost = update.cost as { amount?: unknown; currency?: unknown } | null | undefined;
+  const spend = typeof cost?.amount === 'number' && Number.isFinite(cost.amount) && typeof cost.currency === 'string'
+    ? { cost: { amount: cost.amount, currency: cost.currency }, unpriced: null, tokens: null } : null;
+  return { context, spend };
 }

@@ -132,8 +132,13 @@ export function prompt({ title, value = '', placeholder = '' }) {
 // approval or stop a turn. An item may also be `{ heading }` (non-focusable section label) or `{ label, items }`
 // (nested submenu opened by hover, →, or Return and closed by ← or Esc), and any item may carry `mark` (a node drawn
 // before its label, such as a tag dot or agent icon). Clicking an item closes the menu unless `keepOpen: true` is set,
-// in which case checkable items flip in place and run without dismissing the popover.
+// in which case checkable items flip in place and run without dismissing the popover. A checkable item with `box: true`
+// is a setting, drawn as a checkbox, empty while off (figures 5 and 6's "Always switch automatically"). `whole: true`
+// sizes the menu to its longest words, to the window's width, rather than cutting them at 320 px (figures 5 and 6).
 let openMenu = null;
+// A checkable item's slot: a checkbox for a setting (`box`), else the tick alone while checked.
+const checkMark = item => (item.box ? el('span', { class: 'menu-box' }, item.checked === true ? icon('check') : null)
+  : item.checked === 'mixed' ? icon('minus') : item.checked ? icon('check') : null);
 document.addEventListener('keydown', event => {
   if (event.key !== 'Escape' || event.defaultPrevented || !openMenu?.isConnected) return;
   event.preventDefault();
@@ -144,8 +149,8 @@ document.addEventListener('keydown', event => {
 document.addEventListener('pointerdown', event => {
   if (openMenu?.isConnected && !openMenu.contains(event.target)) openMenu.hidePopover();
 }, true);
-export function menu(anchor, items) {
-  const node = el('div', { class: 'menu has-scroll', role: 'menu', popover: 'manual' });
+export function menu(anchor, items, { whole = false } = {}) {
+  const node = el('div', { class: `menu has-scroll${whole ? ' menu-whole' : ''}`, role: 'menu', popover: 'manual' });
   // Where the focus goes back as it closes (`focusBefore`), and the element the browser itself gives it back to as the
   // popover hides (the one focused as it opened: a clicked ⋯ or row in Chromium).
   const home = focusBefore(node);
@@ -196,9 +201,7 @@ export function menu(anchor, items) {
       if (Object.hasOwn(item, 'heading')) { container.append(el('div', { class: 'menu-heading', role: 'presentation' }, item.heading)); continue; }
       const checkable = Object.hasOwn(item, 'checked');
       const nested = Array.isArray(item.items);
-      const checkSlot = checkable || gutter
-        ? el('span', { class: 'menu-check' }, item.checked === 'mixed' ? icon('minus') : item.checked ? icon('check') : null)
-        : null;
+      const checkSlot = checkable || gutter ? el('span', { class: 'menu-check' }, checkable ? checkMark(item) : null) : null;
       const button = el('button', {
         type: 'button', class: `menu-item${item.danger ? ' danger' : ''}`, role: checkable ? 'menuitemcheckbox' : 'menuitem',
         'aria-checked': checkable ? (item.checked === 'mixed' ? 'mixed' : String(Boolean(item.checked))) : null, 'aria-haspopup': nested ? 'menu' : null, 'aria-expanded': nested ? 'false' : null,
@@ -209,7 +212,7 @@ export function menu(anchor, items) {
             if (checkable) {
               item.checked = item.checked !== true;
               button.setAttribute('aria-checked', String(item.checked));
-              if (checkSlot) checkSlot.replaceChildren(...(item.checked ? [icon('check')] : []));
+              if (checkSlot) checkSlot.replaceChildren(...[checkMark(item)].filter(Boolean));
             }
             item.run?.(item.checked);
             return;

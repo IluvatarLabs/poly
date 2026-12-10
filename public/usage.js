@@ -21,7 +21,7 @@ export function level(window) {
   const share = left(window);
   return share <= 10 ? 'critical' : share <= 25 ? 'low' : 'ok';
 }
-export const leftText = window => known(window) ? `${left(window)}% left` : 'Not reported';
+export const leftText = window => known(window) ? `${left(window)}% left` : '';
 // Format reset time: clock time if today, otherwise weekday and clock time.
 function resetTime(window) {
   const at = new Date(window?.resetsAt || '');
@@ -30,6 +30,28 @@ function resetTime(window) {
   return at.toLocaleString(undefined, today ? { hour: 'numeric', minute: '2-digit' } : { weekday: 'short', hour: 'numeric', minute: '2-digit' });
 }
 export const resetText = window => { const time = resetTime(window); return time ? `resets ${time}` : ''; };
+// A count as the message box writes it ("55k", "1.2M"), and a cost in its currency ("$0.42").
+export const shortCount = n => (n >= 1e6 ? `${Number((n / 1e6).toFixed(1))}M` : n >= 1e3 ? `${Math.min(999, Math.round(n / 1e3))}k` : String(n));
+export const money = ({ amount, currency }) => (String(currency || '').toUpperCase() === 'USD' ? `$${Number(amount).toFixed(2)}` : `${amount} ${currency || ''}`.trim());
+/**
+ * What an agent with no plan usage of its own (every ACP agent but Antigravity) reported in a chat: its context left
+ * (`left`, with its figures), what it runs on where that is a plan (`plan`: the plan's name, never a dollar figure), and
+ * its session's cost only where that is a real pay-as-you-go figure (`cost`: more than nothing, on no plan). Null where
+ * it reported none of them.
+ */
+export function reported(chat, agent, connection = null) {
+  const state = chat?.agents?.[agent];
+  if (!state) return null;
+  const reading = state.context;
+  let left = null;
+  if (typeof reading?.used === 'number' && typeof reading?.window === 'number' && reading.window > 0) left = Math.max(0, Math.min(100, Math.round(100 - (reading.used / reading.window) * 100)));
+  else if (typeof reading?.percent === 'number' && (reading.sense === 'left' || reading.sense === 'used')) left = Math.max(0, Math.min(100, Math.round(reading.sense === 'left' ? reading.percent : 100 - reading.percent)));
+  const figures = reading && [typeof reading.used === 'number' && `${shortCount(reading.used)} used`, typeof reading.window === 'number' && shortCount(reading.window)].filter(Boolean).join(' / ');
+  // The engine's plan for the session's model (`Spend.plan`), else the plan its machine's list names.
+  const plan = state.spend?.plan || poly.models?.provider?.(agent, state.model || null, connection)?.plan || null;
+  const cost = !plan && state.spend?.cost && Number(state.spend.cost.amount) > 0 ? money(state.spend.cost) : null;
+  return left !== null || plan || cost ? { left, figures: figures || '', plan, cost } : null;
+}
 // The one bar: what is left, in the level's colour (`.usage-bar`, styles.css).
 export const usageBar = window => el('span', { class: 'usage-bar', dataset: { level: level(window) }, role: 'img', 'aria-label': leftText(window) },
   known(window) ? el('i', { style: { width: `${left(window)}%` } }) : null);
@@ -146,8 +168,9 @@ export const unreachable = (agent, connection = null) => {
 export const usageError = (agent, connection = null) => failures.get(keyOf(agent, connection))?.message || null;
 export const runsOn = (agent, connection = null) => answers.get(keyOf(agent, connection))?.runsOn || null;
 export const offPlan = (agent, connection = null) => Boolean(answers.get(keyOf(agent, connection))?.offPlan);
-// Fallback status line when no windows or unreachable error are shown: "Refreshing…", "Pay per token", the CLI's own
-// non-error reason ("Not available for this account"), or "Not reported".
+// Fallback status line when no windows or unreachable error are shown: "Refreshing…", "Pay per token", or the CLI's own
+// non-error reason ("Not available for this account"); null where there is nothing to say, the engine's "Not reported"
+// included, so that no line says only that.
 export function note(agent, connection = null) {
   if (windowsOf(agent, connection).length) return null;
   const key = keyOf(agent, connection);
@@ -155,7 +178,7 @@ export function note(agent, connection = null) {
   if (refreshing.has(key)) return 'Refreshing…';
   const answer = answers.get(key);
   if (answer?.offPlan) return 'Pay per token';
-  return answer?.reason || 'Not reported';
+  return answer?.reason && answer.reason !== 'Not reported' ? answer.reason : null;
 }
 // Serialize usage reads per agent and host (shared by Refresh, Retry, and initial reads): the engine queries the CLI
 // without sending a prompt (remote hosts route through a project on that host). Successful readings are stored by
@@ -174,12 +197,13 @@ async function ask(agent, connection, query, { resetStreak = false } = {}) {
     const isUnreachable = result?.errorKind === 'unreachable'
       || (result?.available === false && !result?.offPlan && result?.errorKind !== 'account' && isUnstructuredError(result?.reason));
     answers.set(key, {
-      reason: result?.available === false ? (isUnreachable ? null : result.reason || 'Not reported') : null,
+      reason: result?.available === false && !isUnreachable ? result.reason || null : null,
       detail: typeof result?.detail === 'string' ? result.detail : null,
       // What it runs on, as this answer says; an earlier answer's only where this one could not reach the CLI, so that a
       // change of provider (to a maker and back) never leaves the heading naming what it no longer runs on.
       runsOn: isUnreachable ? prev?.runsOn || null : result?.runsOn || null,
       offPlan: Boolean(result?.offPlan),
+      plan: result?.plan || null,
       at: Date.now(),
     });
     if (isUnreachable) {
@@ -187,7 +211,7 @@ async function ask(agent, connection, query, { resetStreak = false } = {}) {
       scheduleFailure(agent, connection, plain, result?.detail || result?.reason || plain, resetStreak);
     } else {
       clearFailure(key);
-      if (result?.available === false && (result?.errorKind === 'account' || result?.offPlan)) dropReading(key);
+      if (result?.available === false && (result?.errorKind === 'account' || result?.offPlan || result?.plan)) dropReading(key);
     }
   } catch (error) {
     scheduleFailure(agent, connection, unreachableLine(agent), error?.message || '', resetStreak);
@@ -294,7 +318,13 @@ document.addEventListener('visibilitychange', () => {
 });
 syncAutoRefresh();
 // Shared usage helpers exposed on `poly.usage` (also read by Settings for `runsOn`).
-Object.assign(poly.usage, { lines, checked, note, error: usageError, unreachable, retry, refresh, refreshing: isRefreshing, runsOn });
+Object.assign(poly.usage, { lines, checked, note, error: usageError, unreachable, retry, refresh, refreshing: isRefreshing, runsOn, refreshEverything: () => refreshEverything() });
+// The engine's word that an agent's lists changed (`EngineEvent` `agent-lists`: a sign-in, a provider, its configuration):
+// its plan usage read again where it has been read.
+poly.on('agent-lists', event => {
+  const connection = event?.connection || null;
+  if (event?.agent && firstAsked.has(keyOf(event.agent, connection))) refresh(event.agent, connection);
+});
 
 // ---- Per-machine agent groups ------------------------------------------------------------------------------------------
 // This Mac first, then each remote host from Settings › Connections in order; within each host, agents follow the
@@ -306,11 +336,13 @@ function ranked(list, connection) {
   const rank = id => { const at = order.indexOf(id); return at < 0 ? Infinity : at; };
   return list.map((agent, at) => ({ agent, at })).sort((a, b) => (rank(a.agent.id) - rank(b.agent.id)) || (a.at - b.at)).map(({ agent }) => agent);
 }
-export function usageGroups(chat = null) {
-  const reports = id => Boolean(chat?.agents?.[id]?.spend || chat?.agents?.[id]?.context) || (reading(id)?.windows || []).length > 0;
-  const mac = ranked((poly.state.agents || []).filter(agent => agent.installed && (reportsPlanUsage(agent) || reports(agent.id))), null)
-    .map(agent => ({ agent: agent.id, name: agent.name, native: reportsPlanUsage(agent), connection: null }));
-  const groups = [{ id: null, name: 'This Mac', words: mac.length || !agentsListed ? null : 'No agents installed', entries: mac }];
+export function usageGroups() {
+  const entry = (agent, machine) => ({ agent: agent.id, name: agent.name, native: reportsPlanUsage(agent), connection: machine });
+  const shown = machine => agent => agent.installed && (reportsPlanUsage(agent) || (reading(agent.id, machine)?.windows || []).length > 0);
+  const mac = ranked((poly.state.agents || []).filter(shown(null)), null).map(agent => entry(agent, null));
+  // "No agents installed" only where none is: one installed with nothing to show (an ACP agent outside a chat) says nothing.
+  const none = list => !(list || []).some(agent => agent.installed);
+  const groups = [{ id: null, name: 'This Mac', words: mac.length || !agentsListed || !none(poly.state.agents) ? null : 'No agents installed', entries: mac }];
   for (const status of poly.state.connections || []) {
     const group = { id: status.id, name: status.name || status.id, words: null, entries: [] };
     groups.push(group);
@@ -318,9 +350,10 @@ export function usageGroups(chat = null) {
     else if (!(poly.state.projects || []).some(project => project.connection === status.id)) group.words = 'No project on this machine';
     else {
       const listed = poly.state.remoteAgents?.[status.id];
-      group.entries = ranked((listed || []).filter(agent => agent.installed && reportsPlanUsage(agent)), status.id)
-        .map(agent => ({ agent: agent.id, name: agent.name, native: true, connection: status.id }));
-      if (!group.entries.length) group.words = listed ? 'No agents installed' : 'Not reported';
+      group.entries = ranked((listed || []).filter(shown(status.id)), status.id).map(agent => entry(agent, status.id));
+      // A machine whose agents are not read yet, or whose agents have nothing to show, is left out until they do.
+      if (!group.entries.length && listed && none(listed)) group.words = 'No agents installed';
+      else if (!group.entries.length) groups.pop();
     }
   }
   return groups;
@@ -332,18 +365,21 @@ export function checkedWords(groups) {
   const times = readable(groups).map(entry => Date.parse(checked(entry.agent, entry.connection) || '')).filter(Number.isFinite);
   return times.length ? `Checked ${poly.ui.time(new Date(Math.min(...times)).toISOString())}` : '';
 }
-export const canRefresh = groups => readable(groups).length > 0;
 export const busy = groups => readable(groups).some(entry => isRefreshing(entry.agent, entry.connection));
 export function refreshAll(groups) {
   for (const entry of readable(groups)) if (!isRefreshing(entry.agent, entry.connection)) refresh(entry.agent, entry.connection);
 }
+// The usage half of the one refresh (`poly.models.refresh`, `model-picker.js` `refreshLists`): every plan shown, on every
+// machine. The Refresh buttons here call the one refresh, which reads every agent's providers and models again too.
+const refreshEverything = () => refreshAll(usageGroups());
+const refreshOne = () => (poly.models?.refresh ? poly.models.refresh() : refreshEverything());
 // Shared icon-only refresh button for both the usage popup and the right-panel section.
-export function refreshButton(run) {
-  return el('button', { type: 'button', class: 'icon-btn usage-refresh', title: 'Refresh usage', 'aria-label': 'Refresh usage', onclick: run }, icon('refresh'));
+export function refreshButton() {
+  return el('button', { type: 'button', class: 'icon-btn usage-refresh', title: 'Refresh usage, providers and models', 'aria-label': 'Refresh usage, providers and models', onclick: () => { Promise.resolve(refreshOne()).catch(() => {}); } }, icon('refresh'));
 }
 export function drawRefresh(button, groups) {
-  const working = busy(groups);
-  button.hidden = !canRefresh(groups);
+  const working = busy(groups) || Boolean(poly.models?.busy?.());
+  button.hidden = false;
   button.disabled = working;
   button.setAttribute('aria-busy', String(working));
 }
@@ -351,7 +387,7 @@ export function drawRefresh(button, groups) {
 // ---- The rows -----------------------------------------------------------------------------------------------------------
 // An agent row: logo, name, and plan on one line (similar to Orca's `UsageRosterPanel.tsx`), followed by each quota
 // window (name, remaining percentage, reset time, and progress bar). Non-window figures (extra usage, credits) get
-// their own row; fallback notes ("Not reported", "Pay per token", or a CLI reason) appear inline when no plan is shown
+// their own row; fallback notes ("Pay per token", or a CLI reason) appear inline when no plan is shown
 // or on a line below; failed refreshes render an error block above stale bars.
 function windowRow(window) {
   const time = resetTime(window);
@@ -380,7 +416,6 @@ function figureRow(item) {
     el('span', { class: 'usage-window-name' }, item.name),
     el('span', { class: 'usage-window-detail' }, item.detail));
 }
-const SHORT_NOTES = new Set(['Not reported', 'Refreshing…', 'Pay per token']);
 function errorRow(entry, failed, stale) {
   const working = isRefreshing(entry.agent, entry.connection);
   const retryBtn = el('button', {
@@ -398,21 +433,19 @@ function errorRow(entry, failed, stale) {
       retryBtn),
     stamped ? el('div', { class: 'usage-stale-time' }, stamped) : null);
 }
+// An agent's quota: its plan at its line's end, then each window, extra usage or credits. Usage remaining lists only an
+// agent with quota to show or a reading that failed: never a plan's name, "Pay per token" or a session's cost alone (the
+// ring's tooltip and `/status` say those, `composer.js`).
 function entryNode(entry) {
-  const plan = entry.native ? runsOn(entry.agent, entry.connection) : null;
   const windows = windowsOf(entry.agent, entry.connection);
   const extraLines = lines(entry.agent, entry.connection);
   const hasData = windows.length > 0 || extraLines.length > 0;
   const failed = entry.native ? unreachable(entry.agent, entry.connection) : null;
-  const answer = answers.get(keyOf(entry.agent, entry.connection));
-  const said = hasData || failed ? null : entry.native ? note(entry.agent, entry.connection) : 'Not reported';
-  // Poly's own short words fit the line's end; a CLI's reason, of any length, gets a line of its own and is never cut.
-  const end = plan || (SHORT_NOTES.has(said) ? said : null);
-  const noteTitle = answer?.detail && answer.detail !== said ? answer.detail : null;
+  if (!hasData && !failed) return null;
+  const end = entry.native ? runsOn(entry.agent, entry.connection) : null;
   const rows = [
     ...(failed ? [errorRow(entry, failed, hasData)] : []),
     ...windows.map(windowRow),
-    ...(said && said !== end ? [el('p', { class: 'usage-note', ...(noteTitle ? { title: noteTitle } : {}) }, said)] : []),
     ...extraLines.map(figureRow),
   ];
   return el('section', { class: `usage-agent${failed ? ' is-error' : ''}${failed && hasData ? ' is-stale' : ''}`, 'aria-label': entry.name },
@@ -431,7 +464,7 @@ function groupNode(group, folded, onFold) {
   const words = !group.words ? null : away
     ? el('button', { type: 'button', class: 'usage-note usage-machine-state', title: 'Connections', onclick: () => poly.settings.open('connections', group.id) }, group.words)
     : el('p', { class: 'usage-note' }, group.words);
-  const body = words ? [words] : group.entries.map(entryNode);
+  const body = words ? [words] : group.entries.map(entryNode).filter(Boolean);
   const toggle = el('button', {
     type: 'button', class: 'usage-machine-toggle', 'aria-expanded': String(!shut),
     onclick: () => onFold(key, !shut),
@@ -445,7 +478,7 @@ function groupNode(group, folded, onFold) {
 const drawn = new WeakMap();
 export function drawGroups(container, groups, { folded = {}, onFold = () => {} } = {}) {
   const nodes = groups.length > 1 ? groups.map(group => groupNode(group, folded, onFold))
-    : groups[0].words ? [el('p', { class: 'usage-note' }, groups[0].words)] : groups[0].entries.map(entryNode);
+    : groups[0].words ? [el('p', { class: 'usage-note' }, groups[0].words)] : groups[0].entries.map(entryNode).filter(Boolean);
   container.classList.add('usage-list');
   const scratch = document.createElement('div');
   scratch.append(...nodes);
@@ -481,7 +514,7 @@ export function mountSection(host) {
     onclick: () => setOpen(!open),
     onkeydown: event => { if (event.key === 'ArrowLeft' && open) setOpen(false); else if (event.key === 'ArrowRight' && !open) setOpen(true); },
   }, icon('chevron-down'), el('span', { class: 'usage-foot-title' }, 'Usage remaining'), when);
-  const refreshIcon = refreshButton(() => refreshAll(groups));
+  const refreshIcon = refreshButton();
   const body = el('div', { class: 'usage-foot-body', hidden: !open });
   const node = el('section', { class: 'panel-foot usage-foot', 'aria-label': 'Usage remaining' }, el('div', { class: 'usage-foot-head' }, toggle, refreshIcon), body);
   host.append(node);
@@ -495,10 +528,9 @@ export function mountSection(host) {
     keep();
     draw();
   };
-  const onScreen = () => (poly.state.chat && poly.state.chat.id === poly.state.chatId ? poly.state.chat : null);
   function draw() {
     if (host.hidden) return;
-    groups = usageGroups(onScreen());
+    groups = usageGroups();
     toggle.setAttribute('aria-expanded', String(open));
     body.hidden = !open;
     const words = open ? checkedWords(groups) : '';
@@ -507,7 +539,7 @@ export function mountSection(host) {
     if (!open) refreshIcon.hidden = true;
     if (open) drawGroups(body, groups, { folded, onFold });
   }
-  for (const type of ['usage', 'agents', 'connection', 'index', 'settings', 'route', 'chat', 'layout']) poly.on(type, draw);
+  for (const type of ['usage', 'agents', 'connection', 'index', 'settings', 'route', 'chat', 'layout', 'lists']) poly.on(type, draw);
   draw();
   return { draw };
 }

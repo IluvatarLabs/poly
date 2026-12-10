@@ -124,8 +124,6 @@
 
 /* A command shown before it runs (an agent's installer, a plugin's install command), styled as a reply's code block:
    monospace, wrapped, selectable. */
-.settings-command { margin: 0 0 var(--space-2); padding: var(--space-2) var(--space-3); overflow: auto; border-radius: var(--radius); background: var(--code-bg); color: var(--fg); font: var(--code-size)/1.5 var(--mono); white-space: pre-wrap; word-break: break-all; user-select: text; -webkit-user-select: text; }
-.settings-command + .setting-hint { margin: 0; }
 /* The provider dialog's fields, spaced as the dialog's own; a label's text above its field. */
 .settings-dialog .provider-fields:not([hidden]) { display: grid; gap: var(--space-4); }
 /* A maker's key field: its label, and the plain link to the maker's own key page at the line's end. */
@@ -270,3 +268,50 @@
 .settings-page .settings-viewer-actions { display: inline-flex; align-items: center; gap: var(--space-2); }
 .settings-page .settings-viewer-actions .select-box { width: 200px; max-width: 100%; }
 .settings-page .settings-viewer-actions .select-box select { width: 100%; }
+/* An agent's own interactive sign-in in a window over Settings (`provider-catalogue.js` `terminalDialog`). */
+.settings-terminal-dialog { width: min(760px, 92vw); }
+.settings-terminal { height: 340px; padding: var(--space-2); border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg); overflow: hidden; }
+.settings-terminal-state:empty { display: none; }
+/* An agent's connected providers, each a line with its own Change key and Remove (`providersRow`). */
+.settings-providers { margin: 0; padding: 0; list-style: none; }
+.settings-providers li { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-1) 0; border-top: 1px solid var(--border); }
+.settings-providers li:first-child { border-top: 0; }
+.settings-providers .settings-provider-name { flex: 1; min-width: 0; color: var(--fg); }
+/* "Add a provider…": a search field over the agent's own providers, each one line with how it connects. */
+.settings-provider-search { width: 100%; }
+.settings-provider-list { max-height: 320px; margin: var(--space-2) 0 0; padding: 0; overflow: auto; list-style: none; }
+.settings-provider-list button { display: flex; width: 100%; align-items: baseline; justify-content: space-between; gap: var(--space-3); padding: var(--space-2); border: 0; border-radius: var(--radius); background: none; color: var(--fg); font: inherit; text-align: left; cursor: pointer; }
+.settings-provider-list button:hover, .settings-provider-list button:focus-visible { background: var(--hover); }
+.settings-provider-list .setting-hint { flex: none; }
+.settings-provider-dialog .dialog-actions .btn-primary { display: none; }
+/* Add a provider: Connected (each with a check) over More providers, the list scrolling as one; a plan and its
+   pay-as-you-go each with one line telling them apart. */
+.settings-provider-groups { max-height: 420px; margin-top: var(--space-2); overflow: auto; }
+.settings-provider-groups .settings-provider-list { max-height: none; margin: 0; overflow: visible; }
+.settings-provider-sub { margin: var(--space-3) 0 var(--space-1); padding: 0 var(--space-2); color: var(--fg-muted); font-size: var(--text-sm); }
+.settings-provider-sub:first-child { margin-top: 0; }
+.settings-provider-list button, .settings-provider-list .settings-provider-static { align-items: center; }
+.settings-provider-list .settings-provider-static { display: flex; justify-content: space-between; gap: var(--space-3); padding: var(--space-2); color: var(--fg); }
+.settings-provider-label { display: flex; flex-direction: column; min-width: 0; }
+.settings-provider-title { display: inline-flex; align-items: center; }
+.settings-provider-line { color: var(--fg-muted); font-size: var(--text-sm); }
+.settings-provider-tick .icon, .settings-provider-on .icon { width: 14px; height: 14px; color: var(--success, var(--accent)); vertical-align: -2px; }
+.settings-provider-tick .icon { margin-right: 6px; }
+/* Settings › Providers: each provider's agents, ✓ where set up, Set up… where it could be. */
+.settings-provider-agents { display: flex; flex-wrap: wrap; gap: var(--space-1) 14px; margin-top: var(--space-1); }
+.settings-provider-agent { display: inline-flex; align-items: center; gap: 5px; }
+/* Manage models: search and All / On / Off over providers (and a gateway's makers, folded), one switch each. */
+.settings-models-tools { display: flex; align-items: center; gap: var(--space-2); margin: var(--space-2) 0; }
+.settings-models-tools .input { flex: 1; min-width: 0; }
+.settings-models-list { max-height: 380px; }
+.settings-models-head { display: flex; align-items: center; gap: var(--space-2); padding: 10px var(--space-2) var(--space-1); color: var(--fg-strong); font-weight: var(--weight-bold); }
+.settings-models-head .setting-hint { margin-left: auto; font-weight: var(--weight); }
+.settings-models-head.maker { padding-left: 20px; font-weight: var(--weight-medium); }
+.settings-models-maker { display: inline-flex; align-items: center; gap: var(--space-1); padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; }
+.settings-models-maker .icon { width: 14px; height: 14px; color: var(--fg-muted); transition: rotate var(--basic) ease; }
+.settings-models-maker .icon.open { rotate: 90deg; }
+.settings-model-row { justify-content: space-between; }
+.settings-model-row.indent { padding-left: 32px; }
+.settings-model-row .pick-text { flex: 1; min-width: 0; }
+.settings-model-row .pick-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (prefers-reduced-motion: reduce) { .settings-models-maker .icon { transition: none; } }

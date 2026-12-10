@@ -3,7 +3,7 @@
 // A request is a method, a path with its query, and (for POST) a JSON object; the reply is a status, content type,
 // and body. The event stream (`/api/events`) belongs to each transport. Requests targeting a remote machine's project,
 // chat, or terminal are forwarded to that machine's engine unless handled locally.
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -594,6 +594,19 @@ async function projectList(poly: Engine): Promise<Listed[]> {
   });
 }
 
+/**
+ * The list with its version, a hash of its text, in `X-Poly-List`. Asked `?unless=<version>` while the list is still that
+ * one, the answer is 204 with no body: the page checking that the list it holds is current (`public/core.js`
+ * `readProjects`) is sent nothing more. What only a read tells (a folder gone or become a repository, a branch, another
+ * machine's list) is in the text, so it changes the version.
+ */
+function listReply(listed: Listed[], unless: string | null): Reply {
+  const body = JSON.stringify(listed);
+  const headers = { 'X-Poly-List': createHash('sha1').update(body).digest('hex') };
+  if (unless === headers['X-Poly-List']) return { status: 204, type: '', body: '', headers };
+  return { status: 200, type: 'application/json; charset=utf-8', body, headers };
+}
+
 /** Totals active chats, background tasks, and terminals across this Mac and all connected remote machines. */
 async function running(poly: Engine): Promise<{ chats: number; background: number; terminals: number }> {
   type Count = { chats: number; background: number; terminals: number };
@@ -947,8 +960,8 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}): Promise<Re
   const uiAsset = resolveUiAsset(where);
   if (uiAsset) return { status: 200, type: uiAsset.type, body: fs.readFileSync(uiAsset.file, 'utf8') };
   if (where === '/favicon.ico') return { status: 204, type: '', body: '' };
-  // Merges local projects with live status and chats from connected remote machines.
-  if (where === '/api/projects') return json(200, await projectList(poly));
+  // Merges local projects with live status and chats from connected remote machines (`listReply`).
+  if (where === '/api/projects') return listReply(await projectList(poly), query.get('unless'));
   // Public provider catalogue offered in Settings › Agents (`provider-catalogue.ts`); `?connection=<id>` reads a remote
   // machine's catalogue.
   if (where === '/api/provider-catalogue') {
@@ -962,6 +975,9 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}): Promise<Re
   // A provider's several keys by id, name and state, never a key (`src/final-machines/keys.ts`); `?connection=<id>`: that
   // machine's, kept by its engine in its own data folder.
   if (where === '/api/provider-keys') return query.get('connection') ? carried(poly, query.get('connection')!, url) : json(200, poly.providerKeys());
+  // A key-carrying agent's key window (OpenCode, Kilo, Pi): `final-machines/agent-keys.ts`.
+  if (where.startsWith('/api/agent-models/')) return query.get('connection') ? carried(poly, query.get('connection')!, url) : json(200, await poly.agentModels({ agent: decodeURIComponent(where.slice('/api/agent-models/'.length)) }));
+  if (where.startsWith('/api/agent-keys/')) return query.get('connection') ? carried(poly, query.get('connection')!, url) : json(200, await poly.agentKeys(decodeURIComponent(where.slice('/api/agent-keys/'.length))));
   if (where === '/api/settings') return query.get('connection') ? carried(poly, query.get('connection')!, url) : json(200, poly.settings());
   if (where === '/api/frame/storage') return url.searchParams.get('connection') ? carried(poly, url.searchParams.get('connection')!, url) : json(200, await poly.storageUsage());
   // `?connection=<id>` forwards machine-scoped reads (agents, running counts, History, import sources) to that remote
@@ -991,14 +1007,26 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}): Promise<Re
   if (where === '/api/connections') return json(200, poly.remotes.list());
   // `ChatSummary[]`: chats for the History view.
   if (where === '/api/history/chats') return json(200, machine ? await theirChats(poly, machine) : poly.historyChats());
-  // `?agent=<id>[&kept=1][&fresh=1]`: `HistorySession[]`.
+  // `?agent=<id>`: `HistorySession[]`, the sessions of that agent the listed chats hold (⌘K's lookup of an ID).
   if (where === '/api/history/sessions') {
     if (machine) return carried(poly, machine, url);
     const agent = query.get('agent');
     if (typeof agent !== 'string' || !poly.agents().some(item => item.id === agent)) throw invalid('Name a known agent.');
-    return json(200, await poly.historySessions(agent, {
-      kept: query.get('kept') === '1',
-      fresh: query.get('fresh') === '1',
+    return json(200, await poly.historySessions(agent));
+  }
+  // `?q=&scope=all|none|folder|project&folder=&project=&sessions=0|1&sort=&hideAgents=a,b&hideKinds=a,b&hideEmpty=1&offset=&limit=&fresh=1&version=&wait=1`:
+  // `HistoryList`, one page of the machine's CLI sessions from its own index.
+  if (where === '/api/history/list') {
+    if (machine) return carried(poly, machine, url);
+    const list = (name: string) => (query.get(name) || '').split(',').filter(Boolean);
+    const scope = query.get('scope') || 'all';
+    const sort = query.get('sort') || 'updated';
+    if (!['all', 'none', 'folder', 'project'].includes(scope) || !['updated', 'created', 'name', 'size'].includes(sort)) throw invalid('Name a History scope and sort.');
+    const number = (name: string, fallback: number) => { const value = Number(query.get(name) ?? fallback); return Number.isInteger(value) && value >= 0 ? value : fallback; };
+    return json(200, await poly.historyList({
+      q: query.get('q') || '', scope: scope as 'all', folder: query.get('folder'), project: query.get('project'), sessions: query.get('sessions') !== '0',
+      sort: sort as 'updated', hiddenAgents: list('hideAgents'), hiddenKinds: list('hideKinds'), hideEmpty: query.get('hideEmpty') === '1',
+      offset: number('offset', 0), limit: Math.min(number('limit', 250) || 250, 5000), fresh: query.get('fresh') === '1', version: query.get('version'), wait: query.get('wait') === '1',
     }));
   }
   // `?agent=&id=&folder=`: `{ lastMessage, lastReply }`.
@@ -1203,7 +1231,7 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}): Promise<Re
       refresh: query.get('refresh') === '1', first: query.get('first') === '1',
     };
     if (probe[2] === 'models' && agent !== 'antigravity' && poly.agents().some(item => item.id === agent && item.kind === 'acp')) {
-      return json(200, await poly.acpModels(agent, { refresh: options.refresh, wait: query.get('wait') === '1' }));
+      return json(200, await poly.acpModels(agent, { refresh: options.refresh, wait: query.get('wait') === '1', workspace: options.workspace }));
     }
     return json(200, probe[2] === 'models' ? await listModels(agent, options) : await conversationUsage(agent, options));
   }
@@ -1223,6 +1251,19 @@ export async function post(poly: Engine, url: URL, body: Body): Promise<Reply> {
   if (where === '/api/integrations') {
     const host = url.searchParams.get('connection') || machineFor(poly, url);
     return host ? carried(poly, host, url, body) : json(200, await poly.integrations(body as unknown as Parameters<Engine['integrations']>[0], url.searchParams.get('projectId') || undefined));
+  }
+  if (where === '/api/agents/refresh') {
+    const host = url.searchParams.get('connection');
+    const agent = (body as { agent?: unknown } | null)?.agent;
+    return host ? carried(poly, host, url, body) : json(200, await poly.refreshAgents(typeof agent === 'string' ? agent : undefined));
+  }
+  if (where === '/api/agent-models') {
+    const host = url.searchParams.get('connection');
+    return host ? carried(poly, host, url, body) : json(200, await poly.agentModels(pick(body, ['agent', 'action', 'model', 'changes'])));
+  }
+  if (where === '/api/agent-keys') {
+    const host = url.searchParams.get('connection');
+    return host ? carried(poly, host, url, body) : json(200, await poly.agentKeysAct(pick(body, ['agent', 'action', 'provider', 'key'])));
   }
   if (where === '/api/provider-keys') {
     const host = url.searchParams.get('connection');
@@ -1409,10 +1450,10 @@ export async function post(poly: Engine, url: URL, body: Body): Promise<Reply> {
     const chat = /^\/api\/chats\/([^/]+)\/(images|resume-command)$/.exec(where);
     if (chat?.[2] === 'images' && body.path !== undefined) return carried(poly, there, url, await readImageFile(body.path as string));
     if (chat?.[2] === 'resume-command') return resumeThere(poly, there, url);
-    // Forward chat creation options along with the project's setup script stored on this Mac.
+    // Forward chat creation options (`folder`: a tree of that machine, expanded there) with the setup script kept here.
     if (project?.[2] === 'chats') {
       const { setup } = projectById(poly, segment(project[1]));
-      return carried(poly, there, url, { ...pick(body, ['worktree', 'branch', 'carry', 'noSetup']), ...(setup ? { setup } : {}) });
+      return carried(poly, there, url, { ...pick(body, ['worktree', 'folder', 'branch', 'carry', 'noSetup']), ...(setup ? { setup } : {}) });
     }
     if (project?.[2] === 'pr-chat') {
       const { setup } = projectById(poly, segment(project[1]));

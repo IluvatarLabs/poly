@@ -1,14 +1,25 @@
-// Warm multiplexed IPC Reader Worker pool: one long-lived `src/importer.ts` child (Claude History alone excepted, `readAlone`),
-// idle-reaped after 90 s with no pending callers, backed by a 30 s read cache, 5 min memory SWR, and optional 24 h disk SWR.
+// Warm multiplexed IPC Reader Worker pool: long-lived `src/importer.ts` children, one for History's index (`INDEX_CALLS`)
+// and one for every other read, each idle-reaped after 90 s with no pending callers, backed by a 30 s read cache, 5 min
+// memory SWR, and optional 24 h disk SWR.
 import { fork, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PolyError } from '../contract.ts';
+import type { AcpFacts } from '../acp.ts';
 import type { Calls, Failure } from '../importer.ts';
 import { killProcessGroup } from '../platform/index.ts';
 
 const IMPORTER = fileURLToPath(new URL('../importer.ts', import.meta.url));
+
+/** Which reading child a call goes to: History's index, or every other read. */
+type Role = 'index' | 'reader';
+/**
+ * The calls on History's index (`<data>/cache/history.db`), in a reading child of their own: a first index reads every
+ * transcript for seconds to minutes, and the reads a send waits on (`readWithin`) never wait behind it, as Claude's
+ * History listing had a child of its own before the index. One child writes the index, so two never read a log into it at once.
+ */
+const INDEX_CALLS: ReadonlySet<string> = new Set(['historyList', 'historyRow', 'historyStale', 'chatHeld', 'chatSearch']);
 
 /**
  * A reading child, its stderr a pipe of its own whose lines go into the engine's log. Never the engine's own stderr:
@@ -86,10 +97,14 @@ export class ReaderPool {
   static readonly DISK_STALE_MS = 24 * 60 * 60_000;
 
   private readonly readers = new Set<ChildProcess>();
-  private readerChild: ChildProcess | null = null;
+  /** Told what an ACP agent's `initialize` said of it in a reading child (`importer.ts`), for the engine to keep. */
+  onFacts: ((agent: string, facts: AcpFacts) => void) | null = null;
+  /** Each role's warm child and its idle timer. */
+  private readonly roles: Record<Role, { child: ChildProcess | null; idle: NodeJS.Timeout | null }> = {
+    index: { child: null, idle: null }, reader: { child: null, idle: null },
+  };
   private readerSeq = 0;
   private readonly readerPending = new Map<number, { child: ChildProcess; resolve: (value: unknown) => void; reject: (error: Error) => void }>();
-  private readerIdleTimer: NodeJS.Timeout | null = null;
   private readonly readCache = new Map<string, { at: number; value: unknown }>();
   private readonly readInflight = new Map<string, Promise<unknown>>();
   private readonly keySeq = new Map<string, number>();
@@ -98,19 +113,20 @@ export class ReaderPool {
   private cacheEpoch = 0;
   private closed = false;
 
-  private ensureReader(): ChildProcess {
-    if (this.readerChild && this.readerChild.connected && this.readerChild.exitCode === null && this.readerChild.signalCode === null) {
-      return this.readerChild;
+  private ensureReader(role: Role): ChildProcess {
+    const slot = this.roles[role];
+    if (slot.child && slot.child.connected && slot.child.exitCode === null && slot.child.signalCode === null) {
+      return slot.child;
     }
     const env: NodeJS.ProcessEnv = { ...process.env };
     if (!env.UV_THREADPOOL_SIZE) env.UV_THREADPOOL_SIZE = '64';
     const child = forkReader(env);
-    this.readerChild = child;
+    slot.child = child;
     this.readers.add(child);
     const failAll = (error: Error) => {
-      if (this.readerChild === child) {
-        this.readerChild = null;
-        if (this.readerIdleTimer) { clearTimeout(this.readerIdleTimer); this.readerIdleTimer = null; }
+      if (slot.child === child) {
+        slot.child = null;
+        if (slot.idle) { clearTimeout(slot.idle); slot.idle = null; }
       }
       for (const [id, pending] of this.readerPending) {
         if (pending.child !== child) continue;
@@ -118,14 +134,15 @@ export class ReaderPool {
         pending.reject(error);
       }
     };
-    child.on('message', (reply: { id?: number; value?: unknown; error?: Failure }) => {
+    child.on('message', (reply: { id?: number; value?: unknown; error?: Failure; acpFacts?: { agent: string; facts: AcpFacts } }) => {
+      if (reply?.acpFacts && typeof reply.acpFacts.agent === 'string') { this.onFacts?.(reply.acpFacts.agent, reply.acpFacts.facts); return; }
       if (!reply || typeof reply !== 'object' || typeof reply.id !== 'number') return;
       const pending = this.readerPending.get(reply.id);
       if (!pending) return;
       this.readerPending.delete(reply.id);
       if ('error' in reply && reply.error) pending.reject(raised(reply.error));
       else pending.resolve(reply.value);
-      this.scheduleReaderReap();
+      this.scheduleReaderReap(role);
     });
     child.once('error', error => {
       if (!child.pid) this.readers.delete(child);
@@ -140,22 +157,30 @@ export class ReaderPool {
     return child;
   }
 
-  private scheduleReaderReap(): void {
-    if (this.readerIdleTimer) { clearTimeout(this.readerIdleTimer); this.readerIdleTimer = null; }
-    if (!this.readerChild || this.readerPending.size > 0) return;
-    const target = this.readerChild;
-    this.readerIdleTimer = setTimeout(() => {
-      this.readerIdleTimer = null;
-      if (this.readerChild !== target || this.readerPending.size > 0) return;
+  /** Whether a call to `child` is still waiting on its answer. */
+  private busy(child: ChildProcess): boolean {
+    for (const pending of this.readerPending.values()) if (pending.child === child) return true;
+    return false;
+  }
+
+  private scheduleReaderReap(role: Role): void {
+    const slot = this.roles[role];
+    if (slot.idle) { clearTimeout(slot.idle); slot.idle = null; }
+    if (!slot.child || this.busy(slot.child)) return;
+    const target = slot.child;
+    slot.idle = setTimeout(() => {
+      slot.idle = null;
+      if (slot.child !== target || this.busy(target)) return;
       this.retireReader(target);
     }, ReaderPool.READER_IDLE_MS);
-    this.readerIdleTimer.unref?.();
+    slot.idle.unref?.();
   }
 
   retireReader(child: ChildProcess): void {
-    if (this.readerChild === child) {
-      this.readerChild = null;
-      if (this.readerIdleTimer) { clearTimeout(this.readerIdleTimer); this.readerIdleTimer = null; }
+    for (const slot of Object.values(this.roles)) {
+      if (slot.child !== child) continue;
+      slot.child = null;
+      if (slot.idle) { clearTimeout(slot.idle); slot.idle = null; }
     }
     if (child.exitCode !== null || child.signalCode !== null) return;
     try {
@@ -172,7 +197,7 @@ export class ReaderPool {
   }
 
   retireIfIdle(): void {
-    if (this.readerChild && this.readerPending.size === 0) this.retireReader(this.readerChild);
+    for (const slot of Object.values(this.roles)) if (slot.child && !this.busy(slot.child)) this.retireReader(slot.child);
   }
 
   private nextKeySeq(key: string): number {
@@ -344,9 +369,10 @@ export class ReaderPool {
 
   private ask(call: keyof Calls, args: unknown[], limit: number | null): Promise<unknown> {
     if (this.closed) return Promise.reject(new PolyError('unavailable', 'Poly is stopping.'));
-    if (call === 'history' && args[0] === 'claude') return this.readAlone(call, args);
-    if (this.readerIdleTimer) { clearTimeout(this.readerIdleTimer); this.readerIdleTimer = null; }
-    const child = this.ensureReader();
+    const role: Role = INDEX_CALLS.has(call) ? 'index' : 'reader';
+    const slot = this.roles[role];
+    if (slot.idle) { clearTimeout(slot.idle); slot.idle = null; }
+    const child = this.ensureReader(role);
     const id = ++this.readerSeq;
     return new Promise<unknown>((resolve, reject) => {
       const timer = limit === null ? null : setTimeout(() => {
@@ -372,44 +398,16 @@ export class ReaderPool {
     });
   }
 
-  /**
-   * Claude's full History listing reads in a dedicated child with libuv's threadpool raised to
-   * 1024 and exits once it answers; every other read reuses the warm reader (`ensureReader`).
-   */
-  private readAlone(call: keyof Calls, args: unknown[]): Promise<unknown> {
-    const child = forkReader({ ...process.env, UV_THREADPOOL_SIZE: '1024' });
-    this.readers.add(child);
-    return new Promise((resolve, reject) => {
-      child.on('message', (reply: { id?: number; value?: unknown; error?: Failure }) => {
-        if (reply?.id !== 1) return;
-        if (reply.error) reject(raised(reply.error));
-        else resolve(reply.value);
-        this.retireReader(child);
-      });
-      child.once('error', error => {
-        if (!child.pid) this.readers.delete(child);
-        reject(error);
-      });
-      child.once('exit', (code, signal) => {
-        this.readers.delete(child);
-        reject(this.closed ? new PolyError('unavailable', 'Poly is stopping.') : new Error(`Poly's reading of the sessions ended before it answered (${code ?? signal}).`));
-      });
-      child.send({ id: 1, call, args }, error => {
-        if (!error) return;
-        reject(error);
-        this.retireReader(child);
-      });
-    });
-  }
-
   readCall(call: string, ...args: unknown[]): Promise<unknown> {
     return this.ask(call as keyof Calls, args, null);
   }
 
   close(): Promise<void>[] {
     this.closed = true;
-    if (this.readerIdleTimer) { clearTimeout(this.readerIdleTimer); this.readerIdleTimer = null; }
-    this.readerChild = null;
+    for (const slot of Object.values(this.roles)) {
+      if (slot.idle) { clearTimeout(slot.idle); slot.idle = null; }
+      slot.child = null;
+    }
     for (const [id, pending] of this.readerPending) {
       this.readerPending.delete(id);
       pending.reject(new PolyError('unavailable', 'Poly is stopping.'));

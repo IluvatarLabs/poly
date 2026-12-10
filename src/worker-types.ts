@@ -114,6 +114,18 @@ export interface ProviderEvent { replyEnded?: true }
  */
 export interface WorkerConfig { side?: boolean }
 /**
+ * An ACP agent's MCP servers for its session, as the protocol's `McpServerStdio` (`session-setup.mdx`): only those the
+ * user switched on for that agent (Message other chats, `poly-chats`; computer use, `poly-cua`), given on `session/new`,
+ * `session/load`, `session/resume` and `session/fork`. Absent: none.
+ */
+export interface WorkerConfig { mcpServers?: AcpMcpServer[] }
+export interface AcpMcpServer { name: string; command: string; args: string[]; env: { name: string; value: string }[] }
+/**
+ * An ACP agent's picks made while it works (model, effort, other selectors and the permission choice), applied to its
+ * session at once by `session/set_config_option`, which the protocol lets a client send while the agent works.
+ */
+export interface AdapterControls { setSelection?(input: Partial<TurnInput>): Promise<unknown> }
+/**
  * A Claude Code sub-agent continued as a session of its own runs as its own agent type, by the CLI's own
  * `--agent` (`sdk.d.ts`, `Options.agent`), at every start of its process.
  */
@@ -443,7 +455,7 @@ export type ParentMessage =
    * waiting messages' `steer` ids as `ids` and answers `string[]`, those the agent dropped; `send-now` takes one
    * such id as `ids` and answers `SendNowOutcome`.
    */
-  | { type: 'control'; id: string; op: 'stop-task' | 'stop-all' | 'task-output' | 'subagent' | 'set-option' | 'mcp-status' | 'mcp-reconnect' | 'take-back' | 'send-now' | 'approve-denied' | 'message-subagent' | 'review-hooks' | 'compose-goal' | 'remote-control' | 'set-mode' | 'memory-mode'; arg?: string; value?: string; sub?: string; agents?: boolean; ids?: string[]; images?: string[] }
+  | { type: 'control'; id: string; op: 'stop-task' | 'stop-all' | 'task-output' | 'subagent' | 'set-option' | 'mcp-status' | 'mcp-reconnect' | 'take-back' | 'send-now' | 'approve-denied' | 'message-subagent' | 'review-hooks' | 'compose-goal' | 'remote-control' | 'set-mode' | 'set-selection' | 'memory-mode'; arg?: string; value?: string; sub?: string; agents?: boolean; ids?: string[]; images?: string[] }
   | { type: 'cancel' }
   | { type: 'close' };
 
@@ -475,6 +487,13 @@ export type ChildMessage =
   | { type: 'folders'; taken: boolean }
   /** As `WorkerCallbacks.server`, once at the process's start. */
   | { type: 'server'; report: ServerAuth | null }
+  /** What an ACP agent's `initialize` said of it (`acp.ts` `AcpFacts`), kept by the engine for its `AgentInfo`. */
+  | { type: 'facts'; agent: string; facts: import('./acp.ts').AcpFacts }
+  /**
+   * An ACP agent's context reading (`usage_update`) while no turn runs: the meter shows it until the next turn's
+   * (`src/engine.ts`, `ChatEntry.idleContext`).
+   */
+  | { type: 'context'; context: import('./contract.ts').ContextReading; spend: import('./contract.ts').Spend | null }
   /** As `WorkerCallbacks.folder`, whenever it comes: the chat follows its session there (`engine.ts` `follow`). */
   | { type: 'folder'; folder: string }
   /** Claude Code's Remote Control as it now stands, or the CLI's words where it could not be turned on or off. */

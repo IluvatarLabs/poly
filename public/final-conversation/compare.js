@@ -38,6 +38,23 @@ function agentNameOf(id, project = null) {
   return list.find(item => item.id === id)?.name || ({ claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity' }[id] ?? String(id || 'Agent'));
 }
 
+// An ACP agent other than Antigravity (whose effort and mode are Poly's own fields): its effort, mode and other choices
+// are its picks by selector id (`Selection.options`).
+function isGenericAcp(id, project = null) {
+  return id !== 'antigravity' && agentsForProject(project).find(item => item.id === id)?.kind === 'acp';
+}
+
+// Such an agent's Settings defaults for its picks (Settings › Agents, `agentDefaults[agent].options`, over New chats start
+// with's where that names it), as a side chat takes them (`side.js` `settingsDefaultFor`); null for none or another agent.
+function defaultOptionsFor(id, project = null) {
+  if (!isGenericAcp(id, project)) return null;
+  const host = settingsForHost(project?.connection || null);
+  const options = { ...(host?.start?.agent === id ? host.start.options : null), ...host?.agentDefaults?.[id]?.options };
+  return Object.keys(options).length ? options : null;
+}
+const withOptions = (target, options) => (options ? { ...target, options: { ...options } } : target);
+const listed = names => (names.length < 3 ? names.join(' and ') : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`);
+
 function cleanModel(model) {
   if (!model) return '';
   const at = String(model).lastIndexOf('@');
@@ -246,18 +263,20 @@ function defaultTargetsFor(project, sourceChatId) {
 
   const activeSel = sourceChatId && page.state.chat?.id === sourceChatId ? page.state.chat.selection : null;
   const firstAgent = activeSel?.agent || host?.start?.agent || fallback[0] || 'claude';
-  const first = {
+  // An ACP agent's picks come as its model and effort do: the chat's, else its Settings defaults.
+  const ownOptions = activeSel?.options && Object.keys(activeSel.options).length && isGenericAcp(firstAgent, project) ? activeSel.options : null;
+  const first = withOptions({
     agent: firstAgent,
     model: activeSel?.model ?? (host?.start?.agent === firstAgent ? host.start.model : null) ?? null,
     effort: activeSel?.effort ?? (host?.start?.agent === firstAgent ? host.start.effort : null) ?? null,
-  };
+  }, ownOptions || defaultOptionsFor(firstAgent, project));
   const secondAgent = fallback.find(id => id !== firstAgent) || firstAgent;
   const secondDef = host?.agentDefaults?.[secondAgent];
-  const second = {
+  const second = withOptions({
     agent: secondAgent,
     model: secondDef?.model ?? null,
     effort: secondDef?.effort ?? null,
-  };
+  }, defaultOptionsFor(secondAgent, project));
   return { targets: [first, second], orderedAgents: fallback, agentDefaults: host?.agentDefaults || {} };
 }
 
@@ -326,11 +345,23 @@ export async function openCompareDialog(options = {}) {
         ...(removeBtn ? [removeBtn] : []),
       );
       if (typeof page.models?.control === 'function') {
+        // `acpOptions`, `modes`: an ACP agent's own effort and mode, picked into `options` with its other picks; `full`: its
+        // launch Full access (OpenCode's, Kilo's) in the mode menu, sent as the target's `approval`.
         slot.control = page.models.control(pickerHost, {
           value: slot.value,
           connection,
           projectId: project.id,
-          onChange: next => { slot.value = { ...next }; },
+          acpOptions: true,
+          modes: true,
+          full: true,
+          onChange: next => {
+            // Another agent starts on its Settings picks where "When switching agents" says Settings defaults, as a side
+            // chat's switch does (`side.js` `selectModel`); the control starts it on none.
+            const seeded = next.agent !== slot.value.agent && page.store.get('switch-defaults', 'settings') !== 'cli' ? defaultOptionsFor(next.agent, project) : null;
+            slot.value = withOptions({ ...next }, seeded);
+            if (seeded) slot.control?.set(slot.value);
+            syncShared();
+          },
         });
       } else {
         pickerHost.textContent = agentNameOf(slot.value.agent, project);
@@ -338,6 +369,7 @@ export async function openCompareDialog(options = {}) {
       return row;
     }));
     addBtn.hidden = slots.length >= 3;
+    syncShared();
   }
 
   function addSlot() {
@@ -345,7 +377,7 @@ export async function openCompareDialog(options = {}) {
     const used = new Set(slots.map(s => s.value.agent));
     const nextAgent = orderedAgents.find(id => !used.has(id)) || orderedAgents[0] || 'claude';
     const def = agentDefaults?.[nextAgent];
-    slots.push({ value: { agent: nextAgent, model: def?.model ?? null, effort: def?.effort ?? null }, control: null });
+    slots.push({ value: withOptions({ agent: nextAgent, model: def?.model ?? null, effort: def?.effort ?? null }, defaultOptionsFor(nextAgent, project)), control: null });
     renderSlots();
   }
 
@@ -395,6 +427,14 @@ export async function openCompareDialog(options = {}) {
 
   // Workspace isolation selector (Isolated worktrees vs Shared folder).
   const modeRadios = [];
+  const chooseMode = value => {
+    isolationMode = value;
+    for (const item of modeRadios) {
+      item.radio.checked = item.value === isolationMode;
+      item.card.classList.toggle('is-selected', item.value === isolationMode);
+    }
+    syncCarryVisibility();
+  };
   const makeMode = (value, title, desc, disabled, tooltip) => {
     const radio = el('input', {
       type: 'radio',
@@ -402,12 +442,9 @@ export async function openCompareDialog(options = {}) {
       value,
       checked: isolationMode === value,
       disabled,
-      onchange: () => {
-        isolationMode = value;
-        for (const item of modeRadios) item.card.classList.toggle('is-selected', item.value === isolationMode);
-        syncCarryVisibility();
-      },
+      onchange: () => chooseMode(value),
     });
+    const words = el('span', { class: 'compare-mode-desc' }, desc);
     const card = el('label', {
       class: `compare-mode-card${isolationMode === value ? ' is-selected' : ''}${disabled ? ' is-disabled' : ''}`,
       title: tooltip,
@@ -415,12 +452,32 @@ export async function openCompareDialog(options = {}) {
       radio,
       el('span', { class: 'compare-mode-copy' },
         el('span', { class: 'compare-mode-title' }, title),
-        el('span', { class: 'compare-mode-desc' }, desc),
+        words,
       ),
     );
-    modeRadios.push({ value, card });
+    modeRadios.push({ value, card, radio, words, desc, tooltip });
     return card;
   };
+  // Shared folder runs each agent read-only, which Poly keeps only where the agent has a read-only mode: Claude Code's
+  // and Codex's own, Antigravity's plan mode (`src/acp.ts` `antigravityModeFor`), another ACP agent's `AgentInfo.modes.read`.
+  // With an agent chosen that has none, the choice is off and names it, so that Shared never promises what an agent would
+  // not keep; an isolated worktree, where there is one, is chosen instead.
+  const readsOnly = id => id === 'claude' || id === 'codex' || id === 'antigravity'
+    || Boolean(agentsForProject(project).find(item => item.id === id)?.modes?.read);
+  const unshared = () => {
+    const lacking = [...new Set(slots.map(slot => slot.value.agent).filter(id => !readsOnly(id)))];
+    return lacking.length ? `${listed(lacking.map(id => agentNameOf(id, project)))} ${lacking.length === 1 ? 'has' : 'have'} no read-only mode` : '';
+  };
+  function syncShared() {
+    const shared = modeRadios.find(item => item.value === 'shared');
+    if (!shared) return;
+    const reason = unshared();
+    shared.radio.disabled = Boolean(reason);
+    shared.card.classList.toggle('is-disabled', Boolean(reason));
+    shared.words.textContent = reason || shared.desc;
+    shared.card.title = reason || shared.tooltip;
+    if (reason && isolationMode === 'shared' && worktreeAvailable) chooseMode('worktree');
+  }
   const modeField = el('div', { class: 'field' },
     el('span', null, 'Workspace isolation'),
     el('div', { class: 'compare-mode-grid', role: 'radiogroup', 'aria-label': 'Workspace isolation' },
@@ -444,6 +501,7 @@ export async function openCompareDialog(options = {}) {
     carryRow,
   );
   syncCarryVisibility();
+  syncShared();
 
   const promptInput = el('textarea', {
     class: 'input compare-prompt',
@@ -486,12 +544,18 @@ export async function openCompareDialog(options = {}) {
         promptInput.focus();
         throw new Error('Enter a prompt to send to each agent.');
       }
+      // No worktree to be had, and an agent chosen that cannot be kept read-only: said, and nothing is made.
+      const reason = isolationMode === 'shared' ? unshared() : '';
+      if (reason) throw new Error(`${reason}, so this folder can't be shared read-only. Choose another agent.`);
       const targets = slots.map(slot => ({
         agent: slot.value.agent,
         model: slot.value.model ?? null,
         effort: slot.value.effort ?? null,
         access: isolationMode === 'shared' ? 'read' : 'edit',
         label: labelForTarget(slot.value, project),
+        // An ACP agent's picks by selector id: its effort, its mode and its other choices.
+        ...(isGenericAcp(slot.value.agent, project) && slot.value.options && Object.keys(slot.value.options).length ? { options: slot.value.options } : {}),
+        ...(isGenericAcp(slot.value.agent, project) && slot.value.approval === 'full' ? { approval: 'full' } : {}),
       }));
       const query = connection ? `?connection=${enc(connection)}` : '';
       const created = await page.post(`/api/compare${query}`, {
@@ -540,7 +604,9 @@ function installGlobalEntries() {
       title: keyHint ? `Compare agents… (${keyHint})` : 'Compare agents…',
       onclick: () => openCompareDialog().catch(shell.fail),
     }, compareIcon());
-    const syncBarButton = () => { compareBtn.hidden = !page.state.project; };
+    // Shown or hidden only where that changes: the panes measure the window's controls at every such write
+    // (`core.js` `watchBar`).
+    const syncBarButton = () => { if (compareBtn.hidden !== !page.state.project) compareBtn.hidden = !page.state.project; };
     barEnd.prepend(compareBtn);
     syncBarButton();
     page.on('route', syncBarButton);

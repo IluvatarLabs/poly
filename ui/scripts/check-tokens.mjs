@@ -6,6 +6,8 @@
  *     - text: --fg and --fg-strong >= 4.5:1, and secondary text (--fg-muted, --fg-faint) >= 7:1, against --bg,
  *       --sidebar and --surface-raised; secondary text >= 4.5:1 on a selected row (--list-active); --link, --success,
  *       --warn and --danger >= 4.5:1; --accent >= 2.6:1 against --bg (preventing faint selection-color accents);
+ *       Poly Dark's and Light's --syntax-* code colours >= 4.5:1 against --code-bg; each offered agent's --agent-* colour
+ *       square >= 3:1 against --bg, --sidebar and --surface-raised, with Increase contrast too, no two within 0.08 in OKLab;
  *     - lines, against --bg, --sidebar and --surface-raised: by default --border >= 1.15:1, --border-strong and
  *       --input-border >= 1.4:1, keeping dividers subtle without disappearing: 1.15 matches classic dark-theme hairlines
  *       (VS Code Dark Modern's #2B2B2B is 1.16 on its editor), and 1.4 matches VS Code's input edges (Dark Modern 1.49,
@@ -396,6 +398,95 @@ for (const [label, maps, checks] of [['contrast', themeMaps, CONTRAST_CHECKS], [
   }
 }
 
+// Each agent Poly offers (`src/contract.ts` AGENTS, `src/providers.ts` HARNESSES) has its own colour for Settings ›
+// Appearance › "Mark agents by" Color (`styles.css` `--agent-*`), set in Poly Dark's and Light's roots, each used by
+// the one rule that colours that agent's empty mark and colour square. An agent Poly does not offer (added by the
+// person) has the unknown agent's square, the colour of the rules for any `.agent-mark:empty` and colour mark's
+// `.agent-logo`. Each of these squares is >= 3:1 (WCAG's non-text floor) on every ground of every theme, with Increase
+// contrast too, and no two alike: at least 0.08 apart in OKLab, where the default and Increase contrast set no
+// `--agent-*` of their own and a theme sets none.
+const offeredAgents = [
+  ...(/export const AGENTS = \[([^\]]*)\]/.exec(readFileSync(join(ROOT, 'src', 'contract.ts'), 'utf8'))?.[1].match(/[a-z0-9-]+/g) ?? []),
+  ...[...(/const HARNESSES: Harness\[\] = \[([\s\S]*?)\n\];/.exec(readFileSync(join(ROOT, 'src', 'providers.ts'), 'utf8'))?.[1] ?? '')
+    .matchAll(/^\s*\{ id: '([a-z0-9-]+)'/gm)].map(match => match[1]),
+];
+if (offeredAgents.length < 3) errors.push(`[agent-colour] could not read the agents Poly offers from src/contract.ts and src/providers.ts (${offeredAgents.length} found)`);
+const oklab = colour => {
+  const [r, g, b] = [colour.r, colour.g, colour.b].map(c => c / 255).map(c => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
+  const [l, m, s] = [0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b, 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b,
+    0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b].map(Math.cbrt);
+  return [0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s, 1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s,
+    0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s];
+};
+const markRules = styleBlocks.map(block => ({ selector: block.selector.replace(/\s+/g, ' '), background: block.props.background }));
+for (const [mode, base] of [['dark', darkBase], ['light', lightBase]]) {
+  for (const agent of offeredAgents) if (!base[`--agent-${agent}`]) errors.push(`[agent-colour] styles.css ${mode}: no --agent-${agent} for an agent Poly offers`);
+}
+for (const token of new Set([...Object.keys(darkBase), ...Object.keys(lightBase)].filter(name => name.startsWith('--agent-')))) {
+  const agent = token.slice('--agent-'.length);
+  if (!markRules.some(({ selector, background }) => background === `var(${token})` && selector.includes(`.agent-mark.agent-${agent}:empty`)
+    && selector.includes(`:root[data-agent-marks="color"] .agent-logo[data-agent="${agent}"]`))) {
+    errors.push(`[agent-colour] styles.css sets ${token}, but no rule gives it to .agent-mark.agent-${agent}:empty and :root[data-agent-marks="color"] .agent-logo[data-agent="${agent}"]`);
+  }
+}
+const unknownSquare = [...new Set(['.agent-mark:empty', ':root[data-agent-marks="color"] .agent-logo'].map(selector => {
+  const background = markRules.find(rule => rule.selector === selector && rule.background)?.background;
+  if (!background) errors.push(`[agent-colour] styles.css: no background for the unknown agent's square, ${selector}`);
+  return background;
+}).filter(Boolean))];
+const apartOf = (x, y) => { const [p, q] = [x, y].map(oklab); return Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]); };
+let agentPairs = 0;
+for (const [label, maps] of [['agent-colour', themeMaps], ['agent-colour-more', moreMaps]]) for (const id of EXPECTED_THEMES) {
+  const tokens = maps.get(id);
+  if (!tokens) continue;
+  const agents = [];
+  for (const agent of offeredAgents) {
+    const value = resolveColor(`var(--agent-${agent})`, tokens);
+    const colour = parseHexColor(value);
+    if (!colour || colour.a < 1) errors.push(`[${label}] ${id}: --agent-${agent} (${value}) is not an opaque colour`);
+    else agents.push([`--agent-${agent} (${value})`, colour]);
+  }
+  for (let i = 0; i < agents.length; i += 1) for (let j = i + 1; j < agents.length; j += 1) {
+    const [[a, x], [b, y]] = [agents[i], agents[j]];
+    agentPairs += 1;
+    const apart = apartOf(x, y);
+    if (apart < 0.08) errors.push(`[${label}] ${id}: ${a} and ${b} are ${apart.toFixed(3)} apart in OKLab (min 0.08)`);
+  }
+  for (const ground of GROUNDS) {
+    const under = parseHexColor(resolveColor(`var(${ground})`, tokens));
+    if (!under) { errors.push(`[${label}] ${id}: could not read ${ground}`); continue; }
+    // The unknown agent's square as drawn on this ground, laid over it where its colour lets the ground through.
+    const unknown = [];
+    for (const background of unknownSquare) {
+      const value = resolveColor(background, tokens);
+      const colour = parseHexColor(value);
+      if (!colour) errors.push(`[${label}] ${id}: could not read the unknown agent's square, ${background}`);
+      else unknown.push([`the unknown agent's square, ${background} (${value})`, compositeOver(colour, under)]);
+    }
+    for (const [name, colour] of [...agents, ...unknown]) {
+      const ratio = (Math.max(relativeLuminance(colour), relativeLuminance(under)) + 0.05) / (Math.min(relativeLuminance(colour), relativeLuminance(under)) + 0.05);
+      checkedPairs += 1;
+      if (ratio < 3) errors.push(`[${label}] ${id}: ${name} on ${ground} = ${ratio.toFixed(2)}:1 (min 3:1)`);
+    }
+    for (const [a, x] of unknown) for (const [b, y] of agents) {
+      agentPairs += 1;
+      const apart = apartOf(x, y);
+      if (apart < 0.08) errors.push(`[${label}] ${id}: ${a} on ${ground} and ${b} are ${apart.toFixed(3)} apart in OKLab (min 0.08)`);
+    }
+  }
+}
+
+// Poly Dark's and Light's code colours on their code blocks' ground (`chat.css` `.code-block`), each >= 4.5:1 as text is.
+const SYNTAX = ['text', 'keyword', 'string', 'comment', 'number', 'function', 'property'].map(name => `--syntax-${name}`);
+for (const id of ['poly-dark', 'poly-light']) for (const token of SYNTAX) {
+  const tokens = themeMaps.get(id);
+  const [fgVal, bgVal] = [resolveVar(token, tokens), resolveVar('--code-bg', tokens)];
+  const ratio = fgVal && bgVal ? contrastRatio(fgVal, bgVal) : null;
+  checkedPairs += 1;
+  if (ratio === null) errors.push(`[syntax] ${id}: could not read ${token} (${fgVal}) on --code-bg (${bgVal})`);
+  else if (ratio < 4.5) errors.push(`[syntax] ${id}: ${token} (${fgVal}) on --code-bg (${bgVal}) = ${ratio.toFixed(2)}:1 (min 4.5:1)`);
+}
+
 // Increase contrast over the Colors dialog's Contrast (`theme.js` `MORE_FLOOR`): a person's own lines are drawn at the
 // stronger of theirs and a floor, a share of the text mixed into the page, which must reach Increase contrast's 1.5:1
 // and 2:1 on every ground of every theme of its mode.
@@ -615,6 +706,6 @@ if (errors.length > 0) {
 
 console.log(
   `check:tokens OK: ${EXPECTED_THEMES.length} themes' tokens (${checkedPairs} pairs: text >= 4.5:1, secondary text >= 7:1, accent >= 2.6:1, lines >= 1.15:1 and 1.4:1, with Increase contrast >= 1.5:1 and 2:1); `
-  + `${EXPECTED_THEMES.length} theme cards with their three colours (--card-accent on --card-bg >= 4.5:1); Increase contrast's floor over Colors' Contrast on every theme; ${cssFiles.length} sheets' braces balanced; `
+  + `${EXPECTED_THEMES.length} theme cards with their three colours (--card-accent on --card-bg >= 4.5:1); Increase contrast's floor over Colors' Contrast on every theme; ${offeredAgents.length} agents' colours and the unknown agent's square >= 3:1 on every ground and ${agentPairs} pairs >= 0.08 apart; ${cssFiles.length} sheets' braces balanced; `
   + `${sizesChecked} font sizes written in ${cssFiles.length} sheets and ${jsFiles.length} scripts >= 12px or a token; ${captionRules} 12 px selectors, each on a caption; ${pendingSeen.size} pending 12 px exceptions. The page as drawn is not checked.`,
 );

@@ -397,8 +397,15 @@
   & :is(.card-note, .question-own) { height: 28px; min-width: 0; padding: 0 8px; border: 1px solid var(--input-border, var(--border-strong)); border-radius: var(--radius-md); background: var(--input-bg); color: var(--fg); font-size: var(--text-sm); }
   & :is(.card-note, .question-own)::placeholder { color: var(--fg-faint); }
   & :is(.card-note, .question-own):focus { outline: none; border-color: var(--focus); }
+  /* A lasting choice (`final-tasks/cards.js` `approvalCard`): a row of the list above the card's buttons, as the CLIs'
+     prompts list them; a faint tint of the ink, quieter than Deny and never an outline (Orca's tool prompts); its rules
+     as the replies' inline code; its digit at its end. */
   & .card-choices { display: flex; flex-direction: column; gap: 4px; }
-  & .card-choice { justify-content: flex-start; height: auto; min-height: 28px; padding: 4px 12px; white-space: normal; overflow-wrap: anywhere; text-align: left; font-weight: var(--weight); }
+  & .card-choice { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 32px; padding: 6px 12px; border: 0; border-radius: var(--radius-md); background: color-mix(in srgb, var(--fg) 6%, transparent); color: var(--fg); font-size: var(--text-sm); line-height: 20px; text-align: left; transition: background var(--basic) ease; }
+  & .card-choice:hover:enabled { background: color-mix(in srgb, var(--fg) 11%, transparent); }
+  & .card-choice:active:enabled { background: color-mix(in srgb, var(--fg) 15%, transparent); }
+  & .card-choice-words { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  & .card-choice code { padding: 0 4px; border-radius: var(--radius-xs); background: var(--code-inline-bg); font-family: var(--mono); font-size: var(--code-size); }
   & .card-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
   & .key-hint { font-family: var(--font); font-size: var(--text-xs); color: var(--fg-muted); }
   & .question { display: flex; flex-direction: column; gap: 4px; margin: 0; padding: 0; border: 0; }
@@ -543,10 +550,15 @@
   & .on-chip { background: var(--chip-bg); color: var(--fg); }
   & .on-chip > .icon-close { width: 12px; height: 12px; color: var(--fg-muted); }
   & .on-chip:hover > .icon-close { color: var(--fg); }
+  /* A Read only or Plan the agent has no mode of its own for, so not applied (`composer.js` `drawCarried`): warning ink. */
+  & .on-chip.unmet > .icon:first-child, & .on-chip.unmet .on-chip-word { color: var(--warning); }
   /* Dictate button beside Send (`final-media/controls.js`); switches to a danger-coloured stop square while recording. */
   & .media-dictate[data-state="recording"] { color: var(--danger); }
   & .media-dictate[data-state="recording"] .icon { fill: currentColor; stroke: none; }
   & .media-dictate[aria-busy="true"] { opacity: .6; }
+  /* Input level while dictating, left of the stop square, newest bar at the right (`final-media/controls.js`). */
+  & .media-level { display: inline-flex; align-items: center; gap: 2px; height: 16px; margin-inline-end: 4px; color: var(--fg-muted); }
+  & .media-level > i { width: 2px; height: 2px; border-radius: 1px; background: currentColor; transition: height 80ms linear; }
   &.model-control:not(.picker-popover) { display: inline-flex; align-items: center; gap: 4px; }
   & .where-word { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   & .composer-chip.unused { opacity: .5; }
@@ -683,7 +695,26 @@
   & .picker-row[aria-selected="true"] .picker-row-name { color: var(--fg-strong); font-weight: 500; }
   & .picker-row-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   & .picker-row-tag { margin-left: auto; font-size: var(--text-sm); color: var(--fg-muted); white-space: nowrap; }
+  /* While searching, each match's provider at its right ("Z.AI Coding Plan", "OpenRouter · Z.ai"); a free model's "Free". */
+  & .picker-row-where { flex: none; margin-left: auto; padding-left: 4px; font-size: var(--text-sm); color: var(--fg-muted); white-space: nowrap; }
+  & .picker-row-where + .picker-row-tag { margin-left: 0; }
+  & .picker-row-tag.picker-row-free { color: var(--success, var(--fg-muted)); }
   & .picker-empty { margin: 4px 8px; color: var(--fg-muted); }
+  /* The search and, beside it, the one refresh of every agent's providers and models (`model-picker.js` `refreshLists`). */
+  & .picker-head { display: flex; align-items: center; gap: 4px; }
+  & .picker-head > .picker-search { flex: 1 1 auto; }
+  & .picker-refresh { flex: none; width: 28px; height: 28px; color: var(--fg-muted); }
+  /* Inside an agent's list (OpenCode's dialog): "Recent" and each provider's name, its plan marked; a gateway's makers
+     folded, each a row with its count that opens in place. */
+  & .picker-group { display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 8px; color: var(--fg-muted); font-size: var(--text-sm); font-weight: 500; }
+  & .picker-group-tag { padding: 0 6px; border-radius: 9999px; background: var(--chip-bg); color: var(--fg-muted); font-size: var(--text-sm); font-weight: 400; line-height: 20px; }
+  & .picker-family > .icon { visibility: visible; color: var(--fg-muted); rotate: -90deg; transition: rotate 120ms ease; }
+  & .picker-family[aria-expanded="true"] > .icon { rotate: 0deg; }
+  & .picker-family .picker-row-name { color: var(--fg-muted); }
+  & .picker-row.picker-in-family { padding-left: 26px; }
+  /* Figure 1's folds ("54 more free models", "11 more makers…") in the secondary ink, and figure 2's count of matches. */
+  & .picker-more .picker-row-name { color: var(--fg-muted); }
+  & .picker-count { font-size: var(--text-xs); }
   & .picker-foot { margin-top: 4px; border-top: 1px solid var(--border); border-radius: 0 0 12px 12px; }
   & .picker-foot .picker-row-name, & .picker-foot { color: var(--fg-muted); }
   /* Second footer row ("Add a provider…", `model-picker.js`): single rule above the footer, none between rows. */
@@ -733,7 +764,8 @@
 .composer-place .no-agent { display: flex; flex-direction: column; gap: var(--space-2); margin: 0 24px 16px; }
 .no-agent-head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-3); }
 .no-agent-head, .no-agent-line { margin: 0; color: var(--fg-muted); font-size: var(--text-sm); }
-.no-agent-list { margin: 0; padding: 0; list-style: none; border: 1px solid var(--border); border-radius: var(--radius-lg); }
+/* Every agent with an installer is listed; about six rows show and the rest scroll, so the box stays on screen. */
+.no-agent-list { max-height: min(292px, 36vh); margin: 0; padding: 0; overflow-y: auto; overscroll-behavior: contain; list-style: none; border: 1px solid var(--border); border-radius: var(--radius-lg); }
 .no-agent-row { display: flex; align-items: center; gap: var(--space-2); min-height: 44px; padding: 0 var(--space-2) 0 var(--space-3); color: var(--fg-strong); font-size: var(--text-base); }
 .no-agent-row + .no-agent-row { border-top: 1px solid var(--border); }
 .no-agent-free { color: var(--fg-muted); font-size: var(--text-sm); }
@@ -750,7 +782,7 @@
 /* A narrow card drops its key hints and stacks its buttons. */
 @container (max-width: 420px) {
   :where(.conversation) .card-actions { flex-direction: column; }
-  :where(.conversation) .card-actions .key-hint { display: none; }
+  :where(.conversation) :is(.card-actions, .card-choices) .key-hint { display: none; }
 }
 
 /* Find's marks, today's (`styles.css:214-215`). */
@@ -774,8 +806,6 @@
 }
 /* The plan's tools at the right of its head (`cards.js` `planActions`). */
 .conversation .plan-message-tools { display: flex; flex: none; gap: 2px; margin-left: auto; }
-/* A lasting choice stands in the card's row of choices (`final-tasks/cards.js`), its words wrapping within the card. */
-.conversation .card-actions > .card-choice { max-width: 100%; }
 
 /* ---- Plan usage rows (`usage.js` `drawGroups`): shared by the ring popover and right-panel section ------------------
    Each agent shows its logo, name and plan on one line, with quota windows underneath aligned via CSS subgrid (name,

@@ -13,18 +13,17 @@ import { promisify } from 'node:util';
 import {
   PolyError, type CuaControlAction, type CuaFrame, type CuaLiveStatus, type EngineEvent,
 } from '../contract.ts';
-import { callCuaSocket, cuaSocketPaths } from '../final-machines/cua-mcp.ts';
+import { callCuaSocket, CUA_HELPER_APP, cuaSocketPaths } from '../final-machines/cua-mcp.ts';
 import { invalid } from './engine-types.ts';
 
 const execFileAsync = promisify(execFile);
 
 /**
  * PolyCUA.app inside the Mac app, as the app gives it; none in the backup (`npm start`) or on another machine. Taken out
- * of the environment as this module loads, before the engine starts any process, so that no agent, shell or reader
- * inherits it.
+ * of the environment as the computer-use modules load, before the engine starts any process, so that no agent, shell or
+ * reader inherits it (`cua-mcp.ts` `CUA_HELPER_APP`).
  */
-const HELPER_APP = process.platform === 'darwin' ? process.env.POLY_CUA_APP || null : null;
-delete process.env.POLY_CUA_APP;
+const HELPER_APP = CUA_HELPER_APP;
 
 const VALID_ACTIONS = new Set<CuaControlAction>(['pause', 'resume', 'takeover', 'kill', 'open-permissions']);
 const PRIVACY_URLS: Record<'accessibility' | 'screenRecording', string> = {

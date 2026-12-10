@@ -165,6 +165,7 @@ export class CompareService {
         approval: validApproval(target.approval),
         speed,
         plan: target.plan === true,
+        ...(target.options && typeof target.options === 'object' && !Array.isArray(target.options) ? { options: { ...target.options } } : {}),
         ...(typeof target.label === 'string' && target.label.trim() ? { label: target.label.trim().slice(0, 120) } : {}),
       };
     });
@@ -292,6 +293,7 @@ export class CompareService {
           ...(item.target.approval ? { approval: item.target.approval } : {}),
           speed: item.target.speed ?? null,
           plan: item.target.plan === true,
+          ...(item.target.options ? { options: item.target.options } : {}),
         };
         await this.host.select(item.entry.id, selectionPatch);
         const titleText = `${baseTitle} · ${item.label}`.slice(0, 200);
@@ -333,6 +335,7 @@ export class CompareService {
             ...(item.target.approval ? { approval: item.target.approval } : {}),
             speed: item.target.speed ?? null,
             plan: item.target.plan === true,
+            ...(item.target.options ? { options: item.target.options } : {}),
           });
           sends[item.entry.id] = { ok: true, turn: answer.turn };
         } catch (error) {

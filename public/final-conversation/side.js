@@ -22,7 +22,7 @@ import { createCards } from '../cards.js';
 import { createContextRing, createIntake, createTaskList, fitBar, followUpMode, followUpRows, sendsBy, wentBack } from '../composer.js';
 import { chatViews, copySelection, createRail, createSteps, createTurns, pageView, placeIn, placeTop, sendsNow } from '../conversation.js';
 import { subagentName } from '../final-frame/agents.js';
-import { createPicker } from '../model-picker.js';
+import { confirmFull, createPicker, optionName } from '../model-picker.js';
 
 /** The `seq` where a side chat's own records begin: its first `selection` (`draw`). */
 const ownFrom = records => records.find(r => r.type === 'selection')?.seq ?? Infinity;
@@ -33,6 +33,9 @@ const baseNameOf = value => {
 };
 const AGENT_NAMES = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity' };
 const TERMINAL_AGENTS = new Set(['claude', 'codex', 'antigravity']);
+// Open in terminal: Claude Code's, Codex's and Antigravity's own resume, and any other agent's whose `AgentInfo.resume`
+// names its CLI's own resume command (the engine's `resume-command` answers from it).
+const resumesIn = (view, id) => TERMINAL_AGENTS.has(id) || Boolean(view.agents?.().find(item => item.id === id)?.resume);
 const PERMISSION = { cli: 'CLI settings', ask: 'Ask for approval', auto: 'Approve for me', full: 'Full access' };
 const PERMISSION_LINE = {
   claude: { ask: 'Asks before edits and commands', auto: 'Claude reviews and approves safe actions', full: 'Runs without asking (dangerous)' },
@@ -519,6 +522,7 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
   // agent session's `/api/chats/:id/select` endpoint, displaying live CLI default permissions.
   let picker = null;
   let drawPerms = () => {};
+  let cycleMode = () => false;
   let syncSelection = () => {};
   let offCliPerms = null;
   let destroyBarObserver = null;
@@ -600,24 +604,81 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
     const barObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(fit) : null;
     barObserver?.observe(bar);
     barObserver?.observe(actions);
-    // An ACP agent's settings list arriving brings its mode control (`acpMode`).
+    // An ACP agent's settings list arriving brings its mode control (`acpMode`) and its chips (`drawSelectors`).
     const offModelsFit = poly.on('models', () => { drawPerms(); requestAnimationFrame(fit); });
+    // Full access is in every agent's menu, its first pick on this Mac asked once (`confirmFull`); ⇧Tab reaches it only
+    // after that, as the message box's (`composer.js` `fullAccessConfirmed`).
+    const fullShown = () => poly.store.get('full-access-confirmed', false) === true;
+    // An ACP agent's modes that run without asking (`AgentInfo.fullModes`) are Full access in all but name: asked once as
+    // it is, ⇧Tab passing them by until then, and the control in Full access's amber while one is in force.
+    const fullModesOf = id => {
+      const listed = view.agents?.().find(item => item.id === id)?.fullModes;
+      return Array.isArray(listed) ? listed : [];
+    };
+    // An agent whose Full access is a launch setting of its own (OpenCode's, Kilo's: `AgentInfo.fullLaunch`), as the
+    // message box offers it (`composer.js` `launchFull`): on where chosen with neither Read only, Plan nor its own plan or
+    // read-only mode picked (`ownPlanPicked`'s rule, `src/providers.ts`).
+    const infoFor = id => view.agents?.().find(item => item.id === id) || null;
+    const launchFull = () => Boolean(view.isAcp?.(sel.agent)) && sel.agent !== 'antigravity' && infoFor(sel.agent)?.fullLaunch === true;
+    const launchBarred = () => {
+      const modes = infoFor(sel.agent)?.modes;
+      const picked = sel.options?.mode ?? sel.options?.modes;
+      return launchFull() && modes && picked && (picked === modes.plan || picked === modes.read) ? picked : null;
+    };
+    const launchOn = () => launchFull() && sel.approval === 'full' && sel.access !== 'read' && !sel.plan && !launchBarred();
+    // This session's live selectors while its process runs the agent picked (`engine.ts` `selectors`), else none, so that a
+    // switch not yet run shows the new agent's settings list (`composer.js` `liveSelectors`).
+    const liveSelectors = () => (session()?.selection?.agent === sel.agent ? session()?.selectors || [] : []);
     // An ACP agent's mode in the permissions control's place, as in the message box (`composer.js` `drawMode`): this
     // session's live selectors while its process runs the agent picked, else the agent's settings list.
-    const acpMode = () => {
-      const live = session()?.selection?.agent === sel.agent ? session()?.selectors || [] : [];
-      return hasNativePerms(sel.agent) ? null : picker?.acpMode(sel.agent, live) || null;
+    const acpMode = () => (hasNativePerms(sel.agent) ? null : picker?.acpMode(sel.agent, liveSelectors()) || null);
+    // An ACP agent's selectors, as the message box reads them (`composer.js` `acpSelectors`): its live session's, else its
+    // settings list's (`picker.acpSettings`); Antigravity's live ones alone.
+    const acpSelectors = () => {
+      if (!view.isAcp?.(sel.agent)) return [];
+      const live = liveSelectors();
+      if (live.length || sel.agent === 'antigravity') return live;
+      return picker?.acpSettings(sel.agent)?.selectors || [];
+    };
+    // An ACP agent's other select options, each a chip beside the effort, as in the message box (`composer.js`
+    // `drawSelectors`): all but the model, the mode and the effort control's own thought level (Antigravity's effort and
+    // mode are Poly's own controls). Off only while a send is on its way, as the mode control is: a turn running keeps them.
+    const selectors = make('span', 'composer-selectors');
+    const drawSelectors = () => {
+      const covered = sel.agent === 'antigravity' ? ['model', 'thought_level', 'mode'] : ['model', 'mode'];
+      const all = acpSelectors();
+      const effort = isGenericAcp(sel.agent) ? all.find(item => item.category === 'thought_level') : null;
+      selectors.replaceChildren(...all.filter(item => !covered.includes(item.category) && item !== effort).map(selector => {
+        const value = sel.options?.[selector.id] || selector.current;
+        const name = value ? optionName(selector.options.find(option => option.value === value)?.name || value, selector.name) : 'Default';
+        const chip = button('composer-chip', '', () => {
+          if (pending) return;
+          poly.ui.menu(chip, selector.options.map(option => ({ label: optionName(option.name, selector.name), detail: option.description || '', checked: option.value === value,
+            run: () => saveSelection({ options: { ...(sel.options || {}), [selector.id]: option.value } }) })));
+        });
+        chip.append(make('span', '', `${selector.name}: ${name}`), svg('chevron-down'));
+        chip.title = `${selector.name}: ${name}`;
+        chip.setAttribute('aria-haspopup', 'menu');
+        chip.disabled = pending;
+        return chip;
+      }));
     };
     drawPerms = () => {
+      drawSelectors();
       const native = hasNativePerms(sel.agent);
       const mode = acpMode();
       permissions.hidden = !native && !mode;
       if (mode) {
-        const { chosen, now } = mode.words(sel.options?.[mode.selector.id] || null);
-        const shown = now ? `${now} · ${chosen} chosen` : chosen;
+        const picked = sel.options?.[mode.selector.id] || null;
+        const { chosen, now } = mode.words(picked);
+        const launch = launchOn();
+        const shown = now ? `${now} · ${chosen} chosen` : launch ? `${chosen} · ${PERMISSION.full}` : chosen;
         permissionWord.textContent = shown;
-        permissions.classList.remove('full', 'unused');
-        permissions.title = `${mode.selector.name}: ${shown}`;
+        // The mode in force (the session's, else the pick, else the agent's own) one that runs without asking, or its launch
+        // Full access on: amber, as in the message box.
+        permissions.classList.toggle('full', !now && (launch || fullModesOf(sel.agent).includes(mode.now || picked || mode.standard)));
+        permissions.classList.remove('unused');
+        permissions.title = `${mode.selector.name}: ${shown} · ⇧Tab`;
         permissions.disabled = pending;
         readOnly.hidden = true;
         planMode.hidden = true;
@@ -632,7 +693,8 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
       permissionWord.textContent = word;
       permissions.classList.toggle('full', effectiveFull && !blockedByMode);
       permissions.classList.toggle('unused', blockedByMode);
-      permissions.title = `Permissions: ${word}`;
+      // Its key named where ⇧Tab cycles these choices, as the message box's title names it (`composer.js` `update`).
+      permissions.title = `Permissions: ${word}${sel.agent === 'claude' || sel.agent === 'antigravity' ? ' · ⇧Tab' : ''}`;
       permissions.disabled = pending;
       readOnly.hidden = !native || sel.access !== 'read';
       planMode.hidden = !native || !sel.plan;
@@ -670,21 +732,44 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
       const mode = acpMode();
       if (mode) {
         const picked = sel.options?.[mode.selector.id] || null;
-        poly.ui.menu(permissions, mode.choices(picked).map(item => ({ label: item.label, detail: item.detail, checked: picked === item.value,
-          run: () => saveSelection({ options: { ...(sel.options || {}), [mode.selector.id]: item.value } }) })));
+        // As the message box's (`composer.js` `openPermissions`): its modes, the one it runs checked, a divider, Full access;
+        // a mode that runs without asking asked once, as Full access is.
+        const full = fullModesOf(sel.agent);
+        const name = displayAgent(view, sel.agent) || 'This agent';
+        const checked = picked || mode.standard;
+        const items = mode.choices(picked).filter(item => item.value !== null || !mode.standard).map(item => ({ label: item.label, detail: item.detail, checked: checked === item.value,
+          run: async () => {
+            if (full.includes(item.value) && item.value !== picked && !(await confirmFull(name))) return;
+            saveSelection({ options: { ...(sel.options || {}), [mode.selector.id]: item.value } });
+          } }));
+        if (launchFull()) {
+          const barred = sel.approval === 'full' ? launchBarred() : null;
+          const back = mode.standard && mode.standard !== barred ? ` · back on when ${mode.word(mode.standard)} is picked` : '';
+          items.push('-', { label: PERMISSION.full, detail: barred ? `Off in ${mode.word(barred)} mode${back}` : 'Every tool runs without asking', checked: launchOn(), disabled: Boolean(barred),
+            run: async () => {
+              if (launchOn()) { saveSelection({ approval: 'cli' }); return; }
+              if (!(await confirmFull(name))) return;
+              // On: Read only and Plan off, and a pick of its own read-only or plan mode given back to its default.
+              const options = { ...(sel.options || {}) };
+              if (launchBarred()) delete options[mode.selector.id];
+              saveSelection({ approval: 'full', access: 'edit', plan: false, options });
+            } });
+        }
+        poly.ui.menu(permissions, items);
         return;
       }
       const lines = PERMISSION_LINE[sel.agent] || {};
-      const showFull = poly.store.get('allow-full-access', false) === true || sel.approval === 'full';
-      const offered = Object.entries(PERMISSION).filter(([value]) => value !== 'full' || showFull);
       const cliInfo = cliPermissions(sel.agent);
-      const items = offered.map(([value, text]) => ({
+      const items = Object.entries(PERMISSION).map(([value, text]) => ({
         label: text,
         checked: (sel.approval || 'cli') === value,
         detail: value === 'cli'
           ? (cliInfo?.label ? `Your ${displayAgent(view, sel.agent) || 'CLI'} settings: ${cliInfo.label}` : `Uses your own ${displayAgent(view, sel.agent) || 'CLI'} settings`)
           : lines[value] || '',
-        run: () => saveSelection({ approval: value }),
+        run: async () => {
+          if (value === 'full' && sel.approval !== 'full' && !(await confirmFull(displayAgent(view, sel.agent) || 'This agent'))) return;
+          saveSelection({ approval: value });
+        },
       }));
       if (sel.agent !== 'antigravity' || sel.access === 'read') {
         items.push('-', { label: 'Read only', checked: sel.access === 'read', run: () => saveSelection({ access: sel.access === 'read' ? 'edit' : 'read' }) });
@@ -752,7 +837,49 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
     };
     const pickerView = typeof view.windowsFor === 'function' ? view : over(view, { windowsFor: () => [] });
     picker = createPicker(pickerView, pickerComposer, { only: onlyAgent, project: inProject });
-    controls.append(picker.trigger, picker.effort, permissions, readOnly, planMode);
+    controls.append(picker.trigger, picker.effort, selectors, permissions, readOnly, planMode);
+    // ⇧Tab, as in the message box (`composer.js` `cycleMode`): Pi's effort where its own app cycles that
+    // (`AgentInfo.cycle`); another ACP agent's modes in its own order, past those that run without asking unless Full
+    // access is allowed; Codex's Plan while no turn runs; Antigravity's Ask → Auto → Plan (→ Full access); Claude's Ask →
+    // Read only (→ Full access) → Approve for me. Each said aloud, as the message box says it (`view.announce`).
+    cycleMode = () => {
+      if (pending) return false;
+      const announce = words => view.announce?.(words);
+      if (view.agents?.().find(item => item.id === sel.agent)?.cycle === 'thought_level') {
+        const said = picker.cycleEffort();
+        if (said) announce(said);
+        return Boolean(said);
+      }
+      const own = acpMode();
+      if (own) {
+        const full = fullModesOf(sel.agent);
+        const values = own.selector.options.map(option => option.value).filter(value => !full.includes(value) || fullShown());
+        if (!values.length) return false;
+        const next = values[(values.indexOf(sel.options?.[own.selector.id] || own.standard || '') + 1) % values.length];
+        saveSelection({ options: { ...(sel.options || {}), [own.selector.id]: next } });
+        announce(own.word(next));
+        return true;
+      }
+      if (sel.agent === 'codex') {
+        if (running()) return false;
+        saveSelection({ plan: !sel.plan });
+        announce(sel.plan ? 'Plan mode on' : 'Plan mode off');
+        return true;
+      }
+      if (sel.agent === 'antigravity') {
+        const steps = ['ask', 'auto', 'plan', ...(fullShown() ? ['full'] : [])];
+        const next = steps[(steps.indexOf(sel.access === 'read' || sel.plan ? 'plan' : sel.approval) + 1) % steps.length];
+        saveSelection(next === 'plan' ? { access: 'edit', plan: true } : { access: 'edit', plan: false, approval: next });
+        announce(next === 'plan' ? 'Plan mode' : PERMISSION[next]);
+        return true;
+      }
+      if (sel.agent !== 'claude') return false;
+      const steps = ['ask', 'read', ...(fullShown() ? ['full'] : []), 'auto'];
+      const next = steps[(steps.indexOf(sel.access === 'read' ? 'read' : sel.approval) + 1) % steps.length];
+      saveSelection(next === 'read' ? { access: 'read' } : { access: 'edit', approval: next });
+      announce(next === 'read' ? 'Read only' : PERMISSION[next]);
+      return true;
+    };
     syncSelection = next => {
       if (!next || typeof next !== 'object') return;
       sel = {
@@ -881,6 +1008,8 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
   const keys = event => {
     if (event.isComposing || event.keyCode === 229) return;
     if (event.key === 'Tab' && !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey && tabs()) { event.preventDefault(); submit(!queues()); return; }
+    // ⇧Tab cycles the mode (`cycleMode`); where there is none to cycle it moves the focus back, as anywhere.
+    if (event.key === 'Tab' && event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey && cycleMode()) { event.preventDefault(); return; }
     if (event.key === 'ArrowLeft' && event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey && !input.value && followUps().some(item => !item.from)) {
       event.preventDefault();
       act('editFollowUp')(followUps().filter(item => !item.from).at(-1));
@@ -1059,7 +1188,7 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
   const offPrefs = poly.on('prefs', change => {
     if (change?.key === 'plain-text-composer') richMode();
     if (change?.key === 'send-shortcut') drawAction();
-    if (change?.key === 'allow-full-access') drawPerms();
+    if (change?.key === 'full-access-confirmed') drawPerms();
   });
   richMode();
   resize();
@@ -1147,7 +1276,7 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
 
   const box = make('div', 'agent-session side-conversation-tab');
   const agentLabelOf = () => displayAgent(view, currentAgent);
-  const canOpenInTerminal = () => TERMINAL_AGENTS.has(currentAgent) && (!parent || asked);
+  const canOpenInTerminal = () => resumesIn(view, currentAgent) && (!parent || asked);
   async function openInTerminal() {
     try {
       const answer = await poly.post(view.chatPath(id, 'resume-command'), {});
@@ -1175,7 +1304,7 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
   const whereInfo = () => {
     if (!isRealSide) return null;
     const project = projectOfSide();
-    if (!project || project.connection) return null;
+    if (!project) return null;
     const live = currentSummary();
     const checkout = live?.checkout || null;
     const folder = String(checkout?.folder || chat?.cwd || view.folder?.() || '').trim();
@@ -1263,7 +1392,7 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
       label: 'Choose folder…',
       run: async () => {
         try {
-          const chosen = await chooseChatFolder(id, currentFolder);
+          const chosen = await chooseChatFolder(id, currentFolder, project.connection || null);
           if (!chosen || barePath(chosen) === currentFolder) return;
           await switchFolder(chosen, baseNameOf(chosen));
         } catch (error) { view.fail(error); }

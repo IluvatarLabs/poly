@@ -16,6 +16,8 @@ import { DatabaseSync } from 'node:sqlite';
 /** SQLite's "database is locked" (`SQLITE_BUSY`): the low byte of the extended result code Node sets as `errcode`. */
 const BUSY = 5;
 const HOLDER = 'engine.json';
+/** How long taking the lock waits for another process taking it at the same moment (`lockDataFolder`). */
+const WAIT = 1000;
 
 /** The lock is held by another process; its words are the refusal's. */
 export class FolderInUse extends Error {
@@ -67,7 +69,9 @@ function free(folder: string): boolean {
 }
 
 /**
- * Takes the data folder's lock, or throws `FolderInUse` at once when another process holds it. Returns the release. The
+ * Takes the data folder's lock, or throws `FolderInUse` when another process holds it after a wait of `WAIT` ms: SQLite's
+ * busy timeout, as its users set one, so two engines starting at once never both miss it (each takes a shared lock on the
+ * way to the exclusive one, and without a timeout each refuses the other at once). Returns the release. The
  * connection is the lock, and Node closes a connection that is garbage-collected (`src/node_sqlite.cc`: `MakeWeak()`,
  * and `sqlite3_close_v2` in the destructor), so the holder keeps the release for as long as it uses the folder.
  */
@@ -75,7 +79,7 @@ export function lockDataFolder(folder: string, { remote = null }: { remote?: str
   const lock = new DatabaseSync(path.join(folder, 'engine.lock'));
   try {
     // In exclusive locking mode SQLite keeps the lock a transaction takes until the connection closes.
-    lock.exec('PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT');
+    lock.exec(`PRAGMA busy_timeout=${WAIT}; PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT`);
   } catch (error) {
     lock.close();
     if ((Number((error as { errcode?: unknown }).errcode) & 0xff) === BUSY) throw new FolderInUse(folder);

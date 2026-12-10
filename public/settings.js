@@ -282,6 +282,10 @@ function rows() {
 export function mount() {
   Object.assign(poly.settings, { open: (name = '', row = null) => open(name, row), rows,
     setUpProvider: (agent, maker, connection = null) => pages().then(module => module.setUpProvider(agent, maker, connection)),
-    install: agent => pages().then(module => module.installAgent(agent)) });
+    install: agent => pages().then(module => module.installAgent(agent)),
+    manageModels: (agent, connection = null) => pages().then(module => module.manageModels(agent, connection)),
+    // A failed turn's "Change key…": Settings at `agent`'s key window on `provider` (`pages.js` `editKey`).
+    editKey: (agent, provider = '', connection = null) => pages().then(module => module.editKey(agent, provider, connection)),
+    signIn: (agent, connection = null) => pages().then(module => module.signInAgent(agent, connection)) });
   poly.commands.register('settings.open', { title: 'Settings…', key: '⌘,', run: name => open(name) });
 }

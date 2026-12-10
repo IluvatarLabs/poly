@@ -371,7 +371,7 @@ export function files(poly, kit, seen) {
     else next[ext] = value;
     poly.store.set('file-viewers', next);
     shell.emit('prefs', { key: 'file-viewers' });
-    if (doc && 'editor' in doc && doc.editor && ['preview', 'split', 'source'].includes(value)) view(doc, value, { explicit: true });
+    if (doc && 'editor' in doc && doc.editor && ['preview', 'live', 'split', 'source'].includes(value)) view(doc, value, { explicit: true });
     poly.ui.toast(`Default viewer for .${ext} updated`);
   }
   function defaultViewerItem(place) {
@@ -390,6 +390,7 @@ export function files(poly, kit, seen) {
       choices = [
         pick('Last used', '', !current),
         pick('Preview', 'preview', current === 'preview'),
+        pick('Live preview', 'live', current === 'live'),
         pick('Side by side', 'split', current === 'split'),
         pick('Source', 'source', current === 'source'),
       ];
@@ -1434,7 +1435,7 @@ export function files(poly, kit, seen) {
     return !remote && HTML.test(filePath) && (handler === 'browser' || handler === 'browser-external');
   };
   function preferredView(filePath, handler) {
-    if (MARKDOWN.test(filePath) && ['source', 'preview', 'split'].includes(handler)) return handler;
+    if (MARKDOWN.test(filePath) && ['source', 'preview', 'live', 'split'].includes(handler)) return handler;
     if ((SVG.test(filePath) || CSV.test(filePath)) && ['source', 'preview'].includes(handler)) return handler;
     return undefined;
   }
@@ -1580,7 +1581,7 @@ export function files(poly, kit, seen) {
     const number = Number(lineAt);
     if (!Number.isFinite(number) || number < 1) return;
     if (doc.editor) {
-      if (doc.view === 'preview' || doc.view === 'split') view(doc, 'source');
+      if (doc.view && doc.view !== 'source') view(doc, 'source');
       doc.editor.goto(number);
     } else doc.line = number;
   }
@@ -1862,7 +1863,7 @@ export function files(poly, kit, seen) {
         run: () => {
           doc.language = item.id;
           langLabel.textContent = item.label;
-          if (doc.view === 'preview' && MARKDOWN.test(doc.path) && item.id !== 'md') view(doc, 'source');
+          if ((doc.view === 'preview' || doc.view === 'live') && MARKDOWN.test(doc.path) && item.id !== 'md') view(doc, 'source');
           doc.editor?.setPath(item.id);
           if (doc.untitled) backUpSoon(doc);
         },
@@ -1961,7 +1962,7 @@ export function files(poly, kit, seen) {
     const pct = doc.zoom ?? 100;
     if (pct === 100) {
       doc.body.classList.remove('wb-doc-zoomed');
-      for (const prop of ['--doc-zoom', '--code-size', '--text-sm', '--text-base', '--text-lg', '--text-heading', '--text-doc-body', '--text-doc-h1', '--text-doc-h2']) {
+      for (const prop of ['--doc-zoom', '--code-size', '--text-sm', '--text-base', '--text-lg', '--text-heading', '--text-h1', '--text-h2', '--text-h3', '--text-doc-body', '--text-doc-h1', '--text-doc-h2']) {
         doc.body.style.removeProperty(prop);
       }
     } else {
@@ -1979,6 +1980,11 @@ export function files(poly, kit, seen) {
       doc.body.style.setProperty('--text-base', `${+(baseText * scale).toFixed(2)}px`);
       doc.body.style.setProperty('--text-lg', `${+(baseLg * scale).toFixed(2)}px`);
       doc.body.style.setProperty('--text-heading', `${+(baseHeading * scale).toFixed(2)}px`);
+      // The drawn page's headings (`files.css`), from the sizes the page has now (`styles.css`, Appearance's font size).
+      for (const name of ['--text-h1', '--text-h2', '--text-h3']) {
+        const base = parseFloat(rootStyle.getPropertyValue(name));
+        if (base) doc.body.style.setProperty(name, `${+(base * scale).toFixed(2)}px`);
+      }
       doc.body.style.setProperty('--text-doc-body', `${+(13 * scale).toFixed(2)}px`);
       doc.body.style.setProperty('--text-doc-h1', `${+(18 * scale).toFixed(2)}px`);
       doc.body.style.setProperty('--text-doc-h2', `${+(16 * scale).toFixed(2)}px`);
@@ -2045,15 +2051,17 @@ export function files(poly, kit, seen) {
     };
     if (MARKDOWN.test(doc.path)) {
       actions.append(
+        // The drawn page, the text drawn as it is edited (Obsidian's Live Preview, Orca's Rich Editor), the text beside
+        // the page, the text alone.
         makeSeg('Markdown view', [
           ['preview', 'Preview', 'Preview (⇧⌘V)'],
+          ['live', 'Live', 'Live preview: edit with the Markdown drawn'],
           ['split', 'Split', 'Side by side'],
-          ['source', 'Source', 'Source (⇧⌘V)'],
+          ['source', 'Source', 'Source'],
         ], next => {
-          markdownView = next;
-          poly.store.set('markdown-view', next);
+          chooseMarkdownView(next);
           view(doc, next, { explicit: true });
-          if (next === 'split' || next === 'source') doc.editor?.focus();
+          if (next !== 'preview') doc.editor?.focus();
         }),
         iconButton('copy', 'Copy Markdown', () => navigator.clipboard.writeText(doc.editor?.text() || '').then(() => poly.ui.toast('Copied'), say)),
       );
@@ -2162,6 +2170,41 @@ export function files(poly, kit, seen) {
     poly.composer?.focus?.();
   }
   // ⌘K finds it as Add Selection to Message; ⌥K in the editor is its key (`editor.js`).
+  // Find in a Markdown file's drawn page (⌘F, ⌘G, ⇧⌘G), the chat's find bar at its top, as VS Code's and Orca's previews
+  // find in what they draw (Orca `MarkdownPreviewSearchBar.tsx`); its text views keep CodeMirror's own.
+  const focusedPreview = () => open.find(item => item.view === 'preview' && MARKDOWN.test(item.path) && item.el?.contains(document.activeElement));
+  let findCode = null;
+  async function findInPreview(doc) {
+    if (!doc.find) {
+      findCode ||= import('../final-frame/find.js').catch(error => { findCode = null; throw error; });
+      const { createFind } = await findCode;
+      doc.find ||= createFind({
+        make, svg: kit.icon, button: (className, text, run) => button(text, className, run),
+        findAs: { label: 'Find in file', paint: ['doc-find', 'doc-find-current'] },
+        get log() { return doc.page || doc.preview; },
+        get scroller() { return doc.preview; },
+        hasEarlier: () => false, loadEarlier: async () => false, render() {},
+        composer: { focus: () => doc.preview?.focus({ preventScroll: true }) },
+      });
+    }
+    if (doc.view !== 'preview' || !doc.preview) return;
+    if (doc.find.bar.parentNode !== doc.preview) doc.preview.prepend(doc.find.bar);
+    doc.find.open();
+  }
+  poly.commands.register('file.find-in-preview', { title: 'Find in Preview', key: '⌘F', run: () => {
+    const doc = focusedPreview();
+    if (!doc) return false;
+    findInPreview(doc).catch(say);
+    return true;
+  } });
+  const stepFind = direction => {
+    const doc = focusedPreview();
+    if (!doc?.find?.isOpen()) return false;
+    doc.find.step(direction);
+    return true;
+  };
+  poly.commands.register('file.find-next-in-preview', { title: 'Find Next in Preview', key: '⌘G', run: () => stepFind(1) });
+  poly.commands.register('file.find-prev-in-preview', { title: 'Find Previous in Preview', key: '⇧⌘G', run: () => stepFind(-1) });
   poly.commands.register('file.add-to-message', { title: 'Add Selection to Message', run: () => {
     const doc = open.find(item => item.editor && item.body?.contains(document.activeElement)) || open.find(item => item.editor?.selection());
     const range = doc?.editor?.selection();
@@ -2169,11 +2212,20 @@ export function files(poly, kit, seen) {
     addSelection(doc, range);
     return true;
   } });
-  // Markdown view modes: defaults to Preview and remembers the last chosen view for the session. Preview renders inline
-  // inside the live CodeMirror editor (`previewIn`) so edits, saves, and external reloads behave identically to Source;
-  // jumping to a line switches to Source. Side by side renders alongside Source using `conversation.js` `renderMarkdown`
-  // (loaded lazily so the workbench stays decoupled), resolving links and images relative to the file's folder (`cwd`).
+  // Markdown view modes: defaults to Preview and remembers the last chosen view. Preview is the drawn page alone, read
+  // only, as VS Code's `markdown.togglePreview` shows it; Side by side draws it beside the text. Both use
+  // `conversation.js` `renderMarkdown` (loaded lazily), links and images relative to the file's folder (`cwd`). Live
+  // draws the Markdown inside the CodeMirror editor as it is edited (`previewIn`). A saved "preview" (once the live
+  // editor) is the drawn page. Jumping to a line switches to Source.
   let markdownView = poly.store.get('markdown-view', 'preview');
+  // The view a Markdown file is edited in, back from Preview (⇧⌘V, a double-click): its own last, else the last chosen.
+  let markdownEdit = poly.store.get('markdown-edit-view', 'source');
+  const editViewOf = doc => doc.editView || (['live', 'split', 'source'].includes(markdownEdit) ? markdownEdit : 'source');
+  const chooseMarkdownView = next => {
+    markdownView = next;
+    poly.store.set('markdown-view', next);
+    if (next !== 'preview') { markdownEdit = next; poly.store.set('markdown-edit-view', next); }
+  };
   function hideBlame(doc) {
     doc.blame?.remove(); doc.blame = null; doc.body?.classList.remove('wb-blaming');
   }
@@ -2288,13 +2340,19 @@ export function files(poly, kit, seen) {
   function view(doc, mode, { explicit = false } = {}) {
     hideBlame(doc);
     if (MARKDOWN.test(doc.path)) {
+      const was = doc.view;
+      // The line at the top goes with the switch, from the text to the page and back (VS Code's preview and editor keep
+      // each other's line in sight, `scroll-sync.ts`).
+      const top = was === mode ? null : was === 'preview' ? previewLineAt(doc) : doc.editor?.topLine();
       doc.svgStage?.remove();
       doc.csvWrap?.remove();
-      doc.body.classList.remove('wb-previewing');
       doc.view = mode;
+      if (mode !== 'preview') { doc.editView = mode; doc.find?.close(false); }
+      doc.body.classList.toggle('wb-previewing', mode === 'preview');
       doc.body.classList.toggle('wb-preview-editing', mode === 'split');
-      previewIn(doc, mode === 'preview');
-      if (mode === 'split') drawPreview(doc); else doc.preview?.remove();
+      previewIn(doc, mode === 'live');
+      if (mode === 'split' || mode === 'preview') drawPreview(doc, mode === 'preview' ? top : null); else doc.preview?.remove();
+      if (was === 'preview' && mode !== 'preview' && top) doc.editor?.showLine(top);
     } else if (SVG.test(doc.path)) {
       const next = mode === 'preview' ? 'preview' : 'source';
       doc.view = next;
@@ -2338,7 +2396,7 @@ export function files(poly, kit, seen) {
     try {
       previewCode ||= import('./markdown-preview.js');
       const { livePreview } = await previewCode;
-      if (doc.view !== 'preview' || !doc.editor) return;
+      if (doc.view !== 'live' || !doc.editor) return;
       const { cwd, imageAddress } = markdownOptions(doc);
       // A clicked link opens as the drawn page's link to the same target opens (`renderMarkdown`'s, `openReference`):
       // drawn at once with Marked in, or, for a target holding `$` or `\`, once the renderer has drawn it.
@@ -2360,22 +2418,72 @@ export function files(poly, kit, seen) {
       doc.editor.preview(livePreview({ address: imageAddress, open, metadata: doc.metadata }));
     } catch (error) { previewCode = null; say(error); }
   }
-  // The drawn page: a Markdown file's beside its source (Side by side), an HTML file's in its frame.
-  async function drawPreview(doc) {
-    if (doc.view !== 'split') return;
+  // The drawn page: a Markdown file's alone (Preview) or beside its source (Side by side); in Preview at `at`, the file's
+  // line to show at its top. A double-click on it (not on a link) edits the file there, as VS Code's preview does
+  // (`doubleClickToSwitchToEditor`), in the view last used to edit it.
+  async function drawPreview(doc, at = null) {
+    const shown = doc.view;
+    if (shown !== 'split' && shown !== 'preview') return;
     const text = doc.editor.text();
-    doc.preview ||= make('div', 'wb-fill item-tab wb-markdown');
+    if (!doc.preview) {
+      doc.preview = make('div', 'wb-fill item-tab wb-markdown');
+      doc.preview.tabIndex = -1;
+      doc.preview.addEventListener('dblclick', event => {
+        if (doc.view !== 'preview' || event.target.closest?.('a, button, input, .find-bar')) return;
+        const spot = previewLineAt(doc, event.clientY);
+        view(doc, editViewOf(doc), { explicit: true });
+        if (spot) doc.editor?.showLine(spot, true); else doc.editor?.focus();
+      });
+    }
     if (!doc.preview.isConnected) doc.body.append(doc.preview);
     const page = make('div', 'markdown');
     try {
       const { renderMarkdown } = await markdownRenderer();
-      // A newer drawing, or the source shown meanwhile, has the last word.
-      if (doc.view !== 'split' || doc.editor?.text() !== text) return;
-      page.append(renderMarkdown(text, markdownOptions(doc)));
+      // A newer drawing, or another view shown meanwhile, has the last word.
+      if (doc.view !== shown || doc.editor?.text() !== text) return;
+      // The file's own page: its headings at their levels and a document's sizes (`files.css`), not a reply's.
+      page.append(renderMarkdown(text, { ...markdownOptions(doc), document: true }));
     } catch (error) {
       page.replaceChildren(line(`The preview could not load: ${error?.message || error}`));
     }
-    doc.preview.replaceChildren(page);
+    doc.page = page;
+    doc.preview.replaceChildren(...(doc.find ? [doc.find.bar] : []), page);
+    doc.find?.refresh();
+    if (at > 1) whenLined(page, () => { if (doc.view === 'preview' && doc.page === page) showPreviewLine(doc, at); });
+  }
+  // Runs once the page's blocks carry their lines: Marked, math or front matter may draw them a moment later
+  // (`conversation.js` `deferMarkdown`).
+  function whenLined(page, then) {
+    if (page.querySelector('[data-line]')) { then(); return; }
+    const watch = new MutationObserver(() => { if (page.querySelector('[data-line]')) { watch.disconnect(); then(); } });
+    watch.observe(page, { childList: true, subtree: true });
+    setTimeout(() => watch.disconnect(), 5000);
+  }
+  // The drawn page's blocks, each with the file's line it starts on and its box now.
+  const linedBlocks = doc => [...(doc.page?.querySelectorAll('[data-line]') || [])].map(block => ({ line: Number(block.dataset.line), box: block.getBoundingClientRect() }));
+  // The file's line at height `y` of the drawn page (its top by default), between the blocks around it by how far into
+  // them, as VS Code's preview finds it (`getEditorLineNumberForPageOffset`); null where nothing is drawn.
+  function previewLineAt(doc, y = doc.preview?.getBoundingClientRect().top) {
+    if (!doc.preview?.isConnected || !doc.preview.clientHeight) return null;
+    const blocks = linedBlocks(doc);
+    if (!blocks.length) return null;
+    let index = blocks.findIndex(block => block.box.top > y) - 1;
+    if (index === -2) index = blocks.length - 1;
+    if (index < 0) return blocks[0].line;
+    const here = blocks[index], next = blocks[index + 1];
+    const span = (next?.line ?? here.line + 1) - here.line;
+    const into = here.box.height ? Math.min(1, Math.max(0, (y - here.box.top) / here.box.height)) : 0;
+    return Math.floor(here.line + into * span);
+  }
+  // The drawn page scrolled so that the file's `at` line is at its top (VS Code's `scrollToRevealSourceLine`).
+  function showPreviewLine(doc, at) {
+    const blocks = linedBlocks(doc);
+    const index = blocks.findLastIndex(block => block.line <= at);
+    if (index < 0) return;
+    const here = blocks[index], next = blocks[index + 1];
+    const into = next && next.line > here.line ? (at - here.line) / (next.line - here.line) : 0;
+    const top = here.box.top + into * ((next ? next.box.top : here.box.bottom) - here.box.top);
+    doc.preview.scrollTop += top - doc.preview.getBoundingClientRect().top;
   }
   // Resolve relative images in Markdown previews against the file's folder and serve project files via the raw-file
   // endpoint; external URLs and paths outside the project remain unchanged.
@@ -2549,7 +2657,7 @@ export function files(poly, kit, seen) {
     doc.timer = null;
     markTab(doc);
     if (!doc.big && !doc.savingAs && autoSaveOn(poly)) doc.timer = setTimeout(() => save(doc), SAVE_AFTER);
-    if (doc.view === 'split') {
+    if (doc.view === 'split' || (doc.view === 'preview' && MARKDOWN.test(doc.path))) {
       clearTimeout(doc.previewTimer); doc.previewTimer = setTimeout(() => { if (doc.editor) drawPreview(doc); }, 180);
     }
   }
@@ -2766,7 +2874,7 @@ export function files(poly, kit, seen) {
     poly.tabs.open({ id, kind: 'diff', title: `${kit.base(doc.path)} ↔ disk`, tooltip: `${doc.folder ? doc.ref : doc.path}\nOn disk and yours`, mount: draw });
   }
   function refreshDualView(doc) {
-    if (doc.view === 'split' && MARKDOWN.test(doc.path)) drawPreview(doc);
+    if ((doc.view === 'split' || doc.view === 'preview') && MARKDOWN.test(doc.path)) drawPreview(doc);
     else if (doc.view === 'preview' && SVG.test(doc.path)) drawSvg(doc);
     else if (doc.view === 'preview' && CSV.test(doc.path)) { drawCsv(doc, { explicit: true }); facts(doc); }
   }
@@ -3437,12 +3545,14 @@ export function files(poly, kit, seen) {
     const focused = open.find(item => item.editor && item.el?.contains(document.activeElement));
     const doc = focusedOnly ? focused : (focused || activeDoc());
     if (!doc || doc.untitled || !poly.tabs.isShown(doc.id)) return false;
+    // A Markdown file: the drawn page, or back from it to the view it is edited in, as VS Code's
+    // `markdown.togglePreview` goes between a file's preview and its editor (Source unless Live or Split was chosen).
     if (MARKDOWN.test(doc.path)) {
-      const next = doc.view === 'preview' ? 'source' : 'preview';
-      markdownView = next;
-      poly.store.set('markdown-view', next);
+      const next = doc.view === 'preview' ? editViewOf(doc) : 'preview';
+      chooseMarkdownView(next);
       view(doc, next, { explicit: true });
-      if (next === 'source') doc.editor?.focus();
+      if (next !== 'preview') doc.editor?.focus();
+      else if (focused === doc) doc.preview?.focus({ preventScroll: true });
       return true;
     }
     if (SVG.test(doc.path) || CSV.test(doc.path)) {
@@ -3671,7 +3781,7 @@ export function files(poly, kit, seen) {
     gotoLine() {
       const doc = open.find(item => item.id === poly.tabs.active('file'));
       if (!doc?.editor || !poly.tabs.isShown(doc.id) || !doc.el?.contains(document.activeElement)) return false;
-      if (doc.view === 'preview') view(doc, 'source');
+      if (doc.view === 'preview' || doc.view === 'live') view(doc, 'source');
       doc.editor.gotoLine();
       return true;
     },

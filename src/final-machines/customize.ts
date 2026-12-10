@@ -10,13 +10,14 @@ import type { CodexClient } from '../codex.ts';
 import type { HookInventory } from '../contract.ts';
 import { PolyError } from '../contract.ts';
 import { revealInFileManager } from '../platform/index.ts';
-import { claudeHome, codexHome } from '../../server/explorer.ts';
+import { agentConfigFiles, antigravityCliHome, antigravityConfigHome, claudeHome, codexHome, kiloHome, opencodeHome, piHome } from '../../server/explorer.ts';
 import { removePolySkill, writePolySkill } from './prompts.ts';
 
 export type CustomKind = 'skill' | 'command' | 'agent' | 'hook' | 'instructions';
 export type CustomLevel = 'user' | 'project' | 'local' | 'managed' | 'plugin';
 export interface CustomItem {
-  kind: CustomKind; agent: 'claude' | 'codex' | 'antigravity'; level: CustomLevel; name: string; description: string | null; path: string;
+  /** Claude Code, Codex, Antigravity, OpenCode, Kilo or Pi (`pi-acp`), by its agent id. */
+  kind: CustomKind; agent: string; level: CustomLevel; name: string; description: string | null; path: string;
   /** Null where its CLI has no off: commands, sub-agents, instructions, hooks. */
   enabled: boolean | null;
   matcher?: string | null;
@@ -216,8 +217,6 @@ async function codexItems(client: CodexClient, project: string | null, cwd: stri
   return { items, warnings };
 }
 
-const antigravityConfigHome = (): string => path.join(os.homedir(), '.gemini', 'config');
-const antigravityCliHome = (): string => path.join(os.homedir(), '.gemini', 'antigravity-cli');
 
 /** Antigravity CLI's native skills, sub-agents, hooks, rules, and CLI settings (`~/.gemini/config/*`, `.agents/*`, `~/.gemini/antigravity-cli/settings.json`). */
 function antigravityItems(project: string | null): CustomItem[] {
@@ -299,14 +298,74 @@ function antigravityItems(project: string | null): CustomItem[] {
   return items;
 }
 
+// ---- OpenCode, Kilo and Pi: their own skills, commands, agents and instructions, where each looks for them -----------
+// OpenCode 1.19.6: `{skill,skills}/**/SKILL.md`, `{command,commands}/**/*.md` and `{agent,agents}/**/*.md` in its global
+// folder and a project's `.opencode/` (`skill/index.ts`, `config/command.ts`, `config/agent.ts`), its instructions
+// `AGENTS.md` there and in the project; Kilo, its fork, the same in its own folder and `.kilo/`. (The `.claude/skills` and
+// `.agents/skills` both also read are Claude Code's and Codex's, listed under those.) Pi: `skills/**/SKILL.md` and its
+// prompt templates `prompts/*.md` (its commands) in its agent folder and a project's `.pi/` (pi-coding-agent
+// `core/package-manager.ts`), its `AGENTS.md`. Each one's configuration file is listed with its instructions, as
+// Antigravity's `settings.json` is. None of these has a skill switch or hooks of its own to list.
+const OWN_ROOTS: Record<string, { home: () => string; project: string }> = {
+  opencode: { home: opencodeHome, project: '.opencode' },
+  kilo: { home: kiloHome, project: '.kilo' },
+  'pi-acp': { home: piHome, project: '.pi' },
+};
+/** Files under `root` whose path from it matches `test`, at most `depth` folders down, links not followed. */
+function walk(root: string, test: (relative: string) => boolean, depth = 4): string[] {
+  const found: string[] = [];
+  const visit = (dir: string, left: number) => {
+    let list: fs.Dirent[];
+    try { list = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const entry of list) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory() && left > 0 && !entry.name.startsWith('.') && entry.name !== 'node_modules') visit(full, left - 1);
+      else if (entry.isFile() && test(path.relative(root, full))) found.push(full);
+    }
+  };
+  visit(root, depth);
+  return found.sort();
+}
+function ownAgentItems(agent: string, project: string | null): CustomItem[] {
+  const roots = OWN_ROOTS[agent];
+  if (!roots) return [];
+  const places: [CustomLevel, string][] = [['user', roots.home()], ...(project ? [['project', path.join(project, roots.project)]] as [CustomLevel, string][] : [])];
+  const items: CustomItem[] = [];
+  const md = (kind: CustomKind, level: CustomLevel, file: string, base: string) => {
+    const meta = frontmatter(read(file));
+    const name = kind === 'skill' ? meta.name || path.basename(path.dirname(file)) : meta.name || path.relative(base, file).replace(/\.md$/, '');
+    items.push({ kind, agent, level, name, description: meta.description || null, path: file, enabled: null });
+  };
+  for (const [level, root] of places) {
+    if (agent === 'pi-acp') {
+      for (const file of walk(path.join(root, 'skills'), relative => path.basename(relative) === 'SKILL.md')) md('skill', level, file, root);
+      for (const file of walk(path.join(root, 'prompts'), relative => relative.endsWith('.md'), 0)) md('command', level, file, path.join(root, 'prompts'));
+      continue;
+    }
+    for (const folder of ['skill', 'skills']) for (const file of walk(path.join(root, folder), relative => path.basename(relative) === 'SKILL.md')) md('skill', level, file, root);
+    for (const folder of ['command', 'commands']) for (const file of walk(path.join(root, folder), relative => relative.endsWith('.md'))) md('command', level, file, path.join(root, folder));
+    for (const folder of ['agent', 'agents']) for (const file of walk(path.join(root, folder), relative => relative.endsWith('.md'))) md('agent', level, file, path.join(root, folder));
+  }
+  const instructions: [CustomLevel, string, string][] = [
+    ['user', path.join(roots.home(), 'AGENTS.md'), 'AGENTS.md'],
+    ...(project ? [['project', path.join(project, 'AGENTS.md'), 'AGENTS.md']] as [CustomLevel, string, string][] : []),
+    ...agentConfigFiles(agent).map(file => ['user', file, path.basename(file)] as [CustomLevel, string, string]),
+  ];
+  for (const [level, file, label] of instructions) {
+    if (fs.existsSync(file)) items.push({ kind: 'instructions', agent, level, name: label, description: null, path: file, enabled: null });
+  }
+  return items;
+}
+
 /** The whole list for a folder (`cwd`, the project's primary, or the home folder where none: then there is no project level). */
 export async function customizations(cwd: string, client: CodexClient | null): Promise<{ items: CustomItem[]; warnings: string[] }> {
   const project = path.resolve(cwd) === os.homedir() ? null : cwd;
   const claude = claudeItems(project);
   const antigravity = antigravityItems(project);
-  if (!client) return { items: [...claude, ...antigravity], warnings: ['Codex is not installed, so its skills, sub-agents and hooks are not listed.'] };
+  const own = Object.keys(OWN_ROOTS).flatMap(agent => ownAgentItems(agent, project));
+  if (!client) return { items: [...claude, ...antigravity, ...own], warnings: ['Codex is not installed, so its skills, sub-agents and hooks are not listed.'] };
   const codex = await codexItems(client, project, cwd);
-  return { items: [...claude, ...codex.items, ...antigravity], warnings: codex.warnings };
+  return { items: [...claude, ...codex.items, ...antigravity, ...own], warnings: codex.warnings };
 }
 
 /** Claude Code's settings file written whole, as its own writer writes it: JSON with two spaces, renamed into place. */
@@ -350,6 +409,16 @@ function placeFor(item: Partial<CustomItem>, project: string | null): { file: st
     if (item.kind === 'skill') return { file: path.join(agyRoot, 'skills', name, 'SKILL.md'), text: head() };
     if (item.kind === 'agent') return { file: path.join(agyRoot, 'agents', `${name}.md`), text: head('model: inherit\n') };
     if (item.kind === 'instructions') return { file: path.join(projectLevel ? project! : antigravityConfigHome(), 'GEMINI.md'), text: '' };
+  }
+  const roots = item.agent ? OWN_ROOTS[item.agent] : undefined;
+  if (roots) {
+    // Where each looks, with the frontmatter its own loader reads (`name`, `description`): OpenCode's and Kilo's plural
+    // folders, which their own docs use; Pi's `skills/<name>/SKILL.md` and `prompts/<name>.md`.
+    const root = projectLevel ? path.join(project!, roots.project) : roots.home();
+    if (item.kind === 'skill') return { file: path.join(root, 'skills', name, 'SKILL.md'), text: head() };
+    if (item.kind === 'command') return { file: path.join(root, item.agent === 'pi-acp' ? 'prompts' : 'commands', `${name}.md`), text: `---\ndescription: ""\n---\n\n` };
+    if (item.kind === 'agent' && item.agent !== 'pi-acp') return { file: path.join(root, 'agents', `${name}.md`), text: `---\ndescription: ""\nmode: subagent\n---\n\n` };
+    if (item.kind === 'instructions') return { file: path.join(projectLevel ? project! : roots.home(), 'AGENTS.md'), text: '' };
   }
   throw new PolyError('invalid', 'Its CLI keeps no file of that kind to make here.');
 }

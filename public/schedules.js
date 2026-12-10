@@ -105,7 +105,24 @@ export async function editSchedule(task = null, chat = null) {
   const model = el('span', { class: 'schedule-model' });
   let selection = { agent: task?.agent || chat?.selection?.agent || poly.state.settings?.start?.agent || 'claude',
     model: task?.model ?? chat?.selection?.model ?? null, effort: task?.effort ?? chat?.selection?.effort ?? null };
-  const control = poly.models.control(model, { value: selection, onChange: value => { selection = value; } });
+  // An ACP agent's (not Antigravity's) own effort, mode and other picks by selector id (`Selection.options`), as a chat
+  // keeps them: the task's, else the chat's, else Settings' defaults for it (Settings › Agents, over New chats start with's).
+  const isGenericAcp = id => id !== 'antigravity' && (poly.state.agents || []).find(item => item.id === id)?.kind === 'acp';
+  const defaultsFor = id => {
+    if (!isGenericAcp(id)) return null;
+    const settings = poly.state.settings;
+    const options = { ...(settings?.start?.agent === id ? settings.start.options : null), ...settings?.agentDefaults?.[id]?.options };
+    return Object.keys(options).length ? options : null;
+  };
+  const firstOptions = task ? task.options : chat?.selection?.agent === selection.agent ? chat.selection.options : null;
+  const seeded = firstOptions && Object.keys(firstOptions).length ? firstOptions : defaultsFor(selection.agent);
+  if (isGenericAcp(selection.agent) && seeded) selection.options = { ...seeded };
+  const control = poly.models.control(model, { value: selection, acpOptions: true, modes: true, onChange: value => {
+    // Another agent starts on its Settings picks where "When switching agents" says Settings defaults, as in a chat.
+    const fresh = value.agent !== selection.agent && poly.store.get('switch-defaults', 'settings') !== 'cli' ? defaultsFor(value.agent) : null;
+    selection = fresh ? { ...value, options: { ...fresh } } : value;
+    if (fresh) control.set(selection);
+  } });
   const chip = (iconName, label) => el('button', { type: 'button', class: 'schedule-chip', 'aria-haspopup': 'menu' }, iconName ? icon(iconName) : null,
     el('span', { class: 'schedule-chip-label' }, label), icon('chevron-down'));
   const projectChip = chip('folder', '');

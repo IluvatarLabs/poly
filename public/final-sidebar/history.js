@@ -8,7 +8,9 @@
 //   dialog with sortable columns (Title, Kind, Path, Worktree, Last used, Size, ID).
 // - Uniform interaction: click or Space toggles inline details; double-click or Enter runs the primary action (Open for
 //   a chat, Import for a session); right-click or ⋯ opens the context menu.
-// Loaded lazily by `history.js` on first open; queries each host and CLI independently on entry and Refresh (no polling).
+// Loaded lazily by `history.js` on first open. Each machine's CLI sessions come a page at a time from its own index
+// (`/api/history/list`, `src/session-index.ts`), filtered, scoped and sorted there as here; asked again every 5 s while
+// History is open, an answer that would be the same is a few bytes (Orca's `session-list-fingerprint.ts`).
 import { poly, shell } from '../core.js';
 import {
   age, agentMark, agentName, baseName, chatMenu, connectionOf, copyText, deleteMany, deleteWords, historySummaries, machineName, plural, summaryOf, tagChips, tagDot, tagNames,
@@ -17,6 +19,10 @@ import { connectionMark, copyResult } from './shared.js';
 
 const { el, icon, menu, toast } = poly.ui;
 const PAGE = 250;
+// How often an open History asks each machine again: every 5 s, every half second while a machine is still indexing or
+// bringing its index up to date.
+const ASK_EVERY = 5000;
+const ASK_INDEXING = 500;
 // Source filter: all entries, Poly chats only, or standalone CLI sessions not held by a Poly chat.
 const SHOWS = [['all', 'All'], ['poly', 'In Poly'], ['cli', 'Not in Poly']];
 const SORTS = [['updated', 'Last updated'], ['created', 'Created'], ['name', 'Name'], ['size', 'Size']];
@@ -30,6 +36,11 @@ const kindLabel = session => (session?.kind === 'app' && session.agent === 'anti
 const HISTORY_AGENTS = ['claude', 'codex', 'antigravity'];
 const RESUMABLE_CLI = new Set(['claude', 'codex', 'antigravity', 'opencode', 'kilo']);
 const DELETABLE_CLI = new Set(['claude', 'codex', 'antigravity']);
+// An agent's entry (`AgentInfo`) on a session's machine: any other agent resumes by the command it names (`resume`) and
+// deletes where its last `initialize` offered `session/delete` (`session.delete`).
+const agentOnMachine = (machine, agent) => (machine ? poly.state.remoteAgents?.[machine] : poly.state.agents)?.find(item => item.id === agent) || null;
+const resumes = (machine, agent) => RESUMABLE_CLI.has(agent) || Boolean(agentOnMachine(machine, agent)?.resume);
+const deletes = (machine, agent) => DELETABLE_CLI.has(agent) || agentOnMachine(machine, agent)?.session?.delete === true;
 const CLI_NAMES = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity' };
 const cliName = agent => CLI_NAMES[agent] || agentName(agent);
 // Zed's buckets, a week being the ISO week (`threads_archive_view.rs:68-100`).
@@ -118,6 +129,8 @@ export function mount(host, ctx) {
   let scrollTo = null;
   let ticket = 0;
   let full = null;
+  let asking = null;
+  let polling = null;
   const previews = new Map();
   // One entry for each machine: '' is the Mac, else a connection's id. Each listing is a slot: { state, list, error }.
   const machines = new Map();
@@ -171,16 +184,66 @@ export function mount(host, ctx) {
     for (const chat of chats) historySummaries.set(chat.id, chat);
     return chats;
   });
-  const readSessions = (entry, agent, { fresh = false } = {}) => readSlot(
-    entry,
-    `sessions:${agent}`,
-    `/api/history/sessions${query(entry.id, { agent, ...(fresh ? { fresh: '1' } : {}) })}`,
-    sessions => sessions.filter(item => item.agent === agent),
-  );
+  // What a machine's sessions are asked for, from what History shows: the search words (on another machine, less those
+  // its name holds, which every row there answers to, `placeOf`), the scope (this folder only on its own machine), Show,
+  // the sort and the View options.
+  function listParams(entry) {
+    const named = entry.id ? machineName(entry.id).toLowerCase() : '';
+    const words = field.value.trim().toLowerCase().split(/\s+/).filter(word => word && !(named && named.includes(word)));
+    const now = scopeIn();
+    const place = now === 'folder' ? ((entry.id || '') === (poly.state.project?.connection || '') ? { scope: 'folder', folder: scopeFolder() } : { scope: 'none' })
+      : now === 'project' ? { scope: 'project', project: scopeProject() } : { scope: 'all' };
+    return {
+      q: words.join(' '), ...place, sessions: show !== 'poly' && !tagFilter.size ? '1' : '0', sort,
+      hideAgents: [...hiddenAgents].join(','), hideKinds: [...hiddenKinds].join(','), hideEmpty: hideEmpty ? '1' : '',
+    };
+  }
+  const listKey = entry => JSON.stringify(listParams(entry));
+  // One machine's sessions: its first page (`fresh`: each agent read again first); the next page (`more`); or, `quiet`,
+  // the pages held asked again with the version they gave, changed only where the machine's sessions did.
+  function readList(entry, { more = false, fresh = false, quiet = false } = {}) {
+    if (entry.away) return;
+    const slot = entry.list || (entry.list = { state: 'reading', answered: false, rows: [], held: [], children: [], next: null, count: 0, more: 0, total: 0, kinds: [], indexing: [], failed: [], version: null, key: null, error: null, busy: false, ask: 0 });
+    const params = listParams(entry);
+    const key = JSON.stringify(params);
+    if (more && (slot.next === null || slot.key !== key)) return;
+    const same = quiet && slot.key === key && slot.answered;
+    const size = more ? PAGE : same ? Math.max(PAGE, slot.rows.length) : PAGE;
+    // History opened, Refresh, and the asking again while open bring the index up to date first; a search typed does not.
+    const wait = !more && (quiet || fresh || !slot.answered);
+    const asked = { ...params, offset: String(more ? slot.next : 0), limit: String(size), ...(fresh ? { fresh: '1' } : {}), ...(wait ? { wait: '1' } : {}), ...(same && slot.version ? { version: slot.version } : {}) };
+    const ask = ++slot.ask;
+    const run = ticket;
+    slot.key = key;
+    slot.busy = true;
+    if (!more && !same) slot.state = 'reading';
+    poly.get(`/api/history/list${query(entry.id, asked)}`).then(answer => {
+      if (run !== ticket || entry.list !== slot || slot.ask !== ask) return;
+      slot.busy = false;
+      slot.state = 'done';
+      slot.error = null;
+      slot.syncing = answer?.syncing || [];
+      if (answer?.unchanged) { slot.version = answer.version; keepAsking(); return; }
+      const fields = { next: answer.next, count: answer.count, more: answer.more, total: answer.total, indexing: answer.indexing || [], failed: answer.failed || [] };
+      if (more) {
+        const known = new Set(slot.rows.map(row => `${row.agent}:${row.id}`));
+        Object.assign(slot, fields, { rows: [...slot.rows, ...answer.rows.filter(row => !known.has(`${row.agent}:${row.id}`))], children: [...slot.children, ...answer.children], version: null });
+      } else {
+        Object.assign(slot, fields, { answered: true, rows: answer.rows, held: answer.held, children: answer.children, kinds: answer.kinds, version: answer.version });
+      }
+      draw();
+      keepAsking();
+    }, error => {
+      if (run !== ticket || entry.list !== slot || slot.ask !== ask) return;
+      Object.assign(slot, { busy: false, state: 'failed', error });
+      draw();
+      keepAsking();
+    });
+  }
   function readMachine(entry, { fresh = false } = {}) {
     if (entry.away) return;
     readChats(entry);
-    for (const agent of cliAgents(entry.id)) readSessions(entry, agent, { fresh });
+    readList(entry, { fresh });
   }
   function readAll({ fresh = false } = {}) {
     ticket += 1;
@@ -192,9 +255,30 @@ export function mount(host, ctx) {
     }
     draw();
   }
+  // What History shows changed (words, scope, Show, sort, View options, the chat in front): each machine is asked
+  // again, a moment after the last change, so typing asks once.
+  function askAgain() {
+    clearTimeout(asking);
+    asking = setTimeout(() => {
+      asking = null;
+      if (!shown) return;
+      for (const entry of machines.values()) if (!entry.away && listKey(entry) !== entry.list?.key) readList(entry);
+    }, 120);
+  }
+  // While History is open each machine is asked again, sooner while one is still indexing.
+  function keepAsking() {
+    clearTimeout(polling);
+    if (!shown) return;
+    const indexing = [...machines.values()].some(entry => entry.list?.indexing?.length || entry.list?.syncing?.length || entry.list?.state === 'reading');
+    polling = setTimeout(() => {
+      polling = null;
+      if (!shown) return;
+      for (const entry of machines.values()) if (!entry.away && entry.list && !entry.list.busy) readList(entry, { quiet: true });
+      keepAsking();
+    }, indexing ? ASK_INDEXING : ASK_EVERY);
+  }
 
   // ---- What is listed ----------------------------------------------------------------------------------------------
-  const sessionSlots = entry => Object.keys(entry).filter(name => name.startsWith('sessions:')).map(name => entry[name]);
   const chatListed = (machine, chatId) => Boolean(machines.get(machine)?.chats?.list.some(chat => chat.id === chatId));
   // Resolve whether a CLI session is still held by a listed Poly chat. Uses live chat state rather than the initial scan
   // alone so deleting a chat immediately releases its sessions without requiring a reload.
@@ -202,9 +286,15 @@ export function mount(host, ctx) {
   // Every session of every machine read, sub-agents among them.
   function allSessions() {
     const items = [];
+    const seen = new Set();
     for (const entry of machines.values()) {
-      if (entry.away) continue;
-      for (const slot of sessionSlots(entry)) for (const session of slot.list) items.push({ kind: 'session', machine: entry.id, session, key: sessionKey(entry.id, session.agent, session.id) });
+      if (entry.away || !entry.list) continue;
+      for (const session of [...entry.list.rows, ...entry.list.held, ...entry.list.children]) {
+        const key = sessionKey(entry.id, session.agent, session.id);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        items.push({ kind: 'session', machine: entry.id, session, key });
+      }
     }
     return items;
   }
@@ -264,6 +354,18 @@ export function mount(host, ctx) {
   const placeOf = item => (unplaced(item) ? UNPLACED : item.machine ? `${machineName(item.machine)}:${folderOf(item)}` : folderOf(item));
   const timeOf = item => { const of = item.kind === 'chat' ? item.chat : item.session; return sort === 'created' ? of.createdAt || of.updatedAt : of.updatedAt; };
   const titleOf = item => (item.kind === 'chat' ? item.chat.title || 'New chat' : item.session.title || 'Untitled');
+  // Name sorts as each machine sorts its sessions (`session-index.ts` `nameKey`), so their pages join in place: the title
+  // as shown, its accents dropped, lowercased, compared code point by code point (as SQLite compares text).
+  const nameKey = item => titleOf(item).normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase();
+  const byCodePoint = (a, b) => {
+    for (let at = 0; at < a.length && at < b.length; at++) {
+      const x = a.codePointAt(at);
+      const y = b.codePointAt(at);
+      if (x !== y) return x - y;
+      if (x > 0xffff) at++;
+    }
+    return a.length - b.length;
+  };
   const archivedOf = item => Boolean(item.kind === 'chat' ? item.chat.archived : item.session.archived);
   const treeWords = item => (item.kind === 'chat' ? item.chat.checkout?.tree?.name || item.chat.checkout?.branch || '' : item.session.worktree?.name || item.session.branch || '');
   // Linked worktree name only (empty for primary checkouts), used in the Worktree column and chat details.
@@ -324,13 +426,26 @@ export function mount(host, ctx) {
     const found = new Set(exact.map(item => item.key));
     // Searching, a sub-agent that matches stands on its own (as Orca's search lists hits as given).
     const items = [...exact, ...all.filter(item => !found.has(item.key) && (words.length || !item.child) && inScope(item) && viewed(item) && (!words.length || hit(item)))];
-    // What All would add to a search here, counted from the listings in so far.
-    const more = words.length && scopeIn() !== 'all' ? all.filter(item => !found.has(item.key) && !inScope(item) && viewed(item) && hit(item)).length : 0;
+    // What All would add to a search here: the chats here, and each machine's sessions as it counts them.
+    const lists = [...machines.values()].filter(entry => !entry.away && entry.list?.answered).map(entry => entry.list);
+    const more = (words.length && scopeIn() !== 'all' ? all.filter(item => item.kind === 'chat' && !found.has(item.key) && !inScope(item) && viewed(item) && hit(item)).length : 0)
+      + lists.reduce((sum, list) => sum + list.more, 0);
     const size = item => (item.kind === 'session' ? item.session.size : item.chat.size) ?? -1;
-    return { total: all.filter(item => !item.child).length, more, items: items.sort((a, b) => (sort === 'name'
-      ? titleOf(a).localeCompare(titleOf(b), undefined, { sensitivity: 'base' })
+    const names = new Map();
+    const nameOf = item => { if (!names.has(item)) names.set(item, nameKey(item)); return names.get(item); };
+    const order = (a, b) => (sort === 'name'
+      ? byCodePoint(nameOf(a), nameOf(b))
       : sort === 'size' ? size(b) - size(a)
-        : String(timeOf(b)).localeCompare(String(timeOf(a))))) };
+        : String(timeOf(b)).localeCompare(String(timeOf(a))));
+    items.sort(order);
+    // A machine with more pages to give holds back the rows that sort after the last one it gave, until it gives them.
+    const ends = [...machines.values()].filter(entry => !entry.away && entry.list?.next != null && entry.list.rows.length)
+      .map(entry => ({ kind: 'session', machine: entry.id, session: entry.list.rows[entry.list.rows.length - 1] }));
+    const cut = ends.length ? items.findIndex(item => ends.some(end => order(item, end) > 0)) : -1;
+    const chats = all.filter(item => item.kind === 'chat').length;
+    const sessions = show === 'poly' ? 0 : lists.reduce((sum, list) => sum + list.total, 0);
+    const counted = ends.length ? items.filter(item => item.kind === 'chat').length + lists.reduce((sum, list) => sum + list.count, 0) : items.length;
+    return { total: (show === 'cli' ? 0 : chats) + sessions, more, counted, pending: ends.length > 0, items: cut < 0 ? items : items.slice(0, cut) };
   }
   // Group sorted items by Date, Project, Folder, Agent, or None.
   function grouped(items) {
@@ -536,11 +651,10 @@ export function mount(host, ctx) {
       const on = entry.id ? ` on ${machineName(entry.id)}` : '';
       if (entry.away) { top.push(el('p', { class: 'pick-state' }, connectionMark(entry.id), `${machineName(entry.id)} is not connected.`)); continue; }
       if (entry.chats?.state === 'failed') top.push(failure(entry.chats.error.message, null, () => { readChats(entry); draw(); }));
-      for (const name of Object.keys(entry).filter(key => key.startsWith('sessions:'))) {
-        const slot = entry[name];
-        if (slot.state !== 'failed') continue;
-        const agent = name.slice(9);
-        top.push(failure([connectionMark(entry.id), `Couldn't read ${cliName(agent)}'s sessions${on}.`], slot.error.message, () => { readSessions(entry, agent, { fresh: true }); draw(); }));
+      const list = entry.list;
+      if (list?.state === 'failed') top.push(failure([connectionMark(entry.id), `Couldn't read the sessions${on}.`], list.error.message, () => { readList(entry, { fresh: true }); draw(); }));
+      for (const { agent, message } of list?.failed || []) {
+        top.push(failure([connectionMark(entry.id), `Couldn't read ${cliName(agent)}'s sessions${on}.`], message, () => { readList(entry, { fresh: true }); draw(); }));
       }
     }
     return top;
@@ -550,20 +664,20 @@ export function mount(host, ctx) {
     for (const entry of machines.values()) {
       if (entry.away) continue;
       const on = entry.id ? ` on ${machineName(entry.id)}` : '';
-      for (const name of Object.keys(entry).filter(key => key.startsWith('sessions:'))) {
-        if (entry[name].state === 'reading') reading.push(el('p', { class: 'pick-state' }, connectionMark(entry.id), el('span', { class: 'spinner' }), `Reading ${cliName(name.slice(9))}'s sessions${on}…`));
-      }
+      // Before a machine's first answer, each of its agents; then those it is still indexing.
+      const agents = !entry.list?.answered ? (entry.list?.state === 'failed' ? [] : cliAgents(entry.id)) : entry.list.indexing;
+      for (const agent of agents) reading.push(el('p', { class: 'pick-state' }, connectionMark(entry.id), el('span', { class: 'spinner' }), `Reading ${cliName(agent)}'s sessions${on}…`));
     }
     return reading;
   }
   // The rows, grouped, the first `limit` of them; Show more; the empty words.
-  function listNodes(items, wide) {
+  function listNodes(items, wide, pending = false) {
     const nodes = [];
     for (const groupEntry of grouped(items.slice(0, limit))) {
       if (groupEntry.heading !== null) nodes.push(el('h3', { class: 'group-title hist-group', title: groupEntry.title || null }, groupEntry.heading, el('span', { class: 'hist-group-count' }, String(groupEntry.items.length))));
       for (const item of groupEntry.items) nodes.push(rowOf(item, wide));
     }
-    if (items.length > limit) nodes.push(el('button', { type: 'button', class: 'side-row show-more', onclick: () => { limit += PAGE; draw(); } }, 'Show more'));
+    if (items.length > limit || pending) nodes.push(el('button', { type: 'button', class: 'side-row show-more', onclick: () => { limit += PAGE; draw(); } }, 'Show more'));
     return nodes;
   }
   function emptyNodes(total, reading, more) {
@@ -613,13 +727,16 @@ export function mount(host, ctx) {
     scopeHost.replaceChildren(scopeSwitch());
     showHost.replaceChildren(showSwitch());
     notes.replaceChildren(...noteNodes());
-    const { total, items, more } = filtered();
-    count.textContent = countWords(items.length, total);
+    if ([...machines.values()].some(entry => !entry.away && listKey(entry) !== entry.list?.key)) askAgain();
+    const { total, items, more, counted, pending } = filtered();
+    count.textContent = countWords(counted, total);
     drawSorter(sorter);
     const reading = readingNodes();
     refresh.setAttribute('aria-busy', String(reading.length > 0));
-    fill(list, [...listNodes(items, false), ...(items.length ? [] : emptyNodes(total, reading, more)), ...widenNodes(more), ...reading], '.hist-row, .hist-sub');
-    full?.draw(items, total, reading, more);
+    fill(list, [...listNodes(items, false, pending), ...(items.length || pending ? [] : emptyNodes(total, reading, more)), ...widenNodes(more), ...reading], '.hist-row, .hist-sub');
+    full?.draw(items, total, reading, more, pending);
+    // Fewer rows to show than room for, while a machine has more: its next page.
+    if (items.length < limit) for (const entry of machines.values()) if (!entry.away && entry.list?.next != null && !entry.list.busy) readList(entry, { more: true });
     // Scroll a newly expanded or deep-linked row (with its details) into view in whichever list is active.
     if (scrollTo) {
       const node = [...(full ? full.body : list).querySelectorAll('.hist-item, .hist-row, .hist-sub, .hist-cells')].find(each => each.dataset.key === scrollTo);
@@ -669,7 +786,7 @@ export function mount(host, ctx) {
       node,
       body,
       shut,
-      draw(items, total, reading, more) {
+      draw(items, total, reading, more, pending) {
         fullRefresh.setAttribute('aria-busy', String(reading.length > 0));
         fullScopes.replaceChildren(scopeSwitch());
         fullShows.replaceChildren(showSwitch());
@@ -677,7 +794,7 @@ export function mount(host, ctx) {
         fullCount.textContent = count.textContent;
         drawHead();
         fullNotes.replaceChildren(...noteNodes());
-        fill(body, [...listNodes(items, true), ...(items.length ? [] : emptyNodes(total, reading, more)), ...widenNodes(more), ...reading], '.hist-cells[data-top], .hist-sub');
+        fill(body, [...listNodes(items, true, pending), ...(items.length || pending ? [] : emptyNodes(total, reading, more)), ...widenNodes(more), ...reading], '.hist-cells[data-top], .hist-sub');
       },
     };
     document.body.append(node);
@@ -809,7 +926,8 @@ export function mount(host, ctx) {
     if (!yes) return;
     try {
       await poly.post('/api/history/delete', sessionBody(item));
-      for (const entry of machines.values()) for (const slot of sessionSlots(entry)) slot.list = slot.list.filter(other => !(other.id === session.id && other.agent === session.agent) && !(session.agent === 'codex' && other.parent === session.id));
+      const kept = other => !(other.id === session.id && other.agent === session.agent) && !(session.agent === 'codex' && other.parent === session.id);
+      for (const entry of machines.values()) if (entry.list) for (const name of ['rows', 'held', 'children']) entry.list[name] = entry.list[name].filter(kept);
       opened.delete(item.key);
       toast('Session deleted');
       draw();
@@ -821,8 +939,8 @@ export function mount(host, ctx) {
     const compressed = /\.zst$/.test(String(session.log || '')) ? 'The log is compressed' : null;
     const held = holderOf(item);
     const gone = session.gone ? `There is no folder at ${session.folder}` : unplaced(item) ? UNPLACED_WHY : null;
-    const canResume = RESUMABLE_CLI.has(session.agent) && !unplaced(item);
-    const canDelete = DELETABLE_CLI.has(session.agent);
+    const canResume = resumes(machine, session.agent) && !unplaced(item);
+    const canDelete = deletes(machine, session.agent);
     menu(anchor, [
       ...(held ? [{ label: 'Open chat', run: () => openChat(held) }]
         : [{ label: 'Import', disabled: Boolean(gone), title: gone, run: () => importSession(item) },
@@ -843,7 +961,7 @@ export function mount(host, ctx) {
   function itemMenu(anchor, item) {
     if (item.kind !== 'chat') { sessionMenu(anchor, item); return; }
     const named = entry => `${cliName(entry.session.agent)} · ${shortId(entry.session.id)}`;
-    const deletable = item.held.filter(entry => DELETABLE_CLI.has(entry.session.agent));
+    const deletable = item.held.filter(entry => deletes(entry.machine, entry.session.agent));
     const sessionItems = item.held.length ? [
       { label: 'Copy session ID', items: item.held.map(entry => ({ label: named(entry), run: () => copyText(entry.session.id) })) },
       ...(deletable.length ? [{ label: 'Delete session', items: deletable.map(entry => ({ label: `${named(entry)}…`, danger: true, run: () => deleteSession(entry) })) }] : []),
@@ -877,7 +995,7 @@ export function mount(host, ctx) {
   function viewMenu(anchor) {
     const acp = (poly.state.agents || []).filter(agent => agent.kind === 'acp' && agent.installed && !HISTORY_AGENTS.includes(agent.id));
     const agents = [...HISTORY_AGENTS.map(id => [id, cliName(id)]), ...acp.map(agent => [agent.id, agent.name])];
-    const present = new Set(allSessions().map(item => item.session.kind || 'other'));
+    const present = new Set([...allSessions().map(item => item.session.kind || 'other'), ...[...machines.values()].flatMap(entry => entry.list?.kinds || [])]);
     const kinds = [...Object.entries(KINDS).filter(([kind]) => present.has(kind)), ['archived', 'Archived']];
     const tags = poly.state.settings?.tags || [];
     menu(anchor, [
@@ -914,6 +1032,8 @@ export function mount(host, ctx) {
     full?.shut();
     shown = false;
     ticket += 1;
+    clearTimeout(asking);
+    clearTimeout(polling);
     field.value = '';
     opened.clear();
     machines.clear();
@@ -952,7 +1072,7 @@ export function mount(host, ctx) {
   });
   poly.on('index', () => {
     if (!shown) return;
-    for (const entry of machines.values()) if (!entry.away) readChats(entry);
+    for (const entry of machines.values()) if (!entry.away) { readChats(entry); if (entry.list && !entry.list.busy) readList(entry, { quiet: true }); }
   });
   // A chat deleted, from History, the sidebar or its own menu (`projects.js` `deleteOne`), leaves History's list of chats
   // the moment its delete is answered, so the sessions it held are no longer its (`holderOf`); Undo brings it back with

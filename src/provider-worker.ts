@@ -6,7 +6,8 @@
 // requests from the adapter's own, and exits when told to close or when its agent's process ends.
 import { randomUUID } from 'node:crypto';
 import { classifyError } from './providers.ts';
-import { runAcp } from './acp.ts';
+import { onAcpFacts, runAcp } from './acp.ts';
+import { acpContext } from './context-state.ts';
 import { runClaude } from './claude.ts';
 import { runCodex } from './codex.ts';
 import type {
@@ -117,6 +118,11 @@ const control = (handlers: AdapterControls, message: Extract<ParentMessage, { ty
     case 'task-output': return handlers.taskOutput(message.arg ?? '');
     case 'subagent': return handlers.subagent(message.arg ?? '');
     case 'set-option': return handlers.setOption(message.arg ?? '', message.value ?? '');
+    // An ACP agent's picks made while it works, applied at once.
+    case 'set-selection': {
+      if (!handlers.setSelection) throw new Error('This agent takes its settings with its next turn.');
+      return handlers.setSelection(JSON.parse(message.value ?? '{}') as Partial<TurnInput>);
+    }
     // Apply a permission choice to the live session at once.
     case 'set-mode': {
       if (!handlers.setMode) throw new Error('This agent takes its permissions with its next turn.');
@@ -133,6 +139,9 @@ const control = (handlers: AdapterControls, message: Extract<ParentMessage, { ty
   }
 };
 
+// What an ACP agent's `initialize` says of it goes to the engine, which keeps it for the agent's row (`AgentInfo`).
+onAcpFacts((agent, facts) => send({ type: 'facts', agent, facts }));
+
 // A parent that goes away takes the process's whole group with it.
 process.on('disconnect', () => {
   if (!finished && process.platform !== 'win32') {
@@ -146,6 +155,13 @@ process.on('disconnect', () => {
 const forwardEvent = (event: ProviderEvent) => {
   if (!active) {
     if (event.sub) send({ type: 'event', event, idle: true });
+    // An ACP agent's context reading between turns (pi-acp sends one after a compaction, goose and Hermes at a session's
+    // start) is the session's state, for the meter.
+    const update = event.type === 'acp' ? event.item as { sessionUpdate?: unknown; used?: unknown; size?: unknown; cost?: unknown } | undefined : undefined;
+    if (update?.sessionUpdate === 'usage_update') {
+      const { context, spend } = acpContext(update);
+      if (context) send({ type: 'context', context, spend });
+    }
     return;
   }
   const startSignal = event.type === 'thread.started' || (event.type === 'system' && event.subtype === 'init');

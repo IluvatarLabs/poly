@@ -23,10 +23,32 @@ export const makersOf = agent => known[agent] || [];
  *  `{ id, name, keyPage }`, the one that earns first: named where Settings runs that agent's connect command. */
 export const agentMakers = agentId => known.agents?.[agentId] || [];
 
-/** A provider's words in its row: the maker, and the plan where the maker has more than one. */
+// A provider has one name everywhere (Agent · Provider · Model): a maker's plan or subscription is a provider of its own,
+// named "<maker> <plan>" ("Z.AI Coding Plan", "MiniMax M Plan"), never the maker's bare name, so that it reads apart from
+// the same maker's pay-as-you-go API wherever both are named, as OpenCode's own list names "Z.AI Coding Plan" apart from
+// "Z.AI". A maker's pay-as-you-go option ("API") is the maker's name alone; any other option of a maker with more than
+// one follows the maker's name ("Kimi · Open Platform").
+const PLAN = /\b(plan|subscription)\b/i;
+export const planName = (makerName, label) => (PLAN.test(label || '') ? `${makerName} ${label}` : null);
+/** A provider's words in its row: its plan's name, else the maker, and the option where the maker has more than one. */
 export function namedWords(agent, named) {
   const maker = makersOf(agent).find(item => item.id === named.maker);
-  return maker && maker.options.length > 1 ? `${named.makerName} · ${named.optionLabel}` : named.makerName;
+  return planName(named.makerName, named.optionLabel)
+    || (maker && maker.options.length > 1 && !/^api$/i.test(named.optionLabel || '') ? `${named.makerName} · ${named.optionLabel}` : named.makerName);
+}
+/**
+ * The provider a key group of Poly's names (`keyGroup`: the maker and its key page): its plan's name where every option of
+ * Claude Code's and Codex's at that key page is the same plan ("Z.AI Coding Plan"), else the maker's name. Used where
+ * providers are listed first (Settings › Providers), so that a plan's keys never merge with the same maker's
+ * pay-as-you-go provider of another agent under one bare name.
+ */
+export function groupName(makerId, groupId) {
+  const page = String(groupId || '').split(' ')[1] || '';
+  const maker = makersOf('claude').find(item => item.id === makerId) || makersOf('codex').find(item => item.id === makerId);
+  if (!maker) return null;
+  const labels = [...new Set([...makersOf('claude'), ...makersOf('codex')].filter(item => item.id === makerId)
+    .flatMap(item => item.options).filter(option => option.keyPage === page).map(option => option.label))];
+  return (labels.length === 1 && planName(maker.name, labels[0])) || maker.name;
 }
 
 /** Settings' search words for a provider row: each maker's name. */
@@ -395,4 +417,131 @@ export function makerFields(agent, current = null, changed = () => {}, { connect
     return { maker: maker.id, option: chosen.id, key: keyInput.value, fields };
   }
   return { node, show, choice, option, focus: () => (asked.size ? [...asked.values()].find(row => !row.hidden)?.input : keyInput)?.focus() };
+}
+
+// ---- A terminal in a window, for an agent's own interactive sign-in --------------------------------------------------
+// A small terminal in a window over Settings, for an agent's own interactive sign-in (its `auth login`, a provider's
+// OAuth or device code, its own setup questions): the agent's command runs in one of Poly's shells (`src/terminal.ts`,
+// node-pty), drawn with the same xterm.js the terminal tabs use (`terminals.js`), so the whole flow is the agent's own
+// and Settings stays where it was, as Zed and the Codex app hand a CLI's login to a terminal. The shell belongs to the
+// chat on screen, else to one made for it, which goes with the shell when it was made only for this (`Terminals.close`'s
+// `removeChat`). Done ends the shell; the caller then reads the agent's lists again.
+
+const encoded = encodeURIComponent;
+let library = null;
+// xterm.js and its fit addon, loaded once; its stylesheet as `terminals.js` loads it, and its <style> elements given the
+// page's nonce, which `terminals.js` also does where it has loaded first.
+function load() {
+  if (library) return library;
+  const nonce = poly.nonce;
+  if (nonce && !document.createElement.polyNonce) {
+    const create = document.createElement.bind(document);
+    document.createElement = Object.assign((tag, options) => {
+      const element = create(tag, options);
+      if (String(tag).toLowerCase() === 'style') element.nonce = nonce;
+      return element;
+    }, { polyNonce: true });
+  }
+  if (!document.querySelector('link[data-xterm]')) {
+    const sheet = Object.assign(document.createElement('link'), { rel: 'stylesheet', href: 'vendor/xterm/xterm.css' });
+    sheet.dataset.xterm = '';
+    document.head.append(sheet);
+  }
+  library = Promise.all([import('../vendor/xterm/xterm.mjs'), import('../vendor/xterm/addon-fit.mjs')])
+    .then(([xterm, fit]) => ({ Terminal: xterm.Terminal, FitAddon: fit.FitAddon }));
+  library.catch(() => { library = null; });
+  return library;
+}
+const colour = token => {
+  const probe = el('span', { hidden: true });
+  document.body.append(probe);
+  probe.style.setProperty('color', `var(${token})`);
+  const value = getComputedStyle(probe).color;
+  probe.remove();
+  return value;
+};
+
+/** Whether a terminal can open for Settings now: a project on this Mac is open (its chat's shells run there). */
+export const terminalHere = () => Boolean(poly.state.project && !poly.state.project.connection);
+
+/**
+ * Runs `command` in a terminal window titled `title`, `words` said above it and `under` below it. Resolves once the person
+ * closes it (Done), the shell ended then. Throws where no project on this Mac is open, or the shell could not start.
+ */
+export async function terminalDialog({ title, command, words = '', under = '' }) {
+  if (!terminalHere()) throw new Error('Open a project on this Mac first.');
+  const project = poly.state.project;
+  const current = poly.state.chat && poly.state.chat.id === poly.state.chatId && poly.state.chat.project === project.id ? poly.state.chatId : null;
+  let chat = current;
+  let made = false;
+  if (!chat) {
+    chat = (await poly.post(`/api/projects/${encoded(project.id)}/chats`, {})).id;
+    made = true;
+  }
+  const xterm = await load();
+  const host = el('div', { class: 'settings-terminal' });
+  const status = el('p', { class: 'setting-hint settings-terminal-state', role: 'status' });
+  const term = new xterm.Terminal({
+    fontFamily: getComputedStyle(document.documentElement).getPropertyValue('--mono').trim() || 'ui-monospace, "SF Mono", Menlo, monospace',
+    fontSize: 13, cursorBlink: true, convertEol: false, scrollback: 2000,
+    theme: { background: colour('--bg'), foreground: colour('--syntax-text'), cursor: colour('--syntax-text'), selectionBackground: colour('--selection') },
+  });
+  const fit = new xterm.FitAddon();
+  term.loadAddon(fit);
+  let info = null;
+  let base = 0;
+  const early = [];
+  const offOutput = poly.on('terminal', event => {
+    if (!info || event?.id !== info.id || typeof event.data !== 'string') { if (!info && typeof event?.data === 'string') early.push(event); return; }
+    const skip = base - event.seq;
+    if (skip < event.data.length) term.write(skip > 0 ? event.data.slice(skip) : event.data);
+  });
+  // The shell's end said under it: the agent's command finished, its words left above.
+  const offList = poly.on('terminals', event => {
+    if (!info || event?.chat !== chat) return;
+    poly.get(`/api/chats/${encoded(chat)}/terminals`).then(list => {
+      const now = list.find(item => item.id === info.id);
+      if (now && now.exited !== null && now.exited !== undefined) status.textContent = now.exited === 0 ? 'Finished. Choose Done.' : `Ended with status ${now.exited}. Choose Done.`;
+    }, () => {});
+  });
+  let queue = '';
+  let sending = false;
+  const send = async () => {
+    if (sending || !queue || !info) return;
+    sending = true;
+    const data = queue;
+    queue = '';
+    try { await poly.post(`/api/terminals/${encoded(info.id)}/write`, { data }); } catch (error) { status.textContent = error.message; }
+    finally { sending = false; if (queue) send(); }
+  };
+  term.onData(data => { queue += data; send(); });
+  term.onResize(({ cols, rows }) => { if (info) poly.post(`/api/terminals/${encoded(info.id)}/resize`, { cols, rows }).catch(() => {}); });
+  const start = async () => {
+    term.open(host);
+    fit.fit();
+    try {
+      info = await poly.post(`/api/chats/${encoded(chat)}/terminals`, { cols: term.cols, rows: term.rows, command, shell: poly.store.get('terminal-shell', '') });
+      const shot = await poly.get(`/api/terminals/${encoded(info.id)}`);
+      term.write(shot.data || '');
+      base = shot.seq || 0;
+      for (const event of early.splice(0)) if (event.id === info.id && event.seq + event.data.length > base) term.write(event.data.slice(Math.max(0, base - event.seq)));
+      term.focus();
+    } catch (error) { status.textContent = error.message; }
+  };
+  const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(() => { try { fit.fit(); } catch { /* Closing. */ } }) : null;
+  observer?.observe(host);
+  try {
+    await shell.dialog({
+      title, className: 'dialog-wide settings-dialog settings-terminal-dialog', submit: 'Done', cancel: null,
+      body: [words ? el('p', { class: 'setting-hint' }, words) : null, host, status, under ? el('p', { class: 'setting-hint' }, under) : null].filter(Boolean),
+      onOpen: () => { requestAnimationFrame(start); },
+    });
+  } finally {
+    observer?.disconnect();
+    offOutput?.();
+    offList?.();
+    if (info) await poly.post(`/api/terminals/${encoded(info.id)}/close`, made ? { removeChat: true } : {}).catch(() => {});
+    else if (made) poly.post(`/api/chats/${encoded(chat)}/delete`, {}).catch(() => {});
+    term.dispose();
+  }
 }

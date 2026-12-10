@@ -3,10 +3,12 @@
 // stay live. Each agent's events are handled by its own reader: Claude SDK messages, Codex items, or ACP
 // session updates.
 import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import { codexSourceReads } from './final-sidebar/sources.ts';
 import path from 'node:path';
-import { contextReading } from './context-state.ts';
+import { acpContext, contextReading } from './context-state.ts';
+import { checkRelative } from '../server/explorer.ts';
 import type {
   Agent, CacheReading, ErrorCategory, FileChange, LiveTurn, OwnSettings, PlanStep, RecordBody, ReplyQuestion, ReviewFinding, Spend, StepKind, TurnErrorDetail,
   TurnStatus, Usage,
@@ -48,6 +50,96 @@ function keepConversationHook(turn: Turn, agent: Agent, event: ProviderEvent, _w
   conversationHooks.set(turn, held);
   return true;
 }
+/**
+ * An ACP agent's turn patch, for Undo and Reapply as Claude's and Codex's (`ClaudeTurnPatch`, Codex's `turn/diff/updated`):
+ * each file a tool call of the turn changed (its `diff` blocks' paths and its `locations`, for a call of kind edit, delete
+ * or move, or one that carries a diff), as it was at the turn's first sight of it and as it is once the call ends, read from
+ * the disk. The protocol gives a call's old and new text, but as the agent chooses: pi-acp the whole file
+ * (`session.ts` `tool_execution_end`), OpenCode the edit's own strings and none for a written file (`acp/tool.ts`
+ * `diffContent`). An update can come after the agent has written, so a first sight that already holds the change is
+ * taken back by the call's diff where one names it (the whole file, or the new text found once in the file), and where none
+ * does, the patch is unavailable for the turn rather than wrong. Files are named as Claude's patch names them: relative to
+ * the folder inside it, else by their own path.
+ */
+const ACP_PATCH_MAX = 4 * 1024 * 1024;
+class AcpTurnPatch {
+  private files = new Map<string, { name: string; before: string | null; after: string | null; by: string }>();
+  private failed: string | null = null;
+  private readonly cwd: string;
+  private readonly real: string;
+  constructor(cwd: string) {
+    this.cwd = cwd;
+    try { this.real = fs.realpathSync(cwd); } catch { this.real = cwd; }
+  }
+  /** The file's text now, null where there is none; a file too large or not text fails the patch. */
+  private read(absolute: string): string | null {
+    let stat: fs.Stats;
+    try { stat = fs.statSync(absolute); } catch { return null; }
+    if (!stat.isFile()) throw new Error(`${absolute} is not a file.`);
+    if (stat.size > ACP_PATCH_MAX) throw new Error(`${path.basename(absolute)} is larger than 4 MB.`);
+    const buffer = fs.readFileSync(absolute);
+    if (buffer.includes(0)) throw new Error(`${path.basename(absolute)} is not text.`);
+    return buffer.toString('utf8');
+  }
+  private nameOf(absolute: string): string {
+    let dir = path.dirname(absolute);
+    try { dir = fs.realpathSync(dir); } catch { /* A folder not made yet: named as given. */ }
+    const inside = path.relative(this.real, path.join(dir, path.basename(absolute)));
+    const outside = inside === '..' || inside.startsWith(`..${path.sep}`) || path.isAbsolute(inside);
+    if (outside) return absolute;
+    checkRelative(inside);
+    return inside;
+  }
+  /** A call's first sight of its files: each read as it is now, where the turn has not seen it yet. */
+  seen(call: string, paths: string[]): void {
+    if (this.failed) return;
+    try {
+      for (const raw of paths) {
+        const absolute = path.resolve(this.cwd, raw);
+        if (this.files.has(absolute)) continue;
+        this.files.set(absolute, { name: this.nameOf(absolute), before: this.read(absolute), after: null, by: call });
+      }
+    } catch (error) { this.failed = (error as Error).message; }
+  }
+  /** A call ended: its files read again, its diff taking back a first sight made after the write. The patch, or why none. */
+  done(call: string, paths: string[], diffs: { path: string; oldText: string | null; newText: string }[]): { patch: string | null; error: string | null } {
+    if (!this.failed) {
+      try {
+        for (const raw of paths) {
+          const absolute = path.resolve(this.cwd, raw);
+          if (!this.files.has(absolute)) this.files.set(absolute, { name: this.nameOf(absolute), before: undefined as unknown as null, after: null, by: call });
+          const file = this.files.get(absolute)!;
+          const after = this.read(absolute);
+          const own = diffs.filter(diff => path.resolve(this.cwd, diff.path) === absolute);
+          const unsure = file.by === call && (file.before === (undefined as unknown as null) || (file.before === after && own.some(diff => diff.oldText !== diff.newText)));
+          if (unsure) {
+            const whole = own.find(diff => diff.newText === after);
+            if (whole) file.before = whole.oldText;
+            else if (after !== null && own.length === 1 && own[0].oldText !== null && own[0].newText && after.split(own[0].newText).length === 2) {
+              file.before = after.replace(own[0].newText, () => own[0].oldText as string);
+            } else throw new Error(`Poly could not read ${file.name} as it was before the agent changed it.`);
+          }
+          file.after = after;
+        }
+      } catch (error) { this.failed = (error as Error).message; }
+    }
+    if (this.failed) return { patch: null, error: this.failed };
+    acpDiffLib ||= requireDiff('./final-conversation/diff.cjs') as typeof acpDiffLib;
+    const lib = acpDiffLib as unknown as {
+      createTwoFilesPatch(a: string, b: string, before: string, after: string, oldHeader?: string, newHeader?: string, options?: { headerOptions: unknown }): string;
+      FILE_HEADERS_ONLY: unknown;
+    };
+    const parts = [...this.files.values()].filter(file => file.before !== file.after).map(file => {
+      const a = JSON.stringify(`a/${file.name}`), b = JSON.stringify(`b/${file.name}`);
+      const head = `diff --git ${a} ${b}\n${file.before === null ? 'new file mode 100644\n' : file.after === null ? 'deleted file mode 100644\n' : ''}`;
+      return head + lib.createTwoFilesPatch(file.before === null ? '/dev/null' : a, file.after === null ? '/dev/null' : b, file.before ?? '', file.after ?? '',
+        undefined, undefined, { headerOptions: lib.FILE_HEADERS_ONLY });
+    });
+    return { patch: parts.length ? parts.join('\n') : null, error: null };
+  }
+}
+const acpPatches = new WeakMap<Turn, { capture: AcpTurnPatch; told: boolean; calls?: Map<string, string[]> }>();
+
 function keepConversationPatch(turn: Turn, event: ProviderEvent): boolean {
   if (event.type !== 'conversation.patch' || typeof event.text !== 'string') return false;
   conversationPatches.set(turn, event.text);
@@ -374,8 +466,14 @@ const FILE_TOOLS = ['Edit', 'MultiEdit', 'Write', 'NotebookEdit'];
 const AGENT_TOOLS = ['Agent', 'Task'];
 /** A Claude tool call's kind as a step's: the conversation's, and a sub-agent's (`src/claude.ts`, `subagentSteps`). */
 export const claudeKind = (name: string): 'command' | 'file-change' | 'tool' => (name === 'Bash' ? 'command' : FILE_TOOLS.includes(name) ? 'file-change' : 'tool');
-/** An ACP tool call's kind as a step's (`tool-calls.mdx`, "kinds"). */
-const ACP_KINDS: Record<string, StepKind> = { execute: 'command', edit: 'file-change', delete: 'file-change', move: 'file-change' };
+/**
+ * An ACP tool call's kind as a step's (`tool-calls.mdx`, "kinds"): a `search` is one as Codex's web search is, which the
+ * chat's Sources counts by its query (`src/engine.ts`, `extras`); a `read` and a `fetch` stay tools, the files a read names
+ * kept as the step's reads (`sourceReads`) and a fetch's address among the searches, as Sources lists Claude's.
+ */
+/** The ACP steps whose input came from the agent's own `rawInput`, not one made up for a call announced without it. */
+const acpGiven = new WeakSet<OpenStep>();
+const ACP_KINDS: Record<string, StepKind> = { execute: 'command', edit: 'file-change', delete: 'file-change', move: 'file-change', search: 'search' };
 /** The text of ACP content: a block, or a tool call's list of `content` entries (`content.mdx`). */
 function acpText(content: unknown): string {
   if (Array.isArray(content)) return content.map(acpText).filter(Boolean).join('\n');
@@ -448,6 +546,8 @@ export class Turn {
   private anchor: string | null = null;
   /** Claude's currently streaming thinking block: its step id and start timestamp. */
   private thinking: { id: string; since: number } | null = null;
+  /** An ACP agent's thought being written (`agent_thought_chunk`): its step id, start and whole text so far. */
+  private thought: { id: string; since: number; text: string } | null = null;
   /** Completed Codex review text and parsed findings, held until the matching assistant reply claims them. */
   private reviewed: { text: string; findings: ReviewFinding[] } | null = null;
 
@@ -1040,10 +1140,24 @@ export class Turn {
     return this.o.agent !== 'claude' && this.o.agent !== 'codex' && this.live.text?.text ? this.live.text.id : null;
   }
 
+  /**
+   * The ACP thought being written ends where anything else of the reply comes: a reasoning step with its whole text, as
+   * Claude's thinking is written (`reasoned`), so that "Thought for …" draws it.
+   */
+  private endThought(): void {
+    const open = this.thought;
+    if (!open) return;
+    this.thought = null;
+    this.reasoned(open.id, 'thinking', open.text, undefined, open.since);
+  }
+
   // ACP agent session updates (`type: 'acp'`, update in `item`). The prompt result carries the stop reason: only
   // `end_turn` completes the turn; any other stop reason fails the turn.
   private acp(event: ProviderEvent): void {
     if (typeof event.session_id === 'string' && event.session_id) this.sessionIs(event.session_id, undefined, event.unresumable === true);
+    const kind = (event.item as { sessionUpdate?: unknown } | undefined)?.sessionUpdate;
+    if (kind !== 'agent_thought_chunk' && kind !== 'usage_update' && kind !== 'config_option_update' && kind !== 'current_mode_update'
+      && kind !== 'available_commands_update' && kind !== 'session_info_update') this.endThought();
     if (typeof event.result === 'string') {
       if (event.usage) {
         const read = turnUsage(this.o.agent, event.usage, this.o.baseline);
@@ -1067,9 +1181,18 @@ export class Turn {
         this.moved('responding');
         return;
       }
-      case 'agent_thought_chunk':
-        this.moved('reasoning');
+      case 'agent_thought_chunk': {
+        const text = acpText(update.content);
+        if (!text) {
+          this.moved('reasoning');
+          return;
+        }
+        this.thought ??= { id: randomUUID(), since: Date.now(), text: '' };
+        this.thought.text += text;
+        if (!this.open.has(this.thought.id)) this.start({ id: this.thought.id, kind: 'reasoning', title: 'thinking', input: null, files: [], since: this.thought.since });
+        this.delta(this.thought.id, text);
         return;
+      }
       case 'tool_call':
       case 'tool_call_update':
         this.acpTool(update);
@@ -1111,11 +1234,10 @@ export class Turn {
         // Antigravity's reply ends here (`replyEnded`, `src/acp.ts`): written whole now, so that what follows, such as its
         // answer to a message sent while it wrote this one, is a reply of its own and never joined to it.
         if (event.replyEnded) this.flushText();
-        if (typeof update.used === 'number' && typeof update.size === 'number') this.live.context = { used: update.used, window: update.size, percent: null, sense: null };
-        const cost = update.cost as { amount?: unknown; currency?: unknown } | null | undefined;
-        if (typeof cost?.amount === 'number' && Number.isFinite(cost.amount) && typeof cost.currency === 'string') {
-          this.spend = { cost: { amount: cost.amount, currency: cost.currency }, unpriced: null, tokens: null };
-        }
+        // Its share of the window used, computed from its counts (`acpContext`): the protocol gives no figure of its own.
+        const { context, spend } = acpContext(update);
+        if (context) this.live.context = context;
+        if (spend) this.spend = spend;
         break;
       }
       case 'compaction_update':
@@ -1145,11 +1267,22 @@ export class Turn {
           : undefined;
       return { path: this.relative(item.path), kind, ...lineCounts(item.oldText ?? '', item.newText ?? ''), ...(diff ? { diff } : {}) };
     });
+    // The files the call changes, for the turn's patch (`AcpTurnPatch`): read at first sight, again as it ends.
+    const changing = diffs.length > 0 || ['edit', 'delete', 'move'].includes(String(update.kind ?? this.open.get(id)?.title ?? ''))
+      || this.open.get(id)?.kind === 'file-change';
+    const named = [...new Set([
+      ...content.filter(item => item.type === 'diff' && typeof item.path === 'string').map(item => String(item.path)),
+      ...(Array.isArray(update.locations) ? (update.locations as { path?: unknown }[]).filter(item => typeof item.path === 'string').map(item => String(item.path)) : []),
+    ])];
+    let patch = acpPatches.get(this);
+    if (changing && named.length) {
+      if (!patch) { patch = { capture: new AcpTurnPatch(this.o.project), told: false }; acpPatches.set(this, patch); }
+      patch.calls ??= new Map();
+      patch.calls.set(id, [...new Set([...(patch.calls.get(id) ?? []), ...named])]);
+      if (update.status !== 'completed' && update.status !== 'failed') patch.capture.seen(id, named);
+    }
     let step = this.open.get(id);
-    if (!step) {
-      this.flushText();
-      const name = typeof update.name === 'string' && update.name ? update.name : String(update.title ?? 'tool');
-      const kind = ACP_KINDS[String(update.kind ?? '')] ?? 'tool';
+    const inputOf = (name: string, kind: StepKind) => {
       const command = raw && (
         typeof raw.command === 'string' ? raw.command
           : Array.isArray(raw.command) ? raw.command.join(' ')
@@ -1158,13 +1291,32 @@ export class Turn {
           : typeof raw.commandLine === 'string' ? raw.commandLine
           : null
       );
-      const input = kind === 'command' ? { command: command ?? String(update.title ?? '') } : toolInput(name, update.rawInput ?? null);
-      const located = Array.isArray(update.locations) ? (update.locations as { path?: unknown }[]).filter(item => typeof item.path === 'string').map((item): FileChange => ({ path: this.relative(item.path), kind: 'update' })) : [];
-      this.start({ id, kind, title: name, input, files: kind === 'file-change' ? (diffs.length ? diffs : located) : [] });
+      return kind === 'command' ? { command: command ?? String(update.title ?? name) } : toolInput(name, update.rawInput ?? null);
+    };
+    const located = Array.isArray(update.locations) ? (update.locations as { path?: unknown }[]).filter(item => typeof item.path === 'string').map((item): FileChange => ({ path: this.relative(item.path), kind: 'update' })) : [];
+    // A read's files are the step's reads, for Sources (`sourceFiles`); a fetch's address goes with its input (`url`).
+    const reads = update.kind === 'read' ? located.map(file => file.path) : [];
+    const given = Boolean(raw && Object.keys(raw).length);
+    if (!step) {
+      this.flushText();
+      const name = typeof update.name === 'string' && update.name ? update.name : String(update.title ?? 'tool');
+      const kind = ACP_KINDS[String(update.kind ?? '')] ?? 'tool';
+      this.start({ id, kind, title: name, input: inputOf(name, kind), files: kind === 'file-change' ? (diffs.length ? diffs : located) : [], ...(reads.length ? { sourceReads: reads } : {}) });
       step = this.open.get(id);
       if (!step) return;
-    } else if (diffs.length && step.kind === 'file-change') {
-      step.files = diffs;
+      if (given) acpGiven.add(step);
+    } else {
+      if (diffs.length && step.kind === 'file-change') step.files = diffs;
+      // OpenCode 2.x announces a call with `rawInput` `{}` and no locations, and gives them in the update that starts it
+      // (probe of 2.5.1): the first update carrying them fills the step, its address and its reads for Sources included.
+      if (given && !acpGiven.has(step)) {
+        step.input = inputOf(step.title, step.kind);
+        acpGiven.add(step);
+        this.showSteps();
+      }
+      const held = step as OpenStep & { sourceReads?: string[] };
+      if (reads.length && !held.sourceReads?.length) held.sourceReads = reads;
+      if (located.length && step.kind === 'file-change' && !step.files.length) step.files = located;
     }
     const text = acpText(content);
     // ACP sends tool call content in full on each update; use it as step output when no `rawOutput` is provided.
@@ -1189,6 +1341,21 @@ export class Turn {
       : rawOut && (combined !== undefined || typeof rawOut.stdout === 'string' || typeof rawOut.stderr === 'string' || !Object.keys(rawOut).length) ? null
       : JSON.stringify(update.rawOutput);
     this.finish(id, { output, exitCode, status: this.declined.has(id) ? 'declined' : update.status === 'failed' ? 'failed' : 'ok' });
+    const paths = patch?.calls?.get(id);
+    if (patch && paths?.length) {
+      patch.calls!.delete(id);
+      const whole = content.filter(item => item.type === 'diff' && typeof item.path === 'string' && typeof item.newText === 'string')
+        .map(item => ({ path: String(item.path), oldText: typeof item.oldText === 'string' ? item.oldText : null, newText: String(item.newText) }));
+      const made = patch.capture.done(id, paths, whole);
+      if (made.patch !== null) conversationPatches.set(this, made.patch);
+      if (made.error) {
+        conversationPatches.delete(this);
+        if (!patch.told) {
+          patch.told = true;
+          this.o.append({ type: 'message', id: randomUUID(), turn: this.live.id, role: 'notice', agent: this.o.agent, displayOnly: true, text: `Turn patch unavailable: ${made.error}` });
+        }
+      }
+    }
   }
 
   /**
@@ -1198,6 +1365,8 @@ export class Turn {
    */
   end({ over, exit, signal, diagnostic }: { over: boolean; exit: number | null; signal: string | null; diagnostic: string }): { status: TurnStatus; error: ({ category: ErrorCategory; message: string } & TurnErrorDetail) | null; http: number | null } {
     const stopped = this.stopped;
+    // An ACP thought still being written ends with the turn, whole.
+    this.endThought();
     // A Stop that arrives after the CLI reported success does not undo it, unless it cut a sub-agent this turn started
     // that still worked: Claude Code keeps the turn open while one runs in the background, and its reply only said the
     // sub-agent was launched. Cut, as by Quit, the turn ends stopped and can be resumed. A sub-agent of this turn's still
@@ -1234,6 +1403,9 @@ export class Turn {
         ...(code ? { code } : {}), diagnosis: diagnose(message, this.agentError?.details ?? null),
         ...(this.limitSeen ? this.limitDetail : {}),
       };
+      // At a limit no event dated, its reset only where the agent's own words say when (`resetInWords`).
+      const said = error.category === 'limit' && !error.resetsAt ? resetInWords(message, Date.now()) : null;
+      if (said) error.resetsAt = said;
       if (!this.errorWritten) {
         this.errorWritten = true;
         this.message('error', cutOutput(message));
@@ -1247,4 +1419,33 @@ export class Turn {
     });
     return { status, error, http: status === 'failed' ? this.http : null };
   }
+}
+
+/**
+ * When a limit resets, by an agent's own words alone (UTC ISO 8601), in the forms its messages were seen in: "resets in 3
+ * hours" or "… 20 minutes" (Z.ai through Pi), from `now`; "reset at 2026-12-10 03:00:00" only where the words name its zone
+ * (`Z`, `UTC`, `GMT`, `+08:00`): OpenCode passes the provider's words on as they are (`packages/ai/test/provider-error.test.ts`,
+ * Z.ai's codes 1308 and 1310), and the zone of a time they do not name is unknown. Anything else: null.
+ */
+export function resetInWords(text: string, now: number): string | null {
+  // "in 2 hours 30 minutes" / "in 4 hours and 59 minutes" read whole; any other unit after the first (seconds, days)
+  // leaves the time unread rather than early.
+  const after = /\bresets? in (\d+(?:\.\d+)?) ?(hours?|hrs?|minutes?|mins?)\b(?:,? (?:and )?(\d+) ?(\w+))?/i.exec(text);
+  if (after) {
+    const hours = /^h/i.test(after[2]);
+    let ms = Number(after[1]) * (hours ? 3_600_000 : 60_000);
+    if (after[3] !== undefined) {
+      if (!hours || !/^(?:minutes?|mins?)$/i.test(after[4])) return null;
+      ms += Number(after[3]) * 60_000;
+    }
+    return ms > 0 && ms <= 45 * 86_400_000 ? new Date(now + ms).toISOString() : null;
+  }
+  // The zone: `Z`, `UTC` or `GMT` alone, or an offset (`+08:00`, `+0800`, `UTC+8`, `GMT-05:00`), never UTC with its
+  // offset dropped.
+  const at = /\breset at (\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2})?) ?(?:(Z|UTC|GMT)(?! ?[+-]\d)\b|(?:(?:UTC|GMT) ?)?([+-])(\d{1,2})(?::?(\d{2}))?(?!\d))/i.exec(text);
+  if (!at) return null;
+  if (!at[3] && (Number(at[5]) > 14 || Number(at[6] ?? 0) > 59)) return null;
+  const zone = at[3] ? 'Z' : `${at[4]}${at[5].padStart(2, '0')}:${at[6] ?? '00'}`;
+  const time = Date.parse(`${at[1]}T${at[2].length === 5 ? `${at[2]}:00` : at[2]}${zone}`);
+  return Number.isFinite(time) ? new Date(time).toISOString() : null;
 }

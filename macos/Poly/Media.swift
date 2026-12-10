@@ -1,6 +1,7 @@
 import AVFoundation
 // Dictation recording, started by user action, in this process using AVAudioEngine (no external recording CLI). The
 // page shows the transcript before inserting it into the message box; nothing is kept.
+import Accelerate
 import AppKit
 import CoreAudio
 
@@ -26,16 +27,21 @@ final class Media {
                 "dictation": Self.microphoneConfigured && MediaTranscription.available,
             ]
         case "record":
-            try await startRecording(device: fields["microphone"] as? String)
+            try await startRecording(
+                device: fields["microphone"] as? String, noiseReduction: fields["noiseReduction"] as? Bool ?? true)
             return ["recording": true]
+        // The input's loudest level since the last read, for the page's meter while it records.
+        case "level": return ["level": recording?.level() ?? 0]
         case "stop": return try finishRecording()
         case "cancel":
             cancel()
             return [:] as [String: String]
         case "microphones": return Self.microphones()
+        case "languages": return MediaTranscription.languages()
         case "transcribe":
             guard let data = fields["data"] as? String else { throw Self.failure("Give the dictation recording.") }
-            return ["text": try await transcription.recognize(data: data)]
+            let language = fields["language"] as? String
+            return ["text": try await transcription.recognize(data: data, language: language)]
         default: throw Self.failure("Unknown media action.")
         }
     }
@@ -44,7 +50,7 @@ final class Media {
         NSError(domain: "Poly.Media", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
     }
 
-    func startRecording(device: String?) async throws {
+    func startRecording(device: String?, noiseReduction: Bool) async throws {
         guard Self.microphoneConfigured else { throw Self.failure("This build lacks NSMicrophoneUsageDescription.") }
         guard audioEngine == nil, recording == nil else { throw Self.failure("A recording is already active.") }
         guard await AVCaptureDevice.requestAccess(for: .audio) else {
@@ -54,6 +60,14 @@ final class Media {
         guard recording == nil else { throw Self.failure("A recording is already active.") }
         let engine = AVAudioEngine()
         let input = engine.inputNode
+        // Noise reduction is the system's own, not Poly's: macOS voice processing (noise suppression, echo cancellation
+        // and gain), turned on before the device is chosen because it replaces the input's audio unit.
+        if noiseReduction {
+            try input.setVoiceProcessingEnabled(true)
+            // Leave other apps' sound as loud as it was (voice processing ducks it by default).
+            input.voiceProcessingOtherAudioDuckingConfiguration = .init(
+                enableAdvancedDucking: false, duckingLevel: .min)
+        }
         if let device, !device.isEmpty {
             guard let chosen = Self.microphones().first(where: { $0["id"] as? String == device }),
                 let id = chosen["device"] as? UInt32
@@ -154,6 +168,7 @@ private final class MediaRecording: @unchecked Sendable {
     private var file: AVAudioFile?
     private var error: Error?
     private var frames: AVAudioFramePosition = 0
+    private var peak: Float = 0
     private let limit: AVAudioFramePosition
 
     init(format: AVAudioFormat) throws {
@@ -168,8 +183,13 @@ private final class MediaRecording: @unchecked Sendable {
     }
 
     func write(_ buffer: AVAudioPCMBuffer) {
+        var rms: Float = 0
+        if let samples = buffer.floatChannelData?[0], buffer.frameLength > 0 {
+            vDSP_rmsqv(samples, vDSP_Stride(buffer.stride), &rms, vDSP_Length(buffer.frameLength))
+        }
         lock.lock()
         defer { lock.unlock() }
+        peak = max(peak, rms)
         guard error == nil, file != nil else { return }
         guard frames + AVAudioFramePosition(buffer.frameLength) <= limit else {
             error = NSError(
@@ -184,6 +204,15 @@ private final class MediaRecording: @unchecked Sendable {
             try file?.write(from: buffer)
             frames += AVAudioFramePosition(buffer.frameLength)
         } catch { self.error = error }
+    }
+
+    /// The first channel's loudest RMS since the last read (OpenWhispr's held peak between its meter's frames).
+    func level() -> Float {
+        lock.lock()
+        defer { lock.unlock() }
+        let value = peak
+        peak = 0
+        return value
     }
 
     func finish() throws -> Data {

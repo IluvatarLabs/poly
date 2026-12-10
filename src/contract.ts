@@ -35,6 +35,38 @@ export interface AgentInfo {
    * server a password (`src/agent-server.ts`): that report; else absent.
    */
   oldServer?: ServerAuth;
+  /**
+   * For each Poly permission choice, the agent's own mode id that matches it, only the choices it has: its declared table
+   * (`HARNESSES` `modes`, `src/providers.ts`), less an id its session or settings read last reported it does not offer
+   * (`agent-options.json`). Antigravity's is the one `src/acp.ts` applies (`modeFor`). Absent for Claude, Codex and an
+   * agent with none.
+   */
+  modes?: { read?: string; plan?: string; ask?: string; auto?: string; full?: string };
+  /** The agent's mode ids that run without asking (Hermes `dont_ask`): the page treats picking one as Full access. */
+  fullModes?: string[];
+  /** The agent's own terminal resume command, `{session}` where the session id goes, from its own docs or source. */
+  resume?: string;
+  /** The `sessionCapabilities` (and `loadSession`) of the agent's last `initialize` on this machine (`agent-options.json`). */
+  session?: { fork?: boolean; delete?: boolean; list?: boolean; resume?: boolean; load?: boolean };
+  /** The `promptCapabilities` of the agent's last `initialize` on this machine. */
+  prompt?: { image?: boolean; embeddedContext?: boolean };
+  /**
+   * The agent's own sign-in command, one shell line for a terminal tab: from its last `initialize`'s `authMethods`
+   * (`_meta["terminal-auth"]`, else a `terminal` method's `args`), else its `HARNESSES` connect line; null where none.
+   * Absent for Claude and Codex.
+   */
+  signIn?: { command: string; label: string } | null;
+  /** The `agentInfo.version` of its last `initialize` on this machine (Grok: its `_meta.agentVersion`). */
+  version?: string;
+  /** False where the agent ignores the MCP servers a client gives its session (Pi): Message other chats cannot reach it. */
+  clientMcp?: false;
+  /**
+   * True where Full access is a launch setting of the agent's own rather than a mode: Antigravity's
+   * `--dangerously-skip-permissions`, OpenCode's and Kilo's allow-everything permission configuration in its process's
+   * environment. The page offers Full access for it as for Claude and Codex; a change to or from it starts a new process on
+   * the same session at the next turn (the running turn keeps what it runs with).
+   */
+  fullLaunch?: true;
 }
 /**
  * OpenCode or Kilo, as a process Poly started said it is at `initialize` (`agentInfo`): its name and version, the version
@@ -111,7 +143,15 @@ export interface RewindPreview { files: { path: string; action: 'restore' | 'rem
 /** Result of a completed rewind, including the turn's original message for the UI to restore into the composer. */
 export interface RewindAnswer { rewind: string; text: string | null; images: string[]; imageNames: string[] }
 /** At a usage limit, what the chat can do: the exhausted agent and model, when its window resets, and alternative models offered by the same agent. */
-export interface LimitState { agent: Agent; model: string | null; resetsAt: string | null; models: string[] }
+export interface LimitState {
+  agent: Agent; model: string | null; resetsAt: string | null; models: string[];
+  /** What the limited turn ran on: `plan`, its plan's one name (`Spend.plan`'s: "Z.AI Coding Plan"), else null; `provider`,
+   *  its provider's name ("OpenCode Zen", a maker's for Claude Code or Codex on one), else null (the CLI's own account). */
+  plan: string | null; provider: string | null;
+  /** Each other installed agent that may go on, with the model it would (null: its own default); none whose only way on is a
+   *  maker or plan the chat's current run of limit-ended turns spent (`engine.ts` `limitOf`, `onSpent`). */
+  ways: Partial<Record<Agent, string | null>>;
+}
 /** One working tree of a project's repository (`src/worktree.ts` `WorkingTree`): its top folder, branch, commit, whether it is the main checkout, and its display name. */
 export interface ProjectTree { top: string; branch: string | null; head: string | null; primary: boolean; name: string; prunable: boolean }
 /** One CLI session a chat holds or held, oldest first. */
@@ -353,7 +393,15 @@ export interface CacheReading { ttlMs: number; readAt: string }
  * by Poly. `cost`: Claude's latest `total_cost_usd` in USD, or an ACP agent's `usage_update.cost`. `unpriced`: the model
  * Claude names with `costBasis` `unknown` ("Cost unknown"). `tokens`: Codex's thread `total.totalTokens`. Null where not given.
  */
-export interface Spend { cost: { amount: number; currency: string } | null; unpriced: string | null; tokens: number | null }
+export interface Spend {
+  cost: { amount: number; currency: string } | null; unpriced: string | null; tokens: number | null;
+  /**
+   * The subscription plan an ACP agent's session runs on, by its provider's name ("Z.AI Coding Plan"), where its model's
+   * provider is one (`acp-settings.ts` `planOf`): `cost` is then null, the agent's figure being its estimate at list price,
+   * not what the person pays; the page shows the plan's name instead.
+   */
+  plan?: string;
+}
 /**
  * A Codex thread's own settings: what Codex answered when Poly started the thread with nothing chosen, as the user's
  * config.toml gives it (`v2/ThreadStartResponse.ts`), as they came; `sandbox` is Codex's own object, kept whole. They
@@ -699,6 +747,8 @@ export interface CompareTarget {
   approval?: Approval;
   speed?: string | null;
   plan?: boolean;
+  /** An ACP agent's other picks, its mode and effort among them (`Selection.options`). */
+  options?: Record<string, string>;
   label?: string;
 }
 export interface CompareCreateInput {
@@ -1279,6 +1329,14 @@ export type EngineEvent =
    * machine's; the Mac's engine adds it to what that machine's engine sends.
    */
   | { type: 'usage'; agent: Agent; reading: PlanUsage; connection?: string }
+  /**
+   * An agent's lists changed: its models or providers (a refresh, a change to its own sign-in or configuration files, a
+   * session reporting models the list lacked), its modes or `/` commands, or what its `initialize` said of it (`AgentInfo`).
+   * Every open view of that agent (model menu, message box, usage, Settings) reads them again (`agents`, `acpModels`,
+   * `agentKeys`, plan usage). `stamp`: when the engine saw the change. `connection`: the machine whose agent it is, where it
+   * is another machine's; the Mac's engine adds it to what that machine's engine sends.
+   */
+  | { type: 'agent-lists'; agent: Agent; stamp: string; connection?: string }
   /** A connection's state changed, or it was added, renamed, turned on or off. */
   | { type: 'connection'; status: ConnectionStatus }
   /** Live CUA state or preview frame changed. */
@@ -1317,6 +1375,8 @@ export interface UsageAnswer {
    * not `chatgpt`, or none on a provider that needs no OpenAI sign-in. A CLI with no sign-in is neither: `reason` says why.
    */
   offPlan?: boolean;
+  /** The maker's plan Claude Code is set to (`acp-settings.ts` `makerPlan`: "Z.AI Coding Plan"), which is a plan: never `offPlan`. */
+  plan?: string;
   /**
    * `unreachable` when plan usage could not be read due to network/transport/CLI error (`reason` is the
    * plain message, `detail` the raw error for its tooltip); `account` when the account is ineligible ("Not available for this account").
@@ -1415,15 +1475,36 @@ export interface NativeConfigAction {
 /**
  * A provider's several keys (`final-machines/keys.ts`), as the page is sent them: each provider with keys kept or held,
  * by whose keys they are (`group`: a maker's id and key page, or Claude Code's gateway by its address), each key by its id, name and
- * state, never a character of it. `inUse`: the CLIs whose own setting holds it now; `out`: refused for it, a limit or an
+ * state, never a character of it. `inUse`: the CLIs whose own setting holds it now (OpenCode's, Kilo's and Pi's, `opencode`, `kilo`, `pi-acp`: the key Poly
+ * last gave it, `final-machines/agent-keys.ts`); `out`: refused for it, a limit or an
  * empty balance (`limit`) or the key itself (`refused`). A key a CLI holds that Poly does not keep yet has the id
  * `held:<cli>`, and is kept at the first act on the list.
  */
-export interface KeyRow { id: string; name: string; inUse: ('claude' | 'codex')[]; out: 'limit' | 'refused' | null }
-export interface KeyGroupRows { id: string; maker: string | null; keyPage: string | null; keys: KeyRow[] }
+export interface KeyRow { id: string; name: string; inUse: string[]; out: 'limit' | 'refused' | null }
+/** `provider`: the id the key-carrying agents name it by, where they hold its keys (`final-machines/agent-keys.ts`). */
+export interface KeyGroupRows { id: string; maker: string | null; keyPage: string | null; provider?: string; keys: KeyRow[] }
 /** The person's acts on a provider's list: Rename (`name`), Move (`to`, its place), Use now and Remove (for `cli`'s dialog). */
-export type KeyAction = { action: 'rename' | 'move' | 'use' | 'remove'; group: string; id: string; cli?: 'claude' | 'codex'; name?: string; to?: number };
+export type KeyAction = { action: 'rename' | 'move' | 'use' | 'remove'; group: string; id: string; cli?: string; name?: string; to?: number };
+/**
+ * A key-carrying agent's key window (OpenCode, Kilo, Pi; `final-machines/agent-keys.ts`): the providers it offers, the
+ * ones it holds a key for by its own list (`id` where Poly knows it, `kind` as OpenCode and Kilo list it), Poly's kept keys
+ * (`groups`), and what failed reading its list.
+ */
+export interface AgentKeysView {
+  /**
+   * `offered`: the providers the agent's own login offers, by one name each (`agent-keys.ts` `providerName`); `login`, one
+   * that connects by the agent's own sign-in (an account, OAuth, a device code, a command), run in a terminal; `key`
+   * false, one that takes no API key (OpenCode 2.x lists every provider its login offers; OpenCode 1.x, Kilo and Pi a
+   * fixed list of key providers).
+   */
+  agent: string; offered: { id: string; name: string; login?: true; key?: false }[]; connected: { id: string | null; name: string; kind: string | null }[];
+  groups: KeyGroupRows[]; error: string | null;
+}
 export interface Engine {
+  agentKeys(agent: string): Promise<AgentKeysView>;
+  agentKeysAct(input: { agent?: unknown; action?: unknown; provider?: unknown; key?: unknown }): Promise<AgentKeysView>;
+  /** OpenCode's models turned off in its own configuration, or turned off or on there, one or several in one edit (`final-machines/agent-models.ts`). */
+  agentModels(input: { agent?: unknown; action?: unknown; model?: unknown; changes?: unknown }): Promise<import('./final-machines/agent-models.ts').AgentModelsView>;
   providerKeys(): KeyGroupRows[];
   providerKeysAct(input: KeyAction): Promise<KeyGroupRows[]>;
 }
@@ -1448,6 +1529,20 @@ export type HistoryAgent = Agent;
 export interface CliSession { agent: HistoryAgent; id: string; title: string; folder: string | null; branch: string | null; createdAt: string | null; updatedAt: string }
 /** A session History lists that no chat holds; `project` is the project that holds its folder, or null where none does. */
 export interface HistorySession extends CliSession { project: string | null }
+/** What History asks of one machine's sessions (`GET /api/history/list`): its search words, scope (`folder` with `folder`,
+ *  `project` with `project`, `none` for none here), whether sessions are listed, sort, View options, and the page. */
+export interface HistoryListParams {
+  q: string; scope: 'all' | 'none' | 'folder' | 'project'; folder: string | null; project: string | null; sessions: boolean;
+  sort: 'updated' | 'created' | 'name' | 'size'; hiddenAgents: string[]; hiddenKinds: string[]; hideEmpty: boolean;
+  offset: number; limit: number; fresh: boolean; version: string | null;
+  /** Bring each agent's index up to date first (History opened, asked again while open); a search typed does not. */
+  wait: boolean;
+}
+/** One page of a machine's CLI sessions for History (`HistoryService.historyList`), or `unchanged` where it is the one `version` named. */
+export type HistoryList = { version: string; unchanged: true; syncing: string[] } | {
+  version: string; syncing: string[]; rows: HistorySession[]; held: HistorySession[]; children: HistorySession[]; next: number | null;
+  count: number; more: number; total: number; kinds: string[]; indexing: string[]; failed: { agent: string; message: string }[];
+};
 
 // ---- Git and Checks: what the right panel's Changes and Checks read ------------------------------------------------
 
@@ -1506,7 +1601,7 @@ export interface SubagentDefaults {
   file: string | null;
 }
 /** Computer & Browser Use prerequisites, TCC permissions, Codex native policy, presets, and live stream types. */
-export type CuaPresetId = 'poly-cua' | 'agent-browser' | 'chrome-devtools' | 'playwright-cli' | 'peekaboo';
+export type CuaPresetId = 'poly-cua' | 'agent-browser' | 'chrome-devtools' | 'playwright-cli' | 'playwright-mcp' | 'peekaboo';
 export interface CuaPermissions {
   accessibility: boolean | null;
   screenRecording: boolean | null;
@@ -1589,7 +1684,7 @@ export interface Engine {
 }
 export interface ProjectPorts { ports: { address: string; port: number; pid: number; process: string; cwd: string }[]; warnings: string[]; readAt: string }
 export interface Engine { projectPorts(project: string): Promise<ProjectPorts> }
-export interface HostAgent extends AgentInfo { version: string | null; versionError: string | null }
+export interface HostAgent extends Omit<AgentInfo, 'version'> { version: string | null; versionError: string | null }
 export interface Engine { hostAgents(): Promise<HostAgent[]> }
 export interface Engine { discoverHosts(): Promise<{ hosts: string[]; warnings: string[] }> }
 export interface Connection { port?: number | null; identityFile?: string | null }
@@ -1780,14 +1875,10 @@ export interface Engine {
 
   /** Every chat of every listed project, archived ones too, excluding empty chats with no message; newest first. */
   historyChats(): ChatSummary[];
-  /**
-   * The CLI's sessions on this machine that no chat holds, through its own listing with no folder (`listAllSessions`
-   * of `src/importer.ts`), excluding worktree folders and protected folders where no project holds the folder.
-   * `kept`: returns the last listing of this run, starting nothing ([] before one). The held set is read from every log
-   * once a run, and kept as `session` records are written.
-   * A CLI not installed gives []; one whose listing fails throws in its own words.
-   */
-  historySessions(agent: HistoryAgent, options?: { kept?: boolean; fresh?: boolean }): Promise<HistorySession[]>;
+  /** The sessions of `agent` the listed Poly chats hold, from their logs (read once a run, then kept as `session` records are written). */
+  historySessions(agent: HistoryAgent): Promise<HistorySession[]>;
+  /** One page of this machine's CLI sessions for History, from its index (`<data>/cache/history.db`). */
+  historyList(params: HistoryListParams): Promise<HistoryList>;
   /** Where a session left off, read through its CLI in its folder: its last message and the start of its last reply. */
   historyPreview(session: { agent: HistoryAgent; id: string; folder: string }): Promise<{ lastMessage: string | null; lastReply: string | null }>;
   /**
@@ -1943,7 +2034,13 @@ export interface Engine {
    * each with its own effort values; `effort`, the selector an effort pick goes under in `Selection.options`; `selectors`,
    * its mode and other choices; `pending` while a slow list is still read (`wait` waits for it); `error`, what failed.
    */
-  acpModels(agent: Agent, options?: { refresh?: boolean; wait?: boolean }): Promise<Record<string, unknown>>;
+  acpModels(agent: Agent, options?: { refresh?: boolean; wait?: boolean; workspace?: string }): Promise<Record<string, unknown>>;
+  /**
+   * Refresh (`POST /api/agents/refresh`, `{ agent? }`): reads an agent's lists anew, or every installed agent's: its models
+   * and providers and its plan usage where it reports one. Each agent read is told as `agent-lists` (and `usage` with a
+   * reading), so that every open view reads it again; answers with the agents read.
+   */
+  refreshAgents(agent?: Agent): Promise<{ refreshed: Agent[] }>;
   /** The engine's shells. */
   terminals: Terminals;
   /** The engine's remote machines. */

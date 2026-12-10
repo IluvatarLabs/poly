@@ -185,6 +185,35 @@ enum CuaDenyList {
         return nil
     }
 
+    /// Key chords no agent may send, whatever the app: Orca's macOS list (`computer-blocked-key-combos.ts`, after
+    /// vercel-labs/agent-desktop), most specific first so the refusal names what the chord would do; more modifiers still
+    /// match (⌥⇧⌘Q logs out as ⇧⌘Q does). Shut down and restart need the power or eject key, which no key name here sends.
+    private static let blockedShortcuts: [(modifiers: Set<String>, keys: Set<String>, effect: String)] = [
+        (["command", "control"], ["q"], "lock the screen"),
+        (["command", "shift"], ["q"], "log out of macOS"),
+        (["command", "option"], ["escape", "esc"], "open the Force Quit window"),
+        (["command", "shift"], ["delete", "backspace"], "empty the Trash"),
+        (["command"], ["q"], "quit the app"),
+    ]
+
+    /// Why `key` with `modifiers` is refused, or nil where it may be sent.
+    static func shortcutRefusal(key: String, modifiers: [String]) -> String? {
+        let name = key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let held = Set(
+            modifiers.map { raw -> String in
+                switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+                case "cmd", "command", "meta": return "command"
+                case "opt", "option", "alt": return "option"
+                case "ctrl", "control": return "control"
+                case let other: return other
+                }
+            })
+        guard let blocked = blockedShortcuts.first(where: { $0.keys.contains(name) && $0.modifiers.isSubset(of: held) })
+        else { return nil }
+        let chord = (modifiers + [key]).joined(separator: "+")
+        return "Refused: \(chord) would \(blocked.effect), so Poly's computer use never sends it."
+    }
+
     static func isTerminalApp(bundleId: String?) -> Bool {
         guard let lower = bundleId?.lowercased() else { return false }
         return terminalBundleIDs.contains(lower)
@@ -202,10 +231,48 @@ enum CuaDenyList {
     }
 }
 
-/// Thread-safe box wrapping a CoreFoundation `AXUIElement` reference for storage inside actor-isolated ref maps.
-private final class AXElementBox: @unchecked Sendable {
+/// Thread-safe box wrapping a CoreFoundation `AXUIElement` reference for storage inside actor-isolated ref maps. Two boxes
+/// are equal when they hold the same element of the app (`CFEqual`), so an element keeps its `@eN` across snapshots
+/// while the app keeps it, wherever it moves, as Playwright keeps an element's `ref` (`aria-ref`) for its node.
+private final class AXElementBox: @unchecked Sendable, Hashable {
     let element: AXUIElement
     init(_ element: AXUIElement) { self.element = element }
+
+    static func == (lhs: AXElementBox, rhs: AXElementBox) -> Bool { CFEqual(lhs.element, rhs.element) }
+    func hash(into hasher: inout Hasher) { hasher.combine(CFHash(element)) }
+}
+
+/// Screen Recording as PolyCUA can use it now. macOS's preflight (`CGPreflightScreenCaptureAccess`) answers from what the
+/// process read at its start, so a grant made while the helper runs would wait for a restart of it; ScreenCaptureKit asks
+/// macOS afresh. So, as Peekaboo does (`PermissionsService.checkScreenRecordingPermissionLive`,
+/// `ScreenRecordingPermissionChecker`), once the person has asked for it (`askForPermissions`), never before, since the
+/// probe may itself ask, the helper probes ScreenCaptureKit, and a grant once seen holds for the helper's life.
+final class ScreenRecordingGrant: @unchecked Sendable {
+    static let shared = ScreenRecordingGrant()
+    private let lock = NSLock()
+    private var seen = false
+    private var asked = false
+
+    /// Granted, by the preflight or a probe already made; asks nothing.
+    var granted: Bool {
+        if lock.withLock({ seen }) { return true }
+        guard CGPreflightScreenCaptureAccess() else { return false }
+        lock.withLock { seen = true }
+        return true
+    }
+
+    func markAsked() { lock.withLock { asked = true } }
+
+    /// Granted, probing ScreenCaptureKit where the person has asked and the preflight still says no.
+    func probe() async -> Bool {
+        if granted { return true }
+        guard lock.withLock({ asked }) else { return false }
+        guard (try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)) != nil else {
+            return false
+        }
+        lock.withLock { seen = true }
+        return true
+    }
 }
 
 private struct RefTarget: Sendable {
@@ -250,6 +317,9 @@ private struct SnapshotElementData: Sendable {
 }
 
 private struct WindowSnapshotCache: Sendable {
+    /// Each element's index by the element itself, and, for one the app made anew, by its role, title and place among
+    /// those alike (`SnapshotElementData.key`), never by its position, which a scroll changes.
+    var indexByElement: [AXElementBox: Int]
     var indexByKey: [String: Int]
     var nextIndex: Int
     var linesByRef: [String: String]
@@ -734,8 +804,34 @@ actor CuaEngine {
     nonisolated static func readPermissions() -> CuaPermissionsSnapshot {
         CuaPermissionsSnapshot(
             accessibility: AXIsProcessTrusted(),
-            screenRecording: CGPreflightScreenCaptureAccess()
+            screenRecording: ScreenRecordingGrant.shared.granted
         )
+    }
+
+    private var permissionWatch: Task<Void, Never>?
+
+    /// After the person asked for a permission: each grant seen within 1.5 s and the status pushed (`notifyStatusChange`),
+    /// so the card goes and capture starts with no restart of PolyCUA (`ScreenRecordingGrant`), for up to 10 minutes after
+    /// the last ask, as Peekaboo's settings poll while they show what is missing.
+    /// `screenAsked`: the person asked for Screen Recording, so its probe may run; asked for Accessibility alone, it never
+    /// does, as it could ask macOS for Screen Recording unbidden (Peekaboo unlocks it only at that request).
+    func watchPermissions(screenAsked: Bool) {
+        if screenAsked { ScreenRecordingGrant.shared.markAsked() }
+        permissionWatch?.cancel()
+        permissionWatch = Task {
+            var last = Self.readPermissions()
+            for _ in 0..<400 {
+                let screen = await ScreenRecordingGrant.shared.probe()
+                let now = CuaPermissionsSnapshot(accessibility: AXIsProcessTrusted(), screenRecording: screen)
+                if now.accessibility != last.accessibility || now.screenRecording != last.screenRecording {
+                    notifyStatusChange()
+                }
+                last = now
+                if now.accessibility, now.screenRecording { return }
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                if Task.isCancelled { return }
+            }
+        }
     }
 
     /// Asks macOS for each permission PolyCUA lacks, never for one it has, which also lists it in its pane of Privacy &
@@ -747,7 +843,7 @@ actor CuaEngine {
         if kinds.contains("accessibility"), !AXIsProcessTrusted() {
             _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
         }
-        if kinds.contains("screenRecording"), !CGPreflightScreenCaptureAccess() {
+        if kinds.contains("screenRecording"), !ScreenRecordingGrant.shared.granted {
             _ = CGRequestScreenCaptureAccess()
         }
     }
@@ -771,6 +867,7 @@ actor CuaEngine {
             Self.askForPermissions([kind])
             _ = NSWorkspace.shared.open(url)
         }
+        watchPermissions(screenAsked: kind == "screenRecording")
     }
 
     // MARK: State & Control
@@ -1050,34 +1147,48 @@ actor CuaEngine {
         }.value
         try ensureRunning("Snapshot stopped")
 
-        // Assign stable deterministic `@eN` refs and compute line diffs against the prior snapshot of this window.
+        // Stable `@eN` refs: an element keeps its index while the app keeps it (`AXElementBox`), and one the app made anew
+        // takes the index of its like (role, title, place among those alike), never one by its position, which a scroll
+        // changes. The tree is the elements' lines alone, no position unless asked (`boxes`), as Playwright MCP's
+        // `browser_snapshot` gives its tree; what changed since this window's last snapshot is counted, not repeated.
+        let boxes = (params["boxes"] as? Bool) ?? false
         let cacheKey = "\(pid):\(collected.windowId)"
         cacheTouchSeq &+= 1
         let touchSeq = cacheTouchSeq
         var cache =
             snapshotCache[cacheKey]
-            ?? WindowSnapshotCache(indexByKey: [:], nextIndex: 1, linesByRef: [:], lastTouched: touchSeq)
+            ?? WindowSnapshotCache(
+                indexByElement: [:], indexByKey: [:], nextIndex: 1, linesByRef: [:], lastTouched: touchSeq)
         var claimed = Set<Int>()
         var assignedIndices: [Int] = []
+        var nextIndexByElement: [AXElementBox: Int] = [:]
         var nextIndexByKey: [String: Int] = [:]
+        var alike: [String: Int] = [:]
         for item in collected.elements {
-            if let existing = cache.indexByKey[item.key], claimed.insert(existing).inserted {
-                assignedIndices.append(existing)
-                nextIndexByKey[item.key] = existing
+            let base = item.key
+            let place = alike[base, default: 0]
+            alike[base] = place + 1
+            let key = "\(base)#\(place)"
+            let index: Int
+            if let known = cache.indexByElement[item.element], claimed.insert(known).inserted {
+                index = known
+            } else if let known = cache.indexByKey[key], claimed.insert(known).inserted {
+                index = known
             } else {
-                let fresh = cache.nextIndex
+                index = cache.nextIndex
                 cache.nextIndex += 1
-                claimed.insert(fresh)
-                assignedIndices.append(fresh)
-                nextIndexByKey[item.key] = fresh
+                claimed.insert(index)
             }
+            assignedIndices.append(index)
+            nextIndexByElement[item.element] = index
+            nextIndexByKey[key] = index
         }
 
         var refMap: [String: RefTarget] = [:]
-        var elementPayloads: [[String: Any]] = []
         var lines: [String] = []
         var currentLinesByRef: [String: String] = [:]
-        var diffLines: [String] = []
+        var added = 0
+        var changed = 0
         let hadPrevious = !cache.linesByRef.isEmpty
 
         for (offset, item) in collected.elements.enumerated() {
@@ -1087,31 +1198,15 @@ actor CuaEngine {
                 windowFrame: collected.windowFrame, frame: item.frame, role: item.role, title: item.title,
                 isSecure: item.isSecure, element: item.element)
             let line = Self.formatElementLine(ref: ref, item: item)
-            lines.append(line)
+            lines.append(boxes ? "\(line) \(Self.boxText(item.frame))" : line)
             currentLinesByRef[ref] = line
             if hadPrevious, cache.linesByRef[ref] != line {
-                diffLines.append(cache.linesByRef[ref] == nil ? "+ \(line)" : "~ \(line)")
-            }
-            var row: [String: Any] = [
-                "ref": ref,
-                "role": item.role,
-                "title": item.title,
-                "enabled": item.enabled,
-                "focused": item.focused,
-                "bounds": Self.rectDictionary(item.frame),
-            ]
-            if !item.value.isEmpty { row["value"] = item.value }
-            if !item.placeholder.isEmpty { row["placeholder"] = item.placeholder }
-            elementPayloads.append(row)
-        }
-        var removedCount = 0
-        if hadPrevious {
-            for (oldRef, oldLine) in cache.linesByRef where currentLinesByRef[oldRef] == nil {
-                removedCount += 1
-                if diffLines.count < 80 { diffLines.append("- \(oldLine)") }
+                if cache.linesByRef[ref] == nil { added += 1 } else { changed += 1 }
             }
         }
+        let removed = hadPrevious ? cache.linesByRef.keys.filter { currentLinesByRef[$0] == nil }.count : 0
 
+        cache.indexByElement = nextIndexByElement
         cache.indexByKey = nextIndexByKey
         cache.linesByRef = currentLinesByRef
         cache.lastTouched = touchSeq
@@ -1125,6 +1220,13 @@ actor CuaEngine {
         updatedAt = Self.isoNow()
         notifyStatusChange()
 
+        var head =
+            "\(appName) (\(bundleId.isEmpty ? "no bundle id" : bundleId), pid \(pid)) · window \(collected.windowId)"
+        if !collected.windowTitle.isEmpty { head += " \"\(collected.windowTitle)\"" }
+        head += " \(Self.boxText(collected.windowFrame)) · \(lines.count) elements"
+        if hadPrevious {
+            head += "\nSince this window's last snapshot: \(added) new, \(changed) changed, \(removed) gone; refs kept."
+        }
         var response: [String: Any] = [
             "pid": Int(pid),
             "bundleId": bundleId,
@@ -1132,19 +1234,14 @@ actor CuaEngine {
             "windowId": Int(collected.windowId),
             "windowTitle": collected.windowTitle,
             "windowBounds": Self.rectDictionary(collected.windowFrame),
-            "elementCount": elementPayloads.count,
-            "elements": elementPayloads,
+            "elementCount": lines.count,
             "tree": lines.joined(separator: "\n"),
-            "diff": [
-                "hasPrevious": hadPrevious,
-                "changedCount": diffLines.count,
-                "removedCount": removedCount,
-                "lines": diffLines,
-            ],
+            "diff": ["hasPrevious": hadPrevious, "added": added, "changed": changed, "removed": removed],
+            "text": ([head] + lines).joined(separator: "\n"),
         ]
 
         if includeScreenshot {
-            if CGPreflightScreenCaptureAccess() {
+            if ScreenRecordingGrant.shared.granted {
                 let captured = await Self.captureWindowJPEG(windowId: collected.windowId, bounds: collected.windowFrame)
                 // A stop that came during the capture: the picture is neither kept nor given out.
                 try ensureRunning("Snapshot stopped")
@@ -1168,6 +1265,9 @@ actor CuaEngine {
                     + "Screen & System Audio Recording. AX snapshot succeeded without a visual preview."
             }
         }
+        if let error = response["screenshotError"] as? String, let text = response["text"] as? String {
+            response["text"] = "\(text)\n\(error)"
+        }
 
         return response
     }
@@ -1176,16 +1276,22 @@ actor CuaEngine {
 
     func act(params: [String: Any], caller: [Int] = []) async throws -> [String: Any] {
         try ensureRunning("Action refused")
-        guard AXIsProcessTrusted() else {
-            throw CuaError.permissionDenied(
-                "Accessibility permission is required. Allow PolyCUA in System Settings > Privacy & Security > Accessibility."
-            )
-        }
         guard let action = (params["action"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
             !action.isEmpty
         else {
             throw CuaError.invalidArgument(
-                "Specify an action: click, doubleClick, rightClick, type, key, or scroll.")
+                "Specify an action: click, doubleClick, rightClick, press, setValue, type, key, or scroll.")
+        }
+        // A blocked chord is refused before anything else is read, whatever the app (`CuaDenyList.shortcutRefusal`).
+        if action == "key", let key = params["key"] as? String,
+            let refusal = CuaDenyList.shortcutRefusal(key: key, modifiers: (params["modifiers"] as? [String]) ?? [])
+        {
+            throw CuaError.deniedApp(refusal)
+        }
+        guard AXIsProcessTrusted() else {
+            throw CuaError.permissionDenied(
+                "Accessibility permission is required. Allow PolyCUA in System Settings > Privacy & Security > Accessibility."
+            )
         }
 
         let app = try await resolveTargetApp(params: params)
@@ -1205,8 +1311,11 @@ actor CuaEngine {
         }
 
         let resolvedTarget = try resolveInputTarget(params: params, app: app)
-        if let refEntry = resolvedTarget.refEntry, refEntry.isSecure, action == "type" || action == "key" {
+        if let refEntry = resolvedTarget.refEntry, refEntry.isSecure, ["type", "key", "setValue"].contains(action) {
             throw CuaError.deniedApp("Refused: automated typing into secure password fields is blocked by default.")
+        }
+        if action == "press" || action == "setValue", resolvedTarget.refEntry == nil {
+            throw CuaError.invalidArgument("\(action) acts on an element: give its ref from cua_snapshot.")
         }
 
         let label =
@@ -1273,12 +1382,27 @@ actor CuaEngine {
                 named: key, modifierNames: modifiersParam, target: inputTarget, checkpoint: checkpoint)
         case "scroll":
             try BackgroundInput.scroll(target: inputTarget, at: point, deltaY: deltaYParam, deltaX: deltaXParam)
+        case "press", "setValue":
+            // The element's own accessibility action or value, no pointer or key, so it works on a control behind
+            // another window, as Peekaboo's `action AXPress` and Orca's `set-value`; off the actor, as a snapshot's walk.
+            guard let element = resolvedTarget.refEntry?.element else { break }
+            let value = action == "setValue" ? ((params["value"] as? String) ?? typeTextParam) : nil
+            if action == "setValue", value == nil {
+                throw CuaError.invalidArgument("Specify value for setValue.")
+            }
+            try await Task.detached(priority: .userInitiated) {
+                if let value {
+                    try Self.setAXValue(element.element, value)
+                } else {
+                    try Self.pressAX(element.element)
+                }
+            }.value
         default:
             throw CuaError.invalidArgument("Unsupported action: \(action).")
         }
 
         // The preview after the act, for the Live Viewer: none is taken or kept once the person has stopped it.
-        if !(paused || takenOver || killed), CGPreflightScreenCaptureAccess(),
+        if !(paused || takenOver || killed), ScreenRecordingGrant.shared.granted,
             let encoded = await Self.captureWindowJPEG(
                 windowId: resolvedTarget.windowId, bounds: resolvedTarget.windowFrame),
             !(paused || takenOver || killed)
@@ -1464,7 +1588,7 @@ actor CuaEngine {
         let hasGeometry = frame.width >= 2 && frame.height >= 2
         let hasText = !title.isEmpty || !rawValue.isEmpty || !placeholder.isEmpty
         if interactiveRoles.contains(role), hasGeometry, role != "AXStaticText" || hasText {
-            let key = "\(role)|\(subrole)|\(title.prefix(60))|\(Int(frame.minX / 8))|\(Int(frame.minY / 8))"
+            let key = "\(role)|\(subrole)|\(title.prefix(60))"
             results.append(
                 SnapshotElementData(
                     key: key, role: role, title: String(title.prefix(120)), value: String(rawValue.prefix(160)),
@@ -1688,6 +1812,58 @@ actor CuaEngine {
         return out
     }
 
+    /// `AXPress` where the element offers it (Orca's `performAction`); an app slow to answer is not pressed twice.
+    private nonisolated static func pressAX(_ element: AXUIElement) throws {
+        AXUIElementSetMessagingTimeout(element, 2.0)
+        var names: CFArray?
+        guard AXUIElementCopyActionNames(element, &names) == .success,
+            let list = names as? [String], list.contains(kAXPressAction as String)
+        else {
+            throw CuaError.actionFailed("This element offers no AXPress; click it instead.")
+        }
+        let result = AXUIElementPerformAction(element, kAXPressAction as CFString)
+        guard result == .success else {
+            throw CuaError.actionFailed("AXPress failed (AXError \(result.rawValue)).")
+        }
+    }
+
+    /// The element's value set as Orca's `set-value` sets it: only where settable, never a file-name field (Finder shows
+    /// the new name but keeps the old), a number or a switch's state as the value already held is, else the text.
+    private nonisolated static func setAXValue(_ element: AXUIElement, _ text: String) throws {
+        AXUIElementSetMessagingTimeout(element, 2.0)
+        var settable: DarwinBoolean = false
+        guard AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &settable) == .success,
+            settable.boolValue
+        else {
+            throw CuaError.actionFailed("This element's value cannot be set; type into it instead.")
+        }
+        var filename: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, "AXFilename" as CFString, &filename) == .success, filename != nil {
+            throw CuaError.actionFailed("A file name is not changed by setting its value; type into it instead.")
+        }
+        var current: CFTypeRef?
+        _ = AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &current)
+        let written: CFTypeRef
+        if let current, CFGetTypeID(current) == CFBooleanGetTypeID() {
+            switch text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "true", "1", "on", "yes": written = kCFBooleanTrue
+            case "false", "0", "off", "no": written = kCFBooleanFalse
+            default: throw CuaError.invalidArgument("This element holds true or false.")
+            }
+        } else if let current, CFGetTypeID(current) == CFNumberGetTypeID() {
+            guard let number = Double(text.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                throw CuaError.invalidArgument("This element holds a number.")
+            }
+            written = NSNumber(value: number)
+        } else {
+            written = text as CFString
+        }
+        let result = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, written)
+        guard result == .success else {
+            throw CuaError.actionFailed("Setting the value failed (AXError \(result.rawValue)).")
+        }
+    }
+
     private nonisolated static func formatElementLine(ref: String, item: SnapshotElementData) -> String {
         let shortRole = item.role.hasPrefix("AX") ? String(item.role.dropFirst(2)).lowercased() : item.role.lowercased()
         var parts = ["\(ref) \(shortRole)"]
@@ -1698,12 +1874,12 @@ actor CuaEngine {
         }
         if item.focused { parts.append("[focused]") }
         if !item.enabled { parts.append("[disabled]") }
-        let x = Int(item.frame.minX.rounded())
-        let y = Int(item.frame.minY.rounded())
-        let w = Int(item.frame.width.rounded())
-        let h = Int(item.frame.height.rounded())
-        parts.append("(\(x),\(y) \(w)x\(h))")
         return parts.joined(separator: " ")
+    }
+
+    /// A frame as `(x,y wxh)` in screen points.
+    private nonisolated static func boxText(_ rect: CGRect) -> String {
+        "(\(Int(rect.minX.rounded())),\(Int(rect.minY.rounded())) \(Int(rect.width.rounded()))x\(Int(rect.height.rounded())))"
     }
 
     private nonisolated static func describeAction(
@@ -1716,6 +1892,9 @@ actor CuaEngine {
                 return "\(action) \(refEntry.ref) (\(title))"
             }
             return "\(action) at coordinates"
+        case "press", "setValue":
+            let name = refEntry.map { "\($0.ref) (\($0.title.isEmpty ? $0.role : $0.title))" } ?? "element"
+            return action == "press" ? "Press \(name)" : "Set \(name)"
         case "type":
             let count = (params["text"] as? String)?.count ?? 0
             return "Type \(count) characters"

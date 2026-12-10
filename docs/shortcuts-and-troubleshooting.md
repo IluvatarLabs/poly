@@ -42,7 +42,7 @@ Open **Settings › Appearance & Keys › Keyboard shortcuts** to customize bind
 | Action | Default shortcut |
 |---|---|
 | New Chat | `⌘N`, `⇧⌘O` |
-| New Standalone Chat | `⌥⌘O` |
+| New General Chat | `⌥⌘O` |
 | Focus the Composer | `⌘L` |
 | Select Model | `⌃⇧M` |
 | Recent Models | `⌃⌘M` |

@@ -7,9 +7,11 @@ import { poly, shell } from '../core.js';
 import { agentMark } from '../marks.js';
 
 const { el } = poly.ui;
-// Poly's own three, then OpenCode and Kilo, which carry free models of their own, and Cursor; every other agent is one
-// click on, in Settings.
-const SHOWN = ['claude', 'codex', 'antigravity', 'opencode', 'kilo', 'cursor'];
+// Every agent with an installer: Poly's own three, then OpenCode and Kilo, which carry free models of their own, and
+// Cursor, then the rest in the engine's order.
+const FIRST = ['claude', 'codex', 'antigravity', 'opencode', 'kilo', 'cursor'];
+const listed = agents => [...FIRST.map(id => agents.find(agent => agent.id === id)), ...agents.filter(agent => !FIRST.includes(agent.id))]
+  .filter(agent => agent?.install);
 
 export function createNoAgent() {
   const node = el('section', { class: 'no-agent', hidden: true, 'aria-label': 'Install an agent' });
@@ -32,8 +34,8 @@ export function createNoAgent() {
       ran.has(agent.id) ? button('Check again', () => shell.readAgents().catch(shell.fail))
         : button('Install', () => poly.settings.install(agent).then(done => { if (done) { ran.add(agent.id); draw(); } }, shell.fail), `Runs ${agent.install}`));
     node.replaceChildren(
-      el('div', { class: 'no-agent-head' }, el('span', null, 'Install an agent to start'), link('More agents…', () => poly.settings.open('agents'))),
-      el('ul', { class: 'no-agent-list' }, ...SHOWN.map(id => agents.find(agent => agent.id === id)).filter(agent => agent?.install).map(row)),
+      el('div', { class: 'no-agent-head' }, el('span', null, 'Install an agent to start'), link('Settings › Agents', () => poly.settings.open('agents'))),
+      el('ul', { class: 'no-agent-list' }, ...listed(agents).map(row)),
       el('p', { class: 'no-agent-line' }, 'Claude Code can also run on a provider’s key, with no subscription. ',
         link('Choose a provider…', () => chooseProvider().catch(shell.fail))));
   }

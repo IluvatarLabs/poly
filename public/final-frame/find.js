@@ -9,8 +9,10 @@ export function createFind(view) {
   bar.setAttribute('role', 'search');
   bar.hidden = true;
   const input = make('input', 'find-input');
-  Object.assign(input, { type: 'search', placeholder: 'Find in chat', autocomplete: 'off', spellcheck: false });
-  input.setAttribute('aria-label', 'Find in chat');
+  // Its words and the names its marks are painted under: the chat's, or a file's drawn page's (`final-files/pane.js`).
+  const { label = 'Find in chat', paint: [allName, currentName] = ['chat-find', 'chat-find-current'] } = view.findAs || {};
+  Object.assign(input, { type: 'search', placeholder: label, autocomplete: 'off', spellcheck: false });
+  input.setAttribute('aria-label', label);
   const counter = make('span', 'find-count');
   counter.setAttribute('role', 'status');
   const previous = button('icon-btn', '', () => { step(-1); input.focus(); });
@@ -149,7 +151,7 @@ export function createFind(view) {
     input.focus();
     input.select();
     if (!opening) return;
-    if (canPaint) { CSS.highlights.set('chat-find', every); CSS.highlights.set('chat-find-current', current); }
+    if (canPaint) { CSS.highlights.set(allName, every); CSS.highlights.set(currentName, current); }
     run();
   }
   function hide(focusComposer = true) {
@@ -160,7 +162,7 @@ export function createFind(view) {
     searchedEarlier = null;
     generation += 1;
     counter.textContent = '';
-    if (canPaint) { CSS.highlights.delete('chat-find'); CSS.highlights.delete('chat-find-current'); every.clear(); current.clear(); }
+    if (canPaint) { CSS.highlights.delete(allName); CSS.highlights.delete(currentName); every.clear(); current.clear(); }
     if (focusComposer) view.composer.focus();
   }
   input.addEventListener('input', () => run());

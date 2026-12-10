@@ -1,7 +1,7 @@
-// Settings pages, loaded lazily on first use: 7 pages with aliases preserving legacy deep links.
+// Settings pages, loaded lazily on first use: 8 pages with aliases preserving legacy deep links.
 import { poly, shell } from '../core.js';
 import { THEMES, resolveTheme, button, prefer, mac, macNative } from '../settings.js';
-import { mediaCapabilities, chooseMicrophone } from '../final-media/controls.js';
+import { mediaCapabilities, mediaList, chooseMicrophone } from '../final-media/controls.js';
 import { SOUNDS, test as testNotification, notificationRefusal } from '../notify.js';
 import { agentMark } from '../projects.js';
 import { autoSaveOn } from '../files.js';
@@ -9,14 +9,15 @@ import { connectionMark, connectionLabel, machineState } from '../final-sidebar/
 import { copySignIn as copyMachineSignIn, disconnectMachine, machineItems, retryMachine, updateMachine } from '../machines.js';
 import { buildCustomizePanel } from './customize.js';
 import { mountSchedules } from '../schedules.js';
-import { agentMakers, gatewayGroup, keyGroup, keysField, makerFields, makerLabel, makersOf, makerWords, namedWords, providerSaved, readCatalogue, readKeys } from './provider-catalogue.js';
+import { agentMakers, gatewayGroup, keyGroup, keysField, makerFields, makerLabel, makersOf, makerWords, namedWords, planName, providerSaved, readCatalogue, readKeys, groupName, terminalDialog, terminalHere } from './provider-catalogue.js';
 import { readItems as readStatusBarItems } from '../status-bar.js';
-import { optionName, rereadAfterConnect, rereadAnswered, rereadWanted } from '../model-picker.js';
+import { GATEWAY_ROWS, byMaker, byProviderRank, modelMaker, optionName, providerRank, rereadAfterConnect } from '../model-picker.js';
 
 const { el, icon } = poly.ui;
 // 7 settings pages grouped by area, with ALIASES preserving retired/merged page IDs.
 const PAGES = [
   ['agents', 'Agents', 'AI Capabilities'],
+  ['providers', 'Providers', 'AI Capabilities'],
   ['general', 'General', 'Set Up'],
   ['extensions', 'Extensions', 'Set Up'],
   ['appearance', 'Appearance & Keys', 'Interface'],
@@ -86,25 +87,58 @@ const disposers = new Map();
 // `poly.settings.rows()`; `hint` is an optional single line of state; `body` renders full-width below the row (such as
 // theme cards or connection details). A page is a list of sections `{ heading?, rows, note? }`.
 import { EFFORT_WORD } from '../model-picker.js';
-// Effort picker menu: each effort is checkable when shown in model controls, and the button displays "{count} selected".
-function composeAgentRows() {
-  return { rows: [{ id: 'reasoning-efforts', title: 'Efforts in the effort menu', keywords: 'reasoning effort model levels available',
+// An ACP agent's own effort values, from its settings list as the message box's effort control reads them
+// (`model-picker.js` `acpEffort`): its effort selector's name and each value's own label, the values every model of its
+// list offers, merged in their own order. None where its list names no effort selector or is not read yet.
+function ownEfforts(agent) {
+  const listed = models.get(agent.id);
+  const effort = listed?.effort;
+  if (!effort?.id) return [];
+  const values = [];
+  for (const row of listed.list || []) {
+    let after = -1;
+    for (const value of row.supportedEffortLevels || []) {
+      const at = values.indexOf(value);
+      if (at >= 0) { after = at; continue; }
+      values.splice(after + 1, 0, value);
+      after += 1;
+    }
+  }
+  // As the effort control says them: a value its agent names "Default" (OpenCode's `default`) is "Model default".
+  const named = value => optionName(effort.labels?.[value] || value, effort.name);
+  return values.map(value => ({ key: `${agent.id}:${value}`, label: /^default$/i.test(named(value)) ? 'Model default' : named(value) }));
+}
+// Effort picker menu: each effort is checkable when shown in model controls. Poly's levels (Claude's, Codex's and
+// Antigravity's) are kept hidden by their value, as before; each installed ACP agent's own, listed under its name, by
+// `<agent>:<value>` in the same list, which the effort control reads (`model-picker.js` `levels`). The button says which
+// of Poly's levels show, as before, until an agent's own are listed; then how many of all show.
+function composeAgentRows(all = []) {
+  const groups = all.filter(agent => ownSettings(agent) && agent.installed).map(agent => ({ agent, efforts: ownEfforts(agent) })).filter(group => group.efforts.length);
+  const natives = all.filter(agent => hasModelCatalog(agent) && agent.installed).map(agent => agent.name);
+  const entries = [...Object.keys(EFFORT_WORD).map(value => ({ key: value, label: EFFORT_WORD[value] })), ...groups.flatMap(group => group.efforts)];
+  return { rows: [{ id: 'reasoning-efforts', title: 'Efforts in the effort menu', keywords: `reasoning effort model levels available thinking variant ${groups.map(group => group.agent.name).join(' ')}`,
     controls: () => {
-      const values = Object.keys(EFFORT_WORD);
       const words = el('span');
       const count = () => {
-        const shown = values.filter(value => !poly.store.get('hidden-efforts', []).includes(value));
-        words.textContent = shown.length === values.length ? 'All' : shown.length ? shown.map(value => EFFORT_WORD[value]).join(', ') : 'None';
+        const hidden = poly.store.get('hidden-efforts', []);
+        const shown = entries.filter(entry => !hidden.includes(entry.key));
+        words.textContent = shown.length === entries.length ? 'All' : !shown.length ? 'None'
+          : groups.length ? `${shown.length} of ${entries.length}` : shown.map(entry => entry.label).join(', ');
       };
+      const item = entry => {
+        const shown = !poly.store.get('hidden-efforts', []).includes(entry.key);
+        return { label: entry.label, checked: shown, run: () => {
+          const hidden = poly.store.get('hidden-efforts', []).filter(key => key !== entry.key);
+          prefer('hidden-efforts', shown ? [...hidden, entry.key] : hidden);
+          count();
+        } };
+      };
+      const own = entries.slice(0, Object.keys(EFFORT_WORD).length);
       const control = el('button', { type: 'button', class: 'btn', 'aria-haspopup': 'menu', 'aria-label': 'Available reasoning efforts',
-        onclick: () => poly.ui.menu(control, values.map(value => {
-          const shown = !poly.store.get('hidden-efforts', []).includes(value);
-          return { label: EFFORT_WORD[value], checked: shown, run: () => {
-            const hidden = poly.store.get('hidden-efforts', []).filter(item => item !== value);
-            prefer('hidden-efforts', shown ? [...hidden, value] : hidden);
-            count();
-          } };
-        })) }, words, icon('chevron-down'));
+        onclick: () => poly.ui.menu(control, [
+          ...(groups.length && natives.length ? [{ heading: natives.join(', ') }] : []), ...own.map(item),
+          ...groups.flatMap(group => [{ heading: group.agent.name }, ...group.efforts.map(item)]),
+        ]) }, words, icon('chevron-down'));
       count();
       return control;
     } }] };
@@ -357,6 +391,7 @@ function general() {
       return [
         ['', 'Built-in (Last used)'],
         ['preview', 'Preview'],
+        ['live', 'Live preview'],
         ['split', 'Side by side'],
         ['source', 'Source'],
         ['external:', 'Default app'],
@@ -392,6 +427,7 @@ function general() {
     'browser-external': 'Default browser',
     split: 'Side by side',
     preview: 'Preview',
+    live: 'Live preview',
     source: 'Source',
   }[value] || value.replace(/^external:/, '') || 'Default app');
   const fileViewers = {
@@ -481,44 +517,38 @@ const canTakeOver = (agent, hidden) => agent.installed && !hidden.includes(agent
 const hasModelCatalog = agent => agent.kind === 'native' || agent.id === 'antigravity';
 // Any other ACP agent: its settings list (`src/acp-settings.ts`), its models, its effort and its mode, read without a session.
 const ownSettings = agent => agent.kind === 'acp' && agent.id !== 'antigravity';
-// Each agent's models (`GET /api/providers/:agent/models`), excluding "{agent} default": Claude's, Codex's and Antigravity's
-// read once an engine run; another ACP agent's, with its `effort` and `selectors`, asked again each time Agents shows
-// (`again`; the engine reads it again once 5 minutes old), and, while one is still read (Kilo's takes 13 s), what is
-// known until it is.
-const models = new Map();
-const asking = new Set();
-function readModels(again = false) {
-  const selected = settingsHost;
+// Each agent's models, excluding "{agent} default", as the page's one store holds them (`poly.models`, `model-picker.js`):
+// the list every model menu draws, read and refreshed there and here alike, so a refresh anywhere shows in both. An ACP
+// agent's own list (`own`) is its machine's; Claude's, Codex's and Antigravity's the one read with no project. Settings
+// draws again when a list changes (`models` event).
+const whereOf = id => {
+  const agent = hostAgentsList().find(item => item.id === id);
+  return { connection: settingsHost || null, own: Boolean(agent && ownSettings(agent)) };
+};
+const models = {
+  get(id) {
+    const where = whereOf(id);
+    const data = poly.models.list?.(id, where) ?? null;
+    const failure = poly.models.failure?.(id, where) ?? null;
+    const list = (Array.isArray(data?.models) ? data.models : []).filter(row => row.value !== 'default');
+    if (failure && !list.length) return data?.signedIn === false ? { error: failure, detail: failure, signedIn: false } : { error: 'Couldn’t load models', detail: failure };
+    if (!data) return { loading: true };
+    return { list, effort: data.effort || null, selectors: Array.isArray(data.selectors) ? data.selectors : [], pending: data.pending === true && !list.length };
+  },
+};
+// Asks the store for each installed agent's list: one not read yet or that failed; with `again`, an ACP agent's own list
+// too (the engine reads it again once 5 minutes old). `fresh`: `agent` read again from the agent itself.
+function readModels(again = false, fresh = null) {
+  if (!poly.models.read) return;
   for (const agent of hostAgentsList()) {
-    // A list read, or being read, is not asked again; one that failed is, as the composer asks again (`model-picker.js`).
-    const known = models.get(agent.id);
-    const key = `${selected}:${agent.id}`;
-    if (!agent.installed || asking.has(key) || (known && !known.error && !(again && ownSettings(agent)))) continue;
-    asking.add(key);
-    if (!known) models.set(agent.id, { loading: true });
-    // An ACP agent just connected to a provider is read again (`rereadAfterConnect`); the slow second ask waits on that reading.
-    const reread = ownSettings(agent) && rereadWanted(agent.id, selected || null);
-    const address = hostAddress(`/api/providers/${enc(agent.id)}/models`, selected);
-    // The page drawn again only where what is known changed, so that an open menu of its rows stays open.
-    const store = entry => {
-      if (selected !== settingsHost) return;
-      const before = JSON.stringify(models.get(agent.id) ?? null);
-      models.set(agent.id, entry);
-      if (JSON.stringify(entry) !== before) draw('agents');
-    };
-    // A list that could not be read says so as Claude's, Codex's and Antigravity's do, the agent's own words in its tooltip.
-    const keep = data => {
-      const list = (Array.isArray(data?.models) ? data.models : []).filter(row => row.value !== 'default');
-      if (ownSettings(agent)) rereadAnswered(agent.id, selected || null, data);
-      store(ownSettings(agent) && data?.error && !list.length ? { error: 'Couldn’t load models', detail: data.error }
-        : { list, effort: data?.effort || null, selectors: Array.isArray(data?.selectors) ? data.selectors : [], pending: data?.pending === true && !list.length });
-    };
-    poly.get(reread ? `${address}${address.includes('?') ? '&' : '?'}refresh=1` : address)
-      .then(data => { keep(data); return data?.pending ? poly.get(`${address}${address.includes('?') ? '&' : '?'}wait=1`).then(keep) : null; })
-      .catch(() => store({ error: 'Couldn’t load models' }))
-      .finally(() => asking.delete(key));
+    if (!agent.installed) continue;
+    const where = whereOf(agent.id);
+    const known = poly.models.list(agent.id, where) && !poly.models.failure(agent.id, where);
+    if (agent.id !== fresh && known && !(again && where.own)) continue;
+    poly.models.read(agent.id, { ...where, refresh: agent.id === fresh }).catch(() => {});
   }
 }
+poly.on('models', () => { if (page && pageName === 'agents') draw('agents'); });
 const idOf = row => row.id || row.model || row.value || '';
 const nameOf = row => row.displayName || row.name || idOf(row);
 // Active provider/account summary beside an agent's heading (`poly.usage.runsOn`), updated in place when refreshed.
@@ -533,9 +563,6 @@ function runsOn(agent) {
 // Agent name paired with its icon mark.
 const named = agent => el('span', { class: 'settings-agent-name' }, agentMark(agent.id), agent.name);
 
-// "Allow choosing Full access" opt-in (off by default, stored in client prefs `full-access` and broadcast via `prefs`).
-// Enables Full access in the composer permission menu without activating it for any chat. Turning it on confirms first
-// with Cancel focused; turning it off requires no confirmation.
 function connectionColorControl(status) {
   const input = el('input', { type: 'color', class: 'settings-host-color', value: status.color || '#808080', 'aria-label': `Color for ${status.name}`, title: 'Color' });
   input.addEventListener('change', () => poly.post(`/api/connections/${enc(status.id)}/color`, { color: input.value })
@@ -623,16 +650,26 @@ function readCodexConfig(host = settingsHost) {
     .then(view => { if (host === settingsHost) { codexConfig = view; draw('agents'); } return view; });
 }
 const readChats = () => poly.get('/api/integrations?kind=chats').then(answer => { chatsState = answer || {}; }, error => { chatsState = { error: error.message }; }).then(() => draw('agents'));
-// Chat-to-chat messaging per CLI: adds or removes the Poly chats MCP server in that CLI's own MCP settings when
-// toggled by the user; disabled CLIs receive nothing.
+// Chat-to-chat messaging per agent: adds or removes the Poly chats MCP server in Claude Code's, Codex's and
+// Antigravity's own MCP settings when toggled by the user; any other agent the engine answers for (a key of its
+// `ChatsState`, `src/final-machines/chats.ts`) has it given in its session's `mcpServers`. Disabled agents receive nothing.
+const CHATS_OWN = ['claude', 'codex', 'antigravity'];
+const chatsWords = 'chat chats message messages a2a agent to agent talk side chat mcp poly-chats';
 function chatsRow(agent) {
-  if (settingsHost || !agent.installed || !['claude', 'codex', 'antigravity'].includes(agent.id)) return null;
+  if (settingsHost || !agent.installed) return null;
+  const read = chatsState && !chatsState.error ? Object.keys(chatsState) : [];
+  // Pi takes no MCP server from a client: pi-acp stores `mcpServers` and never passes them to pi (its `src/acp/agent.ts`
+  // "Pi doesn't support mcpServers"; its README, "not wired through to pi"). Said once the engine offers other agents.
+  if (agent.id === 'pi-acp' && read.some(id => !CHATS_OWN.includes(id))) {
+    return { id: `chats:${agent.id}`, title: 'Message other chats', hint: `${agent.name} doesn’t use MCP servers from Poly`, keywords: `${chatsWords} ${agent.name}` };
+  }
+  if (!CHATS_OWN.includes(agent.id) && !read.includes(agent.id)) return null;
   const rowId = `chats:${agent.id}`;
   const on = chatsState?.[agent.id];
   return {
     id: rowId, title: 'Message other chats',
     hint: chatsState?.error || (chatsState && on == null ? `${agent.name}’s MCP settings could not be read` : ''),
-    keywords: `chat chats message messages a2a agent to agent talk side chat mcp poly-chats ${agent.name}`,
+    keywords: `${chatsWords} ${agent.name}`,
     controls: () => {
       const node = toggle(on === true, `${agent.name} can message other chats`, checked => {
         node.disabled = true;
@@ -738,10 +775,27 @@ function configFileFor(agentId) {
   if (agentId === 'claude') return subagentDefaults.get('claude')?.file || claudeProvider?.file || starts.get('claude')?.file || CONFIG_FALLBACKS.claude;
   if (agentId === 'codex') return subagentDefaults.get('codex')?.file || (codexConfig?.layers || []).find(layer => layer.kind === 'user')?.file || starts.get('codex')?.file || CONFIG_FALLBACKS.codex;
   if (agentId === 'antigravity') return starts.get('antigravity')?.file || CONFIG_FALLBACKS.antigravity;
-  return null;
+  return agentConfigs.get(agentId) || null;
 }
-async function openConfigFile(filePath, rowId) {
-  rowOf(rowId)?.showError('');
+// Every other agent's own configuration file, as the engine finds it (`integrations.ts`, kind `config`: OpenCode's
+// `opencode.json(c)`, Kilo's `kilo.json(c)`, Pi's `settings.json`, Hermes Agent's `config.yaml`), read when the Agents
+// page shows; none for an agent whose file is not known.
+const agentConfigs = new Map();
+function readAgentConfigs() {
+  if (settingsHost) return;
+  for (const agent of hostAgentsList().filter(item => item.kind === 'acp' && item.id !== 'antigravity' && item.installed && !item.custom)) {
+    poly.get(`/api/integrations?kind=config&agent=${enc(agent.id)}`).then(answer => {
+      const file = typeof answer?.file === 'string' ? answer.file : null;
+      if (agentConfigs.get(agent.id) === file) return;
+      agentConfigs.set(agent.id, file);
+      draw('agents');
+    }, () => {});
+  }
+}
+// `onError`: where a failure is said other than a row's (the MCP servers and Plugins panels' own error line).
+async function openConfigFile(filePath, rowId, onError = null) {
+  const say = text => (onError ? onError(text) : rowOf(rowId)?.showError(text));
+  say('');
   if (poly.state.project && !poly.state.project.connection && poly.workbench?.openFile) {
     close();
     Promise.resolve(poly.workbench.openFile(filePath)).catch(shell.fail);
@@ -750,7 +804,7 @@ async function openConfigFile(filePath, rowId) {
   try {
     const app = String(poly.store.get('open-files-in', '') || '');
     await poly.post('/api/open?folder=', { target: 'editor', path: filePath, ...(app ? { app } : {}) });
-  } catch (error) { rowOf(rowId)?.showError(error.message); }
+  } catch (error) { say(error.message); }
 }
 function configRow(agent) {
   const filePath = configFileFor(agent.id);
@@ -860,7 +914,7 @@ async function writeCodexProvider(provider, row, host = settingsHost, view = cod
     const answer = await poly.post(hostAddress('/api/native-config', host), { operation: 'write', layer: user.id, version: user.version, provider });
     if (host === settingsHost) codexConfig = answer;
     if (provider.operation === 'select') await forgetLegacy('codex');
-    if (provider.operation === 'remove') { if (host === settingsHost) { models.delete('codex'); readModels(); } providerSaved('codex', host || null); }
+    if (provider.operation === 'remove') { if (host === settingsHost) readModels(false, 'codex'); providerSaved('codex', host || null); }
     draw('agents');
     return true;
   } catch (error) { if (host === settingsHost) { rowOf(row)?.showError(error.message); readCodexConfig(); } else tell(error.message); return false; }
@@ -949,7 +1003,7 @@ async function saveCodexNamed(provider, host, view) {
   const user = (view?.layers || []).find(layer => layer.kind === 'user');
   if (!user) throw new Error('Codex’s user configuration could not be read.');
   const answer = await poly.post(hostAddress('/api/native-config', host), { operation: 'write', layer: user.id, version: user.version, provider: { operation: 'named', ...provider } });
-  if (host === settingsHost) { codexConfig = answer; models.delete('codex'); readModels(); draw('agents'); }
+  if (host === settingsHost) { codexConfig = answer; readModels(false, 'codex'); draw('agents'); }
   providerSaved('codex', host || null);
 }
 // The provider dialog for Claude Code: the provider, then what it asks. Saved in Claude Code's user settings. The makers
@@ -1001,7 +1055,9 @@ async function editClaudeProvider(maker = '', host = settingsHost, read = claude
   };
   const show = () => { for (const [name, node] of Object.entries(groups)) node.hidden = kind.value !== name; named.show(kind.value.startsWith('maker:') ? kind.value.slice(6) : null); };
   kind.addEventListener('change', show); show();
-  const where = el('p', { class: 'setting-hint' }, 'Saved in Claude Code’s settings, ', el('code', null, cutPath(own.file || '~/.claude/settings.json')));
+  // Claude Code's own setting, not a chat's: said once, plainly, as the person chooses.
+  const where = el('p', { class: 'setting-hint' }, 'Applies to every Claude chat and to Claude Code in your terminal, since it is Claude Code’s own setting (',
+    el('code', null, cutPath(own.file || '~/.claude/settings.json')), ').');
   return shell.dialog({ title: `Claude Code provider${onHost(host)}`, submit: 'Save', className: 'settings-dialog',
     onOpen: () => queueMicrotask(() => { if (maker && kind.value === `maker:${maker}`) named.focus(); }),
     body: [el('label', { class: 'field' }, 'Provider', boxed(kind)), ...Object.values(groups), named.node, where], onSubmit: async () => {
@@ -1042,8 +1098,7 @@ async function saveClaude(choice, host) {
   if (host === settingsHost) {
     claudeProvider = answer;
     await forgetLegacy('claude');
-    models.delete('claude');
-    readModels();
+    readModels(false, 'claude');
     readStarts();
     // A maker's page sets the sub-agent model too: the row says what the file now holds, and its effort keeps it.
     readSubagentDefaults();
@@ -1103,6 +1158,7 @@ export async function setUpProvider(agent, maker, connection = null) {
   }
   // Agents with a native connect command (`AgentInfo.connect`) open their connect dialog directly.
   const info = hostAgentsList(host).find(item => item.id === agent);
+  if (info?.installed && KEY_AGENTS.has(info.id) && !info.custom) return addProviderDialog(info, host);
   if (!info?.connect || !info.installed) throw new Error(`${info?.name || agent} has no provider setup of its own.`);
   return connectAgent(info, host);
 }
@@ -1117,25 +1173,6 @@ function historyRow(settings) {
       await saveEngine(rowOf('delete-history-with-chat'), { deleteAgentHistory: checked });
     }) };
 }
-function permissions() {
-  const fullAccess = {
-    id: 'full-access', title: 'Allow choosing Full access', keywords: 'permissions full access composer approval sandbox bypass danger',
-    hint: fullAccessLearnMore,
-    controls: () => toggle(poly.store.get('full-access', false) === true, 'Allow choosing Full access', async (checked, node) => {
-      const ok = !checked || await shell.dialog({
-        title: 'Make Full access available?', submit: 'Confirm', focusCancel: true,
-        body: [el('p', { class: 'dialog-body' }, 'When selected, the agent can access the internet and read and edit files without asking for approval — including potentially destructive commands.'),
-          el('p', { class: 'dialog-body' }, 'Turning this on adds Full access to the permissions menu. It does not turn Full access on.')],
-      });
-      if (ok) prefer('full-access', checked);
-      // The page may have been drawn again while the question was open (the models read as Agents shows, `readModels`):
-      // the new switch is then drawn from what is kept.
-      if (node.isConnected) node.checked = checked && Boolean(ok); else draw('agents');
-    }),
-  };
-  return fullAccess;
-}
-
 // Agents page layout: default new-chat agent first, then each detected/configured agent section with logo, status, and
 // per-agent settings, followed by installable agents and "Add an agent".
 function agents() {
@@ -1155,7 +1192,8 @@ function agents() {
       return host;
     },
   };
-  // Show starting permissions uniformly for every installed first-class agent (local & SSH hosts).
+  // Show starting permissions uniformly for every installed first-class agent (local & SSH hosts); each other installed
+  // ACP agent's starting mode is its section's "Starts in" (`modeRow`).
   const natives = all.filter(agent => hasModelCatalog(agent) && agent.installed).map(agent => startRow(agent.id));
   // Usage-limit handling and automatic failover priority order.
   const pair = takers.length === 2 && takers.every(agent => agent.id === 'claude' || agent.id === 'codex');
@@ -1215,34 +1253,43 @@ function agents() {
   // One section per configured agent: Claude and Codex (installed or not), each detected built-in agent, and each
   // user-added custom agent, headed by its logo, name, and active provider summary.
   const groups = all.filter(agent => agent.kind === 'native' || agent.installed || agent.custom).map(agent => {
-    // Custom agents display their configured command and arguments verbatim.
+    // Custom agents display their configured command and arguments verbatim. Either kind's version follows, where its last
+    // `initialize` on this machine said one (`AgentInfo.version`).
     const added = (settings.agents || []).find(item => item.id === agent.id);
+    const version = agent.installed && agent.version ? agent.version : '';
     const program = agent.custom ? {
-      id: `agent:${agent.id}`, title: 'Command', label: agent.name, hint: [added?.command || agent.command || '', ...(added?.args || agent.args || [])].join(' ').trim(),
+      id: `agent:${agent.id}`, title: 'Command', label: agent.name,
+      hint: [[added?.command || agent.command || '', ...(added?.args || agent.args || [])].join(' ').trim(), version].filter(Boolean).join(' · '),
       warning: oldServerWords(agent),
-      keywords: `agent acp custom ${agent.name} ${added?.command || ''}`,
+      keywords: `agent acp custom ${agent.name} ${added?.command || ''} ${version}`,
       controls: () => button('Remove', () => saveEngine(rowOf(`agent:${agent.id}`), { agents: (settings.agents || []).filter(item => item.id !== agent.id) })
         .then(ok => ok && shell.readAgents().catch(shell.fail))),
     } : {
       // Resolved executable path or "not found" state with one-click install button.
       id: `agent:${agent.id}`, title: 'Program', label: agent.name,
-      hint: () => (agent.installed && agent.command ? cutPath(agent.command) : 'Not found on this host'),
+      hint: () => (!agent.installed || !agent.command ? 'Not found on this host' : version
+        ? el('span', { class: 'settings-agent-line' }, cutPath(agent.command), el('span', { class: 'settings-runs-on' }, ` · ${version}`)) : cutPath(agent.command)),
       warning: oldServerWords(agent),
-      keywords: `agent program executable path binary install ${agent.id} ${agent.name} ${agent.command || ''}`,
+      keywords: `agent program executable path binary install ${agent.id} ${agent.name} ${agent.command || ''} ${version}`,
       controls: () => [!agent.installed ? installButton(agent) : null, button('Change…', () => changeProgram(agent))],
     };
     const listed = agent.installed ? models.get(agent.id) : null;
     const unticked = new Set(settings.hiddenModels?.[agent.id] || []);
     const shownCount = listed?.list ? listed.list.filter(row => !unticked.has(idOf(row))).length : 0;
+    // Off: hidden in Poly's menu, and, for OpenCode, turned off in OpenCode itself (no longer in its list).
+    const ownOffView = ownOff.get(`${settingsHost}:${agent.id}`);
+    const listedIds = new Set((listed?.list || []).map(idOf));
+    const offCount = (listed?.list?.length || 0) - shownCount + (ownOffView?.disabled || []).filter(id => !listedIds.has(id)).length;
     const menu = {
-      id: `menu:${agent.id}`, title: 'Show in the model menu',
-      hint: listed?.list?.length ? `${shownCount} of ${listed.list.length} models` : listed?.error ? el('span', { title: listed.detail || listed.error }, listed.error) : '',
-      keywords: `agent model menu picker hidden shown ${agent.name} models`,
-      controls: () => [
-        agent.installed ? button('Edit models…', () => editModels(agent), { disabled: !listed?.list?.length }) : null,
-        toggle(!hidden.includes(agent.id), `Show ${agent.name} in the model menu`, checked => saveEngine(rowOf(`menu:${agent.id}`),
-          { hidden: checked ? hidden.filter(id => id !== agent.id) : [...hidden, agent.id] })),
-      ],
+      id: `menu:${agent.id}`, title: 'Models',
+      hint: listed?.list?.length ? `${shownCount} on · ${offCount} off` : listed?.error ? el('span', { title: listed.detail || listed.error }, listed.error) : '',
+      keywords: `agent model models menu picker hidden shown on off manage edit turn off ${agent.name}`,
+      controls: () => agent.installed ? button('Manage models…', () => editModels(agent), { disabled: !listed?.list?.length && !OWN_SWITCH.has(agent.id) }) : null,
+    };
+    const shown = {
+      id: `shown:${agent.id}`, title: 'Show in the model menu', keywords: `agent model menu picker hidden shown ${agent.name}`,
+      controls: () => toggle(!hidden.includes(agent.id), `Show ${agent.name} in the model menu`, checked => saveEngine(rowOf(`shown:${agent.id}`),
+        { hidden: checked ? hidden.filter(id => id !== agent.id) : [...hidden, agent.id] })),
     };
     // Each agent's default model and effort, for a new chat on it, a switch to it and a takeover (the shared model picker
     // control, defaulting to "{agent} default"); another ACP agent's effort is its own, kept with its other defaults
@@ -1250,7 +1297,7 @@ function agents() {
     const saved = settings.agentDefaults?.[agent.id];
     const named = !ownSettings(agent) || !listed || listed.loading || listed.pending || listed.list?.length || saved?.model || saved?.options;
     const fallback = named ? {
-      id: `default-model:${agent.id}`, title: 'Default model & effort',
+      id: `default-model:${agent.id}`, title: 'Default model & effort', hint: 'For a new chat, a switch and a takeover',
       keywords: `agent default model effort takeover limit switch ${agent.name}`,
       controls: () => {
         const host = el('span', { class: 'settings-models' });
@@ -1265,13 +1312,22 @@ function agents() {
         return host;
       },
     } : null;
-    const mode = ownSettings(agent) ? modeRow(agent, listed, saved) : null;
+    const signIn = signInRow(agent);
     const provider = agent.kind === 'native' && agent.installed ? providerRow(agent) : null;
     const defined = agent.id === 'codex' && agent.installed ? codexProviderRows() : [];
     const subagentDefault = (agent.id === 'claude' || agent.id === 'codex') && agent.installed ? subagentDefaultsRow(agent) : null;
-    const config = hasModelCatalog(agent) && !settingsHost ? configRow(agent) : null;
-    const connect = connectRow(agent);
-    return { heading: el('span', { class: 'settings-agent-heading' }, agentMark(agent.id), agent.name, runsOn(agent)), rows: [program, provider, ...defined, connect, menu, fallback, mode, subagentDefault, chatsRow(agent), config].filter(Boolean) };
+    const config = !settingsHost ? configRow(agent) : null;
+    const keyRow = providersRow(agent);
+    const connect = keyRow ? null : connectRow(agent);
+    // Another ACP agent's section (OpenCode's, Kilo's, Pi's): its version beside its name, then what a person sets most,
+    // its default model, where it starts, its providers and its models; Claude Code's, Codex's and Antigravity's say what
+    // they run on beside their names, their rows as before.
+    if (ownSettings(agent)) {
+      const mode = agent.installed ? modeRow(agent, listed, saved) : null;
+      return { heading: el('span', { class: 'settings-agent-heading' }, agentMark(agent.id), agent.name, el('span', { class: 'settings-runs-on' }, version)),
+        rows: [fallback, mode, keyRow, connect, signIn, menu, shown, program, chatsRow(agent), config].filter(Boolean) };
+    }
+    return { heading: el('span', { class: 'settings-agent-heading' }, agentMark(agent.id), agent.name, runsOn(agent)), rows: [program, provider, ...defined, keyRow, connect, signIn, menu, shown, fallback, subagentDefault, chatsRow(agent), config].filter(Boolean) };
   });
   // Built-in agents not currently detected: each row offers Install (running the agent's installer in a terminal tab)
   // and Choose program… (entering a custom executable path outside PATH, using its launch recipe from
@@ -1289,7 +1345,7 @@ function agents() {
     id: 'add-agent', title: 'Add an agent…', tip: 'Another Agent Client Protocol agent, by its command', keywords: 'agent acp add custom harness command install',
     controls: () => button('Add…', () => addAgent()),
   };
-  return [{ heading: 'New chats start with', rows: [start, ...natives] }, { rows: [...switching, permissions(), ...composeAgentRows().rows, ...(settingsHost ? [] : [historyRow(settings)])] },
+  return [{ heading: 'New chats start with', rows: [start, ...natives] }, { rows: [...switching, ...composeAgentRows(all).rows, ...(settingsHost ? [] : [historyRow(settings)])] },
     ...groups, ...offered, { rows: [add] }];
 }
 
@@ -1332,7 +1388,7 @@ function connectRow(agent) {
   return {
     id: `connect:${agent.id}`, title: 'Provider',
     keywords: `provider connect key api login ${agent.name} ${agent.connect.line} ${agentMakers(agent.id).map(maker => maker.name).join(' ')}`,
-    controls: () => button('Set up…', () => connectAgent(agent), { disabled: !here, title: here ? `Runs ${agent.connect.line}` : 'Open a project on this Mac first' }),
+    controls: () => [refreshButton(agent), button('Set up…', () => connectAgent(agent), { disabled: !here, title: here ? `Runs ${agent.connect.line}` : 'Open a project on this Mac first' })],
   };
 }
 async function connectAgent(agent, host = '') {
@@ -1340,19 +1396,469 @@ async function connectAgent(agent, host = '') {
   const { line, then } = agent.connect;
   const makers = agentMakers(agent.id);
   const key = makers.length ? `paste your key when ${then ? 'it' : agent.name} asks for it.` : '';
-  const hint = then ? ['Runs in a terminal tab, where you type ', el('code', null, then), ` in ${agent.name}${key ? ` and ${key}` : '.'}`]
-    : [`Runs in a terminal tab, where you ${key || 'can follow it.'}`];
+  const hint = then ? ['Runs in a terminal window, where you type ', el('code', null, then), ` in ${agent.name}${key ? ` and ${key}` : '.'}`]
+    : [`Runs in a terminal window, where you ${key || 'can follow it.'}`];
   const list = makers.length ? el('div', { class: 'field' }, el('span', null, 'Providers'), el('ul', { class: 'connect-makers' },
     ...makers.map(maker => el('li', null, el('span', null, maker.name), el('a', { class: 'settings-link', href: maker.keyPage }, 'Get a key'))))) : null;
   const ok = await shell.dialog({ title: `${agent.name} provider${onHost(host)}`, submit: 'Run', className: 'settings-dialog',
     body: [el('pre', { class: 'settings-command' }, el('code', null, line)), el('p', { class: 'setting-hint' }, ...hint), list].filter(Boolean) });
-  if (!ok) return;
-  close();
+  if (ok) await runSignIn(agent, line, host);
+}
+// The agent's own command in a terminal window over Settings (`terminalDialog`), so that Settings stays where it was; its
+// providers and models read again once the window closes (`refreshAgent`).
+async function runSignIn(agent, line, host = '', title = `${agent.name} sign-in`) {
   try {
-    await poly.workbench.terminal({ command: line });
-    // Its sign-in ends in the terminal tab, unseen: its list is read again at each ask until it changes (`model-picker.js`).
-    if (agent.kind === 'acp') { rereadAfterConnect(agent.id, host || null); shell.emit('provider', { agent: agent.id, connection: host || null }); }
+    await terminalDialog({ title, command: line });
+    if (agent.kind === 'acp' || agent.id === 'antigravity') await refreshAgent(agent, host);
   } catch (error) { tell(error.message); }
+}
+// An agent's own sign-in (`AgentInfo.signIn`: the terminal sign-in its `initialize` lists in `authMethods`, else its
+// connect line), previewed and run in a terminal tab as Set up… runs its line, with the same needs. Where both run the
+// same line, Set up… alone stays: its dialog also lists the agent's providers and what to type once it runs. The button
+// says the agent's own label where that is a short name, as Zed's terminal sign-in button does (pi-acp
+// `src/acp/auth.ts`, `_meta["terminal-auth"].label`), else "Sign in…".
+const BUTTON_WORDS = /^[\p{L}\p{N}][\p{L}\p{N} ’'&+-]{0,23}$/u;
+// Antigravity lists no sign-in: not signed in, `agy models` says to launch the CLI with no arguments, so that is its line,
+// offered while its list says it is not signed in (`signedIn: false`).
+const quoted = text => (/^[A-Za-z0-9@%_+=:,./-]+$/.test(text) ? text : `'${text.replace(/'/g, `'\\''`)}'`);
+function signInOf(agent) {
+  if (agent.signIn?.command) return agent.signIn;
+  return agent.id === 'antigravity' && agent.installed && agent.command && models.get(agent.id).signedIn ? { command: quoted(agent.command), label: 'Sign in' } : null;
+}
+// The model menu's "Sign in…" (`poly.settings.signIn`): the agent's own sign-in, as its Account row runs it; on another
+// machine, or with none, Settings › Agents there.
+export async function signInAgent(id, connection = null) {
+  const agent = hostAgentsList('').find(item => item.id === id);
+  const signIn = !connection && agent ? signInOf(agent) : null;
+  if (!signIn) return manageModels(id, connection, false);
+  if (await signInDialog(agent, signIn)) await runSignIn(agent, signIn.command);
+}
+const signInDialog = (agent, signIn) => shell.dialog({ title: `Sign in to ${agent.name}`, submit: 'Run', className: 'settings-dialog',
+  body: [el('pre', { class: 'settings-command' }, el('code', null, signIn.command)), el('p', { class: 'setting-hint' }, 'Runs in a terminal window, where you can follow it.')] });
+function signInRow(agent) {
+  const signIn = signInOf(agent);
+  if (!signIn?.command || !agent.installed || settingsHost) return null;
+  if (agent.connect && !agent.custom && agent.connect.line === signIn.command) return null;
+  const here = poly.state.project && !poly.state.project.connection;
+  const label = BUTTON_WORDS.test(String(signIn.label || '').trim()) ? `${signIn.label.trim()}…` : 'Sign in…';
+  return {
+    id: `sign-in:${agent.id}`, title: 'Account',
+    keywords: `account sign in signin log in login auth authenticate ${agent.name} ${signIn.command} ${signIn.label || ''}`,
+    controls: () => button(label, async () => {
+      if (await signInDialog(agent, signIn)) await runSignIn(agent, signIn.command);
+    }, { disabled: !here, title: here ? `Runs ${signIn.command}` : 'Open a project on this Mac first' }),
+  };
+}
+
+// ---- An agent's providers: its own list of what it has connected, Refresh, and Add a provider… ----------------------
+// One connect flow per agent, through its own login every time, never a second mechanism of Poly's: a provider it takes
+// an API key for gets its key in the key window (`editAgentKeys`), given through the agent's own login; a provider it
+// connects by an account (`login`, OpenCode 2.x's OAuth, device code or command) runs its own `auth login <provider>` in a
+// terminal window over Settings (`terminalDialog`), as "Another provider…" runs its whole own login. What it has
+// connected is its own list (OpenCode's and Kilo's `auth list`, Pi's providers), each removable by its own logout, and
+// read again when Settings opens, after each change, and at Refresh, for changes made outside Poly.
+const KIND_WORDS = { api: 'API key', key: 'API key', oauth: 'Account', wellknown: 'Account', external: 'Account', command: 'Account', env: 'From your shell' };
+// OpenCode 2.x says each way a provider is connected ("key, oauth"); 1.x and Kilo one word.
+const kindsOf = kind => [...new Set(String(kind || '').split(/,\s*/).filter(Boolean))];
+const kindWords = kind => [...new Set(kindsOf(kind).map(one => KIND_WORDS[one] || one[0].toUpperCase() + one.slice(1)))].join(' · ');
+const keyKind = kind => !kind || kindsOf(kind).some(one => one === 'api' || one === 'key');
+// How a provider the agent offers connects, in the Add a provider list: its key, its account, either, or neither.
+const offerWords = item => (item.login ? (item.key === false ? 'Account' : 'API key or account') : item.key === false ? 'No key' : 'API key');
+// A provider's one name: the agent's offered list's, where it names that provider (plan and pay-as-you-go variants
+// named apart there), else the name the agent's own list gives it.
+const providerNameOf = (view, item) => (item.id && (view?.offered || []).find(one => one.id === item.id)?.name) || item.name || item.id;
+// A plan and its maker's pay-as-you-go side by side, each told apart in one line (Z.AI Coding Plan / Z.AI pay-as-you-go,
+// MiniMax M Plan / MiniMax, Kimi For Coding / Moonshot AI): a plan by its id (`acp-settings.ts` `isPlan`) or its one name;
+// its pay-as-you-go the same id less the plan's suffix, Kimi's plans Moonshot's.
+const PLAN_ID = /-(?:coding|token|step)-plan$|^kimi-code-plan-|^kimi-coding$|^kimi-for-coding$/;
+const PLAN_NAME = /\b(?:coding|token|step|m) plan\b|\bfor coding\b/i;
+const payOf = id => (/^kimi-/.test(id) ? 'moonshotai' : id.replace(/-(?:coding|token|step)-plan$/, ''));
+function pairLines(items) {
+  const ids = new Set(items.map(item => item.id));
+  const lines = new Map();
+  for (const item of items) {
+    if (!PLAN_ID.test(item.id) && !PLAN_NAME.test(item.name)) continue;
+    const pay = payOf(item.id);
+    if (pay === item.id || !ids.has(pay)) continue;
+    lines.set(item.id, 'Monthly coding subscription');
+    lines.set(pay, 'Billed per token from your balance');
+  }
+  return lines;
+}
+// Where to get a provider's key: the catalogue's key page for the maker (and plan) an agent's provider id is
+// (`provider-catalogue.json`; `agents` keyPage where the maker's page for that agent links one); none for a provider the
+// catalogue does not document. Pi's own `zai` and `minimax` are the plans (`agent-keys.ts` `NAMES`).
+const KEY_MAKER = { openrouter: 'openrouter', 'opencode-go': 'opencode-go', deepseek: 'deepseek', synthetic: 'synthetic',
+  'zai-coding-plan': 'zai', zai: 'zai', 'minimax-coding-plan': 'minimax', 'kimi-code-plan-global': 'kimi', 'kimi-for-coding': 'kimi',
+  'kimi-coding': 'kimi', moonshotai: 'kimi:platform', 'alibaba-coding-plan': 'alibaba:coding-plan', alibaba: 'alibaba:pay-as-you-go' };
+const KEY_MAKER_OF = { 'pi-acp': { minimax: 'minimax' } };
+function keyPageOf(agentId, providerId) {
+  const [makerId, optionId] = String(KEY_MAKER_OF[agentId]?.[providerId] || KEY_MAKER[providerId] || '').split(':');
+  if (!makerId) return null;
+  const options = [...makersOf('claude'), ...makersOf('codex')].filter(item => item.id === makerId).flatMap(item => item.options);
+  if (optionId) return options.find(option => option.id === optionId)?.keyPage || null;
+  return agentMakers(agentId).find(item => item.id === makerId)?.keyPage || options[0]?.keyPage || null;
+}
+// The providers whose every model the agent lists is free and that it lists as connected by no key (OpenCode Zen):
+// "Free · no key" beside its connected ones, from its model list (`free`: no price and no plan).
+function freeProviders(agent, view) {
+  const byProvider = new Map();
+  for (const row of models.get(agent.id)?.list || []) {
+    const given = row.provider;
+    const id = given && typeof given === 'object' ? given.id : typeof given === 'string' ? given : null;
+    if (!id) continue;
+    const one = byProvider.get(id) || { id, name: (typeof given === 'object' && given.name) || row.providerName || id, free: true };
+    one.free &&= row.free === true;
+    byProvider.set(id, one);
+  }
+  const connected = view?.connected || [];
+  return [...byProvider.values()].filter(one => one.free && !connected.some(item => item.id === one.id || item.name === one.name));
+}
+// Reads an agent's providers and models again through its own lists. After a provider is connected or removed
+// (`changed`), the model menus are told (`provider`; the store reads its lists again, `model-picker.js`) and each ask of
+// its list reads it again (`refresh=1`) until it changes; at Refresh, the one refresh the model menu and the usage popup
+// run (`poly.models.refresh`), for this agent. Its providers list with either.
+async function refreshAgent(agent, host = settingsHost, changed = true) {
+  const connection = host || null;
+  if (changed) {
+    rereadAfterConnect(agent.id, connection);
+    shell.emit('provider', { agent: agent.id, connection });
+  }
+  await Promise.all([
+    changed ? null : Promise.resolve(poly.models.refresh?.({ agent: agent.id, connection })).catch(() => {}),
+    KEY_AGENTS.has(agent.id) ? readAgentKeys(agent, host, true) : null,
+  ]);
+}
+/** "Manage models…" from the model menu (`poly.settings.manageModels`): Settings › Agents at the agent's Models row, on
+ *  the machine the menu's chat runs on, and its Manage models sheet over it (`sheet`; not where "Sign in…" lands here). */
+export async function manageModels(agent, connection = null, sheet = true) {
+  const host = connection || '';
+  if (host !== settingsHost && (!host || connectedHosts().some(item => item.id === host))) await chooseHost(host);
+  open('agents', `menu:${agent}`);
+  const info = hostAgentsList().find(item => item.id === agent);
+  if (!sheet || host !== settingsHost || !info?.installed) return;
+  if (!models.get(agent).list?.length) await Promise.resolve(poly.models.read?.(agent, whereOf(agent))).catch(() => {});
+  if (models.get(agent).list?.length || OWN_SWITCH.has(agent)) await editModels(info);
+}
+/**
+ * A failed turn's "Change key…" (`poly.settings.editKey`): Settings › Agents on the chat's machine (`connection`, null for
+ * this Mac), and over it the agent's key window on `provider`: OpenCode's, Kilo's and Pi's by their provider id (without
+ * one, Add a provider…); Codex's by its provider id or maker; Claude Code's provider dialog on a maker, else as saved.
+ */
+export async function editKey(agent, provider = '', connection = null) {
+  const host = connection || '';
+  if (host !== settingsHost) {
+    if (pending) throw new Error('Settings is saving; try again in a moment.');
+    await chooseHost(host);
+  }
+  const info = hostAgentsList(host).find(item => item.id === agent);
+  if (KEY_AGENTS.has(agent)) {
+    if (!info?.installed) throw new Error(`${info?.name || agent} is not installed${onHost(host)}.`);
+    open('agents', `providers:${agent}`);
+    return provider ? editAgentKeys(info, host, provider) : addProviderDialog(info, host);
+  }
+  if (agent !== 'claude' && agent !== 'codex') throw new Error(`${info?.name || agent} takes no key from Poly.`);
+  open('agents', `provider:${agent}`);
+  const maker = makersOf(agent).find(item => item.id === provider || item.options.some(option => option.provider === provider))?.id || '';
+  return setUpProvider(agent, maker, connection);
+}
+function refreshButton(agent) {
+  const node = el('button', { type: 'button', class: 'icon-btn', title: `Refresh ${agent.name}’s providers and models`, 'aria-label': `Refresh ${agent.name}’s providers and models`,
+    onclick: () => {
+      node.disabled = true;
+      node.setAttribute('aria-busy', 'true');
+      refreshAgent(agent, settingsHost, false).catch(error => tell(error.message)).finally(() => { node.disabled = false; node.setAttribute('aria-busy', 'false'); });
+    } }, icon('refresh'));
+  return node;
+}
+// The agent's providers: its connected ones listed under the row, each with Change key… (an API key's) and Remove (its own
+// logout), and any it runs free with no key; Refresh and Add a provider… beside.
+function providersRow(agent) {
+  if (!KEY_AGENTS.has(agent.id) || !agent.installed || agent.custom) return null;
+  readAgentKeys(agent);
+  const view = keyViews.get(`${settingsHost}:${agent.id}`);
+  const connected = view?.connected || [];
+  const free = view && !view.loading ? freeProviders(agent, view) : [];
+  const here = Boolean(settingsHost || terminalHere());
+  return {
+    id: `providers:${agent.id}`, title: 'Providers',
+    hint: !view || view.loading ? 'Reading…' : view.error || (connected.length || free.length ? '' : 'None connected yet'),
+    keywords: `provider providers connected add connect key keys api login sign in oauth refresh openrouter ${agent.name} ${connected.map(item => providerNameOf(view, item)).join(' ')} ${(view?.offered || []).map(item => item.name).join(' ')}`,
+    controls: () => [refreshButton(agent), button('Add a provider…', () => addProviderDialog(agent))],
+    body: connected.length || free.length ? () => el('ul', { class: 'settings-providers', 'aria-label': `${agent.name}’s providers` }, ...connected.map(item => {
+      const name = providerNameOf(view, item);
+      const line = el('li', null, el('span', { class: 'settings-provider-name' }, name), item.kind ? el('span', { class: 'setting-hint' }, kindWords(item.kind)) : null);
+      if (keyKind(item.kind)) line.append(button('Change key…', () => editAgentKeys(agent, settingsHost, item.id || item.name), { class: 'btn btn-small' }));
+      line.append(button('Remove', () => removeProvider(agent, item, name), { class: 'btn btn-small', title: here ? `Signs ${agent.name} out of ${name}` : null }));
+      return line;
+    }), ...free.map(item => el('li', null, el('span', { class: 'settings-provider-name' }, item.name), el('span', { class: 'setting-hint' }, 'Free · no key')))) : undefined,
+  };
+}
+async function removeProvider(agent, item, name, host = settingsHost) {
+  if (!await poly.ui.confirm({ title: `Remove ${name} from ${agent.name}?`, body: `${agent.name} signs out of ${name} with its own logout. Keys Poly keeps for ${name} stay in Settings › Providers.`, confirm: 'Remove', danger: true })) return;
+  try {
+    const answer = await poly.post(hostAddress('/api/agent-keys', host), { agent: agent.id, action: 'remove', provider: item.id || item.name });
+    keyViews.set(`${host}:${agent.id}`, answer);
+  } catch (error) { tell(error.message); }
+  await refreshAgent(agent, host);
+}
+// A provider set up for an agent, as Add a provider… and Settings › Providers' Set up… do it: an account's through the
+// agent's own login in a terminal window (OpenCode 2.x's `auth login [<target>]` names it: `opencode auth login --help`),
+// a key's in the key window.
+async function connectProvider(agent, item, host = settingsHost) {
+  const line = agent.connect?.line;
+  if (item.login && line) {
+    if (host) { tell(`Run ${line} ${quoted(item.id)} on that machine.`); return; }
+    try {
+      await terminalDialog({ title: `${item.name} for ${agent.name}`, command: `${line} ${quoted(item.id)}`, under: `${agent.name}’s own sign-in. Done reads its providers again.` });
+    } catch (error) { tell(error.message); }
+    await refreshAgent(agent, host);
+    return;
+  }
+  await editAgentKeys(agent, host, item.id);
+  await refreshAgent(agent, host);
+}
+// "Add a provider…": the agent's providers, searchable, those it has connected first with a check, then the rest,
+// OpenRouter first, a plan and its pay-as-you-go told apart; "Another provider…" last, its own whole login. A provider id
+// it does not list is taken as typed ("Use … as a provider id"), its own login saying where it is not one of its own.
+async function addProviderDialog(agent, host = settingsHost) {
+  const at = `${host}:${agent.id}`;
+  let view = keyViews.get(at);
+  if (!view?.offered) { await readAgentKeys(agent, host, true); view = keyViews.get(at) || {}; }
+  const offered = view.offered || [];
+  const connected = (view.connected || []).map(item => ({ ...offered.find(one => one.id && one.id === item.id), id: item.id || item.name, name: providerNameOf(view, item), kind: item.kind }));
+  const free = freeProviders(agent, view);
+  const has = new Set(connected.map(item => item.id));
+  const more = offered.filter(item => !has.has(item.id)).sort((a, b) => (b.id === 'openrouter') - (a.id === 'openrouter'));
+  const lines = pairLines(offered);
+  const search = el('input', { class: 'input settings-provider-search', type: 'search', placeholder: `Search ${agent.name}’s providers`, autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Search providers' });
+  const body = el('div', { class: 'settings-provider-groups' });
+  let chosen = null;
+  let finish = null;
+  const pick = item => { chosen = item; finish?.(); };
+  const nameNode = (item, tick = false) => el('span', { class: 'settings-provider-label' },
+    el('span', { class: 'settings-provider-title' }, tick ? el('span', { class: 'settings-provider-tick' }, icon('check')) : null, item.name),
+    lines.has(item.id) ? el('span', { class: 'settings-provider-line' }, lines.get(item.id)) : null);
+  const choice = (item, hint, tick = false) => el('li', null, el('button', { type: 'button', onclick: () => pick(item) }, nameNode(item, tick), el('span', { class: 'setting-hint' }, hint)));
+  const paint = () => {
+    const words = search.value.trim().toLowerCase();
+    const found = item => !words || item.name.toLowerCase().includes(words) || String(item.id).toLowerCase().includes(words);
+    const mine = [...connected.filter(found).map(item => choice(item, kindWords(item.kind) || 'Connected', true)),
+      ...free.filter(found).map(item => el('li', { class: 'settings-provider-static' }, nameNode(item, true), el('span', { class: 'setting-hint' }, 'Free')))];
+    const typed = search.value.trim();
+    const asId = typed && /^[A-Za-z0-9._-]+$/.test(typed) && ![...connected, ...offered].some(item => item.id === typed) ? typed : '';
+    const rest = [...more.filter(found).map(item => choice(item, offerWords(item))),
+      ...(asId ? [el('li', null, el('button', { type: 'button', onclick: () => pick({ id: asId, name: asId }) }, el('span', null, `Use “${asId}” as a provider id`), el('span', { class: 'setting-hint' }, 'API key')))] : []),
+      ...(agent.connect?.line ? [el('li', null, el('button', { type: 'button', onclick: () => pick({ id: '', name: '' }) },
+        el('span', null, 'Another provider…'), el('span', { class: 'setting-hint' }, `${agent.name}’s own list: an account or a key`)))] : [])];
+    body.replaceChildren(
+      ...(mine.length ? [el('div', { class: 'settings-provider-sub' }, 'Connected'), el('ul', { class: 'settings-provider-list', role: 'list' }, ...mine)] : []),
+      ...(rest.length ? [mine.length ? el('div', { class: 'settings-provider-sub' }, 'More providers') : null, el('ul', { class: 'settings-provider-list', role: 'list' }, ...rest)].filter(Boolean) : []));
+  };
+  search.addEventListener('input', paint);
+  search.addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); body.querySelector('button')?.click(); } });
+  paint();
+  // A row is the choice, as a command palette's is: Cancel alone below (`.settings-provider-dialog`).
+  await shell.dialog({ title: `Add a provider to ${agent.name}${onHost(host)}`, submit: 'Choose', className: 'settings-dialog dialog-wide settings-provider-dialog',
+    body: [search, body, view.error ? el('p', { class: 'setting-error' }, view.error) : null].filter(Boolean),
+    onOpen: node => { finish = () => node.querySelector('form')?.requestSubmit(); requestAnimationFrame(() => search.focus()); } });
+  if (!chosen) return;
+  if (chosen.id) {
+    // A connected provider's key changed in the key window; one connected by an account signs in again by its own login.
+    const login = has.has(chosen.id) ? !keyKind(chosen.kind) : chosen.login;
+    await connectProvider(agent, { ...chosen, login }, host);
+    return;
+  }
+  const line = agent.connect?.line;
+  if (host) { tell(`Run ${line} on that machine.`); return; }
+  await runSignIn(agent, line, host, `Add a provider to ${agent.name}`);
+}
+
+// ---- Provider keys of the agents that carry providers of their own: OpenCode, Kilo, Pi ---------------------------------
+// One provider's key, typed in a window, as T3 Code's and Codex's provider settings take a pasted key: "<Provider> for
+// <Agent>", the masked key (or the provider's kept keys), its key page, Save; given through the agent's own login
+// (`src/final-machines/agent-keys.ts`), so it lands in the agent's own store, and kept in Poly's list of that provider's
+// keys, where a refused or spent key gives way to the next (`provider-keys.md`). Which providers it holds a key for comes
+// from its own list, read again after each act; each is removed from its Providers row.
+const KEY_AGENTS = new Set(['opencode', 'kilo', 'pi-acp']);
+const keyViews = new Map();
+const keyGroupOf = provider => (provider === 'openrouter' ? 'openrouter https://openrouter.ai/keys' : `provider:${provider}`);
+function readAgentKeys(agent, host = settingsHost, again = false) {
+  const at = `${host}:${agent.id}`;
+  if (!again && keyViews.has(at)) return Promise.resolve();
+  if (!keyViews.has(at)) keyViews.set(at, { loading: true });
+  const done = view => { keyViews.set(at, view); draw('agents'); draw('providers'); };
+  return poly.get(hostAddress(`/api/agent-keys/${enc(agent.id)}`, host)).then(done, error => done({ error: error.message }));
+}
+async function editAgentKeys(agent, host = settingsHost, provider = 'openrouter') {
+  const at = `${host}:${agent.id}`;
+  let view = keyViews.get(at);
+  if (!view?.offered) {
+    view = await poly.get(hostAddress(`/api/agent-keys/${enc(agent.id)}`, host)).catch(error => ({ error: error.message }));
+    keyViews.set(at, view);
+  }
+  const id = String(provider || '').trim();
+  const listed = providerNameOf(view, { id, name: (view.connected || []).find(item => item.id === id || item.name === id)?.name });
+  // A provider its own list names alone (OpenCode 1.x's and Kilo's by name) is that name.
+  const known = listed && (listed !== id || (view.connected || []).some(item => !item.id && item.name === id));
+  const name = known ? listed : `“${id}”`;
+  const key = el('input', { class: 'input', id: `agent-key-${agent.id}`, type: 'password', autocomplete: 'off', spellcheck: 'false', placeholder: known ? `Paste your ${name} API key` : 'Paste your API key' });
+  const page = keyPageOf(agent.id, id);
+  const under = el('p', { class: 'setting-hint' }, ...(page ? [el('a', { class: 'settings-link', href: page }, 'Get a key ↗'), ' · '] : []), `Saved with ${agent.name}’s own login.`);
+  // The provider's kept keys, with their order, Use now and Remove (`keysField`), where Poly keeps any; else the key field.
+  const field = keysField(agent.id, { connection: host || null, input: key, under, keys: { rows: view.groups || [], error: null } });
+  field.show(keyGroupOf(id));
+  const ok = await shell.dialog({
+    title: `${name} for ${agent.name}${onHost(host)}`, submit: 'Save', className: 'settings-dialog',
+    body: [field.node, view.error ? el('p', { class: 'setting-error' }, view.error) : null].filter(Boolean),
+    onSubmit: async () => {
+      if (!key.value.trim()) return true;
+      const answer = await poly.post(hostAddress('/api/agent-keys', host), { agent: agent.id, action: 'add', provider: id, key: key.value });
+      keyViews.set(at, answer);
+      return true;
+    },
+  });
+  // Its models and providers read again: a key added or one acted on in the list.
+  readAgentKeys(agent, host, true);
+  if (ok) { rereadAfterConnect(agent.id, host || null); shell.emit('provider', { agent: agent.id, connection: host || null }); }
+}
+
+// ---- Settings › Providers --------------------------------------------------------------------------------------------
+// Provider-first, as OpenCode's and cc-switch's settings put providers first: each provider once, by its one name, with
+// every agent that can use it, ✓ where it is set up and Set up… where it could be (that agent's own setup at that
+// provider), and Change key… where a key holds it; then Add a provider…. A provider's agents: OpenCode's, Kilo's and Pi's
+// own lists (connected, offered), Claude Code's and Codex's makers of the catalogue (saved by name, documented); Poly's
+// kept keys of a provider no agent uses now keep it listed. Each agent's own Providers row stays where it is.
+let providerGroups = null;
+// Providers chosen by Add a provider… here, listed with each agent's Set up… until Settings closes.
+const pickedProviders = new Map();
+function readProviderGroups() {
+  readKeys(settingsHost || null).then(rows => { providerGroups = rows; draw('providers'); }, error => { providerGroups = { error: error.message }; draw('providers'); });
+}
+const sameName = name => String(name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+// A catalogue maker of Claude Code's or Codex's by a provider's one name: its own name, or one of its plans' names.
+const makerNamed = (cli, name) => makersOf(cli).find(maker => sameName(maker.name) === sameName(name)
+  || maker.options.some(option => sameName(planName(maker.name, option.label)) === sameName(name))) || null;
+// Every provider any agent on the machine could use, by one name: each its agents and how each sets it up.
+function providerChoices() {
+  const all = hostAgentsList();
+  const has = id => all.find(agent => agent.id === id && agent.installed) || null;
+  const choices = new Map();
+  const add = (name, agentId, setUp, id = null) => {
+    const key = sameName(name);
+    const one = choices.get(key) || { key, name, id, takers: new Map() };
+    one.id ||= id;
+    if (!one.takers.has(agentId)) one.takers.set(agentId, setUp);
+    choices.set(key, one);
+  };
+  for (const agent of [...KEY_AGENTS].map(has).filter(Boolean)) {
+    for (const item of keyViews.get(`${settingsHost}:${agent.id}`)?.offered || []) add(item.name, agent.id, () => connectProvider(agent, item), item.id);
+  }
+  if (has('claude')) for (const maker of makersOf('claude')) add(maker.name, 'claude', () => editClaudeProvider(maker.id));
+  if (has('codex')) for (const maker of makersOf('codex')) add(maker.name, 'codex', () => editCodexProvider(null, maker.id));
+  return choices;
+}
+function providersPage() {
+  const all = hostAgentsList();
+  const has = id => all.find(agent => agent.id === id && agent.installed) || null;
+  const keyAgents = [...KEY_AGENTS].map(has).filter(Boolean);
+  const cliName = id => ({ claude: 'Claude Code' })[id] || all.find(agent => agent.id === id)?.name || id;
+  const choices = providerChoices();
+  const entries = new Map();
+  // `on`: the agents set up on it, each with its Change key… where a key holds it (null where none does).
+  const entry = (name, extra = {}) => {
+    const key = sameName(name);
+    const one = entries.get(key) || { key, name, on: new Map(), free: false, change: null };
+    entries.set(key, Object.assign(one, extra));
+    return one;
+  };
+  for (const agent of keyAgents) {
+    const view = keyViews.get(`${settingsHost}:${agent.id}`);
+    for (const item of view?.connected || []) entry(providerNameOf(view, item)).on.set(agent.id, keyKind(item.kind) && (item.id || item.name) ? () => editAgentKeys(agent, settingsHost, item.id || item.name) : null);
+    for (const item of view && !view.loading ? freeProviders(agent, view) : []) { const one = entry(item.name); if (!one.on.size) one.free = true; one.on.set(agent.id, null); }
+  }
+  const claude = has('claude') && claudeProvider && !claudeProvider.error ? claudeProvider.named : null;
+  if (claude) entry(namedWords('claude', claude)).on.set('claude', () => editClaudeProvider(claude.maker));
+  for (const item of has('codex') && codexConfig && !codexConfig.error ? (codexConfig.providers || []).filter(byName) : []) entry(codexProviderName(item)).on.set('codex', () => editCodexProvider(item));
+  // Poly's kept keys of a provider: Change key… opens the dialog that lists them.
+  for (const group of Array.isArray(providerGroups) ? providerGroups : []) {
+    if (!group.keys.length) continue;
+    const maker = group.maker ? [...makersOf('claude'), ...makersOf('codex')].find(item => item.id === group.maker) : null;
+    const gateway = group.id.startsWith('claude-gateway ') ? group.id.slice('claude-gateway '.length) : '';
+    const title = (maker && groupName(maker.id, group.id)) || (group.provider ? keyAgents.flatMap(agent => keyViews.get(`${settingsHost}:${agent.id}`)?.offered || []).find(item => item.id === group.provider)?.name || group.provider
+      : gateway ? `Claude Code gateway ${gateway}` : group.id);
+    const holder = group.provider ? keyAgents.find(agent => (keyViews.get(`${settingsHost}:${agent.id}`)?.offered || []).some(item => item.id === group.provider)) : null;
+    const change = gateway && has('claude') ? () => editClaudeProvider()
+      : holder ? () => editAgentKeys(holder, settingsHost, group.provider)
+      : maker && has('codex') && makersOf('codex').some(item => item.id === maker.id) ? () => editCodexProvider(null, maker.id)
+      : maker && has('claude') ? () => editClaudeProvider(maker.id) : null;
+    const one = entry(title);
+    one.change ||= change;
+  }
+  for (const name of pickedProviders.keys()) entry(name);
+  const rows = [...entries.values()].sort((a, b) => a.free - b.free).map(one => {
+    const could = choices.get(one.key);
+    const agentsOf = [...one.on.keys()].map(id => ({ id, on: true }))
+      .concat([...(could?.takers.keys() || [])].filter(id => !one.on.has(id)).map(id => ({ id, on: false, run: could.takers.get(id) })));
+    const change = [...one.on.values()].find(Boolean) || one.change;
+    return {
+      id: `provider-entry:${one.name}`, title: one.name,
+      keywords: `provider key keys api set up ${one.name} ${agentsOf.map(item => cliName(item.id)).join(' ')}`,
+      hint: () => el('span', { class: 'settings-provider-agents' },
+        ...agentsOf.map(item => el('span', { class: 'settings-provider-agent' }, agentMark(item.id), cliName(item.id),
+          item.on ? el('span', { class: 'settings-provider-on', title: `Set up in ${cliName(item.id)}`, 'aria-label': `Set up in ${cliName(item.id)}` }, icon('check'))
+            : el('button', { type: 'button', class: 'settings-link', onclick: () => Promise.resolve(item.run()).catch(error => tell(error.message)) }, 'Set up…'))),
+        one.free ? el('span', null, 'Free · no key') : null),
+      controls: () => (change ? button('Change key…', () => Promise.resolve(change()).catch(error => tell(error.message))) : null),
+    };
+  });
+  const add = {
+    id: 'providers-add', title: 'Add a provider', hint: 'Once, for every agent that takes it',
+    keywords: `provider providers add key api keys openrouter gateway ${makerWords('claude')} ${makerWords('codex')} ${keyAgents.map(agent => agent.name).join(' ')}`,
+    controls: () => button('Add a provider…', () => addAnyProvider().catch(error => tell(error.message))),
+  };
+  const note = providerGroups?.error ? el('p', { class: 'setting-error' }, providerGroups.error) : null;
+  return [...(rows.length || note ? [{ rows, note }] : []), { rows: [add] }];
+}
+// Settings › Providers' Add a provider…: every provider an agent here takes, searchable, those set up somewhere first,
+// then OpenRouter, then the rest by name, each with the agents that take it. One agent takes it: its setup at that
+// provider; more: the provider's row here, each agent's Set up… beside it.
+async function addAnyProvider() {
+  const keyAgents = [...KEY_AGENTS].map(id => hostAgentsList().find(agent => agent.id === id && agent.installed)).filter(Boolean);
+  await Promise.all([readCatalogue(settingsHost || null).catch(() => {}), ...keyAgents.map(agent => (keyViews.get(`${settingsHost}:${agent.id}`)?.offered ? null : readAgentKeys(agent, settingsHost, true)))]);
+  const names = new Map(hostAgentsList().map(agent => [agent.id, agent.id === 'claude' ? 'Claude Code' : agent.name]));
+  const choices = [...providerChoices().values()];
+  const set = new Set(sections.get('providers') ? [...sections.get('providers').querySelectorAll('.setting[data-row^="provider-entry:"]')].map(node => sameName(node.dataset.row.slice('provider-entry:'.length))) : []);
+  const mine = choices.filter(one => set.has(one.key));
+  const rest = choices.filter(one => !set.has(one.key)).sort((a, b) => (b.key === 'openrouter') - (a.key === 'openrouter') || a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+  const lines = pairLines(choices.map(one => ({ id: one.id || one.key, name: one.name })));
+  const search = el('input', { class: 'input settings-provider-search', type: 'search', placeholder: 'Search providers', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Search providers' });
+  const body = el('div', { class: 'settings-provider-groups' });
+  let chosen = null;
+  let finish = null;
+  const choice = (one, tick) => el('li', null, el('button', { type: 'button', onclick: () => { chosen = one; finish?.(); } },
+    el('span', { class: 'settings-provider-label' }, el('span', { class: 'settings-provider-title' }, tick ? el('span', { class: 'settings-provider-tick' }, icon('check')) : null, one.name),
+      lines.has(one.id || one.key) ? el('span', { class: 'settings-provider-line' }, lines.get(one.id || one.key)) : null),
+    el('span', { class: 'setting-hint' }, [...one.takers.keys()].map(id => names.get(id) || id).join(', '))));
+  const paint = () => {
+    const words = search.value.trim().toLowerCase();
+    const found = one => !words || one.name.toLowerCase().includes(words) || String(one.id || '').toLowerCase().includes(words);
+    const a = mine.filter(found).map(one => choice(one, true));
+    const b = rest.filter(found).map(one => choice(one, false));
+    body.replaceChildren(...(a.length ? [el('div', { class: 'settings-provider-sub' }, 'Connected'), el('ul', { class: 'settings-provider-list', role: 'list' }, ...a)] : []),
+      ...(b.length ? [a.length ? el('div', { class: 'settings-provider-sub' }, 'More providers') : null, el('ul', { class: 'settings-provider-list', role: 'list' }, ...b)].filter(Boolean) : []),
+      ...(!a.length && !b.length ? [el('p', { class: 'setting-hint' }, 'No provider matches')] : []));
+  };
+  search.addEventListener('input', paint);
+  search.addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); body.querySelector('button')?.click(); } });
+  paint();
+  await shell.dialog({ title: `Add a provider${onHost(settingsHost)}`, submit: 'Choose', className: 'settings-dialog dialog-wide settings-provider-dialog',
+    body: [search, body], onOpen: node => { finish = () => node.querySelector('form')?.requestSubmit(); requestAnimationFrame(() => search.focus()); } });
+  if (!chosen) return;
+  if (chosen.takers.size === 1) { await [...chosen.takers.values()][0](); return; }
+  pickedProviders.set(chosen.name, true);
+  draw('providers');
+  focusIn(show('providers', `provider-entry:${chosen.name}`));
 }
 
 // "Executable path for {agent}": custom binary override checked before `POLY_<AGENT>_BIN` and PATH lookup.
@@ -1390,7 +1896,6 @@ function changeProgram(agent) {
   });
 }
 
-// "Edit models…" dialog: toggle visibility of each CLI-reported model by display name ("{agent} default" is always shown).
 let managedWorktrees = null;
 let readingWorktrees = false;
 async function readReviewWorktrees() {
@@ -1484,45 +1989,217 @@ function reviewPreferences() {
     controls: () => toggle(poly.state.settings?.forcePush === true, 'Always force push', value => saveEngine(rowOf('force-push'), { forcePush: value })),
   }];
 }
-// An ACP agent's default mode (OpenCode's and Kilo's agents), its settings list's, kept with its other defaults by the
-// selector's id, as a chat's pick (`options`): "Default (<the one it starts with>)", then each mode it offers.
+// An ACP agent's starting mode (OpenCode's and Kilo's agents), its settings list's, as "Starts in" in its own section,
+// kept with its other defaults by the selector's id, as a chat's pick (`options`): "Default (<the one it starts with>)",
+// then each mode it offers. A mode that runs without asking (`AgentInfo.fullModes`) is confirmed first, as Claude Code's
+// and Codex's Full access is (`startRow`).
 function modeRow(agent, listed, saved) {
   const selector = (listed?.selectors || []).find(item => item.category === 'mode');
   if (!selector?.options.length) return null;
   const id = `default-mode:${agent.id}`;
   const word = value => optionName(selector.options.find(option => option.value === value)?.name || value, selector.name);
+  const what = String(selector.name || 'mode').trim().toLowerCase();
   return {
-    id, title: 'Default mode', keywords: `agent default mode agent build plan ${agent.name}`,
+    id, title: 'Starts in', hint: `${agent.name}’s own ${what} for a new chat`, keywords: `new chat start starts in default mode permissions agent build plan ${agent.name} mode`,
     controls: () => {
       const picked = saved?.options?.[selector.id] || '';
       const choices = [['', selector.current ? `Default (${word(selector.current)})` : 'Default'], ...selector.options.map(option => [option.value, word(option.value)])];
       if (picked && !choices.some(([value]) => value === picked)) choices.push([picked, `${word(picked)} (unavailable)`]);
-      return select(choices, picked, value => {
+      return select(choices, picked, async (value, node) => {
+        if (value && agent.fullModes?.includes(value)) {
+          // Cancel is focused and leaves the setting unchanged.
+          const ok = await shell.dialog({ title: `Start ${agent.name} chats with ${word(value)}?`, submit: 'Confirm', focusCancel: true,
+            body: el('p', { class: 'dialog-body' }, 'When selected, the agent can access the internet and read and edit files without asking for approval — including potentially destructive commands.') });
+          if (!ok) { node.value = picked; return false; }
+        }
         const all = selectedSettings()?.agentDefaults || {};
         const own = all[agent.id] || {};
         const options = { ...own.options };
         if (value) options[selector.id] = value; else delete options[selector.id];
         return saveEngine(rowOf(id), { agentDefaults: { ...all, [agent.id]: {
           model: own.model ?? null, effort: own.effort ?? null, ...(Object.keys(options).length ? { options } : {}) } } });
-      }, 'Default mode');
+      }, `${agent.name} mode`);
     },
   };
 }
-function editModels(agent) {
+// ---- Manage models -----------------------------------------------------------------------------------------------------
+// "<Agent> models", as Cursor's Settings › Models: search, All / On / Off, a switch per model and per provider (and per
+// maker of a gateway's, OpenRouter's), grouped and named as the model menu groups and names them (`modelMaker`,
+// `byMaker`). OpenCode's (2.x) switch is the model on or off in OpenCode itself (its `"disabled": true`,
+// `POST /api/agent-models`), the models it has turned off named as the engine read them while listed (`names`; its list
+// names them no more), else by their ids, every change sent in one request; a model only Poly hid is shown again in Poly.
+// Any other agent's, and OpenCode 1.x's, hide a model in Poly's menu alone (`hiddenModels`).
+const OWN_SWITCH = new Set(['opencode']);
+// OpenCode's models turned off in its own configuration (`{ disabled, file }`, or `{ error }`), per machine; read as
+// Settings › Agents shows and with the sheet, kept from each save's answer.
+const ownOff = new Map();
+function readOwnOff(agent, host = settingsHost) {
+  if (!OWN_SWITCH.has(agent.id) || !agent.installed) return Promise.resolve(null);
+  return poly.get(hostAddress(`/api/agent-models/${enc(agent.id)}`, host)).then(view => view, error => ({ error: error.message }))
+    .then(view => { ownOff.set(`${host}:${agent.id}`, view); if (host === settingsHost) draw('agents'); return view; });
+}
+// Every change in one request (`{ agent, changes: [{ model, on }] }`); an engine that does not take the batch form (its
+// answer does not hold the changes) is sent them one at a time. Its answer is what OpenCode now turns off.
+async function saveOwnModels(agent, changes, host) {
+  const address = hostAddress('/api/agent-models', host);
+  const holds = (view, change) => Array.isArray(view?.disabled) && view.disabled.includes(change.model) !== change.on;
+  let answer = await poly.post(address, { agent: agent.id, changes }).catch(() => null);
+  for (const change of changes.filter(one => !holds(answer, one))) {
+    answer = await poly.post(address, { agent: agent.id, action: change.on ? 'on' : 'off', model: change.model });
+  }
+  ownOff.set(`${host}:${agent.id}`, answer);
+}
+async function editModels(agent) {
+  const host = settingsHost;
   const list = models.get(agent.id)?.list || [];
   const unticked = new Set(selectedSettings()?.hiddenModels?.[agent.id] || []);
-  const boxes = list.map(row => {
-    // A maker's model added to Codex by its maker's name too, as the model menu says it (`model-picker.js` `wordsOf`).
-    const name = row.providerName ? `${row.providerName} / ${nameOf(row)}` : nameOf(row);
-    const box = el('input', { type: 'checkbox', checked: !unticked.has(idOf(row)), 'aria-label': name });
-    return { id: idOf(row), node: el('label', { class: 'pick-row' }, box, el('span', { class: 'pick-text' }, el('span', { class: 'pick-name' }, name))), box };
-  });
+  const own = OWN_SWITCH.has(agent.id) ? await readOwnOff(agent, host) : null;
+  const switched = own && !own.error ? own : null;
+  const listed = new Set(list.map(idOf));
+  // Each model's provider: its list's (`provider`, `providerName`), an ACP agent's `<provider>/<model>`, else the agent.
+  const providerNames = new Map();
+  const providerOf = (row, id) => {
+    const given = row?.provider;
+    const pid = given && typeof given === 'object' ? given.id : typeof given === 'string' ? given : null;
+    const pname = (given && typeof given === 'object' ? given.name : null) || row?.providerName || null;
+    if (pid || pname) { if (pid && pname) providerNames.set(pid, pname); return pid || pname; }
+    const cut = id.indexOf('/');
+    return ownSettings(agent) && cut > 0 ? id.slice(0, cut) : '';
+  };
+  // A model OpenCode turned off: by the name and provider the engine read for it while it was listed (`names`), else its id.
+  const offNames = (switched && typeof switched.names === 'object' && switched.names) || {};
+  const items = [...list.map(row => ({ id: idOf(row), row, on: !unticked.has(idOf(row)), wasOn: true })),
+    ...(switched ? switched.disabled.filter(id => !listed.has(id)).map(id => ({ id, row: null, title: offNames[id]?.name || null, on: false, wasOn: false })) : [])];
+  for (const item of items) {
+    item.provider = providerOf(item.row, item.id);
+    const pname = !item.row && offNames[item.id]?.providerName;
+    if (pname && item.provider && !providerNames.has(item.provider)) providerNames.set(item.provider, pname);
+  }
+  const view = keyViews.get(`${host}:${agent.id}`);
+  const providerName = pid => (!pid ? agent.name : providerNames.get(pid) || providerNameOf(view, { id: pid }) || pid);
+  // A model's name under its heading: its own, without its provider or its maker before it; an id named nowhere, after its
+  // provider (and, under its maker's heading, its maker's slug).
+  const bare = (item, provider, maker = null) => {
+    let name = item.row ? nameOf(item.row) : item.title || item.id;
+    const pname = providerName(provider);
+    for (const prefix of [`${provider}/`, `${pname}/`, `${pname} · `, `${pname} / `]) if (provider && name.startsWith(prefix)) name = name.slice(prefix.length);
+    if (maker) {
+      const parts = item.id.split('/');
+      if (name.toLowerCase().startsWith(`${maker.toLowerCase()}: `)) name = name.slice(maker.length + 2);
+      else if (!item.row && !item.title && parts.length >= 3 && parts[0] === provider) name = parts.slice(2).join('/');
+    }
+    return name;
+  };
+  const groups = new Map();
+  for (const item of items) {
+    if (!groups.has(item.provider)) groups.set(item.provider, []);
+    groups.get(item.provider).push(item);
+  }
+  // A gateway's model's maker, by the model menu's own rule (`modelMaker`: its "Maker: model" word, else its slug through
+  // `MAKERS`), so that a maker turned off here is the one the menu names.
+  const makerOf = (item, provider) => modelMaker({ id: item.id, family: item.row?.family, name: bare(item, provider) }, provider);
+  const box = (checked, label) => el('input', { type: 'checkbox', class: 'toggle', role: 'switch', checked, 'aria-label': label });
+  const heads = [];
+  const scroll = el('div', { class: 'dialog-scroll settings-models-list' });
+  const modelRow = (item, name, indent) => {
+    item.box = box(item.on, name);
+    item.name = name;
+    item.node = el('label', { class: `pick-row settings-model-row${indent ? ' indent' : ''}` }, el('span', { class: 'pick-text' }, el('span', { class: 'pick-name', title: item.id }, name)), item.box);
+    return item.node;
+  };
+  // A heading for a provider or a maker: its name, "N of M on", and one switch for all it holds (those shown, where a
+  // search or On / Off narrows them). A maker folds until opened or searched, as in the model menu.
+  const head = (name, members, maker = false) => {
+    const count = el('span', { class: 'setting-hint' });
+    const all = box(false, name);
+    const one = { members, count, all, maker, open: false, node: null, rows: null };
+    const label = maker ? el('button', { type: 'button', class: 'settings-models-maker', 'aria-expanded': 'false', onclick: () => { one.open = !one.open; apply(); } }, icon('chevron-right'), name) : el('span', null, name);
+    one.node = el('div', { class: `settings-models-head${maker ? ' maker' : ''}` }, label, count, all);
+    one.label = label;
+    all.addEventListener('change', () => {
+      for (const item of members.filter(member => !member.hidden)) item.box.checked = all.checked;
+      tally();
+    });
+    heads.push(one);
+    return one;
+  };
+  // The providers in the model menu's one order (`providerRank`, `byProviderRank`): plans, free, pay per token, gateways,
+  // each by name, the same at every opening whatever order the agent's list gives.
+  const ranked = [...groups].map(([provider, members]) => {
+    const makers = byMaker(members, item => makerOf(item, provider));
+    const plan = members.some(item => item.row && (item.row.plan || (item.row.provider && typeof item.row.provider === 'object' && item.row.provider.plan)));
+    const free = members.some(item => item.row?.free === true);
+    return { provider, members, makers, name: providerName(provider), rank: providerRank({ plan, free, gateway: [...makers.keys()].filter(Boolean).length > 1 }) };
+  }).sort(byProviderRank);
+  for (const { provider, members, makers } of ranked) {
+    const top = head(providerName(provider), members);
+    scroll.append(top.node);
+    // As the model menu folds a gateway's (`agentRows`): past `GATEWAY_ROWS` models of more than one maker, by maker.
+    for (const [name, made] of makers) for (const item of made) item.maker = name;
+    const folding = members.length > GATEWAY_ROWS && [...makers.keys()].filter(Boolean).length > 1;
+    if (!folding) { for (const item of members) scroll.append(modelRow(item, bare(item, provider), false)); continue; }
+    for (const item of makers.get(null) || []) scroll.append(modelRow(item, bare(item, provider), false));
+    for (const [name, made] of [...makers].filter(([name]) => name).sort(([a], [b]) => a.localeCompare(b))) {
+      const sub = head(name, made, true);
+      sub.rows = el('div', { class: 'settings-models-maker-rows' }, ...made.map(item => modelRow(item, bare(item, provider, name), true)));
+      scroll.append(sub.node, sub.rows);
+    }
+  }
+  let mode = 'all';
+  const search = items.length > 20 ? el('input', { class: 'input', type: 'search', placeholder: 'Search models', 'aria-label': 'Search models', autocomplete: 'off', spellcheck: 'false' }) : null;
+  const modes = items.length > 20 ? el('div', { class: 'segmented', role: 'group', 'aria-label': 'Show' }, ...[['all', 'All'], ['on', 'On'], ['off', 'Off']].map(([value, label]) =>
+    el('button', { type: 'button', 'aria-pressed': String(value === mode), onclick: event => {
+      mode = value;
+      for (const node of event.currentTarget.parentElement.children) node.setAttribute('aria-pressed', String(node === event.currentTarget));
+      apply();
+    } }, label))) : null;
+  // Counts and heading switches follow every switch; what shows follows the search and All / On / Off.
+  function tally() {
+    for (const one of heads) {
+      const on = one.members.filter(item => item.box.checked).length;
+      one.count.textContent = `${on} of ${one.members.length} on`;
+      one.all.checked = on > 0;
+    }
+  }
+  function apply() {
+    const words = search?.value.trim().toLowerCase() || '';
+    for (const item of items) {
+      item.hidden = Boolean(words && !`${item.name} ${item.id} ${item.maker || ''}`.toLowerCase().includes(words)) || (mode === 'on' && !item.box.checked) || (mode === 'off' && item.box.checked);
+      item.node.hidden = item.hidden;
+    }
+    for (const one of heads) {
+      const any = one.members.some(item => !item.hidden);
+      one.node.hidden = !any;
+      if (one.rows) {
+        const open = one.open || Boolean(words) || mode !== 'all';
+        one.rows.hidden = !any || !open;
+        one.label.setAttribute('aria-expanded', String(open));
+        one.label.querySelector('.icon')?.classList.toggle('open', open);
+      }
+    }
+  }
+  scroll.addEventListener('change', event => { if (items.some(item => item.box === event.target)) tally(); });
+  search?.addEventListener('input', apply);
+  tally();
+  apply();
+  const said = switched ? 'Turned off here is turned off in OpenCode itself.' : 'Hidden in Poly’s menu only.';
   return shell.dialog({
-    title: 'Edit models', className: 'dialog-wide settings-dialog', submit: 'Save',
-    body: el('div', { class: 'dialog-scroll' }, ...boxes.map(item => item.node)),
+    title: `${agent.name} models${onHost(host)}`, className: 'dialog-wide settings-dialog settings-models-dialog', submit: 'Save',
+    body: [el('p', { class: 'setting-hint' }, said), own?.error ? el('p', { class: 'setting-hint' }, own.error) : null,
+      search ? el('div', { class: 'settings-models-tools' }, search, modes) : null, scroll].filter(Boolean),
     onSubmit: async () => {
-      const hiddenModels = { ...(selectedSettings()?.hiddenModels || {}), [agent.id]: boxes.filter(item => !item.box.checked).map(item => item.id) };
-      await saveSettings({ hiddenModels });
+      const changed = items.filter(item => item.box.checked !== item.on);
+      let hidden;
+      if (switched) {
+        // A model Poly alone hid comes back in Poly; any other change is OpenCode's own.
+        const changes = changed.filter(item => !(item.box.checked && item.wasOn && unticked.has(item.id))).map(item => ({ model: item.id, on: item.box.checked }));
+        if (changes.length) await saveOwnModels(agent, changes, host);
+        hidden = [...unticked].filter(id => !items.some(item => item.id === id && item.box.checked));
+      } else hidden = items.filter(item => !item.box.checked).map(item => item.id);
+      if ([...hidden].sort().join('\n') !== [...unticked].sort().join('\n')) {
+        await saveSettings({ hiddenModels: { ...(selectedSettings()?.hiddenModels || {}), [agent.id]: hidden } });
+      }
+      draw('agents');
       return true;
     },
   });
@@ -1637,10 +2314,17 @@ function appearance() {
     controls: () => toggle(poly.store.get('show-message-rail', true) !== false, 'Show message jump rail',
       checked => prefer('show-message-rail', checked)),
   };
+  // An agent marked by its logo (`marks.js`) or by its colour: one choice, drawn everywhere a mark shows by the root's
+  // `data-agent-marks` (`theme.js`, `styles.css`), as VS Code's one `workbench.iconTheme` choice redraws every file icon.
+  const marks = {
+    id: 'agent-marks', title: 'Mark agents by', keywords: 'agent logo color colour mark icon harness',
+    controls: () => select([['logo', 'Logo'], ['color', 'Color']], poly.store.get('agent-marks', 'logo') === 'color' ? 'color' : 'logo',
+      value => appearancePreference('agent-marks', value), 'Mark agents by'),
+  };
   const [colors, ...rest] = appearanceRows();
   const notifSections = notifications();
   return [
-    { heading: 'Theme & Display', rows: [theme, light, dark, contrast, colors, chatWidth, jumpRail, diffMarkerPreference(), ...rest.filter(row => row.section !== 'fonts')] },
+    { heading: 'Theme & Display', rows: [theme, light, dark, contrast, colors, marks, chatWidth, jumpRail, diffMarkerPreference(), ...rest.filter(row => row.section !== 'fonts')] },
     { heading: 'Sidebar', className: 'settings-sidebar-section', rows: sidebarRows() },
     { heading: 'Fonts', rows: rest.filter(row => row.section === 'fonts').concat([font, size]) },
     ...notifSections.map(part => ({ ...part, heading: 'Notifications', className: 'settings-notifications-section' })),
@@ -2022,11 +2706,6 @@ const machineOptions = status => ({ fail: message => rowOf(`connection:${status.
 function themeCardSheet() {
   if (!document.getElementById('theme-cards-sheet')) document.head.append(el('link', { id: 'theme-cards-sheet', rel: 'stylesheet', href: './final-settings/theme-cards.css' }));
 }
-function fullAccessLearnMore() {
-  return button('Learn more', () => shell.dialog({ title: 'Full access', submit: 'Done', cancel: null,
-    body: el('p', { class: 'dialog-body' }, 'This switch only makes Full access available in the composer. Choose it for a chat to let its agent run commands and read or edit files without approval, including outside the workspace. Codex uses its danger-full-access sandbox and never-ask approval policy; Claude uses bypassPermissions; Antigravity uses --dangerously-skip-permissions. New chats still start with CLI settings. Turn the switch off to hide the option.'),
-  }), { class: 'settings-link' });
-}
 function shortcutSearch(field) {
   let recording = false;
   let stopRecording = null;
@@ -2259,7 +2938,7 @@ function appearanceRows() {
   }, { id: 'reset-appearance', title: 'Reset appearance', keywords: 'appearance reset default',
     controls: () => button('Reset…', async () => {
       if (!await poly.ui.confirm({ title: 'Reset appearance?', body: 'Restore the default themes, fonts and appearance preferences.', confirm: 'Reset' })) return;
-      for (const key of [...SHARED_FONTS, 'theme-light', 'theme-dark', 'colors-light', 'colors-dark', 'reduce-motion', 'translucent-sidebar', 'increase-contrast']) prefer(key, undefined);
+      for (const key of [...SHARED_FONTS, 'theme-light', 'theme-dark', 'colors-light', 'colors-dark', 'reduce-motion', 'translucent-sidebar', 'increase-contrast', 'agent-marks']) prefer(key, undefined);
       document.dispatchEvent(new CustomEvent('poly-theme', { detail: 'system' }));
       shell.emit('prefs', { key: 'code-font' }); draw('appearance'); tell('Appearance reset');
     }),
@@ -2357,8 +3036,13 @@ async function updateConnection(status, patch) {
 }
 const turnOff = status => disconnectMachine(status, machineOptions(status));
 import { readSettingsForHost, rememberHostSettings } from '../core.js';
-// Three-harness MCP servers & Plugins panels (`Claude | Codex | Antigravity`) built directly in Settings.
+// MCP servers & Plugins panels built directly in Settings: `Claude | Codex | Antigravity` always (computer use's agents too,
+// `cuaRows`), then each other agent with MCP servers and plugins of its own, where it is installed (`OWN_TABS`), read from
+// its own configuration as it reads it (`src/final-machines/integrations.ts`, `ownMcp`, `ownPlugins`).
 const HARNESS_TABS = [['claude', 'Claude', 'Claude Code'], ['codex', 'Codex', 'Codex'], ['antigravity', 'Antigravity', 'Antigravity']];
+const OWN_TABS = [['opencode', 'OpenCode', 'OpenCode'], ['kilo', 'Kilo', 'Kilo'], ['pi-acp', 'Pi', 'Pi']];
+const ownTab = id => OWN_TABS.some(([key]) => key === id);
+const shownTabs = () => [...HARNESS_TABS, ...OWN_TABS.filter(([id]) => hostAgentsList().some(agent => agent.id === id && agent.installed))];
 const harnessCliName = id => HARNESS_TABS.find(([key]) => key === id)?.[2] || agentName(id);
 const capitalize = value => (value ? value[0].toUpperCase() + value.slice(1) : '');
 const defaultHarness = () => HARNESS_TABS.find(([id]) => hostAgentsList().some(agent => agent.id === id && agent.installed))?.[0] || 'claude';
@@ -2368,7 +3052,7 @@ const integrationSelectedAgent = { mcp: null, plugins: null };
 
 function agentSwitcher(current, onSelect) {
   const group = el('div', { class: 'segmented settings-agent-tabs', role: 'group', 'aria-label': 'Agent' });
-  for (const [id, label, full] of HARNESS_TABS) {
+  for (const [id, label, full] of shownTabs()) {
     group.append(el('button', {
       type: 'button', 'aria-pressed': String(current === id), dataset: { value: id }, title: full,
       onclick: () => {
@@ -2480,6 +3164,8 @@ function buildIntegrationPanel(kind, connection) {
     ...projects.map(item => el('option', { value: item.id }, item.name)));
   if (poly.state.project && projects.some(item => item.id === poly.state.project.id)) project.value = poly.state.project.id;
   let selectedAgent = integrationSelectedAgent[kind] || defaultHarness();
+  // An agent picked before and since gone from this machine's tabs gives way to the first installed.
+  if (!shownTabs().some(([id]) => id === selectedAgent)) selectedAgent = defaultHarness();
   integrationSelectedAgent[kind] = selectedAgent;
   const searchField = kind === 'plugins' ? el('input', { class: 'input', type: 'search', placeholder: 'Search plugins', autocomplete: 'off', 'aria-label': 'Search plugins' }) : null;
   const warningsBox = el('div', { class: 'settings-warnings', role: 'status', hidden: true });
@@ -2542,7 +3228,35 @@ function buildIntegrationPanel(kind, connection) {
 
   const refreshBtn = el('button', { type: 'button', class: 'icon-btn', title: 'Refresh', 'aria-label': 'Refresh', onclick: () => read({ fresh: true }) }, icon('refresh'));
   const primaryBtn = el('button', { type: 'button', class: 'btn btn-primary' });
+  // Another agent's own (`OWN_TABS`): its own `mcp add` where it has one (`data.add`), run in a terminal window where it
+  // asks its questions, as Set up… runs a sign-in; else its configuration file (`data.file`), where its MCP servers and plugins
+  // are written, opened in Poly's editor as Edit config opens it.
+  const ownPrimary = () => {
+    const add = kind === 'mcp' ? data?.add : null;
+    if (add) {
+      const here = Boolean(terminalHere() && !connection);
+      primaryBtn.replaceChildren(icon('plus'), 'Add server');
+      primaryBtn.disabled = !here;
+      primaryBtn.title = here ? `Runs ${add}` : 'Open a project on this Mac first';
+      // Its own questions in a terminal window over Settings (`terminalDialog`), the list read again once it closes.
+      primaryBtn.onclick = async () => {
+        const cli = harnessCliName(selectedAgent);
+        try { await terminalDialog({ title: `Add a ${cli} MCP server`, command: add, words: `${cli} asks for the server here.` }); }
+        catch (error) { setError(error.message); }
+        await read({ fresh: true });
+      };
+      return;
+    }
+    primaryBtn.replaceChildren('Edit config');
+    primaryBtn.disabled = !data?.file;
+    if (data?.file) primaryBtn.title = `Open ${data.file.replace(/^\/Users\/[^/]+/, '~')}`;
+    primaryBtn.onclick = () => openConfigFile(data.file, null, setError);
+  };
   const updatePrimary = () => {
+    primaryBtn.disabled = false;
+    primaryBtn.removeAttribute('title');
+    // Pi's servers are saved through its own `pi mcp add` (`integrations.ts` `ownMcp`), so its form is the others'.
+    if (ownTab(selectedAgent) && !(kind === 'mcp' && selectedAgent === 'pi-acp')) return ownPrimary();
     if (kind === 'mcp') {
       primaryBtn.replaceChildren(icon('plus'), 'Add server');
       primaryBtn.onclick = () => editMcpDialog(selectedAgent, null, {
@@ -2596,6 +3310,7 @@ function buildIntegrationPanel(kind, connection) {
           } catch { node.checked = !checked; }
           finally { node.disabled = false; }
         }) : null;
+        // Another agent's own server (`OWN_TABS`) is changed where it is written, its configuration file (`server.file`).
         const menuItems = server.editable ? [
           { label: 'Edit…', run: () => editMcpDialog(selectedAgent, server, {
             projectSelected: Boolean(project.value),
@@ -2617,13 +3332,24 @@ function buildIntegrationPanel(kind, connection) {
               if (!applyMcpAnswer(answer, actAgent, actGen)) await read();
             } catch { /* Error shown in panel. */ }
           } },
-        ] : [];
+        ] : [
+          ...(server.file ? [{ label: 'Edit in config', run: () => openConfigFile(server.file, null, setError) }] : []),
+          // Pi's, removed through its own `pi mcp remove` (`integrations.ts` `ownMcp`).
+          ...(server.removable ? [{ label: 'Remove…', danger: true, run: async () => {
+            if (!await poly.ui.confirm({ title: `Remove ${server.name}?`, body: `Remove this server from ${cli}’s configuration.`, confirm: 'Remove', danger: true })) return;
+            const actAgent = selectedAgent, actGen = generation;
+            try {
+              const answer = await act('remove', { name: server.name, ...(server.scope ? { scope: server.scope } : {}) });
+              if (!applyMcpAnswer(answer, actAgent, actGen)) await read();
+            } catch { /* Error shown in panel. */ }
+          } }] : []),
+        ];
         return entryRow(
           [el('span', { class: 'setting-name' }, server.name),
             el('span', { class: 'badge' }, transport),
             server.scope ? el('span', { class: 'badge' }, capitalize(server.scope)) : null,
             !canToggle && !isEnabled ? el('span', { class: 'badge' }, 'Disabled') : null,
-            !server.editable ? el('span', { class: 'badge' }, 'Inherited') : null],
+            !server.editable && !server.file ? el('span', { class: 'badge' }, 'Inherited') : null],
           [summary ? el('span', { class: 'setting-hint one-line', title: summary }, summary) : null],
           [sw, moreMenu(server.name, menuItems)],
         );
@@ -2644,7 +3370,8 @@ function buildIntegrationPanel(kind, connection) {
     if (data.marketplaces === null) { result.append(el('p', { class: 'settings-empty' }, 'The CLI could not load the plugin catalog.')); return; }
     const marketplaces = Array.isArray(data.marketplaces) ? data.marketplaces : [];
     if (!marketplaces.length) {
-      result.append(el('p', { class: 'settings-empty' }, selectedAgent === 'antigravity' ? 'No installed Antigravity plugins.' : 'No marketplaces reported by the CLI.'));
+      result.append(el('p', { class: 'settings-empty' }, selectedAgent === 'antigravity' ? 'No installed Antigravity plugins.'
+        : ownTab(selectedAgent) ? `No ${cli} plugins.` : 'No marketplaces reported by the CLI.'));
       return;
     }
     for (const market of marketplaces) {
@@ -2707,14 +3434,18 @@ function buildIntegrationPanel(kind, connection) {
             } catch { /* Error shown in panel. */ }
           } });
         }
-        if (usable && plugin.installed) {
+        // Another agent's own plugin (`OWN_TABS`) opens where it is named: its configuration file, or its own file.
+        if (plugin.file) {
+          actions.push({ label: plugin.source?.type === 'file' ? 'Open in Poly' : 'Edit in config', run: () => openConfigFile(plugin.file, null, setError) });
+        }
+        if (usable && plugin.installed && plugin.removable !== false) {
           actions.push({ label: 'Uninstall…', danger: true, run: async () => {
             if (await poly.ui.confirm({ title: `Uninstall ${displayName}?`, body: `Remove this plugin through ${cli}.`, confirm: 'Uninstall', danger: true })) {
               await change('remove').catch(() => {});
             }
           } });
         }
-        const sw = usable && plugin.installed ? toggle(plugin.enabled, displayName, async (checked, node) => {
+        const sw = usable && plugin.installed && plugin.toggleable !== false ? toggle(plugin.enabled, displayName, async (checked, node) => {
           node.disabled = true;
           try { await change('toggle', checked); }
           catch { node.checked = !checked; }
@@ -2750,6 +3481,8 @@ function buildIntegrationPanel(kind, connection) {
     setError('');
     setWarnings([]);
     result.replaceChildren(el('p', { class: 'settings-empty' }, 'Loading…'));
+    // Another agent's primary action is what its list answers (`ownPrimary`).
+    if (ownTab(selectedAgent)) updatePrimary();
     try {
       const answer = await poly.get(address({ fresh }));
       if (current !== generation) return;
@@ -2764,6 +3497,7 @@ function buildIntegrationPanel(kind, connection) {
       if (current === generation) {
         loading = false;
         refreshBtn.setAttribute('aria-busy', 'false');
+        if (ownTab(selectedAgent)) updatePrimary();
       }
     }
   }
@@ -2845,7 +3579,7 @@ async function readHostSettings() {
   const [settings, agents] = await Promise.all([readSettingsForHost(selected, true), poly.get(hostAddress('/api/agents', selected))]);
   hostSettings.set(selected, settings); hostAgents.set(selected, agents);
 }
-const HOST_PAGES = new Set(['general', 'agents', 'git', 'extensions']);
+const HOST_PAGES = new Set(['general', 'agents', 'providers', 'git', 'extensions']);
 let hostFilter = null, clearHost = null;
 const connectedHosts = () => connections().filter(item => item.state === 'connected');
 function hostPicker() {
@@ -2864,7 +3598,7 @@ function filterHostPages() {
 }
 async function chooseHost(value) {
   if (pending || value === settingsHost) return;
-  settingsHost = value; models.clear(); starts.clear(); subagentDefaults.clear(); hostSettings.delete(value); hostAgents.delete(value);
+  settingsHost = value; starts.clear(); subagentDefaults.clear(); hostSettings.delete(value); hostAgents.delete(value);
   claudeProvider = null; codexConfig = null;
   filterHostPages();
   if (page && settingsHost && !HOST_PAGES.has(pageName)) show('general');
@@ -2880,41 +3614,14 @@ poly.on('connection', () => {
 function hostSections(name, parts) {
   if (!settingsHost || name === 'extensions') return parts;
   const ids = new Set(['keep-awake', 'worktree-root', 'auto-delete-worktrees', 'worktrees-to-keep']);
-  const kept = name === 'agents' ? row => row.id !== 'full-access' : name === 'general' || name === 'git' ? row => ids.has(row.id) : () => false;
+  const kept = name === 'agents' ? () => true : name === 'general' || name === 'git' ? row => ids.has(row.id) : () => false;
   return parts.map(part => ({ ...part, rows: part.rows.filter(kept) })).filter(part => part.rows.length);
 }
+// Settings' model control is the message box's own picker (`model-picker.js` `createModelControl`), on this Mac or on the
+// machine Settings shows (`connection`), its models and efforts what that machine's agent lists, an ACP agent's own effort
+// in `options` (`acpOptions`).
 function hostModelControl(host, options) {
-  if (!settingsHost) return poly.models.control(host, { ...options, cliDefaults: id => starts.get(id) || null });
-  const value = { ...options.value };
-  // Another ACP agent's effort is its own selector's pick, in `options` under its id, named in its own words.
-  const effortOf = () => (options.acpOptions && ownSettings(hostAgentsList().find(agent => agent.id === value.agent) || {}) ? models.get(value.agent)?.effort || null : null);
-  const pickEffort = effort => {
-    const own = effortOf();
-    if (!own) { value.effort = effort || null; return; }
-    const next = { ...value.options };
-    if (effort) next[own.id] = effort; else delete next[own.id];
-    if (Object.keys(next).length) value.options = next; else delete value.options;
-  };
-  const render = () => {
-    const listed = models.get(value.agent)?.list || [];
-    const choices = [['', 'CLI default'], ...listed.map(model => [idOf(model), nameOf(model)])];
-    if (value.model && !choices.some(([id]) => id === value.model)) choices.push([value.model, value.model]);
-    const current = listed.find(model => idOf(model) === value.model);
-    const own = effortOf();
-    const efforts = current?.supportedEffortLevels || current?.supportedReasoningEfforts || [];
-    const effortChoices = [['', 'CLI default'], ...efforts.map(item => item.reasoningEffort || item.reasoning_effort || item)
-      .map(level => [level, own ? optionName(own.labels?.[level] || level, own.name) : level])];
-    const picked = own ? value.options?.[own.id] || '' : value.effort || '';
-    if (picked && !effortChoices.some(([id]) => id === picked)) effortChoices.push([picked, picked]);
-    const ownAgent = ownSettings(hostAgentsList().find(agent => agent.id === value.agent) || {});
-    host.replaceChildren(
-      ...(!options.agent ? [select(hostAgentsList().filter(agent => agent.installed && !(selectedSettings()?.hidden || []).includes(agent.id)).map(agent => [agent.id, agent.name]), value.agent,
-        agent => { Object.assign(value, { agent, model: null, effort: null }); delete value.options; render(); options.onChange({ ...value }); }, 'Agent')] : []),
-      select(choices, value.model || '', model => { pickEffort(null); Object.assign(value, { model: model || null, effort: null }); render(); options.onChange({ ...value }); }, 'Model'),
-      ...(!ownAgent || own ? [select(effortChoices, picked, effort => { pickEffort(effort); options.onChange({ ...value }); }, own ? own.name : 'Effort')] : []));
-  };
-  render();
-  return { dispose() { host.replaceChildren(); } };
+  return poly.models.control(host, { ...options, ...(settingsHost ? { connection: settingsHost } : {}), cliDefaults: id => starts.get(id) || null });
 }
 async function connectionDialog(saved, initialHost = '', existing = null) { return (await import('../machines.js')).connectionDialog(saved, initialHost, existing); }
 async function discoverConnections(saved) { return (await import('../machines.js')).discoverConnections(saved); }
@@ -3092,6 +3799,7 @@ const CUA_DEFAULTS = [
   { id: 'agent-browser', name: 'agent-browser', kind: 'cli', description: 'Fast Chromium automation over Unix socket', installCommand: 'npm install -g agent-browser', keywords: 'cua browser agent-browser vercel chromium cli computer use' },
   { id: 'chrome-devtools', name: 'Chrome DevTools (Live Chrome)', kind: 'mcp', description: 'Live authenticated Chrome via --autoConnect', keywords: 'cua browser chrome devtools mcp autoconnect live computer use' },
   { id: 'playwright-cli', name: 'Playwright CLI', kind: 'cli', description: 'Cross-browser Chromium, WebKit and Firefox', installCommand: 'npm install -g @playwright/cli', keywords: 'cua browser playwright cli webkit firefox computer use' },
+  { id: 'playwright-mcp', name: 'Playwright MCP (Headless)', kind: 'mcp', description: 'Headless Chrome for each chat, its own clean profile', keywords: 'cua browser playwright mcp headless isolated chrome computer use' },
   { id: 'peekaboo', name: 'Peekaboo MCP', kind: 'mcp', description: 'macOS desktop capture and background input', keywords: 'cua computer use macos desktop peekaboo mcp' },
 ];
 let cuaState = null;
@@ -3167,7 +3875,7 @@ function cuaPresetList() {
   if (!backend.length) return CUA_DEFAULTS;
   const merged = backend.map(item => {
     const fallback = byId.get(item.id) || {};
-    const kind = item.kind || item.type || fallback.kind || (item.id === 'chrome-devtools' || item.id === 'peekaboo' || item.id === 'poly-cua' ? 'mcp' : 'cli');
+    const kind = item.kind || item.type || fallback.kind || (['chrome-devtools', 'playwright-mcp', 'peekaboo', 'poly-cua'].includes(item.id) ? 'mcp' : 'cli');
     return {
       ...fallback, ...item, kind,
       name: item.name || item.title || fallback.name || item.id,
@@ -3401,13 +4109,22 @@ async function editPrompt(id) {
     } });
 }
 
-// ---- The 7 Consolidated Pages ----------------------------------------------------------------------------------------
-const DRAW = { general, agents, appearance, git: gitPage, terminal, extensions: extensionsPage, connections: connectionsPage };
+// ---- The 8 Pages ----------------------------------------------------------------------------------------
+const DRAW = { general, agents, providers: providersPage, appearance, git: gitPage, terminal, extensions: extensionsPage, connections: connectionsPage };
 const ON_SHOW = {
   general: () => { readEditors(); readSitrep(); readCua(); },
-  agents: () => { readStarts(); readSubagentDefaults(); if (settingsHost) readModels(true); else shell.readAgents().then(() => readModels(true), shell.fail); },
+  agents: () => { readStarts(); readSubagentDefaults(); readAgentConfigs(); for (const agent of hostAgentsList().filter(item => KEY_AGENTS.has(item.id) && item.installed)) { readAgentKeys(agent, settingsHost, true); readOwnOff(agent); } if (settingsHost) readModels(true); else shell.readAgents().then(() => readModels(true), shell.fail); },
   git: readReviewWorktrees,
   extensions: loadExtensionsTab,
+  // Poly's kept keys, and each key-carrying agent's own list, read again whenever the page shows.
+  providers: () => {
+    readProviderGroups();
+    readCatalogue().then(() => draw('providers'), () => {});
+    for (const agent of hostAgentsList().filter(item => KEY_AGENTS.has(item.id) && item.installed)) readAgentKeys(agent, settingsHost, true);
+    // Claude Code's maker and Codex's makers by name, which this page names as set up.
+    const installed = id => hostAgentsList().some(agent => agent.id === id && agent.installed);
+    Promise.all([installed('claude') ? readClaudeProvider() : null, installed('codex') ? readCodexConfig() : null]).then(() => draw('providers'));
+  },
 };
 function sectionNode(part) {
   return el('section', { id: part.id || null, class: `settings-section${part.className ? ` ${part.className}` : ''}` },
@@ -3557,6 +4274,7 @@ function close() {
   capturing = null;
   sections.clear();
   runsOnNodes.clear();
+  pickedProviders.clear();
   const app = document.getElementById('shell');
   if (app) app.inert = false;
   shell.returnFocus(focusBack);
@@ -3617,12 +4335,36 @@ function rows() {
   return out;
 }
 
+// One of the app's lists (`mediaList`) as a menu, System default first (Handy's microphone menu, MIT); a saved choice no
+// longer listed stays shown as `missing`, so the menu never claims one that dictation will not use.
+function mediaChoice(id, action, key, label, missing) {
+  const saved = String(poly.store.get(key, ''));
+  const box = select([['', 'System default']], '', value => prefer(key, value), label);
+  const node = box.querySelector('select');
+  mediaList(action).then(items => {
+    const options = [['', 'System default'], ...items.map(item => [String(item.id), item.name || String(item.id)])];
+    if (saved && !items.some(item => String(item.id) === saved)) options.push([saved, missing]);
+    node.replaceChildren(...options.map(([value, text]) => el('option', { value }, text)));
+    node.value = saved;
+  }, error => rowOf(id)?.showError(error.message));
+  return box;
+}
+// Dictation: the settings macOS's own Dictation and Handy share that Poly lacked (the microphone shown and chosen in
+// place, the language), and the system's noise reduction; in a browser, the microphone's dialog alone.
 const mediaGeneral = DRAW.general;
 DRAW.general = () => {
   const capabilities = mediaCapabilities();
+  const app = Boolean(window.webkit?.messageHandlers?.media);
   const mediaRows = [];
-  if (capabilities.audio) mediaRows.push({ id: 'media-microphone', title: 'Microphone', keywords: 'microphone recording dictation audio input',
-    controls: () => button('Choose…', () => chooseMicrophone().catch(error => rowOf('media-microphone')?.showError(error.message))) });
+  if (capabilities.audio) mediaRows.push({ id: 'media-microphone', title: 'Microphone', keywords: 'microphone recording dictation audio input device',
+    controls: () => app ? mediaChoice('media-microphone', 'microphones', 'media-microphone', 'Microphone', 'Disconnected microphone')
+      : button('Choose…', () => chooseMicrophone().catch(error => rowOf('media-microphone')?.showError(error.message))) });
+  if (capabilities.dictation && app) mediaRows.push(
+    { id: 'dictation-noise', title: 'Reduce background noise', tip: 'macOS voice processing: reduces noise and echo while you dictate. Control Center\'s Mic Mode can then switch it to Voice Isolation.',
+      keywords: 'noise reduction cancellation suppression voice isolation echo microphone dictation',
+      controls: () => toggle(poly.store.get('media-noise-reduction', true) !== false, 'Reduce background noise', checked => prefer('media-noise-reduction', checked)) },
+    { id: 'dictation-language', title: 'Language', tip: 'The languages this Mac recognizes on-device', keywords: 'language locale speech recognition dictation',
+      controls: () => mediaChoice('dictation-language', 'languages', 'media-dictation-language', 'Dictation language', 'Unavailable language') });
   if (capabilities.dictation) mediaRows.push(
     { id: 'dictation-mode', title: 'Hold the shortcut to dictate', tip: 'Off: press it to start and again to finish', keywords: 'hold toggle recording dictation shortcut',
       controls: () => toggle(poly.store.get('media-dictation-mode', 'toggle') === 'hold', 'Hold the shortcut to dictate',
@@ -3653,6 +4395,14 @@ DRAW.general = () => {
 poly.on('media-ready', () => draw('general'));
 poly.on('settings', () => { draw('general'); draw('agents'); draw('git'); if (!capturing) draw('appearance'); });
 poly.on('agents', () => { if (page && pageName === 'agents') readModels(); draw('agents'); if (page && pageName === 'general') draw('general'); });
+// The engine's word that an agent's providers or models changed on a machine (its own sign-in or configuration files, a
+// refresh): its providers list read again where Settings has read it.
+poly.on('agent-lists', event => {
+  const host = event?.connection || '';
+  if (!event?.agent || !KEY_AGENTS.has(event.agent) || !keyViews.has(`${host}:${event.agent}`)) return;
+  const agent = (host === settingsHost ? hostAgentsList() : []).find(item => item.id === event.agent) || { id: event.agent };
+  readAgentKeys(agent, host, true);
+});
 poly.on('usage', event => {
   const node = runsOnNodes.get(event?.agent);
   if (!node || event?.connection) return;

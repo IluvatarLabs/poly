@@ -10,7 +10,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import type { SessionMessage } from '@anthropic-ai/claude-agent-sdk';
-import { antigravityTranscriptPath, forkAcpSession, listAcpSessions, readAcpSession, readAntigravityTranscript } from './acp.ts';
+import { antigravityTranscriptPath, deleteAcpSession, forkAcpSession, listAcpSessions, onAcpFacts, readAcpSession, readAntigravityTranscript } from './acp.ts';
 import { findCommand, resolveBinary, NATIVE_NAMES as NAMES } from './binaries.ts';
 import { CodexClient, forkThread } from './codex.ts';
 import { PolyError, type Agent, type CliSession, type ErrorCode, type FileChange, type ImportSources, type StepKind } from './contract.ts';
@@ -20,6 +20,8 @@ import { isLinkedWorktreeAsync, readHead, treeName, treeOf } from './worktree.ts
 import { claudeHome, codexHome, refusedPaths } from '../server/explorer.ts';
 import { recordStamp } from './log.ts';
 import { claudeRecords, claudeText, codexRecords, threadItems, type CodexItem, type SessionRecord } from './session-records.ts';
+import { damaged, SessionIndex, type FileRow, type IndexedSession, type IndexRow, type ListPage, type ListQuery } from './session-index.ts';
+import { heldIn, searchIn, syncChatLogs, type ChatLog, type SearchedLog } from './chat-logs.ts';
 export type { SessionRecord } from './session-records.ts';
 
 export interface AcpLaunch { bin: string; args: string[] }
@@ -339,15 +341,6 @@ export async function importSources(from?: 'codex' | 'recent', dataDir?: string)
 /** What started a session, shown as its label and used for filtering: Claude Code terminal or programmatic (`-p`, Agent
  *  SDK, Poly), and Codex terminal, IDE, `codex exec`, Codex app, sub-agent, or other. */
 export type SessionKind = 'terminal' | 'script' | 'exec' | 'app' | 'ide' | 'subagent' | 'other';
-/**
- * A session as History lists it: `size` (transcript/rollout bytes), `messages` (null if unread), `archived` (for Codex),
- * `parent` (a Codex sub-agent's parent thread), `log` (the session's file for Open Log / Reveal Log), `model` (when
- * provided), and `worktree` (main checkout and display name when its folder is a linked worktree).
- */
-export interface ListedSession extends CliSession {
-  size: number | null; messages: number | null; kind: SessionKind; archived: boolean; parent: string | null; log: string | null;
-  model: string | null; worktree: { main: string; name: string } | null;
-}
 
 /** Where Claude Code keeps a session's transcript, `<home>/projects/<folder>/<id>.jsonl`, the folder named as Claude Code
  *  names it (every character but a letter or digit made `-`, a name over 200 cut with its hash after it, `sdk.mjs` `ju`):
@@ -410,37 +403,93 @@ function claudeLast(text: string, key: string): string | undefined {
   return found;
 }
 
-/**
- * Whether a transcript is a programmatic session's, decided as Claude's listing decides it to leave one out without
- * `includeProgrammatic` (`sdk.mjs` `SL`, from `oF`): its entry point, first in its first 64 KiB else last in its last
- * 64 KiB, the Agent SDK's or `-p`'s; or a daemon's `sessionKind` on its first entry with a `"parentUuid":`. Null where
- * the file cannot be read or is empty (which that listing leaves out too).
- */
-async function claudeScripted(file: string): Promise<boolean | null> {
+/** A transcript's first and last 64 KiB, as Claude's listing reads them (`sdk.mjs` `Gi`); null where it cannot be read or
+ *  is empty. Its last 64 KiB are made text only where what is asked of them is there: an entry point the first 64 KiB
+ *  lack, a continuation, or a `"parentUuid":` the first lack (else it is given as `''`). */
+async function claudeHeadTail(file: string): Promise<{ head: string; tail: string; size: number } | null> {
   let handle: fs.promises.FileHandle | null = null;
   try {
     handle = await fs.promises.open(file, 'r');
+    const { size } = await handle.stat();
     const buffer = Buffer.allocUnsafe(CLAUDE_HEAD);
     const { bytesRead } = await handle.read(buffer, 0, CLAUDE_HEAD, 0);
     if (bytesRead === 0) return null;
     const head = buffer.toString('utf8', 0, bytesRead);
-    let entry = claudeFirst(head, 'entrypoint');
-    if (entry === undefined) {
-      const { size } = await handle.stat();
-      const tail = size > CLAUDE_HEAD ? buffer.toString('utf8', 0, (await handle.read(buffer, 0, CLAUDE_HEAD, size - CLAUDE_HEAD)).bytesRead) : head;
-      entry = claudeLast(tail, 'entrypoint');
-    }
-    if (entry && CLAUDE_SCRIPTED.has(entry)) return true;
-    // The first line holding "parentUuid": (that listing's `head.split('\n').find(…) ?? head`), cut out unsplit.
-    const at = head.indexOf('"parentUuid":');
-    const end = at < 0 ? -1 : head.indexOf('\n', at);
-    const kind = claudeFirst(at < 0 ? head : head.slice(head.lastIndexOf('\n', at) + 1, end < 0 ? head.length : end), 'sessionKind');
-    return kind === 'daemon' || kind === 'daemon-worker';
+    if (size <= CLAUDE_HEAD) return { head, tail: head, size };
+    const read = (await handle.read(buffer, 0, CLAUDE_HEAD, size - CLAUDE_HEAD)).bytesRead;
+    const end = buffer.subarray(0, read);
+    const needed = (claudeFirst(head, 'entrypoint') === undefined && end.includes('"entrypoint"')) || end.includes('"type":"continued-in"')
+      || (!head.includes('"parentUuid":') && end.includes('"parentUuid":'));
+    return { head, tail: needed ? end.toString('utf8') : '', size };
   } catch {
     return null;
   } finally {
     await handle?.close().catch(() => undefined);
   }
+}
+
+/**
+ * Whether a transcript is a programmatic session's, decided as Claude's listing decides it to leave one out without
+ * `includeProgrammatic` (`sdk.mjs` `SL`, from `oF`): its entry point, first in its first 64 KiB else last in its last
+ * 64 KiB, the Agent SDK's or `-p`'s; or a daemon's `sessionKind` on its first entry with a `"parentUuid":`.
+ */
+function claudeScripted({ head, tail }: { head: string; tail: string }): boolean {
+  const entry = claudeFirst(head, 'entrypoint') ?? claudeLast(tail, 'entrypoint');
+  if (entry && CLAUDE_SCRIPTED.has(entry)) return true;
+  // The first line holding "parentUuid": (that listing's `head.split('\n').find(…) ?? head`), cut out unsplit.
+  const at = head.indexOf('"parentUuid":');
+  const end = at < 0 ? -1 : head.indexOf('\n', at);
+  const kind = claudeFirst(at < 0 ? head : head.slice(head.lastIndexOf('\n', at) + 1, end < 0 ? head.length : end), 'sessionKind');
+  return kind === 'daemon' || kind === 'daemon-worker';
+}
+
+/** Whether a transcript holds a conversation entry, as Claude's listing asks of the session one says it continued in
+ *  (`sdk.mjs` `nF`): a `"parentUuid":` in its first or last 64 KiB, else in its first 16 MiB. */
+async function claudeParented(file: string, { head, tail, size }: { head: string; tail: string; size: number }): Promise<boolean> {
+  const mark = '"parentUuid":';
+  if (head.includes(mark) || tail.includes(mark)) return true;
+  if (size <= CLAUDE_HEAD) return false;
+  let handle: fs.promises.FileHandle | null = null;
+  try {
+    handle = await fs.promises.open(file, 'r');
+    const buffer = Buffer.allocUnsafe(1_048_576 + mark.length);
+    let kept = 0;
+    for (let at = 0; at < 16_777_216;) {
+      const { bytesRead } = await handle.read(buffer, kept, 1_048_576, at);
+      if (bytesRead === 0) return false;
+      const filled = kept + bytesRead;
+      if (buffer.subarray(0, filled).includes(mark)) return true;
+      kept = Math.min(mark.length, filled);
+      buffer.copyWithin(0, filled - kept, filled);
+      at += bytesRead;
+    }
+    return true;
+  } catch {
+    return false;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
+/** The session a transcript says it continued in, where nothing of the conversation follows that word in its last 64 KiB
+ *  (`sdk.mjs` `eF`); Claude's listing leaves such a transcript out where that session's transcript is beside it. */
+function claudeContinuedIn(tail: string): string | null {
+  if (!tail.includes('"type":"continued-in"')) return null;
+  for (let end = tail.length; end > 0;) {
+    const start = tail.lastIndexOf('\n', end - 1);
+    const line = tail.slice(start + 1, end);
+    end = start;
+    const continued = line.includes('"type":"continued-in"');
+    if (continued || line.includes('"type":"user"') || line.includes('"type":"assistant"')) {
+      try {
+        const entry = JSON.parse(line) as { type?: string; continuedInSessionId?: unknown; isApiErrorMessage?: unknown; message?: { stop_reason?: unknown; content?: unknown } };
+        if (continued && entry.type === 'continued-in') return typeof entry.continuedInSessionId === 'string' && CLAUDE_ID.test(entry.continuedInSessionId) ? entry.continuedInSessionId : null;
+        if (entry.type === 'assistant' ? entry.isApiErrorMessage !== true && typeof entry.message?.stop_reason === 'string' : entry.type === 'user' && claudeText(entry.message).trim() !== '') return null;
+      } catch { /* A line cut at the window's start. */ }
+    }
+    if (start < 0) break;
+  }
+  return null;
 }
 
 /** A transcript's first absolute `cwd`, read entry by entry through its first 1 MiB; null for none there. */
@@ -498,24 +547,6 @@ async function claudeFiles(root: string): Promise<{ names: string[] | null; file
     }));
   }
   return { names: entries.map(entry => entry.name), files };
-}
-
-/**
- * Every transcript by its session ID and the projects folder's names (`claudeFiles`), with each transcript's kind:
- * `script` where every transcript of its ID is a programmatic session's (`claudeScripted`), else `terminal`, as Claude's
- * listing without `includeProgrammatic` keeps a session any of whose transcripts is not.
- */
-async function claudeTranscripts(root: string): Promise<{ names: string[] | null; files: Map<string, string[]>; kinds: Map<string, SessionKind> }> {
-  const { names, files } = await claudeFiles(root);
-  const kinds = new Map<string, SessionKind>();
-  const ids = [...files.keys()];
-  for (let at = 0; at < ids.length; at += 64) {
-    await Promise.all(ids.slice(at, at + 64).map(async id => {
-      const scripted = await Promise.all((files.get(id) ?? []).map(claudeScripted));
-      kinds.set(id, scripted.includes(true) && !scripted.includes(false) ? 'script' : 'terminal');
-    }));
-  }
-  return { names, files, kinds };
 }
 
 /** Maps a Codex thread's `SessionSource` and `originator` ("Codex Desktop") to a `SessionKind`. */
@@ -582,27 +613,16 @@ function readAntigravityTitle(id: string): string | null {
   }
 }
 
+const newest = <T extends CliSession>(sessions: T[]) => sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+const placed = (folder: string | undefined | null): folder is string => typeof folder === 'string' && path.isAbsolute(folder);
+
 /**
- * Lists every session of one CLI on this machine, newest first, with its folder (`cwd`), branch, and History metadata
- * (`ListedSession`): Claude's `listSessions` with `includeProgrammatic`, once, programmatic sessions labeled `script`
- * (`claudeTranscripts`), a session whose folder it did not find kept with the folder its transcript or a sibling names,
- * or with none (`folder` null); Codex's `thread/list` across all providers, origins, live and archived threads via the
- * pooled app-server (`withCodex`); Antigravity's read-only `conversation_summaries.db` (top-level conversations).
- * Other sessions without an absolute folder are skipped. An uninstalled CLI returns []; read errors throw in the CLI's
- * words.
+ * An ACP agent's sessions through its own `session/list`, or Antigravity's from its read-only
+ * `conversation_summaries.db` (top-level conversations), newest first; those with no absolute folder skipped. An agent not
+ * installed or with no listing gives []; read errors throw in its words.
  */
-export async function listAllSessions(agent: Agent, options: { fresh?: boolean; acp?: AcpLaunch | null } = {}): Promise<ListedSession[]> {
-  const newest = <T extends CliSession>(sessions: T[]) => sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-  const placed = (folder: string | undefined | null): folder is string => typeof folder === 'string' && path.isAbsolute(folder);
-  const tree = new Map<string, ListedSession['worktree']>();
-  const worktreeOf = (folder: string): ListedSession['worktree'] => {
-    if (!tree.has(folder)) {
-      const found = treeOf(folder);
-      tree.set(folder, found?.linked ? { main: found.main, name: treeName({ top: found.top, branch: readHead(found.top)?.branch ?? null }) } : null);
-    }
-    return tree.get(folder) ?? null;
-  };
-  if (agent !== 'claude' && agent !== 'codex' && agent !== 'antigravity') {
+async function listSessionsOf(agent: Agent, options: { fresh?: boolean; acp?: AcpLaunch | null } = {}): Promise<IndexedSession[]> {
+  if (agent !== 'antigravity') {
     const acp = options.acp;
     if (!acp?.bin) return [];
     const key = acpCacheKey(agent, acp);
@@ -626,187 +646,683 @@ export async function listAllSessions(agent: Agent, options: { fresh?: boolean; 
       throw failureError;
     }
     if (!listed.supported) {
+      // One that did not start or answer is a failed reading (History says so and keeps its rows), never an empty list.
       if (listed.initFailed) {
         acpUnsupportedList.delete(key);
-        acpFailedList.set(key, { until: Date.now() + ACP_FAIL_CACHE_MS, error: null });
-      } else {
-        acpFailedList.delete(key);
-        acpUnsupportedList.add(key);
+        const failureError = new Error('It did not start, or did not answer within 10 seconds.');
+        acpFailedList.set(key, { until: Date.now() + ACP_FAIL_CACHE_MS, error: failureError });
+        throw failureError;
       }
+      acpFailedList.delete(key);
+      acpUnsupportedList.add(key);
       return [];
     }
     acpUnsupportedList.delete(key);
     acpFailedList.delete(key);
     const mapped = listed.sessions
       .filter(session => placed(session.folder))
-      .map((session): ListedSession => ({
-        agent,
-        id: session.id,
-        title: session.title,
-        folder: session.folder,
-        branch: null,
-        createdAt: null,
-        updatedAt: session.updatedAt,
-        size: null,
-        messages: null,
-        kind: 'terminal',
-        archived: false,
-        parent: null,
-        log: null,
-        model: null,
-        worktree: worktreeOf(session.folder),
+      .map((session): IndexedSession => ({
+        agent, id: session.id, title: session.title, folder: session.folder, branch: null, createdAt: null, updatedAt: session.updatedAt,
+        size: null, messages: null, kind: 'terminal', archived: false, parent: null, log: null, model: null, worktree: null,
       }));
-    // Preserve native order for undated sessions (e.g. `dsh` returns newest-first without timestamps); sort dated ones descending.
-    return mapped.some(session => Boolean(session.updatedAt)) ? newest(mapped) : mapped;
+    // An agent that gives no times (`dsh` lists newest first without them) keeps its own order, by times a moment apart.
+    if (mapped.some(session => Boolean(session.updatedAt))) return newest(mapped);
+    const now = Date.now();
+    return mapped.map((session, at) => ({ ...session, updatedAt: new Date(now - at).toISOString() }));
   }
-  if (agent === 'antigravity') {
-    const dbPath = antigravitySummaryDb();
-    if (!fs.existsSync(dbPath)) return [];
-    interface AgySummaryRow {
-      conversation_id?: unknown;
-      title?: unknown;
-      preview?: unknown;
-      step_count?: unknown;
-      last_modified_time?: unknown;
-      workspace_uris?: unknown;
-      app_data_dir?: unknown;
-    }
-    let rows: AgySummaryRow[] = [];
-    let db: DatabaseSync | null = null;
-    try {
-      db = new DatabaseSync(dbPath, { readOnly: true });
-      rows = db.prepare(
-        "SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris, app_data_dir FROM conversation_summaries WHERE nesting_depth = 0 AND (parent_conversation_id = '' OR parent_conversation_id IS NULL)",
-      ).all() as AgySummaryRow[];
-    } catch (error) {
-      const message = (error as Error)?.message || '';
-      if (/no such table|unable to open|ENOENT/i.test(message)) return [];
-      throw error;
-    } finally {
-      try { db?.close(); } catch { /* Ignore close errors. */ }
-    }
-    const entries = rows.flatMap(row => {
-      const id = typeof row.conversation_id === 'string' ? row.conversation_id.trim() : '';
-      const folder = parseAgyWorkspace(row.workspace_uris);
-      if (!id || !placed(folder)) return [];
-      return [{ row, id, folder, transcript: antigravityTranscriptPath(id, typeof row.app_data_dir === 'string' ? row.app_data_dir : null) }];
-    });
-    const stats = new Map<string, fs.Stats | null>();
-    const paths = [...new Set(entries.map(entry => entry.transcript).filter((file): file is string => file !== null))];
-    for (let at = 0; at < paths.length; at += 64) {
-      await Promise.all(paths.slice(at, at + 64).map(async file => stats.set(file, await fs.promises.stat(file).catch(() => null))));
-    }
-    return newest(entries.map(({ row, id, folder, transcript }): ListedSession => {
-      const stat = transcript ? stats.get(transcript) ?? null : null;
-      const title = (typeof row.title === 'string' && row.title.trim()) ? row.title.trim()
-        : (typeof row.preview === 'string' ? row.preview.trim() : '');
-      const updatedAt = parseAgyTime(row.last_modified_time) ?? (stat ? iso(stat.mtimeMs) : null) ?? new Date(0).toISOString();
-      const createdAt = stat ? iso(stat.birthtimeMs > 0 ? stat.birthtimeMs : stat.mtimeMs) : null;
-      return {
-        agent: 'antigravity' as CliSession['agent'],
-        id,
-        title,
-        folder,
-        branch: null,
-        createdAt,
-        updatedAt,
-        size: stat ? stat.size : null,
-        messages: typeof row.step_count === 'number' ? row.step_count : null,
-        kind: row.app_data_dir === 'antigravity' ? 'ide' : 'terminal',
-        archived: false,
-        parent: null,
-        log: stat && transcript ? transcript : null,
-        model: null,
-        worktree: worktreeOf(folder),
-      };
-    }));
+  const dbPath = antigravitySummaryDb();
+  if (!fs.existsSync(dbPath)) return [];
+  interface AgySummaryRow {
+    conversation_id?: unknown;
+    title?: unknown;
+    preview?: unknown;
+    step_count?: unknown;
+    last_modified_time?: unknown;
+    workspace_uris?: unknown;
+    app_data_dir?: unknown;
   }
-  if (agent === 'claude') {
-    if (!resolveBinary('claude')) return [];
-    const sdk = await import('@anthropic-ai/claude-agent-sdk');
-    // One listing with every session; which are the terminal's ("IDE session pickers pass `false` for parity with
-    // terminal `/resume`", `sdk.d.ts`) read from each transcript's head as that listing would (`claudeTranscripts`).
-    const [every, { names, files, kinds }] = await Promise.all([sdk.listSessions({ includeProgrammatic: true }), claudeTranscripts(path.join(claudeHome(), 'projects'))]);
-    // A session whose folder Claude's listing did not find (its first `cwd` past the 64 KiB it reads): the first `cwd` in
-    // its transcript's first 1 MiB, else the folder every other session in its projects folder names, where Claude Code
-    // names that projects folder for it, else none (History's "Folder unknown"). Claude Code's name for a folder maps
-    // every character but letters and digits to `-`, so `foo_bar`, `foo-bar` and `foo.bar` share one: where the sessions
-    // there name more than one folder, which is this one's is not known (`null` below).
-    const found = new Map<string, { folder: string | null; log: string | null }>();
-    const unplaced = every.filter(session => !placed(session.cwd));
-    for (const session of unplaced) {
-      const own = files.get(session.sessionId) ?? [];
-      let folder: string | null = null;
-      let log = own[0] ?? null;
-      for (const file of own) {
-        folder = await claudeFirstCwd(file);
-        if (folder) { log = file; break; }
-      }
-      found.set(session.sessionId, { folder, log });
-    }
-    if (unplaced.some(session => found.get(session.sessionId)?.folder === null)) {
-      // Each projects folder's one folder named by every session there whose folder is known, or null where they name more.
-      const siblings = new Map<string, string | null>();
-      for (const other of every) {
-        const folder = placed(other.cwd) ? other.cwd : found.get(other.sessionId)?.folder ?? null;
-        if (folder === null) continue;
-        for (const file of files.get(other.sessionId) ?? []) {
-          const dir = path.dirname(file);
-          const named = siblings.get(dir);
-          siblings.set(dir, named === undefined || named === folder ? folder : null);
-        }
-      }
-      for (const session of unplaced) {
-        const kept = found.get(session.sessionId)!;
-        if (kept.folder !== null) continue;
-        for (const file of files.get(session.sessionId) ?? []) {
-          const folder = siblings.get(path.dirname(file)) ?? null;
-          if (folder && claudeDirOf(folder, path.basename(path.dirname(file)))) {
-            found.set(session.sessionId, { folder, log: file });
-            break;
-          }
-        }
-      }
-    }
-    return newest(every.map((session): ListedSession => {
-      const kept = placed(session.cwd) ? null : found.get(session.sessionId);
-      const folder = kept ? kept.folder : session.cwd as string;
-      return {
-        agent: 'claude', id: session.sessionId, title: session.summary, folder, branch: session.gitBranch || null,
-        createdAt: iso(session.createdAt), updatedAt: iso(session.lastModified) ?? new Date(0).toISOString(),
-        size: typeof session.fileSize === 'number' ? session.fileSize : null, messages: null,
-        kind: kinds.get(session.sessionId) ?? 'terminal', archived: false, parent: null,
-        log: kept ? kept.log : claudeLog(folder as string, session.sessionId, names), model: null, worktree: folder ? worktreeOf(folder) : null,
-      };
-    }));
+  let rows: AgySummaryRow[] = [];
+  let db: DatabaseSync | null = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    rows = db.prepare(
+      "SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris, app_data_dir FROM conversation_summaries WHERE nesting_depth = 0 AND (parent_conversation_id = '' OR parent_conversation_id IS NULL)",
+    ).all() as AgySummaryRow[];
+  } catch (error) {
+    const message = (error as Error)?.message || '';
+    if (/no such table|unable to open|ENOENT/i.test(message)) return [];
+    throw error;
+  } finally {
+    try { db?.close(); } catch { /* Ignore close errors. */ }
   }
-  // Every origin, every provider, with no `cwd`; live and archived, as Codex keeps them apart (`archived`).
-  const threads = await withCodex(os.homedir(), async client => {
-    const filter = { sourceKinds: CODEX_KINDS, modelProviders: [] };
-    const [live, archived] = await Promise.all([codexThreads(client, filter), codexThreads(client, filter, true)]);
-    return [...live.map(thread => ({ thread, archived: false })), ...archived.map(thread => ({ thread, archived: true }))];
+  const entries = rows.flatMap(row => {
+    const id = typeof row.conversation_id === 'string' ? row.conversation_id.trim() : '';
+    const folder = parseAgyWorkspace(row.workspace_uris);
+    if (!id || !placed(folder)) return [];
+    return [{ row, id, folder, transcript: antigravityTranscriptPath(id, typeof row.app_data_dir === 'string' ? row.app_data_dir : null) }];
   });
-  // A rollout's size by a `stat` of the path Codex gave, a few at a time; no rollout is opened.
-  const sizes = new Map<string, number | null>();
-  const files = [...new Set((threads ?? []).map(({ thread }) => thread.path).filter((file): file is string => typeof file === 'string' && path.isAbsolute(file)))];
-  for (let at = 0; at < files.length; at += 64) {
-    await Promise.all(files.slice(at, at + 64).map(async file => sizes.set(file, (await fs.promises.stat(file).catch(() => null))?.size ?? null)));
+  const stats = new Map<string, fs.Stats | null>();
+  const paths = [...new Set(entries.map(entry => entry.transcript).filter((file): file is string => file !== null))];
+  for (let at = 0; at < paths.length; at += 64) {
+    await Promise.all(paths.slice(at, at + 64).map(async file => stats.set(file, await fs.promises.stat(file).catch(() => null))));
   }
-  return newest((threads ?? []).filter(({ thread }) => placed(thread.cwd)).map(({ thread, archived }): ListedSession => ({
-    agent: 'codex', id: thread.id, title: thread.name || thread.preview || '', folder: thread.cwd as string, branch: thread.gitInfo?.branch || null,
+  return newest(entries.map(({ row, id, folder, transcript }): IndexedSession => {
+    const stat = transcript ? stats.get(transcript) ?? null : null;
+    const title = (typeof row.title === 'string' && row.title.trim()) ? row.title.trim()
+      : (typeof row.preview === 'string' ? row.preview.trim() : '');
+    const updatedAt = parseAgyTime(row.last_modified_time) ?? (stat ? iso(stat.mtimeMs) : null) ?? new Date(0).toISOString();
+    const createdAt = stat ? iso(stat.birthtimeMs > 0 ? stat.birthtimeMs : stat.mtimeMs) : null;
+    return {
+      agent: 'antigravity' as CliSession['agent'], id, title, folder, branch: null, createdAt, updatedAt,
+      size: stat ? stat.size : null, messages: typeof row.step_count === 'number' ? row.step_count : null,
+      kind: row.app_data_dir === 'antigravity' ? 'ide' : 'terminal', archived: false, parent: null,
+      log: stat && transcript ? transcript : null, model: null, worktree: null,
+    };
+  }));
+}
+
+// ---- History's index ---------------------------------------------------------------------------------------------------
+// Every session History lists comes from `<data>/cache/history.db` (`session-index.ts`), each agent's rows kept current
+// here before an answer: Claude's transcripts and Codex's rollouts by a `stat` of each, read again only where one is new or
+// changed (T3 Code's `AgentSessionScanner.ts` keeps each file's size and mtime the same way); Antigravity's summary
+// database when it changes; an ACP agent's listing at most every 30 s. A first index is built newest first, 32
+// transcripts at a time, as Claude's own paged listing reads them (`sdk.mjs` `Hve`), its rows answered as they come.
+
+/** An agent History lists here, with its name (for search) and, for an ACP agent, its program. */
+export interface HistoryAgentAsk { id: Agent; name: string; acp: AcpLaunch | null }
+export interface HistoryListAsk { db: string; agents: HistoryAgentAsk[]; fresh: boolean; wait: number; query: ListQuery }
+export interface HistoryListReply extends ListPage {
+  /** Agents whose index is being built or read again whole (`indexing`), or only brought up to date (`syncing`); those
+   *  whose last reading failed. */
+  indexing: string[]; syncing: string[]; failed: { agent: string; message: string }[]; looks: Record<string, Look>;
+}
+
+const KIND_WORDS: Record<SessionKind, string> = { terminal: 'Terminal', script: 'Script', exec: 'Exec', app: 'Codex app', ide: 'IDE', subagent: 'Sub-agent', other: 'Other' };
+const CLAUDE_BATCH = 64;
+const CLAUDE_READING = 32;
+// How long a reading stays current: a `stat` pass at most every 2 s; an ACP agent's own listing every 30 s; a linked
+// worktree's name (its branch) every 30 s, as long as the listing before the index was kept (`ReaderPool.READ_CACHE_MS`).
+const STAT_GAP = 2_000;
+const ACP_GAP = 30_000;
+const TREE_GAP = 30_000;
+// How many readings ask Codex again for a changed rollout whose thread it did not list (`syncCodex`), by index and file.
+const UNFOUND_TRIES = 5;
+const unfound = new Map<string, { stamp: string; tries: number }>();
+
+/** Whether an agent's sessions were ever read whole into this index (its state `read:<agent>`): until then each reading is
+ *  its first, and History says it is reading them; after, an agent with no sessions is not read whole again. */
+const readOnce = (index: SessionIndex, agent: string): boolean => index.state(`read:${agent}`) === '1';
+const markRead = (index: SessionIndex, agent: string): void => index.setState(`read:${agent}`, '1');
+
+/**
+ * The places of `folders` (`placeOf`, which reads Git's files synchronously) read before a write rather than inside its
+ * transaction, a few between turns of the event loop, so History's own answers never wait long on them.
+ */
+async function placesOf(folders: Iterable<string | null | undefined>): Promise<void> {
+  let read = 0;
+  for (const folder of new Set(folders)) {
+    if (typeof folder !== 'string' || placeCache.has(folder)) continue;
+    placeOf(folder);
+    if (++read % 8 === 0) await new Promise(resolve => setImmediate(resolve));
+  }
+}
+
+/** A session folder's real path, its place in its main checkout where it is a linked worktree (`there`, as
+ *  `worktree.ts` `holderFinder` finds its project), and its worktree; each folder read once a run. */
+const placeCache = new Map<string, { real: string | null; there: string | null; worktree: IndexedSession['worktree'] }>();
+function placeOf(folder: string | null): { real: string | null; there: string | null; worktree: IndexedSession['worktree'] } {
+  if (folder === null) return { real: null, there: null, worktree: null };
+  let place = placeCache.get(folder);
+  if (!place) {
+    let real: string | null = null;
+    try { real = fs.realpathSync(folder); } catch { /* Gone. */ }
+    const tree = treeOf(folder);
+    const inside = tree?.linked ? path.relative(tree.top, real ?? folder) : null;
+    place = {
+      real: real !== folder ? real : null,
+      there: tree?.linked ? (inside && !inside.startsWith('..') ? path.join(tree.main, inside) : tree.main) : null,
+      worktree: tree?.linked ? { main: tree.main, name: treeName({ top: tree.top, branch: readHead(tree.top)?.branch ?? null }) } : null,
+    };
+    placeCache.set(folder, place);
+  }
+  return place;
+}
+
+/** A session as the index keeps it: with its folder's places, and the words History's search finds it by (its title, ID,
+ *  agent, branch, model, worktree, folder, log and kind, as `history.js` `searched` reads a row). */
+function indexRow(session: IndexedSession, name: string): IndexRow {
+  const { real, there, worktree } = placeOf(session.folder);
+  const kind = session.kind === 'app' && session.agent === 'antigravity' ? 'Antigravity app' : KIND_WORDS[session.kind] ?? '';
+  const words = [session.title, session.id, session.agent, name, session.agent === 'antigravity' ? 'agy' : '', session.branch, session.model,
+    worktree?.name, session.folder ?? 'Folder unknown', session.log, kind].filter(Boolean).join(' ').toLowerCase();
+  return { ...session, worktree, real, there, words };
+}
+
+/** What a Claude transcript gave when last read (`files.info`). */
+interface ClaudeFile {
+  listed: boolean; title: string; branch: string | null; created: string | null; updated: number; size: number;
+  folder: string | null; scripted: boolean | null; cont: string | null; parented: boolean;
+}
+
+/** Every transcript in Claude's projects folder (`<projects>/<dir>/<id>.jsonl`, where Claude's listing finds them,
+ *  `sdk.mjs` `Bve`, `cg`) with its stamp: size, mtime, inode, and the mtime of the title Claude keeps beside it
+ *  (`<dir>/<id>/custom-title.json`, `sdk.mjs` `Ove`). Nothing is opened. */
+async function claudeStamps(root: string): Promise<Map<string, { id: string; stamp: string; mtime: number }>> {
+  const found = new Map<string, { id: string; stamp: string; mtime: number }>();
+  const dirs = (await fs.promises.readdir(root, { withFileTypes: true }).catch(() => [])).filter(entry => entry.isDirectory()).map(entry => entry.name);
+  for (let at = 0; at < dirs.length; at += 64) {
+    await Promise.all(dirs.slice(at, at + 64).map(async dir => {
+      const entries = await fs.promises.readdir(path.join(root, dir), { withFileTypes: true }).catch(() => []);
+      const folders = new Set(entries.filter(entry => entry.isDirectory()).map(entry => entry.name));
+      await Promise.all(entries.map(async entry => {
+        const id = entry.name.endsWith('.jsonl') ? entry.name.slice(0, -6) : '';
+        if (!CLAUDE_ID.test(id)) return;
+        const file = path.join(root, dir, entry.name);
+        const stat = await fs.promises.stat(file).catch(() => null);
+        if (!stat?.isFile()) return;
+        const titled = folders.has(id) ? (await fs.promises.stat(path.join(root, dir, id, 'custom-title.json')).catch(() => null))?.mtimeMs ?? 0 : 0;
+        found.set(file, { id, stamp: `${stat.size}:${stat.mtimeMs}:${stat.ino}:${titled}`, mtime: stat.mtimeMs });
+      }));
+    }));
+  }
+  return found;
+}
+
+/**
+ * One transcript as Claude's listing reads it (`sdk.mjs` `oF`): its session's info through the SDK's own
+ * `getSessionInfo`, asked with the folder its transcript is filed under where that is certain (so the SDK finds it at
+ * once and runs no `git worktree list`), else with none; whether it is a programmatic session's; the session it
+ * continued in; and its folder, its first `cwd` in its first 1 MiB where the SDK finds none.
+ */
+async function claudeFile(sdk: typeof import('@anthropic-ai/claude-agent-sdk'), file: string, id: string): Promise<ClaudeFile> {
+  const none: ClaudeFile = { listed: false, title: '', branch: null, created: null, updated: 0, size: 0, folder: null, scripted: null, cont: null, parented: false };
+  const read = await claudeHeadTail(file);
+  if (!read) return none;
+  const known = { scripted: claudeScripted(read), cont: claudeContinuedIn(read.tail), parented: await claudeParented(file, read) };
+  const cwd = claudeFirst(read.head, 'cwd');
+  let real: string | null = null;
+  if (cwd && path.isAbsolute(cwd)) { try { real = fs.realpathSync(cwd); } catch { real = cwd; } }
+  const dirName = path.basename(path.dirname(file));
+  const filed = real !== null && real.replace(/[^a-zA-Z0-9]/g, '-') === dirName;
+  let info = filed ? await sdk.getSessionInfo(id, { dir: cwd! }).catch(() => undefined) : undefined;
+  info ??= await sdk.getSessionInfo(id).catch(() => undefined);
+  if (!info) return { ...none, ...known, size: read.size };
+  return {
+    ...known, listed: true, title: info.summary, branch: info.gitBranch || null, created: iso(info.createdAt), updated: info.lastModified,
+    size: typeof info.fileSize === 'number' ? info.fileSize : read.size,
+    folder: placed(info.cwd) ? info.cwd : await claudeFirstCwd(file),
+  };
+}
+
+/**
+ * A Claude session's row from its transcripts (`files`), as Claude's listing makes one of a session found in more than
+ * one projects folder (`sdk.mjs` `zve`): the most recently changed transcript Claude lists, leaving out one that says it
+ * continued in a session whose transcript is beside it; `script` where every transcript read is a programmatic session's;
+ * its folder that transcript's, else another of its own, else the one folder every other session filed beside it names
+ * where Claude Code would file it there (its name maps every character but letters and digits to `-`, so where those
+ * sessions name more than one folder, which is this one's is not known: "Folder unknown").
+ */
+function claudeCombine(index: SessionIndex, id: string): void {
+  const files = index.filesOf('claude', id) as (FileRow & { info: ClaudeFile | null })[];
+  const shown = files.filter(file => file.info?.listed && !(file.info.cont
+    && (index.fileInfo(path.join(path.dirname(file.path), `${file.info.cont}.jsonl`)) as ClaudeFile | null)?.parented));
+  if (!shown.length) { index.remove('claude', id); return; }
+  const chosen = shown.reduce((best, file) => (file.info!.updated > best.info!.updated ? file : best));
+  const info = chosen.info!;
+  let folder = info.folder ?? files.find(file => file.info?.folder)?.info?.folder ?? null;
+  let log = chosen.path;
+  if (folder === null) {
+    for (const file of files) {
+      const dir = path.dirname(file.path);
+      const named = new Set(index.filesIn('claude', dir).filter(other => other.id !== id).map(other => (other.info as ClaudeFile | null)?.folder).filter(placed));
+      const only = named.size === 1 ? [...named][0] : null;
+      if (only && claudeDirOf(only, path.basename(dir))) { folder = only; log = file.path; break; }
+    }
+  }
+  const scripted = files.map(file => file.info?.scripted ?? null);
+  index.put(indexRow({
+    agent: 'claude', id, title: info.title, folder, branch: info.branch, createdAt: info.created, updatedAt: iso(info.updated) ?? new Date(0).toISOString(),
+    size: info.size, messages: null, kind: scripted.includes(true) && !scripted.includes(false) ? 'script' : 'terminal', archived: false, parent: null,
+    log, model: null, worktree: null,
+  }, 'Claude Code'));
+}
+
+async function syncClaude(index: SessionIndex, heavy: () => void): Promise<void> {
+  if (!resolveBinary('claude')) return;
+  // A first reading says so before its `stat` pass, which takes seconds over tens of thousands of transcripts: History
+  // shows "Reading" meanwhile, never an empty list.
+  const first = !readOnce(index, 'claude');
+  if (first) heavy();
+  const seen = await claudeStamps(path.join(claudeHome(), 'projects'));
+  const known = index.stamps('claude');
+  const changed = [...seen].filter(([file, { stamp }]) => known.get(file)?.stamp !== stamp).sort((a, b) => b[1].mtime - a[1].mtime);
+  const removed = [...known].filter(([file]) => !seen.has(file)).map(([file, { id }]) => ({ path: file, id }));
+  if (!changed.length && !removed.length) {
+    if (first) index.tx(() => markRead(index, 'claude'));
+    return;
+  }
+  if (changed.length > CLAUDE_BATCH) heavy();
+  const sdk = await import('@anthropic-ai/claude-agent-sdk');
+  // A session is made again from its transcripts where one changed, went, or is the one another said it continued in.
+  const remake = (ids: Iterable<string>) => {
+    const all = new Set(ids);
+    for (const id of index.continuedInto([...all])) all.add(id);
+    for (const id of all) claudeCombine(index, id);
+  };
+  if (removed.length) index.tx(() => { for (const file of removed) index.dropFile(file.path); remake(removed.map(file => file.id)); });
+  // Newest first, `CLAUDE_READING` transcripts read at once, each as soon as one before it is done (not batch by batch: each
+  // waits on a dozen file system calls); what is read written every `CLAUDE_BATCH` (the first ones at once, so History
+  // shows them while the rest are read).
+  const read: [string, { id: string; stamp: string }, ClaudeFile][] = [];
+  let written = 0;
+  const write = async () => {
+    const batch = read.splice(0);
+    if (!batch.length) return;
+    written += batch.length;
+    await placesOf(batch.map(([, , info]) => info.folder));
+    index.tx(() => {
+      for (const [file, { id, stamp }, info] of batch) index.putFile({ path: file, agent: 'claude', id, stamp, info });
+      remake(batch.map(([, { id }]) => id));
+    });
+  };
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(CLAUDE_READING, changed.length) }, async () => {
+    while (next < changed.length) {
+      const [file, stamp] = changed[next++];
+      read.push([file, stamp, await claudeFile(sdk, file, stamp.id)]);
+      if (read.length >= (written ? CLAUDE_BATCH * 4 : CLAUDE_BATCH)) await write();
+    }
+  }));
+  await write();
+  // A session with no folder of its own takes its neighbours' again, as they change.
+  const unplaced = index.unplaced('claude');
+  if (unplaced.length || first) {
+    index.tx(() => {
+      for (const id of unplaced) claudeCombine(index, id);
+      if (first) markRead(index, 'claude');
+    });
+  }
+}
+
+// A rollout of Codex's (`<CODEX_HOME>/sessions/YYYY/MM/DD/rollout-<time>-<id>.jsonl`, archived ones in
+// `archived_sessions/`, either compressed as `.jsonl.zst`), its thread's ID at the end of its name.
+const CODEX_ROLLOUT = /-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl(?:\.zst)?$/i;
+
+async function codexStamps(): Promise<Map<string, { id: string; stamp: string; size: number; archived: boolean }>> {
+  const found = new Map<string, { id: string; stamp: string; size: number; archived: boolean }>();
+  for (const [folder, archived] of [[path.join(codexHome(), 'sessions'), false], [path.join(codexHome(), 'archived_sessions'), true]] as const) {
+    const names = (await fs.promises.readdir(folder, { recursive: true }).catch(() => [] as string[])).filter(name => CODEX_ROLLOUT.test(name));
+    for (let at = 0; at < names.length; at += 256) {
+      await Promise.all(names.slice(at, at + 256).map(async name => {
+        const file = path.join(folder, name);
+        const stat = await fs.promises.stat(file).catch(() => null);
+        if (stat?.isFile()) found.set(file, { id: CODEX_ROLLOUT.exec(name)![1].toLowerCase(), stamp: `${stat.size}:${stat.mtimeMs}:${stat.ino}`, size: stat.size, archived });
+      }));
+    }
+  }
+  return found;
+}
+
+function codexRow(thread: CodexThread, archived: boolean, size: number | null): IndexRow | null {
+  if (!placed(thread.cwd)) return null;
+  return indexRow({
+    agent: 'codex', id: thread.id, title: thread.name || thread.preview || '', folder: thread.cwd, branch: thread.gitInfo?.branch || null,
     createdAt: iso((thread.createdAt ?? NaN) * 1000), updatedAt: iso((thread.updatedAt ?? 0) * 1000) ?? new Date(0).toISOString(),
-    size: thread.path ? sizes.get(thread.path) ?? null : null, messages: null, kind: codexKind(thread), archived,
-    parent: thread.parentThreadId || null, log: thread.path || null, model: thread.model || null, worktree: worktreeOf(thread.cwd as string),
-  })));
+    size, messages: null, kind: codexKind(thread), archived, parent: thread.parentThreadId || null, log: thread.path || null,
+    model: thread.model || null, worktree: null,
+  }, 'Codex');
+}
+
+/**
+ * Codex's threads kept current: with no rollout new, changed or gone since the last reading, nothing is asked of Codex.
+ * A rollout moved (archived or unarchived) or deleted changes its row alone; new or changed ones are read from
+ * `thread/list`, newest first (`sortKey: updated_at`, as Codex's resume picker reads it), until every one is found or a
+ * page holds none; the first index, and Refresh, read every page, each page's rows answered as it comes.
+ */
+async function syncCodex(index: SessionIndex, fresh: boolean, heavy: () => void): Promise<void> {
+  // Read whole on Refresh and until a whole reading has finished once (not while Codex simply has no sessions); a first
+  // reading says so before its `stat` pass.
+  const whole = fresh || !readOnce(index, 'codex');
+  if (whole) heavy();
+  const seen = await codexStamps();
+  const known = index.stamps('codex');
+  const changed = [...seen].filter(([file, { stamp }]) => known.get(file)?.stamp !== stamp);
+  const removed = [...known].filter(([file]) => !seen.has(file)).map(([file, { id }]) => ({ file, id }));
+  if (!whole && !changed.length && !removed.length) return;
+  // A path Codex gives is matched to a rollout here by its name alone (each holds its time and thread ID): Codex may spell
+  // its home otherwise (through a link). A compressed rollout it gives as its `.jsonl`, which no file here is: no size, as
+  // a `stat` of that path gave none before the index.
+  const byName = new Map([...seen].map(([file, stamp]) => [path.basename(file), stamp]));
+  const sizeOf = (file: string | null | undefined) => (file ? byName.get(path.basename(file))?.size ?? null : null);
+  const sameRollout = (a: string | null, b: string) => a !== null && path.basename(a) === path.basename(b);
+  const rows = index.ids('codex');
+  const gone = new Set(removed.map(({ id }) => id));
+  // A rollout moved between `sessions/` and `archived_sessions/`: its row moves with it, nothing asked of Codex.
+  const movedTo = new Map([...seen].filter(([, { id }]) => gone.has(id)).map(([file, stamp]) => [stamp.id, { file, ...stamp }]));
+  const wanted = new Set(changed.map(([, { id }]) => id).filter(id => !movedTo.has(id) || !rows.has(id)));
+  const wantedArchived = new Set(changed.filter(([, { id }]) => wanted.has(id)).map(([, { archived }]) => archived));
+  const listed = new Set<string>();
+  const filters = { sourceKinds: CODEX_KINDS, modelProviders: [] };
+  const pending: { thread: CodexThread; archived: boolean }[] = [];
+  let wrote = false;
+  const write = async () => {
+    const threads = pending.splice(0);
+    if (!threads.length) return;
+    wrote = true;
+    await placesOf(threads.map(({ thread }) => thread.cwd));
+    index.tx(() => {
+      for (const { thread, archived } of threads) {
+        const row = codexRow(thread, archived, sizeOf(thread.path));
+        if (row) index.put(row); else index.remove('codex', thread.id);
+      }
+    });
+  };
+  const read = await withCodex(os.homedir(), async client => {
+    // Live and archived threads at once, as Codex keeps them apart.
+    await Promise.all([false, true].map(async archived => {
+      if (!whole && !wantedArchived.has(archived)) return;
+      // From Codex's state database, and by a scan of its files only where that lists nothing (`codexThreads`).
+      for (const stateDbOnly of [true, false]) {
+        let cursor: string | null | undefined;
+        let given = 0;
+        do {
+          const page = await client.request<{ data: CodexThread[]; nextCursor?: string | null }>('thread/list', {
+            ...filters, limit: 100, sortKey: 'updated_at', archived, ...(stateDbOnly ? { useStateDbOnly: true } : {}), ...(cursor ? { cursor } : {}),
+          }).catch(error => { if (stateDbOnly) return { data: [] as CodexThread[], nextCursor: null }; throw error; });
+          given += page.data.length;
+          const taken = page.data.filter(thread => whole || wanted.has(thread.id) || (rows.has(thread.id) && rows.get(thread.id) !== iso((thread.updatedAt ?? 0) * 1000)));
+          for (const thread of taken) {
+            listed.add(thread.id);
+            wanted.delete(thread.id);
+            pending.push({ thread, archived });
+          }
+          // The first page's rows at once, so History shows them; then a few pages at a time (fewer, larger writes).
+          if (pending.length >= (wrote ? 500 : 1)) await write();
+          cursor = page.nextCursor;
+          if (!whole && (!wanted.size || !taken.length)) break;
+        } while (cursor);
+        if (given || !stateDbOnly) break;
+      }
+    }));
+    await write();
+    return true;
+  });
+  if (!read) return;
+  index.tx(() => {
+    if (whole) index.removeExcept('codex', listed);
+    for (const { file, id } of removed) {
+      const moved = movedTo.get(id);
+      const row = index.row('codex', id);
+      // No rollout of its thread is left, and Codex did not list it now: the thread is gone, whatever path Codex gave it
+      // (a compressed rollout's is its `.jsonl`).
+      if (!moved) { if (!listed.has(id)) index.remove('codex', id); }
+      else if (row && !listed.has(id)) index.put(indexRow({ ...row, archived: moved.archived, log: moved.file, size: moved.size }, 'Codex'));
+      index.dropFile(file);
+      unfound.delete(`${index.file}\0${file}`);
+    }
+    for (const [file, { id, stamp, size }] of seen) {
+      if (known.get(file)?.stamp === stamp) continue;
+      // A changed rollout whose thread Codex did not list yet is read again at the next readings, until it lists it or
+      // `UNFOUND_TRIES` readings have not found it (a thread Codex never lists); a whole reading has read every page.
+      const key = `${index.file}\0${file}`;
+      if (!whole && wanted.has(id)) {
+        const last = unfound.get(key);
+        const tries = last?.stamp === stamp ? last.tries + 1 : 1;
+        if (tries < UNFOUND_TRIES) { unfound.set(key, { stamp, tries }); continue; }
+      }
+      unfound.delete(key);
+      index.putFile({ path: file, agent: 'codex', id, stamp, info: null });
+      const row = index.row('codex', id);
+      if (row && row.size !== size && sameRollout(row.log, file)) index.put({ ...row, size });
+    }
+    if (whole) markRead(index, 'codex');
+  });
+}
+
+/** Antigravity's conversations, read again whenever its summary database (or its write-ahead log) changed. */
+async function syncAntigravity(index: SessionIndex, fresh: boolean, heavy: () => void): Promise<void> {
+  const db = antigravitySummaryDb();
+  const stamps = await Promise.all([db, `${db}-wal`].map(file => fs.promises.stat(file).then(stat => `${stat.size}:${stat.mtimeMs}`, () => '-')));
+  const stamp = stamps.join('|');
+  if (!fresh && index.state('stamp:antigravity') === stamp) return;
+  if (fresh || !readOnce(index, 'antigravity')) heavy();
+  const sessions = await listSessionsOf('antigravity');
+  await placesOf(sessions.map(session => session.folder));
+  index.tx(() => {
+    for (const session of sessions) index.put(indexRow(session, 'Antigravity'));
+    index.removeExcept('antigravity', new Set(sessions.map(session => session.id)));
+    index.setState('stamp:antigravity', stamp);
+    markRead(index, 'antigravity');
+  });
+}
+
+/** An ACP agent's sessions through its own listing, all of them each time. */
+async function syncAcp(index: SessionIndex, agent: HistoryAgentAsk, fresh: boolean, heavy: () => void): Promise<void> {
+  if (fresh || !readOnce(index, agent.id)) heavy();
+  const sessions = await listSessionsOf(agent.id, { fresh, acp: agent.acp });
+  await placesOf(sessions.map(session => session.folder));
+  index.tx(() => {
+    for (const session of sessions) index.put(indexRow(session, agent.name));
+    index.removeExcept(agent.id, new Set(sessions.map(session => session.id)));
+    markRead(index, agent.id);
+  });
+}
+
+const indexes = new Map<string, SessionIndex>();
+const indexAt = (file: string): SessionIndex => {
+  let index = indexes.get(file);
+  if (!index) { index = new SessionIndex(file); indexes.set(file, index); }
+  return index;
+};
+const readings = new Map<string, { running: Promise<void> | null; heavy: boolean; at: number; error: Failure | null }>();
+const treeReadings = new Map<string, { running: Promise<void> | null; at: number }>();
+
+/**
+ * A damaged index (`session-index.ts` `damaged`: corrupt, or not a database) closed and its files deleted, to be built again
+ * from the CLIs' files at the next ask, every reading of it starting over; one already replaced is left as it is.
+ */
+function rebuild(index: SessionIndex, error: unknown): void {
+  if (indexes.get(index.file) !== index) return;
+  console.error(`Poly could not read History's index ${index.file}, so it builds it again:`, (error as Error)?.message ?? error);
+  indexes.delete(index.file);
+  index.close();
+  SessionIndex.remove(index.file);
+  const mine = (key: string) => key.startsWith(`${index.file}\0`);
+  for (const key of [...readings.keys()]) if (mine(key)) readings.delete(key);
+  for (const key of [...unfound.keys()]) if (mine(key)) unfound.delete(key);
+  treeReadings.delete(index.file);
+}
+
+/** `work` on the index at `db`; where that finds it damaged, once more on one built again. */
+async function withIndex<T>(db: string, work: (index: SessionIndex) => T | Promise<T>): Promise<T> {
+  const index = indexAt(db);
+  try {
+    return await work(index);
+  } catch (error) {
+    if (!damaged(error)) throw error;
+    rebuild(index, error);
+    return work(indexAt(db));
+  }
+}
+
+/**
+ * The rows of sessions in linked worktrees made again where a worktree's name (its branch, `treeName`) is no longer the one
+ * they were indexed with, so History's Worktree column and its search follow a branch switched there; at most every
+ * `TREE_GAP`, or on Refresh. A folder no longer there keeps its rows as they are (where the session ran).
+ */
+function syncTrees(index: SessionIndex, agents: HistoryAgentAsk[], fresh: boolean): Promise<void> {
+  let reading = treeReadings.get(index.file);
+  if (!reading) { reading = { running: null, at: 0 }; treeReadings.set(index.file, reading); }
+  if (reading.running) return reading.running;
+  if (!fresh && Date.now() - reading.at < TREE_GAP) return Promise.resolve();
+  const own = reading;
+  const names = new Map(agents.map(agent => [agent.id, agent.name]));
+  own.running = (async () => {
+    const changed = new Set<string>();
+    let read = 0;
+    for (const { folder, main, name } of index.linkedFolders()) {
+      if (changed.has(folder) || !await isDirectory(folder)) continue;
+      placeCache.delete(folder);
+      const now = placeOf(folder).worktree;
+      if (now?.main !== main || now?.name !== name) changed.add(folder);
+      if (++read % 8 === 0) await new Promise(resolve => setImmediate(resolve));
+    }
+    if (!changed.size) return;
+    index.tx(() => {
+      for (const folder of changed) {
+        for (const { real: _real, there: _there, words: _words, ...session } of index.rowsIn(folder)) index.put(indexRow(session, names.get(session.agent) ?? session.agent));
+      }
+    });
+  })().catch(error => { if (damaged(error)) rebuild(index, error); }).finally(() => {
+    own.at = Date.now();
+    own.running = null;
+  });
+  return own.running;
+}
+
+/** Brings one agent's rows up to date, one reading at a time, at most every `STAT_GAP` (`ACP_GAP`) unless `fresh`. */
+function syncAgent(index: SessionIndex, agent: HistoryAgentAsk, fresh: boolean): Promise<void> {
+  const key = `${index.file}\0${agent.id}`;
+  let reading = readings.get(key);
+  if (!reading) { reading = { running: null, heavy: false, at: 0, error: null }; readings.set(key, reading); }
+  if (reading.running) return reading.running;
+  if (!fresh && Date.now() - reading.at < (agent.acp ? ACP_GAP : STAT_GAP)) return Promise.resolve();
+  if (fresh) placeCache.clear();
+  const own = reading;
+  // A first index, a whole reading again, or many files changed: History says it is reading this agent's sessions.
+  const heavy = () => { own.heavy = true; };
+  own.running = (async () => {
+    try {
+      if (agent.id === 'claude') await syncClaude(index, heavy);
+      else if (agent.id === 'codex') await syncCodex(index, fresh, heavy);
+      else if (agent.id === 'antigravity') await syncAntigravity(index, fresh, heavy);
+      else await syncAcp(index, agent, fresh, heavy);
+      own.error = null;
+    } catch (error) {
+      own.error = failure(error).error;
+      // A damaged index is built again; its readings start over with it.
+      if (damaged(error)) rebuild(index, error);
+    } finally {
+      own.at = Date.now();
+      own.running = null;
+      own.heavy = false;
+    }
+  })();
+  return own.running;
+}
+
+/**
+ * History's page of sessions (`session-index.ts` `query`). Asked with a `wait` (History opened, Refresh, asked again while
+ * open), each agent's index is brought up to date first, waited on at most `wait` ms (an ACP agent's not at all), so a
+ * first index answers with the rows it has so far; a search typed (no `wait`) answers from the index as it is.
+ */
+function historyList(ask: HistoryListAsk): Promise<HistoryListReply> {
+  return withIndex(ask.db, index => listFrom(index, ask));
+}
+async function listFrom(index: SessionIndex, ask: HistoryListAsk): Promise<HistoryListReply> {
+  // The CLIs' own are waited on. An ACP agent's listing starts its program, so it begins only once theirs are read (never
+  // slowing a first index's first rows) and is not waited on: its rows come with a later page.
+  if (ask.wait > 0 || ask.fresh) {
+    const runs = ask.agents.filter(agent => !agent.acp).map(agent => syncAgent(index, agent, ask.fresh));
+    runs.push(syncTrees(index, ask.agents, ask.fresh));
+    const read = Promise.all(runs);
+    void read.then(() => { for (const agent of ask.agents) if (agent.acp) void syncAgent(index, agent, ask.fresh); });
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([read, new Promise(done => { timer = setTimeout(done, ask.wait); })]);
+    clearTimeout(timer);
+  }
+  const page = index.query(ask.query);
+  const state = (agent: HistoryAgentAsk) => readings.get(`${index.file}\0${agent.id}`);
+  const folders = [...page.rows, ...page.held, ...page.children].flatMap(row => (row.folder === null ? [] : [row.folder]));
+  return {
+    ...page,
+    indexing: ask.agents.filter(agent => state(agent)?.running && state(agent)?.heavy).map(agent => agent.id),
+    syncing: ask.agents.filter(agent => state(agent)?.running).map(agent => agent.id),
+    failed: ask.agents.flatMap(agent => { const error = state(agent)?.error; return error ? [{ agent: agent.id, message: error.message }] : []; }),
+    looks: await looks(folders),
+  };
+}
+
+// A transcript or rollout past this size is previewed from its end (`previewTail`); one under it is read whole.
+const TAIL_FROM = 8 * 1_048_576;
+const TAIL_MOST = 64 * 1_048_576;
+
+/**
+ * Where a very large Claude transcript or Codex rollout left off, read backwards from its end a MiB at a time: its last
+ * user message and its last reply, as `readSession` gives them (Claude's main-chain `user`/`assistant` entries' text,
+ * Codex's `user_message`/`agent_message` events), without reading the whole file. Null for a file under `TAIL_FROM`, a
+ * compressed one, or where its last 64 MiB hold neither.
+ */
+async function previewTail(agent: string, file: string): Promise<{ lastMessage: string | null; lastReply: string | null } | null> {
+  if ((agent !== 'claude' && agent !== 'codex') || !path.isAbsolute(file) || file.endsWith('.zst')) return null;
+  let handle: fs.promises.FileHandle | null = null;
+  try {
+    handle = await fs.promises.open(file, 'r');
+    const { size } = await handle.stat();
+    if (size < TAIL_FROM) return null;
+    let lastMessage: string | null = null;
+    let lastReply: string | null = null;
+    const take = (line: string) => {
+      if (agent === 'claude') {
+        if (!line.includes('"type":"user"') && !line.includes('"type":"assistant"')) return;
+        const entry = JSON.parse(line) as { type?: string; isSidechain?: boolean; isMeta?: boolean; message?: unknown };
+        if ((entry.type !== 'user' && entry.type !== 'assistant') || entry.isSidechain || entry.isMeta) return;
+        const text = claudeText(entry.message);
+        if (!text.trim()) return;
+        if (entry.type === 'user') lastMessage ??= text; else lastReply ??= text;
+      } else {
+        if (!line.includes('"event_msg"')) return;
+        const payload = (JSON.parse(line) as { type?: string; payload?: { type?: string; message?: unknown } }).payload;
+        if (typeof payload?.message !== 'string' || !payload.message.trim()) return;
+        if (payload.type === 'user_message') lastMessage ??= payload.message;
+        else if (payload.type === 'agent_message') lastReply ??= payload.message;
+      }
+    };
+    let carry = Buffer.alloc(0);
+    for (let end = size; end > 0 && size - end < TAIL_MOST && (lastMessage === null || lastReply === null);) {
+      const length = Math.min(1_048_576, end);
+      end -= length;
+      const chunk = Buffer.allocUnsafe(length);
+      await handle.read(chunk, 0, length, end);
+      const data = carry.length ? Buffer.concat([chunk, carry]) : chunk;
+      let stop = data.length;
+      for (let newline = data.lastIndexOf(0x0a, stop - 1); newline >= 0 && (lastMessage === null || lastReply === null); newline = data.lastIndexOf(0x0a, stop - 1)) {
+        try { take(data.toString('utf8', newline + 1, stop)); } catch { /* A line not whole JSON. */ }
+        stop = newline;
+      }
+      carry = Buffer.from(data.subarray(0, stop));
+      if (end === 0 && carry.length) { try { take(carry.toString('utf8')); } catch { /* Not JSON. */ } }
+    }
+    return lastMessage === null && lastReply === null ? null : { lastMessage, lastReply };
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
+/** An agent's index to be read again at the next listing (a session of it deleted or archived here). */
+function historyStale(db: string, agent: string): void {
+  const reading = readings.get(`${db}\0${agent}`);
+  if (reading) reading.at = 0;
+}
+
+/** One session's row in the index (its log, its title), or null where the index has none. */
+async function historyRow(db: string, agent: string, id: string): Promise<IndexRow | null> {
+  return fs.existsSync(db) ? withIndex(db, index => index.row(agent, id)) : null;
 }
 
 /**
  * Permanently deletes a session through its own CLI at the user's request (none of these CLIs use the Trash):
  * Claude's `deleteSession` (removing its transcript and sub-agent folder, checking its folder's project first and falling
- * back to all projects); Codex's `thread/delete` (removing its rollout and spawned sub-agents); and Antigravity's
- * `agy conversations clean --yes <id>`.
+ * back to all projects); Codex's `thread/delete` (removing its rollout and spawned sub-agents); Antigravity's
+ * `agy conversations clean --yes <id>`; and any other ACP agent's own `session/delete`, run as `acp` says.
  */
-async function deleteCliSession(agent: Agent, id: string, folder: string, bin?: string | null): Promise<void> {
+async function deleteCliSession(agent: Agent, id: string, folder: string, bin?: string | null, acp?: AcpLaunch | null): Promise<void> {
+  if (acp?.bin && agent !== 'claude' && agent !== 'codex' && agent !== 'antigravity') {
+    await deleteAcpSession(agent, acp.bin, acp.args, id);
+    return;
+  }
   if (agent === 'claude') {
     const sdk = await import('@anthropic-ai/claude-agent-sdk');
     try { await sdk.deleteSession(id, path.isAbsolute(folder) ? { dir: folder } : {}); }
@@ -1391,11 +1907,20 @@ const CALLS = {
   readSession,
   // A session's own messages and latest compaction timestamp, used to determine what a resumed session lacks.
   ownRecord,
-  // History's listing along with folder metadata for each session's working directory.
-  history: async (agent: Agent, options: { fresh?: boolean; acp?: AcpLaunch | null }) => {
-    const sessions = await listAllSessions(agent, options);
-    return { sessions, looks: await looks(sessions.flatMap(session => (session.folder === null ? [] : [session.folder]))) };
-  },
+  // History's page of sessions from its index (`historyList`), and one session's row.
+  historyList,
+  historyRow,
+  historyStale,
+  previewTail,
+  // Poly's chat logs from the same index (`chat-logs.ts`): the sessions each holds, and ⌘K's search of their messages.
+  chatHeld: (db: string, logs: ChatLog[]) => withIndex(db, async index => {
+    await syncChatLogs(index, logs);
+    return heldIn(index);
+  }),
+  chatSearch: (db: string, logs: ChatLog[], chats: SearchedLog[], query: string, limit: number) => withIndex(db, async index => {
+    await syncChatLogs(index, logs);
+    return searchIn(index, chats, query, limit);
+  }),
   // Resolves the folder and reads the session for Continue in Poly, checking real path and linked-worktree status
   // (skipping refused paths); read errors are returned for the engine to handle after its checks.
   continueRead: async (agent: Agent, id: string, folder: string, acp?: AcpLaunch | null) => {
@@ -1438,6 +1963,8 @@ if (process.send) {
     if (shuttingDown) return;
     shuttingDown = true;
     await closeCodexPoolAsync(1500);
+    // Closed, History's index writes its write-ahead log back and removes it, so only the index stays on disk.
+    for (const index of indexes.values()) index.close();
     process.exit(0);
   };
   // An engine that goes away takes this child's group with it, as it takes a worker's (`src/provider-worker.ts`).
@@ -1451,6 +1978,8 @@ if (process.send) {
     try { process.kill(-process.pid, 'SIGKILL'); } catch { /* Already gone. */ }
     process.exit(0);
   });
+  // What an ACP agent's `initialize` said of it as History read its sessions, told to the engine, which keeps it (`sawFacts`).
+  onAcpFacts((agent, facts) => { if (process.connected) process.send?.({ acpFacts: { agent, facts } }); });
   process.on('message', (message: ReaderMessage) => {
     if (!message || typeof message !== 'object') return;
     if ('shutdown' in message && message.shutdown === true) {

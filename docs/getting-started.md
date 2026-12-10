@@ -36,7 +36,7 @@ Sign in to each CLI through its own terminal login command (`claude`, `codex`, `
    - To clone a GitHub repository (`gh repo list` / `gh repo clone`) or any Git URL (`git clone`) directly into a new project, choose **Clone Repository…**.
    - To add several repositories at once, choose **File › Import Projects…**.
 2. Press `⌘N` (**File › New Chat**) to start a chat in the current project.
-   - Need a quick chat outside any repository? Press `⌥⌘O` (**File › New Standalone Chat**). Standalone chats start in `~` by default (configurable in **Settings › General › General chat folder**).
+   - Need a quick chat outside any repository? Press `⌥⌘O` (**File › New General Chat**). General chats start in `~` by default (configurable in **Settings › General › General chat folder**).
 3. In the composer, pick your **agent, model, and reasoning effort** (`⌃⇧M` or click the model picker) and choose whether the chat runs directly in the **local folder** or in an isolated **Git worktree**.
 4. Type your prompt and press **Return** (configure `Enter` vs. `⌘ + Enter` in **Settings › General › Send shortcut**).
 

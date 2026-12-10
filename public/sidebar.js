@@ -23,12 +23,20 @@ const LIST = '\u0000list';
 // Sentinel tag key representing "Untagged" in the filter popover.
 const NO_TAG = '\u0000none';
 const keep = (key, set) => poly.store.set(key, [...set]);
+// The counts of the listed chats (`counts`), made once and kept until what they count changes: a summary, the list read
+// again, the open chat, an unread mark (`unread` below), Working side chats or the tags.
+let tally = null;
+poly.on('summary', () => { tally = null; });
 // Sidebar UI state persisted locally (unfolded projects, unreads, sort, grouping, display prefs, manual order).
 // Active search/popover filters are session-only and not persisted.
 const unfolded = new Set(poly.store.get('unfolded', []) || []);
 // Distinguish an uninitialized store (absent key) from a user who explicitly folded all projects (empty array).
 const foldsKept = poly.store.get('unfolded', null) !== null;
-const unread = new Set(poly.store.get('unread', []) || []);
+const unread = new class extends Set {
+  add(id) { tally = null; return super.add(id); }
+  delete(id) { tally = null; return super.delete(id); }
+  clear() { tally = null; super.clear(); }
+}(poly.store.get('unread', []) || []);
 const manual = poly.store.get('chat-order', {}) || {};
 const expanded = new Set();
 const ROW_WORKTREE_MODES = [['worktrees', 'Worktrees only'], ['always', 'Always'], ['off', 'Off']];
@@ -198,11 +206,25 @@ const loadMore = () => (later ||= import('./final-sidebar/sidebar.js').then(modu
 const removeSelectedFromProjects = () => loadMore().then(module => module.removeSelectedFromProjects({ selection, render }));
 const selectedActions = () => more.selectedActions({ selection, render, archiveMany, removeSelectedFromProjects, deleteSelected });
 const selectionBar = () => more?.selectionBar({ selection, render, selectedActions }) ?? null;
+let selectionShown = null;
+let clearsSelection = () => false;
 function sidebarChatMenu(anchor, chatId) { chatMenu(anchor, chatId, [
   ...(selection.has(chatId) && selection.size > 1 ? selectedActions() : []),
 ]); }
 // Cache of rendered DOM groups and their chat IDs so single-chat summary updates can patch one row in place.
 const drawn = new Map();
+// Each group drawn (Pinned, a project, a machine's row, the unreadable chats) with what it was drawn from, so that `render`
+// builds again only the groups whose inputs changed (`keepGroup`) and leaves every other in the page as it is: no rows
+// built, nothing laid out again, its hover and focus kept. A group changed in place (`replaceRow`, a reorder's move) is
+// built again at the next render (`markChanged`).
+let kept = new Map();
+let keeping = null;
+const groupKey = new WeakMap();
+let building = null;
+function drawGroup(key, entry) {
+  drawn.set(key, entry);
+  building?.push([key, entry]);
+}
 // Read the chat's schedule projection (`src/schedules.ts` `projection`) carried on summaries.
 export const scheduleOf = chat => chat.schedule;
 
@@ -281,20 +303,40 @@ function clearAllUnreads() {
 // ⌥⌘U / View › Activity: toggles filtering the sidebar to chats that need user input, are running, or are unread.
 const ACTIVITY = ['needs', 'running', 'unread'];
 const isActivityOn = () => filters.states.size === ACTIVITY.length && ACTIVITY.every(state => filters.states.has(state));
-// Count listed chats matching Activity and compute badge severity tone (warning if any chat or side chat waits on user).
-function activityCount() {
-  let count = 0;
-  let tone = '';
+// Every count of the listed chats, in one pass, kept until what it counts changes (`tally`): Activity's (a chat that needs
+// you, works or is unread; its tone warns where one waits on you, its side chats' too), the status bar's needs-you and
+// working (mutually exclusive, waiting first, unread alone not counted), and each tag's chats and the untagged (with the
+// pinned side chats and the working ones shown, each once).
+function counts() {
+  const tags = poly.state.settings?.tags;
+  if (tally && tally.projects === poly.state.projects && tally.chatId === poly.state.chatId && tally.working === showWorkingSides
+    && tally.inProjects === showPinnedInProjects && tally.tagList === tags) return tally;
+  const activity = { count: 0, tone: '' };
+  const attention = { needs: 0, working: 0 };
+  const byTag = new Map();
+  let untagged = 0;
   for (const project of poly.state.projects) {
     for (const chat of project.chats || []) {
       if (!listed(chat)) continue;
       const sides = showWorkingSides ? standingSides(chat) : [];
-      if (chatWaits(chat) || sides.some(side => side.waitingFor)) { count += 1; tone = 'warn'; }
-      else if (chatRuns(chat) || unread.has(chat.id) || sides.length) { count += 1; tone ||= 'work'; }
+      if (chatWaits(chat) || sides.some(side => side.waitingFor)) { activity.count += 1; activity.tone = 'warn'; attention.needs += 1; }
+      else {
+        if (chatRuns(chat) || unread.has(chat.id) || sides.length) { activity.count += 1; activity.tone ||= 'work'; }
+        if (chatRuns(chat) || sides.some(runs)) attention.working += 1;
+      }
+    }
+    const seen = new Set();
+    for (const chat of [...chatsFor(project), ...sidebarSides(project)]) {
+      if (seen.has(chat.id) || chat.archived || !listed(chat)) continue;
+      seen.add(chat.id);
+      for (const id of chat.tags || []) byTag.set(id, (byTag.get(id) || 0) + 1);
+      if (!(chat.tags || []).length) untagged += 1;
     }
   }
-  return { count, tone };
+  tally = { projects: poly.state.projects, chatId: poly.state.chatId, working: showWorkingSides, inProjects: showPinnedInProjects, tagList: tags, activity, attention, tags: byTag, untagged };
+  return tally;
 }
+const activityCount = () => counts().activity;
 function showActivity() {
   const on = isActivityOn();
   filters.states.clear();
@@ -308,16 +350,7 @@ function showActivity() {
 // Status bar summary counts ("1 needs you · 2 working"): mutually exclusive across listed chats (waiting takes priority
 // over running so no chat is double-counted; includes active/waiting side chats; excludes merely unread chats).
 export function attentionCounts() {
-  let needs = 0;
-  let working = 0;
-  for (const project of poly.state.projects || []) {
-    for (const chat of project.chats || []) {
-      if (!listed(chat)) continue;
-      const sides = showWorkingSides ? standingSides(chat) : [];
-      if (chatWaits(chat) || sides.some(side => side.waitingFor)) needs += 1;
-      else if (chatRuns(chat) || sides.some(runs)) working += 1;
-    }
-  }
+  const { needs, working } = counts().attention;
   return { needs, working };
 }
 // Its click: the chats it counts and no others, the State filter's Needs you and Running (one test each, the counts'
@@ -504,7 +537,10 @@ function treesOf(project) {
     trees.set(project.id, entry);
     poly.get(`/api/projects/${encodeURIComponent(project.id)}/trees`).then(answer => {
       if (trees.get(project.id) !== entry) return;
-      entry.list = Array.isArray(answer) ? answer : [];
+      const list = Array.isArray(answer) ? answer : [];
+      // The same trees as drawn: nothing to draw again.
+      if (JSON.stringify(list) === JSON.stringify(entry.list)) return;
+      entry.list = list;
       if (group === 'worktree') redrawGroup(project.id);
     }, () => {});
   }
@@ -1031,7 +1067,7 @@ function projectGroup(project) {
       if (chats.length > LIMIT && !filtering()) box.append(showMoreRow(project.id));
     }
   }
-  drawn.set(project.id, { group: box, ids, heads });
+  drawGroup(project.id, { group: box, ids, heads });
   return box;
 }
 // Flat "List" view: all listed chats across projects, showing project name on line 2, capped at 10 with Show more.
@@ -1040,7 +1076,7 @@ function oneList() {
   const shown = chats.slice(0, limitOf(LIST));
   const node = el('div', { class: 'project one-list', role: 'group' }, shown.flatMap(chat => rowsOf(chat)),
     chats.length > LIMIT && !filtering() ? showMoreRow(LIST) : null);
-  drawn.set(LIST, { group: node, ids: shown.map(chat => chat.id), heads: [] });
+  drawGroup(LIST, { group: node, ids: shown.map(chat => chat.id), heads: [] });
   return chats.length ? node : null;
 }
 // Pinned section rendered directly under the anchored filters/view controls, obeying active filters, collapsible via
@@ -1125,7 +1161,7 @@ function pinnedGroup() {
   el('span', { class: 'row-end' }, folded ? [foldedOf(chats, true), el('span', { class: 'section-count' }, String(chats.length))] : null),
   el('span', { class: 'row-tools' }, toolButton('more', 'Pinned options', event => poly.ui.menu(event.currentTarget, pinnedItems()))));
   const node = el('div', { class: `pinned-group${folded ? ' folded' : ''}`, role: 'group', 'aria-label': 'Pinned' }, headBtn, ...body);
-  drawn.set(PINNED, { group: node, ids: folded ? [] : chats.map(chat => chat.id), heads: [] });
+  drawGroup(PINNED, { group: node, ids: folded ? [] : chats.map(chat => chat.id), heads: [] });
   return node;
 }
 function activeFilterSummary() {
@@ -1157,6 +1193,9 @@ function noMatch() {
 // connected, failure details on a second line, hover actions (+ Add folder, Settings, ⋯ menu), and persisted fold state.
 // Lists all configured hosts even with zero projects so a newly added host can receive its first folder directly.
 const LOCAL = '\u0000local';
+// The keys of a machine's row and of the unreadable chats among the groups drawn (`keepGroup`).
+const MACHINE = '\u0000machine:';
+const UNREADABLE = '\u0000unreadable';
 const foldedMachines = new Set(poly.store.get('machines-folded', []) || []);
 const machineTitle = id => {
   const status = connectionOf(id);
@@ -1217,7 +1256,12 @@ function machineRow(id, projects) {
       toolButton('more', 'More', event => menu(event.currentTarget), { aria: `${name} options` }))),
   state?.why ? machineLine(status, { withAct: false }) : null);
 }
-function connectionGroups(projects) {
+// Each machine's section is kept from one drawing to the next, as the list's groups are; its row and its projects' groups
+// are kept while unchanged (`keepGroup`) and put in place with the list's own (`placing`, `render`).
+let sections = new Map();
+let sectionsNext = null;
+let placing = [];
+function connectionGroups(projects, shared) {
   const groups = new Map([['', []], ...(filtering() ? [] : (poly.state.connections || []).map(connection => [connection.id, []]))]);
   for (const project of projects) {
     const id = project.connection || '';
@@ -1226,10 +1270,16 @@ function connectionGroups(projects) {
   }
   const order = ['', ...(poly.state.connections || []).map(connection => connection.id)];
   return [...groups].filter(([id, list]) => id || list.length || !filtering()).sort(([a], [b]) => order.indexOf(a) - order.indexOf(b)).map(([id, list]) => {
+    const key = id || LOCAL;
     const title = id ? machineName(id) : 'This Mac';
-    const folded = !filtering() && foldedMachines.has(id || LOCAL);
-    return el('section', { class: 'connection-group', role: 'group', 'aria-label': title, dataset: { machine: id || LOCAL } },
-      machineRow(id || null, list), ...(folded ? [] : list.map(projectGroup)));
+    const folded = !filtering() && foldedMachines.has(key);
+    const section = sections.get(key) || el('section', { class: 'connection-group', role: 'group', dataset: { machine: key } });
+    if (section.getAttribute('aria-label') !== title) section.setAttribute('aria-label', title);
+    sectionsNext?.set(key, section);
+    // A folded machine's row shows the first state of its chats (`foldedOf`), so it is drawn from them too.
+    const row = keepGroup(`${MACHINE}${key}`, [shared, folded, ...(folded ? list.flatMap(project => projectInputs(project, '')) : [])], () => machineRow(id || null, list));
+    placing.push([section, [row, ...(folded ? [] : list.map(project => keptProject(project, shared)))]]);
+    return section;
   });
 }
 function toggleMachine(key) {
@@ -1251,26 +1301,245 @@ function focusOrigin(node) {
     projectId: row.closest('.project[data-id]')?.dataset.id || null,
   };
 }
+// What every group is drawn from alike: the view, the sort, the filters, the display options, the tags, the machines and
+// the agents (their names and marks), the key shown in Archive's tooltip, the selection, and the day (a next run's words).
+// Folds, a group's Show more, its manual order, Pinned's own options and order are its own inputs (`projectInputs`,
+// `pinnedInputs`).
+function sharedInputs() {
+  return JSON.stringify([group, sort, rowWorktree, pinnedStyle, pinnedGrouped, pinnedOrder, pinnedProject, pinnedTags, pinnedTime,
+    showPinnedInProjects, rowTags, showWorkingSides, showEmptyTrees, query, tagMatch, generalOnly, [...filters.tags], [...filters.agents],
+    [...filters.states], [...selection], poly.state.settings?.tags || [], poly.state.settings?.projectlessFolder || '',
+    poly.state.connections || [], (poly.state.agents || []).map(agent => [agent.id, agent.name]), keyOf('chat.archive'), new Date().toDateString()]);
+}
+// A chat's summary and a project as each came from the engine, by their text, made once for each (an event or a read of
+// the list gives new ones); a project's own text leaves out its chats, which are inputs one by one.
+const texts = new WeakMap();
+function textOf(item, own = false) {
+  let text = texts.get(item);
+  if (text === undefined) {
+    if (own) { const { chats, sides, ...rest } = item; text = JSON.stringify(rest); }
+    else text = JSON.stringify(item);
+    texts.set(item, text);
+  }
+  return text;
+}
+// What a project's group is drawn from besides the shared inputs: the project; its chats and side chats; which of them are
+// unread; whether it is open, is the open project, holds the open chat; its Show more and manual order; and in Worktrees
+// its working trees and the open one (read as `projectGroup` reads them, `treesOf`).
+function projectInputs(project, shared) {
+  const chats = chatsFor(project);
+  const sides = sidesFor(project);
+  const own = key => key === project.id || key.startsWith(`${project.id}\u0000`);
+  const parts = [shared, textOf(project, true), isOpen(project), project.id === poly.state.project?.id,
+    shell.chatSummary(poly.state.chatId)?.project === project.id ? poly.state.chatId : null,
+    [...chats, ...sides].filter(chat => unread.has(chat.id)).map(chat => chat.id).join(' '), [...expanded].filter(own).join(' '),
+    JSON.stringify(manual[project.id] ?? null), chats.some(chat => chat.pinned) ? JSON.stringify([manual[PINNED] ?? null, manual[OLD_PINNED] ?? null]) : null];
+  if (byTrees(project) && isOpen(project) && !filtering()) {
+    const tree = openTreeKey();
+    parts.push(JSON.stringify(treesOf(project)), tree && own(tree) ? tree : null);
+  }
+  parts.push(chats.length, ...chats.map(chat => textOf(chat)), ...sides.map(side => textOf(side)));
+  return parts;
+}
+// Pinned is drawn from the projects that hold a pin (each as its group is: its project heading, its chats' states and
+// unreads), the projects' order, and its own fold and order.
+function pinnedInputs(shared) {
+  const parts = [shared, pinnedFolded, JSON.stringify([pinnedProjectOrder, manual[PINNED] ?? null, manual[OLD_PINNED] ?? null]),
+    shell.ordered(poly.state.projects).map(project => project.id).join(' ')];
+  for (const project of poly.state.projects) {
+    if (chatsFor(project).some(chat => chat.pinned) || sidesFor(project).some(side => side.pinned)) parts.push(...projectInputs(project, ''));
+  }
+  return parts;
+}
+const keptProject = (project, shared) => keepGroup(project.id, projectInputs(project, shared), () => projectGroup(project));
+// Ages move on with the clock, not with a summary: a group kept is given its rows' ages again at most every 15 s.
+const ageStamp = () => Math.floor(Date.now() / 15000);
+function refreshAges(root) {
+  for (const node of root.querySelectorAll('.chat-row .age')) {
+    const chat = rowChat(node.closest('.chat-row').dataset.chat);
+    const text = chat ? age(chat.updatedAt) : null;
+    if (text !== null && node.textContent !== text) node.textContent = text;
+  }
+}
+// A group drawn before, kept where its inputs are the same and nothing changed it in place since; else drawn again.
+function keepGroup(key, inputs, build) {
+  const old = kept.get(key);
+  let entry;
+  if (old && !old.changed && same(old.inputs, inputs)) {
+    entry = old;
+    for (const [at, drawnEntry] of entry.entries) drawn.set(at, drawnEntry);
+    building?.push(...entry.entries);
+    if (entry.node && entry.stamp !== ageStamp()) { refreshAges(entry.node); entry.stamp = ageStamp(); }
+  } else {
+    const outer = building;
+    building = [];
+    const node = build();
+    entry = { node, inputs, entries: building, stamp: ageStamp(), changed: false };
+    building = outer;
+    building?.push(...entry.entries);
+    if (node) groupKey.set(node, key);
+  }
+  (keeping || kept).set(key, entry);
+  return entry.node;
+}
+// A group changed in place (a row patched, a reorder's move) is drawn again at the next render, with every group it is in.
+function markChanged(node) {
+  for (let at = node; at && at !== list; at = at.parentElement) {
+    const entry = kept.get(groupKey.get(at));
+    if (entry?.node === at) entry.changed = true;
+  }
+}
+// How `wanted` is put in `parent`: not at all where it stands so already; one node at a time where a few groups come or
+// go, moving only what is out of place, so that a node already where it belongs is left as it is (taken out and put back,
+// it would be laid out again and lose its hover and focus); at once where many do. In WebKit, with 50 projects open, a
+// group takes about 1 ms to put in and 2 ms to take out one by one, and the whole list 11 ms to replace at once and 21 ms
+// to lay out again (`lightness-fix-2026-12-09`, `debug-cost`): past 16 groups in and out, at once is the cheaper.
+function placement(parent, wanted) {
+  const current = [...parent.children].filter(node => !node.classList.contains('drop-line'));
+  if (current.length === wanted.length && current.every((node, at) => node === wanted[at])) return { parent, wanted, how: null };
+  const held = new Set(wanted);
+  const here = new Set(current);
+  const bulk = current.filter(node => !held.has(node)).length + wanted.filter(node => !here.has(node)).length > 16;
+  return { parent, wanted, how: bulk ? 'all' : 'some' };
+}
+// Puts what `placement` planned in the page; drop lines stay. One node at a time, the new goes in before what is no longer
+// wanted goes out.
+function place({ parent, wanted, how }) {
+  if (!how) return;
+  if (how === 'all') { parent.replaceChildren(...wanted, ...[...parent.children].filter(node => node.classList.contains('drop-line'))); return; }
+  const held = new Set(wanted);
+  const passed = node => node && (!held.has(node) || node.classList.contains('drop-line'));
+  const after = node => { let next = node.nextElementSibling; while (passed(next)) next = next.nextElementSibling; return next; };
+  let at = parent.firstElementChild;
+  for (const node of wanted) {
+    while (passed(at)) at = at.nextElementSibling;
+    if (at === node) { at = after(at); continue; }
+    // `at` belongs further down: it stays, and is moved there when its turn comes.
+    if (at && after(at) === node) { at = after(node); continue; }
+    parent.insertBefore(node, at);
+  }
+  for (const node of [...parent.children]) if (!held.has(node) && !node.classList.contains('drop-line')) node.remove();
+}
+// The person scrolling the list (`mount`): a wheel's or a trackpad's turn and its glide, whose wheel events WebKit sends,
+// until 100 ms after the last; its scroll bar while held, a press WebKit gives the list itself, not a row.
+let wheeled = -Infinity;
+let barHeld = false;
+const scrolling = () => barHeld || performance.now() - wheeled < 100;
+// The list never moves unless the person scrolls it. Every redraw of it goes through here (one row drawn again in its
+// place by the same rule, `replaceRow`), as CSS scroll anchoring has it in Chrome and Firefox (WebKit has none; the
+// list's own is off, `sidebar.css`, so no browser adds its own): the rows in view are noted, with where each is; after
+// the redraw they are put back where they were, the offset moved by as much as they moved (`shiftOf`): by none for a
+// change among them, by the shift most of them share for a change above them.
+// Not at offset 0, where what comes in above shows, nor while the person scrolls (`scrolling`). The offset is always put
+// back where WebKit pulls it in on its own: it does as soon as laid-out nodes leave, before what replaces them is laid
+// out, to the top for a whole list drawn again. Positions are layout's (`offsetTop`), so a drop's settling glide
+// (`startFlip`) is not taken for a move. The layout is read only for a redraw, never for a drawing that leaves the page
+// as it is.
+function steady(change) {
+  const top = list.scrollTop;
+  const seen = top > 0 && !scrolling() ? inView(top) : [];
+  change();
+  const to = top + shiftOf(seen);
+  if (Math.abs(list.scrollTop - to) >= 0.5) list.scrollTop = to;
+}
+// A node's place in the list's content, whatever the offset or a transform: the list is its rows' offset parent, or
+// that of a section holding them (`styles.css`, `sidebar.css`).
+function topOf(node) {
+  let top = 0;
+  for (let at = node; at && at !== list; at = at.offsetParent) top += at.offsetTop;
+  return top;
+}
+// What a row is drawn for, the same in a group drawn again: its chat, project, tree, Pinned's heading or one of its
+// projects, machine, or Show more; Pinned's rows apart from the same chats' in their projects.
+const ROW_KEYS = ['chat', 'project', 'tree', 'pinnedProjectHead', 'pinnedHead', 'machine', 'more'];
+// The rows in view, the one just above them and the one just below, in the page's order, which is the list's from the top.
+function inView(top) {
+  const rows = [...list.querySelectorAll('[data-nav]')];
+  let first = 0;
+  for (let high = rows.length; first < high;) {
+    const mid = (first + high) >> 1;
+    if (topOf(rows[mid]) + rows[mid].offsetHeight <= top) first = mid + 1; else high = mid;
+  }
+  const end = top + list.clientHeight;
+  const seen = [];
+  for (let at = Math.max(0, first - 1); at < rows.length; at++) {
+    const row = rows[at];
+    const y = topOf(row);
+    seen.push({ row, y, shown: at >= first && y < end, key: ROW_KEYS.find(key => key in row.dataset), pinned: Boolean(row.closest('.pinned-group')) });
+    if (y >= end) break;
+  }
+  return seen;
+}
+// How far the rows in view moved, to be undone. Where the first of them still drawn that moved as the nearest row still
+// drawn above or below it did (within rounding, 2 px; a row gone or moved on its own passed over) stands where it stood,
+// nothing above the view changed and the offset stays: a change in the view alone (a project folded there, a chat
+// archived there) moves the rows below it, as in every browser. Where it moved, something above the view changed, and
+// the offset follows the shift most rows in view share, the first's where as many share another: with a change in the
+// view too, the rows on its smaller side move, above it or below it (a chat in view that sorts away above the view
+// moves the row above its place, not every row below it). None where no row moved with another.
+function shiftOf(seen) {
+  const moves = new Map();
+  const move = at => {
+    if (!moves.has(at)) {
+      const { row, key, pinned, y } = seen[at];
+      const now = list.contains(row) ? row : key ? [...list.querySelectorAll(`[data-nav][data-${key.replace(/[A-Z]/g, letter => `-${letter.toLowerCase()}`)}="${CSS.escape(row.dataset[key])}"]`)]
+        .find(other => Boolean(other.closest('.pinned-group')) === pinned) : null;
+      moves.set(at, now ? topOf(now) - y : null);
+    }
+    return moves.get(at);
+  };
+  const near = (at, step) => { for (let other = at + step; other >= 0 && other < seen.length; other += step) if (move(other) !== null) return move(other); return null; };
+  let first = null;
+  for (let at = 0; at < seen.length && first === null; at++) {
+    if (!seen[at].shown && at + 1 < seen.length) continue;
+    const moved = move(at);
+    if (moved !== null && [near(at, -1), near(at, 1)].some(other => other !== null && Math.abs(other - moved) < 2)) first = moved;
+  }
+  if (first === null || Math.abs(first) < 2) return first ?? 0;
+  const shares = [];
+  for (let at = 0; at < seen.length; at++) {
+    const moved = seen[at].shown ? move(at) : null;
+    if (moved === null) continue;
+    const share = shares.find(one => Math.abs(one.moved - moved) < 2);
+    if (share) share.rows += 1; else shares.push({ moved, rows: 1 });
+  }
+  return shares.length ? shares.reduce((most, one) => (one.rows > most.rows ? one : most)).moved : first;
+}
+// The list drawn from the state: each group kept or drawn again (`keepGroup`), then put in order (`steady`).
 function render() {
-  const savedScroll = list.scrollTop;
   drawn.clear();
+  keeping = new Map();
+  sectionsNext = new Map();
+  placing = [];
   const focused = focusOrigin(document.activeElement);
-  const pinned = pinnedGroup();
+  const shared = sharedInputs();
+  const pinned = keepGroup(PINNED, pinnedInputs(shared), pinnedGroup);
   // While a filter is active, hide projects that have no matching chats.
   const projects = shell.ordered(poly.state.projects).filter(project => !filtering() || sortedChats(project).length);
   const rest = group === 'list' ? [oneList()].filter(Boolean)
-    : group === 'connection' ? connectionGroups(projects) : projects.map(projectGroup);
-  // Build top-level nodes into an array and swap atomically in one `replaceChildren(...nodes)` call while preserving
-  // `list.scrollTop` so redraws never collapse list height to 0 or snap the sidebar back to the top.
+    : group === 'connection' ? connectionGroups(projects, shared) : projects.map(project => keptProject(project, shared));
   const nodes = [];
-  const bulk = selectionBar();
-  if (bulk) nodes.push(bulk);
   if (pinned) nodes.push(pinned);
   // Show unreadable chat logs above projects (suppressed while any filter is active).
-  if (unreadable.length && !filtering()) nodes.push(el('div', { class: 'project unreadable-chats', role: 'group', 'aria-label': "Chats that couldn't be loaded" }, unreadable.map(unreadableRow)));
+  if (unreadable.length && !filtering()) {
+    nodes.push(keepGroup(UNREADABLE, [shared, JSON.stringify(unreadable)],
+      () => el('div', { class: 'project unreadable-chats', role: 'group', 'aria-label': "Chats that couldn't be loaded" }, unreadable.map(unreadableRow))));
+  }
   nodes.push(...(filtering() && !pinned && !rest.length ? [noMatch()] : rest));
-  list.replaceChildren(...nodes);
-  if (list.scrollTop !== savedScroll) list.scrollTop = savedScroll;
+  const plans = [[list, nodes], ...placing].map(([parent, wanted]) => placement(parent, wanted)).filter(plan => plan.how);
+  placing = [];
+  if (plans.length) steady(() => plans.forEach(place));
+  // While chats are selected their bar takes the sort row's place, inside that row's own box (as Gmail's, Drive's and
+  // Finder's selection toolbars take their toolbar's): nothing in the list moves or is covered as it comes and goes.
+  const bar = selectionBar();
+  heading.classList.toggle('selecting', Boolean(bar));
+  if (bar) { if (selectionShown?.isConnected) selectionShown.replaceWith(bar); else heading.append(bar); }
+  else selectionShown?.remove();
+  selectionShown = bar;
+  kept = keeping;
+  keeping = null;
+  sections = sectionsNext;
+  sectionsNext = null;
   if (drag) {
     drag.lastTarget = null;
     drag.lineShown = false;
@@ -1281,7 +1550,7 @@ function render() {
         drag.row = fresh;
         if (fresh.dataset.pinnedProjectHead) unitOf(fresh)?.classList.add('dragging');
         else fresh.classList.add('dragging');
-        if (drag.line) list.append(drag.line);
+        if (drag.line && !drag.line.isConnected) list.append(drag.line);
       } else {
         endDrag();
       }
@@ -1290,7 +1559,6 @@ function render() {
   roving(focused);
   renderHead();
   drawFilter();
-  if (list.scrollTop !== savedScroll) list.scrollTop = savedScroll;
   resumeFlips();
   startTicking();
 }
@@ -1309,7 +1577,6 @@ function rowLike(old) {
 // WAI-ARIA roving tabindex: one tree row accepts Tab, arrow keys move between rows.
 function roving(focused = null) {
   const rows = [...list.querySelectorAll('[data-nav]')];
-  rows.forEach(row => { row.tabIndex = -1; });
   const pick = (focused?.chat && (rows.find(row => row.dataset.chat === focused.chat
       && Boolean(row.closest('.pinned-group')) === Boolean(focused.inPinned)
       && (!focused.projectId || row.closest('.project[data-id]')?.dataset.id === focused.projectId))
@@ -1318,7 +1585,8 @@ function roving(focused = null) {
     || (focused?.pinnedHead && rows.find(row => 'pinnedHead' in row.dataset))
     || (focused?.project && rows.find(row => row.dataset.project === focused.project))
     || rows.find(row => row.classList.contains('selected')) || rows[0];
-  if (pick) pick.tabIndex = 0;
+  // Written only where it changes, so the rows kept as they were are not touched.
+  for (const row of rows) { const index = row === pick ? 0 : -1; if (row.tabIndex !== index) row.tabIndex = index; }
   if (focused && pick && list.contains(document.activeElement) === false && document.activeElement === document.body) pick.focus({ preventScroll: true });
 }
 // Only unmodified arrow keys belong to the tree; modified arrows (e.g. ⌥⌘←/→) fall through to app shortcuts.
@@ -1336,14 +1604,25 @@ export function treeKeys(event) {
   event.preventDefault();
   return true;
 }
-// Preserve keyboard focus (including focus inside a row's ⋯ button) and sidebar scroll when replacing a row in place.
+// Preserve keyboard focus (including focus inside a row's ⋯ button) and the rows in view when replacing a row in place.
+// Its group is drawn whole again at the next render (`markChanged`). What `steady` would find, without reading every row
+// in view (a working chat's row and its project's are drawn again at each of its changes): one row drawn again where it
+// stood moves the rows in view only where it lies wholly above them, by as much as its height changed; the offset WebKit
+// pulls in, where the row is within the list's last screen, is put back. The layout is read after only for those two.
 function replaceRow(old, fresh) {
-  const savedScroll = list ? list.scrollTop : 0;
   const hadFocus = old.contains(document.activeElement);
   fresh.tabIndex = old.tabIndex;
+  markChanged(old);
+  const top = list.scrollTop;
+  const height = old.offsetHeight;
+  const above = top > 0 && !scrolling() && topOf(old) + height <= top;
+  const last = height > list.scrollHeight - list.clientHeight - top - 1;
   old.replaceWith(fresh);
+  if (above || last) {
+    const to = top + (above ? fresh.offsetHeight - height : 0);
+    if (Math.abs(list.scrollTop - to) >= 0.5) list.scrollTop = to;
+  }
   if (hadFocus) fresh.focus({ preventScroll: true });
-  if (list && list.scrollTop !== savedScroll) list.scrollTop = savedScroll;
 }
 function redrawGroup(key) {
   // Pinned section changes can add or remove the section header, so redraw the full list.
@@ -1351,13 +1630,18 @@ function redrawGroup(key) {
   const entry = drawn.get(key);
   const project = key === LIST ? null : shell.projectById(key);
   if (!entry || (key !== LIST && !project)) { render(); return; }
-  const savedScroll = list.scrollTop;
   const focused = entry.group.contains(document.activeElement) ? focusOrigin(document.activeElement) : null;
   const fresh = key === LIST ? oneList() : projectGroup(project);
   if (!fresh) { render(); return; }
-  entry.group.replaceWith(fresh);
+  steady(() => entry.group.replaceWith(fresh));
+  // A project's group kept by `render` is kept as drawn now, with what it is drawn from now: whatever node it held, the
+  // one in the page for this key is `fresh`, and a kept entry must never point at a node that has left the list.
+  const held = kept.get(key);
+  if (project && held) {
+    Object.assign(held, { node: fresh, inputs: projectInputs(project, sharedInputs()), entries: [[key, drawn.get(key)]], stamp: ageStamp(), changed: false });
+    groupKey.set(fresh, key);
+  } else markChanged(fresh);
   roving(focused);
-  if (list.scrollTop !== savedScroll) list.scrollTop = savedScroll;
 }
 // Snapshot rendered row IDs and worktree headings for a group to detect order/heading changes.
 const shownIds = key => (key === PINNED ? (!filtering() && pinnedFolded ? [] : pinnedChats().map(chat => chat.id))
@@ -1420,10 +1704,9 @@ function onSummary(summary, previous) {
         const pRow = list.querySelector(`.project-row[data-project="${CSS.escape(project.id)}"]`);
         if (pRow) replaceRow(pRow, projectRow(project));
       }
-      drawActivity();
       startTicking();
     }
-    if (tagsChanged) { drawTags(); if (filterPop?.matches(':popover-open')) drawFilterPop(); }
+    if (sideStateChanged || tagsChanged) countsSoon();
     return;
   }
   takePin(summary, previous);
@@ -1446,7 +1729,7 @@ function onSummary(summary, previous) {
     ? [PINNED, ...(showPinnedInProjects || (group !== 'list' && project && onlyPinned(project)) ? [group === 'list' ? LIST : summary.project] : [])]
     : [group === 'list' ? LIST : summary.project];
   if (!project || !drawn.has(keys[0])) { render(); return; }
-  if (summary.archived || (keys.includes(PINNED) && (pinnedFolded || stale(PINNED)))) { render(); drawActivity(); return; }
+  if (summary.archived || (keys.includes(PINNED) && (pinnedFolded || stale(PINNED)))) { render(); return; }
   for (const key of keys) {
     const entry = drawn.get(key);
     if (!entry) continue;
@@ -1462,9 +1745,15 @@ function onSummary(summary, previous) {
     const activeTree = openTreeKey();
     for (const row of list.querySelectorAll('.tree-row')) row.classList.toggle('current', row.dataset.tree === activeTree);
   }
-  drawActivity();
-  drawTags();
+  countsSoon();
   startTicking();
+}
+// What the counts show (Activity, the tag strip's chips, Filter's while open), drawn again at most once a frame however
+// many summaries come in it, after all of them (`counts`).
+let countsFrame = 0;
+function countsSoon() {
+  if (countsFrame) return;
+  countsFrame = requestAnimationFrame(() => { countsFrame = 0; drawActivity(); drawTags(); });
 }
 // Explicit Mark as unread / Mark as read (⇧⌘U): tracks `markedOpen` so marking the active chat unread stays unread
 // across window focus returns until the user navigates to it again.
@@ -1643,6 +1932,9 @@ function placeBefore(row, target, after) {
   const unit = unitOf(row);
   const anchor = unitOf(target);
   anchor.parentElement.insertBefore(unit, after ? anchor.nextSibling : anchor);
+  // Rows moved within a group: it is drawn again at the next render. Projects moved among the list's groups are put back
+  // in the list's order by the render itself (`place`).
+  markChanged(anchor.parentElement);
 }
 // Resolve a group's key in the user's manual order (`manual`), and enumerate all its member chats.
 function orderKeyOf(container) {
@@ -2159,16 +2451,26 @@ function setGroup(next) {
   poly.store.set('chat-group', next);
   render();
 }
+// The list's head is drawn again at each render and each count's change, each part only where what it shows changed
+// (`headDrawn`), so that an `index` or a summary leaves it, and its layout, as it was.
+const headDrawn = new Map();
+const headChanged = (part, inputs) => {
+  const text = JSON.stringify(inputs);
+  if (headDrawn.get(part) === text) return false;
+  headDrawn.set(part, text);
+  return true;
+};
 function drawViewSwitch() {
   if (!viewSwitch) return;
   const groups = GROUPS.filter(([key]) => key !== 'connection' || group === 'connection' || (poly.state.connections || []).length);
+  if (!headChanged('views', [group, groups.length])) return;
   viewSwitch.replaceChildren(...groups.map(([key, words, title]) => el('button', {
     type: 'button', class: 'view-choice', role: 'radio', 'aria-checked': String(group === key), title, onclick: () => setGroup(key),
   }, words)));
 }
 // The sort's value in words at the list's head; its menu: Sort chats, Order projects (where projects are listed), and Display.
 function drawSort() {
-  if (!sortButton) return;
+  if (!sortButton || !headChanged('sort', sort)) return;
   sortButton.replaceChildren(icon('sort'), el('span', { class: 'view-sort-words' }, SORTS.find(([key]) => key === sort)?.[1] || 'Last updated'), icon('chevron-down'));
 }
 function syncSet(target, key) {
@@ -2287,30 +2589,8 @@ function sortMenu(anchor) {
 }
 // Count how many sidebar-visible, non-archived chats (including pinned or shown working side chats) carry each tag.
 const sidebarSides = project => sidesFor(project).filter(side => !side.archived && (side.pinned || (showWorkingSides && (runs(side) || side.waitingFor || unread.has(side.id)))));
-function tagCounts() {
-  const counts = new Map();
-  for (const project of poly.state.projects) {
-    const seen = new Set();
-    for (const chat of [...chatsFor(project), ...sidebarSides(project)]) {
-      if (seen.has(chat.id) || chat.archived || !listed(chat)) continue;
-      seen.add(chat.id);
-      for (const id of chat.tags || []) counts.set(id, (counts.get(id) || 0) + 1);
-    }
-  }
-  return counts;
-}
-function untaggedCount() {
-  let count = 0;
-  for (const project of poly.state.projects) {
-    const seen = new Set();
-    for (const chat of [...chatsFor(project), ...sidebarSides(project)]) {
-      if (seen.has(chat.id) || chat.archived || !listed(chat)) continue;
-      seen.add(chat.id);
-      if (!(chat.tags || []).length) count += 1;
-    }
-  }
-  return count;
-}
+const tagCounts = () => counts().tags;
+const untaggedCount = () => counts().untagged;
 function stateCounts() {
   const counts = { needs: 0, running: 0, unread: 0 };
   const seen = new Set();
@@ -2502,13 +2782,16 @@ function tagMatchPill() {
 function drawTags() {
   if (!tagBar) return;
   const tags = poly.state.settings?.tags || [];
-  tagBar.hidden = !tags.length || !showTagBar;
-  if (tagBar.hidden) {
+  const hide = !tags.length || !showTagBar;
+  if (tagBar.hidden !== hide) tagBar.hidden = hide;
+  if (hide) {
     tagBarState = null;
     overflowTagIds.clear();
+    headDrawn.delete('tags');
     return;
   }
   const counts = tagCounts();
+  if (!headChanged('tags', [tags, [...counts], [...filters.tags], tagMatch])) return;
   const realSelected = tags.filter(tag => filters.tags.has(tag.id));
   const orderedTags = [...realSelected, ...tags.filter(tag => !filters.tags.has(tag.id))];
   const chips = orderedTags.map(tag => {
@@ -2536,13 +2819,23 @@ function drawTags() {
   }, icon('plus'));
   tagBar.replaceChildren(...[...chips, overflowButton, matchChip, addChip].filter(Boolean));
   tagBarState = { orderedTags, counts, chips, matchChip, overflowButton, addChip };
-  fitTagBar();
+  fitTagsSoon();
+}
+// The chips that fit, measured before the next frame is drawn rather than at once, so that drawing them reads no layout:
+// the frame would lay them out anyway, and several draws in one frame are measured once.
+let fitFrame = 0;
+function fitTagsSoon() {
+  if (fitFrame) return;
+  fitFrame = requestAnimationFrame(() => { fitFrame = 0; if (fitTagBar()) drawActiveFilters(); });
 }
 // Honest Active Filter strip: renders removable pills for every active filter (skipping real tags already visibly shown
 // in the tag strip right above, while always surfacing hidden/overflow tags, Untagged, states, agents, and scope); the
 // text is shown, and cleared, in the filter field above it.
 function drawActiveFilters() {
   if (!activeFilters) return;
+  const tagsShown = (poly.state.settings?.tags || []).filter(tag => filters.tags.has(tag.id)).map(tag => [tag.id, tag.name, tag.color, overflowTagIds.has(tag.id)]);
+  if (!headChanged('active', [filtering(), isActivityOn(), [...filters.states], [...filters.agents].map(id => [id, (poly.state.agents || []).find(agent => agent.id === id)?.name]),
+    tagsShown, showTagBar, Boolean(tagBar?.hidden), filters.tags.has(NO_TAG), tagMatch, generalOnly])) return;
   if (!filtering()) { activeFilters.hidden = true; activeFilters.replaceChildren(); return; }
   const pills = [];
   if (isActivityOn()) {
@@ -2623,7 +2916,7 @@ function placeFilterPop() {
 }
 function drawFilterPop() {
   if (!filterPop) return;
-  if (filterFieldClear) filterFieldClear.hidden = !filterField.value;
+  if (filterFieldClear && filterFieldClear.hidden !== !filterField.value) filterFieldClear.hidden = !filterField.value;
   if (!filterPop.matches(':popover-open')) return;
   const activeKey = filterPop.contains(document.activeElement) ? document.activeElement?.dataset?.filterKey || null : null;
   const sections = [];
@@ -2718,6 +3011,8 @@ function drawActivity(refreshPop = true) {
   if (!activityButton) return;
   const on = isActivityOn();
   const { count, tone } = activityCount();
+  if (refreshPop && filterPop?.matches(':popover-open')) drawFilterPop();
+  if (!headChanged('activity', [on, count, tone, keyOf('view.activity')])) return;
   activityButton.classList.toggle('filled', on);
   activityButton.setAttribute('aria-pressed', String(on));
   activityButton.dataset.attention = tone;
@@ -2726,22 +3021,24 @@ function drawActivity(refreshPop = true) {
   const words = on ? 'Show every chat' : count ? `Show only the ${count} ${count === 1 ? 'chat that needs you, works or is unread' : 'chats that need you, work or are unread'}` : 'Show only chats that need you, work or are unread';
   activityButton.title = `${words}${key ? ` ${key}` : ''}`;
   activityButton.setAttribute('aria-label', words);
-  if (refreshPop && filterPop?.matches(':popover-open')) drawFilterPop();
 }
 function drawFilter() {
   if (!filterButton) return;
   const on = filterBadgeCount();
-  filterButton.classList.toggle('filled', on > 0);
-  filterButton.replaceChildren(icon('filter'), ...(on ? [el('span', { class: 'filter-count' }, String(on))] : []));
-  const words = on ? `Filter chats (${on} on)` : 'Filter chats';
-  filterButton.title = words;
-  filterButton.setAttribute('aria-label', words);
+  if (headChanged('filter', on)) drawFilterButton(on);
   drawActivity(false);
   drawViewSwitch();
   drawSort();
   drawTags();
   drawActiveFilters();
   drawFilterPop();
+}
+function drawFilterButton(on) {
+  filterButton.classList.toggle('filled', on > 0);
+  filterButton.replaceChildren(icon('filter'), ...(on ? [el('span', { class: 'filter-count' }, String(on))] : []));
+  const words = on ? `Filter chats (${on} on)` : 'Filter chats';
+  filterButton.title = words;
+  filterButton.setAttribute('aria-label', words);
 }
 // Filter's State, Agent, Tags and Scope, under the field (the funnel; the field itself is always shown).
 function openFilter() {
@@ -2974,8 +3271,21 @@ export function mount() {
     if (fitTagBar()) drawActiveFilters();
   });
   tagObserver.observe(tagBar);
+  // Esc on a row or on the selection's bar clears the selection (VS Code's `list.clear`), before Esc reaches the chat,
+  // where it would stop a running turn; the sort row comes back.
+  clearsSelection = event => {
+    if (event.key !== 'Escape' || !selection.size || event.defaultPrevented || event.shiftKey || event.metaKey || event.ctrlKey || event.altKey) return false;
+    event.preventDefault();
+    selection.clear();
+    render();
+    return true;
+  };
+  heading.addEventListener('keydown', event => { if (event.target.closest?.('.sidebar-selection')) clearsSelection(event); });
   listHead = el('div', { class: 'list-head' }, viewSwitch, heading, filterBox, tagBar, activeFilters);
   list = el('div', { class: 'project-list', role: 'tree', 'aria-label': 'Chats', 'aria-multiselectable': 'true' });
+  list.addEventListener('wheel', () => { wheeled = performance.now(); }, { passive: true });
+  list.addEventListener('pointerdown', event => { barHeld = event.target === list; });
+  for (const type of ['pointerup', 'pointercancel']) window.addEventListener(type, () => { barHeld = false; }, true);
   const historyHost = el('div', { class: 'history', hidden: true });
   const body = el('div', { class: 'side-body' }, listHead, list, historyHost);
   const lowerHost = el('div', { class: 'lower-scroll' });
@@ -3091,6 +3401,7 @@ export function mount() {
       return;
     }
     if (treeKeys(event)) return;
+    if (clearsSelection(event)) return;
     // Pinned's header folds as a machine's row does (→, ←), and on Return or Space, as the button it was.
     if ('pinnedHead' in row.dataset) {
       const folded = !filtering() && pinnedFolded;
@@ -3242,6 +3553,8 @@ export function mount() {
     if (event?.key) syncPref(event.key);
   });
   poly.on('connection', render);
+  // The rows' agent marks are drawn from the agents read beside the list (`sharedInputs`): drawn again as they come.
+  poly.on('agents', render);
   poly.on('connection', refreshConnectionColors);
   // Refresh displayed shortcut labels once the initial index loads and whenever shortcuts change.
   const firstIndex = poly.on('index', () => { firstIndex(); drawKeys(); });
@@ -3290,6 +3603,6 @@ export function mount() {
     });
   }
   // Refresh relative chat ages (including pinned side chats) on window focus rather than running a periodic timer.
-  window.addEventListener('focus', () => { for (const row of list.querySelectorAll('.chat-row')) { const chat = rowChat(row.dataset.chat); const node = row.querySelector('.age'); if (chat && node) node.textContent = age(chat.updatedAt); } });
+  window.addEventListener('focus', () => refreshAges(list));
   render();
 }

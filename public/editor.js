@@ -420,6 +420,25 @@ export async function createEditor(parent, { text, path = '', nonce, onChange, o
       jumpFrame = requestAnimationFrame(() => { jumpFrame = 0; if (!place) keepPlace(); });
       view.focus();
     },
+    // The line at the top of the view; null while it does not show.
+    topLine() {
+      if (!scroller.clientHeight) return null;
+      const block = view.lineBlockAtHeight(scroller.getBoundingClientRect().top - view.documentTop);
+      return view.state.doc.lineAt(block.from).number;
+    },
+    // A Markdown file's drawn page left at a line (`final-files/pane.js` `view`): that line at the top, the place kept
+    // from then on as `goto` keeps one; with `caret`, the caret at its start and the focus here (a double-click there).
+    showLine(number, caret = false) {
+      place = null;
+      hidden = false;
+      endSeq += 1;
+      cancelAnimationFrame(jumpFrame);
+      const doc = view.state.doc;
+      const line = doc.line(Math.min(Math.max(1, Math.floor(number)), doc.lines));
+      view.dispatch({ ...(caret ? { selection: { anchor: line.from } } : {}), effects: cm.EditorView.scrollIntoView(line.from, { y: 'start' }) });
+      jumpFrame = requestAnimationFrame(() => { jumpFrame = 0; if (!place) keepPlace(); });
+      if (caret) view.focus();
+    },
     gotoLine: () => cm.gotoLine(view),
     selection: () => selected(view),
     remeasure: () => view.requestMeasure(),

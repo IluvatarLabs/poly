@@ -1171,7 +1171,7 @@
           "id": "code-256k",
           "label": "Coding Plan, 256K context",
           "page": "https://www.kimi.com/code/docs/en/third-party-tools/claude-code.html",
-          "read": "2026-12-06",
+          "read": "2026-12-09",
           "keyIn": "ANTHROPIC_API_KEY",
           "keyPage": "https://www.kimi.ai/code/console",
           "notes": [
@@ -1181,6 +1181,7 @@
           "env": {
             "ANTHROPIC_BASE_URL": "https://api.kimi.ai/coding/",
             "ANTHROPIC_MODEL": "k3.1-pro",
+            "ANTHROPIC_DEFAULT_FABLE_MODEL": "k3.1-pro",
             "ANTHROPIC_DEFAULT_OPUS_MODEL": "k3.1-pro",
             "ANTHROPIC_DEFAULT_SONNET_MODEL": "k3.1-pro",
             "ANTHROPIC_DEFAULT_HAIKU_MODEL": "k3.1-pro",
@@ -1193,7 +1194,7 @@
           "id": "code-1m",
           "label": "Coding Plan, 1M context",
           "page": "https://www.kimi.com/code/docs/en/third-party-tools/claude-code.html",
-          "read": "2026-12-06",
+          "read": "2026-12-09",
           "keyIn": "ANTHROPIC_API_KEY",
           "keyPage": "https://www.kimi.ai/code/console",
           "notes": [
@@ -1203,6 +1204,7 @@
           "env": {
             "ANTHROPIC_BASE_URL": "https://api.kimi.ai/coding/",
             "ANTHROPIC_MODEL": "k3.1-pro[1m]",
+            "ANTHROPIC_DEFAULT_FABLE_MODEL": "k3.1-pro[1m]",
             "ANTHROPIC_DEFAULT_OPUS_MODEL": "k3.1-pro[1m]",
             "ANTHROPIC_DEFAULT_SONNET_MODEL": "k3.1-pro[1m]",
             "ANTHROPIC_DEFAULT_HAIKU_MODEL": "k3.1-pro[1m]",
@@ -1215,7 +1217,7 @@
           "id": "platform",
           "label": "Open Platform",
           "page": "https://platform.kimi.ai/docs/guide/claude-code-kimi.md",
-          "read": "2026-12-05",
+          "read": "2026-12-09",
           "keyIn": "ANTHROPIC_AUTH_TOKEN",
           "keyPage": "https://platform.kimi.ai/console/api-keys",
           "notes": [
@@ -1228,6 +1230,7 @@
             "ANTHROPIC_DEFAULT_OPUS_MODEL": "kimi-k3[1m]",
             "ANTHROPIC_DEFAULT_SONNET_MODEL": "kimi-k3[1m]",
             "ANTHROPIC_DEFAULT_HAIKU_MODEL": "kimi-k3[1m]",
+            "ANTHROPIC_DEFAULT_FABLE_MODEL": "kimi-k3[1m]",
             "CLAUDE_CODE_SUBAGENT_MODEL": "kimi-k3[1m]",
             "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "1000000"
           }
@@ -1301,7 +1304,7 @@
               {
                 "slug": "k3.1-pro-highspeed",
                 "display_name": "K3.1 Pro Highspeed",
-                "description": "K3.1 Pro Highspeed, 1M context",
+                "description": "K3.1 Pro Highspeed, 1M context · Pro plan and above (Allegretto and above)",
                 "default_reasoning_level": "high",
                 "supported_reasoning_levels": [
                   {
@@ -1411,7 +1414,7 @@
               {
                 "slug": "k3.1-pro-highspeed",
                 "display_name": "K3.1 Pro Highspeed",
-                "description": "K3.1 Pro Highspeed, 1M context",
+                "description": "K3.1 Pro Highspeed, 1M context · Pro plan and above (Allegretto and above)",
                 "default_reasoning_level": "high",
                 "supported_reasoning_levels": [
                   {
@@ -1489,7 +1492,7 @@
     },
     {
       "id": "minimax",
-      "name": "MiniMax",
+      "name": "MiniMax M Plan",
       "claude": [
         {
           "id": "m-plan",
@@ -1828,7 +1831,7 @@
     },
     {
       "id": "zai",
-      "name": "Z.ai",
+      "name": "Z.AI Coding Plan",
       "earns": {
         "link": "https://z.ai/subscribe?ic=LNBESCDY5H",
         "gives": "10% off your first GLM Coding Plan subscription",

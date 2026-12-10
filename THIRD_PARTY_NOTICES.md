@@ -750,3 +750,10 @@ https://code.claude.com/docs/en/legal-and-compliance.", its `LICENSE.md`); `node
 2012-2015, Christopher Jeffrey, Copyright (c) 2016, Daniel Imms, and Copyright (c) 2018 - present Microsoft Corporation;
 and, for development (`npm run typecheck`), `typescript` 5.9.3, Apache-2.0, Microsoft Corp., and `@types/node` 26.6.6,
 MIT, Copyright (c) Microsoft Corporation.
+
+## atomic-editor (the Live Markdown view's lists)
+
+`public/final-files/markdown-preview.js` copies, adapted to plain JavaScript, atomic-editor's list drawing: its bullet and
+task-box widgets, list indentation and the `ListMark` and `TaskMarker` cases of `src/inline-preview.ts`, and the list
+rules of `src/styles/inline-preview.css`, at commit `b6ed65f` (v0.6.2). Source: https://github.com/kenforthewin/atomic-editor.
+MIT License, Copyright (c) 2026 Kenny Bergquist; the full notice is in the copied section's header comment.

@@ -10,6 +10,24 @@ export function createCards(view) {
   const { poly, make, button } = view;
   const node = make('div', 'cards');
   let built = new Map();
+  // Every card that takes the keys answers no ⏎ or digit for its first 150 ms, so a key already on its way as it appears
+  // (a message's first character typed into the empty box, a Return) answers nothing. 150 ms is Claude Code's own hold
+  // (2.1.318 `OO=150`, as the 0.3.4 review read it), which it keeps only for a dialog that replaces or follows close on
+  // another, changes, or shows as typing stops, and for Esc too; Poly holds every arriving card, never Esc. Esc denies at
+  // once, and ⏎ on a Deny that has the focus (`defaultDeny`) still denies; a digit typed into a field, or on a card no
+  // digit answers (a plan, `defaultDeny`: `digits`), goes where it went before.
+  const HOLD_MS = 150;
+  let held = null;
+  node.addEventListener('keydown', event => {
+    if (!held || performance.now() - held.at >= HOLD_MS || !held.card.node.contains(event.target)) return;
+    if (event.shiftKey || event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return;
+    const digit = /^[1-9]$/.test(event.key);
+    if (event.key !== 'Enter' && !digit) return;
+    if (event.key === 'Enter' && event.target.closest?.('.card-deny')) return;
+    if (digit && (held.card.digits === false || event.target.closest?.('textarea, input[type="text"], input[type="password"]'))) return;
+    event.preventDefault();
+    event.stopPropagation();
+  }, true);
   // Lazy-load the card builders (`final-tasks/cards.js`) on the first card a chat needs.
   let builders = null, loading = null, latest = null;
   const load = () => (loading ||= import('./final-tasks/cards.js').then(module => { builders = module.cardBuilders(view, { planActions, hooksRead }); })
@@ -54,11 +72,14 @@ export function createCards(view) {
     return actions;
   }
 
-  // Whether the user is currently typing: the composer has text, or focus is in another text input.
+  // Whether the user is currently typing: the composer has text, or focus is in another text input. The rich box
+  // (`final-compose/rich.js`) holds its words in its editor, not in a field's value; empty, it is not typing either.
   function typing() {
     const active = document.activeElement;
     if (!active || active === document.body) return false;
     if (active.classList?.contains('composer-input')) return Boolean(active.value.trim());
+    const rich = active.closest?.('.composer-rich');
+    if (rich) return Boolean(rich.textContent.trim());
     return Boolean(active.closest?.('input, textarea, [contenteditable="true"], .xterm, .cm-editor'));
   }
 
@@ -149,7 +170,9 @@ export function createCards(view) {
     if (target) requestAnimationFrame(() => {
       if (!target.node.isConnected) return;
       if (target === fresh) view.reveal?.(target.node);
-      if (!typing()) target.focus();
+      if (typing()) return;
+      target.focus();
+      held = { card: target, at: performance.now() };
     });
   }
   // Esc denies a waiting approval regardless of focus: the focused card if any, otherwise the first waiting approval.
