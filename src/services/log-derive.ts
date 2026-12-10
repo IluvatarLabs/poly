@@ -185,7 +185,8 @@ export interface TurnInfo {
   end: Of<'turn-end'> | null;
   text: string | null;
   images?: string[];
-  rewound?: boolean;
+  /** The point the turn's session was taken back to as it started (`Derived.rewind`): an edited message's turn, or the first after a rewind. */
+  rewound?: { keep: string; drop: string };
   added?: boolean;
 }
 
@@ -204,6 +205,8 @@ export interface Derived {
   notes: string;
   edits: Partial<Record<Agent, string>>;
   restore: Of<'restore'> | null;
+  /** Sessions only the process that opened them can go on in: an ACP agent's with no `session/load` or `session/resume`. */
+  unresumable: Set<string>;
 }
 
 type Fresh = Pick<AgentState, 'session' | 'cache' | 'context' | 'totals' | 'spend'>;
@@ -270,7 +273,7 @@ export const followUpsOf = (value: unknown): FollowUp[] => (Array.isArray(value)
 export function derive(records: LogRecord[], withdraw: string | null = null): Derived {
   const d: Derived = {
     selection: null, agents: {}, options: {}, lastTurn: {}, held: {}, own: {}, plan: null, turns: [], used: new Set(),
-    withdrawn: withdrawnOf(records, withdraw), rewind: {}, notes: '', edits: {}, restore: null,
+    withdrawn: withdrawnOf(records, withdraw), rewind: {}, notes: '', edits: {}, restore: null, unresumable: new Set(),
   };
   const decided = new Map<Agent, string>();
   for (const agent of AGENTS) stateOf(d, agent);
@@ -298,7 +301,11 @@ export function derive(records: LogRecord[], withdraw: string | null = null): De
     const agent = was.rec.agent;
     const kept = d.lastTurn[agent];
     const keep = kept ? byId.get(kept.turn)?.end?.anchor ?? null : null;
-    if (keep && was.anchor) d.rewind[agent] = { keep, drop: was.anchor };
+    // Claude goes back by the kept turn's point alone (`resumeSessionAt`), as Claude Code's own rewind restores the
+    // conversation to before the message picked and resumes from there (`--resume-session-at <message id>`, CLI 2.1.340):
+    // a turn stopped before its CLI reported a reply has no point of its own, and needs none. Codex reverts the withdrawn
+    // turn by its own id (`thread/revert`, `drop`), so without it the session goes.
+    if (keep && (was.anchor || agent === 'claude')) d.rewind[agent] = { keep, drop: was.anchor ?? '' };
     else {
       delete d.rewind[agent];
       leave(agent);
@@ -328,7 +335,7 @@ export function derive(records: LogRecord[], withdraw: string | null = null): De
         if (record.type === 'selection') break;
         const info: TurnInfo = { rec: record, end: null, text: null };
         if (d.rewind[agent]) {
-          if (record.session === 'resume') info.rewound = true;
+          if (record.session === 'resume') info.rewound = d.rewind[agent];
           delete d.rewind[agent];
         }
         // The point a side chat's fork of its source's session starts from (`forkAt`), which its first turn takes as any
@@ -345,6 +352,7 @@ export function derive(records: LogRecord[], withdraw: string | null = null): De
       case 'session': {
         stateOf(d, record.agent).session = record.id;
         if (record.own) d.own[record.agent] = record.own;
+        if (record.unresumable) d.unresumable.add(record.id);
         break;
       }
       case 'message': {
@@ -381,7 +389,16 @@ export function derive(records: LogRecord[], withdraw: string | null = null): De
           if (record.cache) state.cache = record.cache;
           if (record.spend) state.spend = record.spend;
         }
-        if (info.rewound && record.status !== 'completed') leave(info.rec.agent);
+        // A turn begun on a session taken back to a kept point that did not complete (Stop, Quit, a failure). Claude's: where
+        // Claude Code wrote a reply on the new branch (`anchor`), it wrote the turn's message before it, and its own resume
+        // goes on from that branch's last entry, as it does after any cut turn, so the session is kept as it stands; with no
+        // reply, the turn may never have reached the session, whose own resume would then go on from the withdrawn turn, so
+        // the next turn goes back to the same point and is given this one as missed (`decide`). Either way the session
+        // stays. Codex's, whose thread was reverted as the turn began (`thread/revert`), is not kept.
+        if (info.rewound && record.status !== 'completed' && !(record.status === 'failed' && record.error?.category === 'session-gone')) {
+          if (info.rec.agent !== 'claude') leave(info.rec.agent);
+          else if (!record.anchor) d.rewind.claude = info.rewound;
+        }
         break;
       }
       case 'rewind':
@@ -418,30 +435,51 @@ export function derive(records: LogRecord[], withdraw: string | null = null): De
   return d;
 }
 
-export function sessionFor(d: Derived, selection: Selection): { session: SessionMode; why: string; brief: BriefKind; sessionId: string | null } {
+/**
+ * Whether a turn's CLI has said its session holds the chat to that turn's end: the turn completed, no message of the
+ * person's was added while it ran, and it was a send, a Continue, a switch at a limit or an import, each a turn given what
+ * its session lacked ("Missed": a review or a turn the agent began itself delivers nothing missed).
+ */
+const settledTurn = (info: TurnInfo): boolean =>
+  info.end?.status === 'completed' && !info.added && ['send', 'continue', 'limit', 'import'].includes(info.rec.cause);
+
+/**
+ * What of the chat's processes and sessions the log does not say (`engine.ts` `reach`): `borrowed`, sessions the chat holds
+ * only to fork, never to resume in place (a side chat's main chat's session); `live`, the agent whose live process of the
+ * chat `give` would hand the turn as it is, on its own session (`keeps`).
+ */
+export interface Reach { borrowed?: ReadonlySet<string>; live?: ReadonlySet<Agent> }
+
+/** Which session the agent's next turn uses, and what it is given. */
+export function sessionFor(d: Derived, selection: Selection, reach: Reach = {}): { session: SessionMode; why: string; brief: BriefKind; sessionId: string | null } {
   const state = stateOf(d, selection.agent);
   if (isTranscript(state.session)) return { session: 'resume', why: 'same-agent', brief: 'none', sessionId: state.session };
-  if (!state.session) return { session: 'new', why: 'no-session', brief: d.turns.length ? 'full' : 'none', sessionId: null };
+  if (!state.session || reach.borrowed?.has(state.session)) return { session: 'new', why: 'no-session', brief: d.turns.length ? 'full' : 'none', sessionId: null };
+  // An ACP session its agent cannot open again (`unresumable`): only its own live process goes on in it, on the agent's
+  // own next turn that the process takes as it is (`Reach.live`); otherwise (a return, a process that has ended or that
+  // the turn would end) a new session, given the whole note, never a resume that its agent would refuse.
+  if (d.unresumable.has(state.session) && !(d.turns.at(-1)?.rec.agent === selection.agent && reach.live?.has(selection.agent))) {
+    return { session: 'new', why: 'no-resume', brief: 'full', sessionId: null };
+  }
   // A change of provider starts a fresh session (like giving back a CLI's own settings): where the agent's last turn
   // ran on another provider than its next would (`providerChanged`), a new session starts with the full switch note.
+  // Codex resumes a thread begun on a provider defined for one process only where that provider is defined (Codex
+  // 0.167.0 `app-server/src/config_manager.rs:584-594`).
   const last = d.lastTurn[selection.agent];
   if (providerChanged(last, selection)) return { session: 'new', why: 'provider', brief: 'full', sessionId: null };
+  // A Codex thread whose own settings are not known, where this turn gives them back ("Back to the CLI's own"): a new
+  // session, whose start names them; on its own agent's turn and on a return alike.
+  if (selection.agent === 'codex' && !d.own.codex && Object.values(toGiveBack(
+    { mode: selection.access, approvalPolicy: selection.approval, model: selection.model, effort: selection.effort }, d.held.codex ?? null,
+  )).some(Boolean)) {
+    return { session: 'new', why: 'own-settings', brief: 'full', sessionId: null };
+  }
   if (d.turns.at(-1)?.rec.agent === selection.agent) {
-    if (selection.agent === 'codex' && !d.own.codex && Object.values(toGiveBack(
-      { mode: selection.access, approvalPolicy: selection.approval, model: selection.model, effort: selection.effort }, d.held.codex ?? null,
-    )).some(Boolean)) {
-      return { session: 'new', why: 'own-settings', brief: 'full', sessionId: null };
-    }
-    const last = d.turns.at(-1)!;
-    const settled = last.end?.status === 'completed' && !last.added && ['send', 'continue', 'limit', 'import'].includes(last.rec.cause);
-    return { session: 'resume', why: 'same-agent', brief: isNative(selection.agent) && !settled ? 'delta' : 'none', sessionId: state.session };
+    return { session: 'resume', why: 'same-agent', brief: isNative(selection.agent) && !settledTurn(d.turns.at(-1)!) ? 'delta' : 'none', sessionId: state.session };
   }
-  const cache = state.cache;
-  if (selection.agent === 'claude' && last && last.model === selection.model && last.effort === selection.effort
-    && cache && Date.now() - Date.parse(cache.readAt) < cache.ttlMs) {
-    return { session: 'resume', why: 'warm-cache', brief: 'delta', sessionId: state.session };
-  }
-  return { session: 'new', why: 'other-agent', brief: 'full', sessionId: null };
+  // A return after another agent: the agent's own session, resumed, warm or cold and whatever its model or effort, told
+  // what it missed (`decide`): a switch never starts a new chat's session where the agent's own can go on.
+  return { session: 'resume', why: 'return', brief: 'delta', sessionId: state.session };
 }
 
 export const carriedRecord = (record: LogRecord): boolean =>
@@ -529,14 +567,51 @@ export function splitTurnPatch(patch: string): { inside: string; skipped: string
 export const keptRecord = (record: LogRecord): LogRecord => (record.type === 'step' && record.output !== null && record.output.length > KEPT_OUTPUT
   ? { ...record, output: cutOutput(record.output, KEPT_OUTPUT), outputLength: record.output.length } : record);
 
-export type Choice = { session: SessionMode; why: string; brief: BriefKind; sessionId: string | null; lacked?: Set<number>; unreadable?: string };
+/**
+ * `unread`: `lacked` is what the log says the session may lack (`unheldSince`): `failed`, its own record could not be read;
+ * `acp`, an ACP agent's, whose record Poly never reads.
+ */
+export type Choice = { session: SessionMode; why: string; brief: BriefKind; sessionId: string | null; lacked?: Set<number>; unread?: 'failed' | 'acp' };
 
-export function decide(d: Derived, records: LogRecord[], selection: Selection, own: OwnRead | undefined): Choice {
-  const found = sessionFor(d, selection);
+/**
+ * What a resumed session may lack by the chat's log alone, where its own record shows nothing (`decide`): the records of
+ * every turn since the agent's last turn whose CLI said the session holds the chat to its end (`settledTurn`), or since
+ * the turn that began the session, whichever agent ran them. An ACP agent's session, whose record Poly never reads, is
+ * taken to hold every turn it ran (its own next turn is given no note), so for it the turns since its last.
+ */
+export function unheldSince(d: Pick<Derived, 'turns'>, records: LogRecord[], agent: Agent): Set<number> {
+  const native = isNative(agent);
+  const since = new Set<string>();
+  for (let index = d.turns.length - 1; index >= 0; index--) {
+    const info = d.turns[index];
+    if (info.rec.agent === agent && (!native || settledTurn(info))) break;
+    since.add(info.rec.turn);
+    if (info.rec.agent === agent && info.rec.session === 'new') break;
+  }
+  return new Set(records.filter(record => {
+    const turn = (record as { turn?: unknown }).turn;
+    return carriedRecord(record) && (record as { earlier?: number }).earlier === undefined && typeof turn === 'string' && since.has(turn);
+  }).map(record => record.seq));
+}
+
+export function decide(d: Derived, records: LogRecord[], selection: Selection, own: OwnRead | undefined, reach: Reach = {}): Choice {
+  const found = sessionFor(d, selection, reach);
   if (found.brief !== 'delta' || !found.sessionId || own === undefined) return found;
-  if ('unreadable' in own) return { session: 'new', why: 'unreadable', brief: 'full', sessionId: null, unreadable: own.unreadable };
-  const lacked = lackedBy(records, own);
-  return { ...found, brief: lacked.size ? 'delta' : 'none', lacked };
+  // A record that could not be read, or that gave no message, shows nothing of what the session holds. It is no sign the
+  // CLI lost the session: only the CLI's own words at the resume say that (`session-gone`, `sessionGone`). So the session
+  // is resumed, given what it may lack by the log (`unheldSince`).
+  const unread = 'unreadable' in own ? (isNative(selection.agent) ? 'failed' as const : 'acp' as const) : undefined;
+  // A session the turn takes back to a kept point (`Derived.rewind`: Claude's `resumeSessionAt`, Codex's `thread/revert`)
+  // holds nothing after that point, whatever its record holds beyond it (a withdrawn turn, or an edited message's turn cut
+  // before any reply): what it lacks is read up to the kept turn's end, and every record after that is given.
+  const point = d.rewind[selection.agent]?.keep;
+  const kept = point ? d.turns.findLast(info => info.rec.agent === selection.agent && info.end?.anchor === point)?.end?.seq : undefined;
+  const upTo = kept === undefined ? records : records.filter(record => record.seq <= kept);
+  const lacked = unread ? unheldSince(d, records, selection.agent) : lackedBy(upTo, own as OwnRecord);
+  if (kept !== undefined) {
+    for (const record of records) if (record.seq > kept && carriedRecord(record) && (record as { earlier?: number }).earlier === undefined) lacked.add(record.seq);
+  }
+  return { ...found, brief: lacked.size ? 'delta' : 'none', lacked, ...(unread ? { unread } : {}) };
 }
 
 const REQUEST_KINDS: Record<string, string> = {

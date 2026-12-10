@@ -2,8 +2,11 @@
 // stable identity, for example:
 //   CODE_SIGN_IDENTITY = Apple Development
 //   DEVELOPMENT_TEAM = YOUR_TEAM_ID
-// macOS keeps a grant of Accessibility or Screen Recording for the app it was given to: for an ad hoc signature that is
-// this one build of the helper, for an identity's every build signed with it.
+// macOS keeps a grant for the code it was given to: for an ad hoc signature that is this one build, for an identity's
+// every build signed with it (the release's Developer ID keeps both grants across updates). Accessibility is PolyCUA's
+// own (this signature); Screen Recording macOS gives to the app PolyCUA is inside, so it follows Poly's signature, which
+// this file does not change. A debug build shares the release's identifiers (dev.poly.Poly, dev.poly.cua): macOS keeps
+// one entry for each, so a grant given to one build is listed, already on, for the other.
 CODE_SIGN_IDENTITY = -
 CODE_SIGN_STYLE = Manual
 #include? "PolyCUA.local.xcconfig"

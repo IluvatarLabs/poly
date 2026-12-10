@@ -8,6 +8,7 @@ import {
   type ProjectPorts, type RecordBody, type StorageReport, type Terminals,
 } from '../contract.ts';
 import type { Environment, listEnvironments } from '../final-projects/environments.ts';
+import { ownGit, refusal, type GitResult } from '../git.ts';
 import { readJson, writeJson } from '../log.ts';
 import { projectPorts } from '../ports.ts';
 import { refusedPaths } from '../../server/explorer.ts';
@@ -134,6 +135,26 @@ export class ProjectService {
     const held = [...this.holding.keys()];
     const found = resolve(folder, held) ?? (real && real !== folder ? resolve(real, held) : null);
     return found ? this.holding.get(found) : undefined;
+  }
+
+  /** `holderFor` for one listing of many sessions (History): the projects' folders resolved once, and each folder's
+   *  answer kept for the listing, so no project folder is resolved again per session. The same answers as `holderFor`. */
+  holderResolver(): (folder: string, real?: string | null) => StoredProject | undefined {
+    const finder = (worktreeModule as unknown as { holderFinder?: (folders: readonly string[]) => (folder: string) => string | null }).holderFinder;
+    const find = finder ? finder([...this.holding.keys()]) : null;
+    const answers = new Map<string, string | null>();
+    const resolve = (folder: string): string | null => {
+      if (!find) return null;
+      let found = answers.get(folder);
+      if (found === undefined) { found = find(folder); answers.set(folder, found); }
+      return found;
+    };
+    return (folder, real = null) => {
+      const exact = this.holderOf(folder) ?? (real ? this.holderOf(real) : undefined);
+      if (exact) return exact;
+      const found = resolve(folder) ?? (real && real !== folder ? resolve(real) : null);
+      return found ? this.holding.get(found) : undefined;
+    };
   }
 
   rootIsProject(entry: ChatEntry, root: string): boolean {
@@ -436,17 +457,34 @@ export class ProjectService {
     return this.host.summary(entry);
   }
 
-  createProjectFolder(folder: string): void {
+  /**
+   * Makes a new project's folder, and any of its parents not there yet (as Codex, T3 Code and VS Code do for a typed
+   * path): under the nearest folder that exists, its links followed. A folder or file already there is refused, never
+   * reused. With `gitInit`, runs the person's own `git init` in it, no commit and no file written; a failed init leaves the
+   * folder made and answers why, for the project to be added anyway.
+   */
+  async createProjectFolder(folder: string, { gitInit = false }: { gitInit?: boolean } = {}): Promise<string | null> {
     if (typeof folder !== 'string' || !path.isAbsolute(folder)) throw invalid('Give the new folder as an absolute path.');
-    const parent = this.folderAt(path.dirname(folder));
-    const target = path.join(parent, path.basename(folder));
+    const given = path.resolve(folder);
+    const rest = [path.basename(given)];
+    let nearest = path.dirname(given);
+    while (!fs.lstatSync(nearest, { throwIfNoEntry: false }) && path.dirname(nearest) !== nearest) {
+      rest.unshift(path.basename(nearest));
+      nearest = path.dirname(nearest);
+    }
+    const target = path.join(this.folderAt(nearest), ...rest);
     if (refusedPaths([folder, target]).length) throw invalid('Choose a project folder outside private and runtime folders.');
+    fs.mkdirSync(path.dirname(target), { recursive: true });
     try {
       fs.mkdirSync(target);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
       throw invalid(`There is already a ${fs.statSync(target, { throwIfNoEntry: false })?.isDirectory() ? 'folder' : 'file'} at ${target}.`);
     }
+    if (!gitInit) return null;
+    let init: GitResult;
+    try { init = await ownGit(target, ['init']); } catch (error) { return `Made ${target}, but git init did not run: ${(error as Error).message}`; }
+    return init.status === 0 ? null : `Made ${target}, but git init failed: ${refusal(init).message}`;
   }
 
   async projectEnvironments(id: string, key?: string): Promise<ReturnType<typeof listEnvironments>> {

@@ -40,7 +40,10 @@ async function forkNative(
 ): Promise<string | null> {
   if (agent === 'claude') {
     const sdk = await import('@anthropic-ai/claude-agent-sdk');
-    return (await sdk.forkSession(session, { dir: folder, ...(anchor ? { upToMessageId: anchor } : {}) })).sessionId;
+    // Under the folder the transcript is kept in, which need not be the chat's now (`claudeTranscript`): the SDK's fork
+    // looks only under the folder it is given and throws "Session … not found in project directory" otherwise.
+    const { dir } = await claudeTranscript(session, folder);
+    return (await sdk.forkSession(session, { ...(dir !== null ? { dir } : {}), ...(anchor ? { upToMessageId: anchor } : {}) })).sessionId;
   }
   if (agent === 'codex') return forkThread(session, target, anchor, modelProvider);
   if (!acp?.bin) return null;
@@ -356,6 +359,165 @@ function claudeLog(folder: string, id: string, folders: string[] | null): string
   return dir ? path.join(root, dir, `${id}.jsonl`) : null;
 }
 
+// What Claude's own listing reads of a transcript (`sdk.mjs` `Gi`, `En`): its first 64 KiB, and its last 64 KiB.
+const CLAUDE_HEAD = 65_536;
+// How far into a transcript History looks for its folder where Claude's listing found none.
+const CLAUDE_CWD_SCAN = 1_048_576;
+// A session ID as Claude's listing takes one from a transcript's name (`sdk.mjs` `Ve`).
+const CLAUDE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// The entry points of a session started by the Agent SDK or `-p` (`sdk.mjs` `tRe`).
+const CLAUDE_SCRIPTED = new Set(['sdk-cli', 'sdk-ts', 'sdk-py']);
+
+/** A string value as Claude's listing unescapes one (`sdk.mjs` `EL`). */
+const claudeUnescaped = (text: string): string => {
+  if (!text.includes('\\')) return text;
+  try { return JSON.parse(`"${text}"`) as string; } catch { return text; }
+};
+/** The string value of `key` at its first place in `text`, found as Claude's listing finds it, unparsed (`sdk.mjs` `tl`). */
+function claudeFirst(text: string, key: string): string | undefined {
+  for (const pattern of [`"${key}":"`, `"${key}": "`]) {
+    const at = text.indexOf(pattern);
+    if (at < 0) continue;
+    const start = at + pattern.length;
+    for (let end = start; end < text.length; end++) {
+      if (text[end] === '\\') { end++; continue; }
+      if (text[end] === '"') return claudeUnescaped(text.slice(start, end));
+    }
+  }
+  return undefined;
+}
+/** The string value of `key` at its last place in `text`, as Claude's listing finds it (`sdk.mjs` `Qt`). */
+function claudeLast(text: string, key: string): string | undefined {
+  let found: string | undefined;
+  let best = -1;
+  for (const pattern of [`"${key}":"`, `"${key}": "`]) {
+    for (let from = 0; ;) {
+      const at = text.indexOf(pattern, from);
+      if (at < 0) break;
+      const start = at + pattern.length;
+      let end = start;
+      while (end < text.length) {
+        if (text[end] === '\\') { end += 2; continue; }
+        if (text[end] === '"') {
+          if (at > best) { found = claudeUnescaped(text.slice(start, end)); best = at; }
+          break;
+        }
+        end++;
+      }
+      from = end + 1;
+    }
+  }
+  return found;
+}
+
+/**
+ * Whether a transcript is a programmatic session's, decided as Claude's listing decides it to leave one out without
+ * `includeProgrammatic` (`sdk.mjs` `SL`, from `oF`): its entry point, first in its first 64 KiB else last in its last
+ * 64 KiB, the Agent SDK's or `-p`'s; or a daemon's `sessionKind` on its first entry with a `"parentUuid":`. Null where
+ * the file cannot be read or is empty (which that listing leaves out too).
+ */
+async function claudeScripted(file: string): Promise<boolean | null> {
+  let handle: fs.promises.FileHandle | null = null;
+  try {
+    handle = await fs.promises.open(file, 'r');
+    const buffer = Buffer.allocUnsafe(CLAUDE_HEAD);
+    const { bytesRead } = await handle.read(buffer, 0, CLAUDE_HEAD, 0);
+    if (bytesRead === 0) return null;
+    const head = buffer.toString('utf8', 0, bytesRead);
+    let entry = claudeFirst(head, 'entrypoint');
+    if (entry === undefined) {
+      const { size } = await handle.stat();
+      const tail = size > CLAUDE_HEAD ? buffer.toString('utf8', 0, (await handle.read(buffer, 0, CLAUDE_HEAD, size - CLAUDE_HEAD)).bytesRead) : head;
+      entry = claudeLast(tail, 'entrypoint');
+    }
+    if (entry && CLAUDE_SCRIPTED.has(entry)) return true;
+    // The first line holding "parentUuid": (that listing's `head.split('\n').find(…) ?? head`), cut out unsplit.
+    const at = head.indexOf('"parentUuid":');
+    const end = at < 0 ? -1 : head.indexOf('\n', at);
+    const kind = claudeFirst(at < 0 ? head : head.slice(head.lastIndexOf('\n', at) + 1, end < 0 ? head.length : end), 'sessionKind');
+    return kind === 'daemon' || kind === 'daemon-worker';
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
+/** A transcript's first absolute `cwd`, read entry by entry through its first 1 MiB; null for none there. */
+async function claudeFirstCwd(file: string): Promise<string | null> {
+  let handle: fs.promises.FileHandle | null = null;
+  try {
+    handle = await fs.promises.open(file, 'r');
+    const buffer = Buffer.allocUnsafe(CLAUDE_CWD_SCAN);
+    let filled = 0;
+    while (filled < CLAUDE_CWD_SCAN) {
+      const { bytesRead } = await handle.read(buffer, filled, CLAUDE_CWD_SCAN - filled, filled);
+      if (bytesRead === 0) break;
+      filled += bytesRead;
+    }
+    for (const line of buffer.toString('utf8', 0, filled).split('\n')) {
+      if (!line.includes('"cwd":')) continue;
+      try {
+        const cwd = (JSON.parse(line) as { cwd?: unknown } | null)?.cwd;
+        if (typeof cwd === 'string' && path.isAbsolute(cwd)) return cwd;
+      } catch { /* An entry cut at 1 MiB, or not JSON. */ }
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
+/** Whether `dir`, a folder of Claude's projects folder, is the one Claude Code names for `folder` (`claudeLog`). */
+function claudeDirOf(folder: string, dir: string): boolean {
+  const name = folder.replace(/[^a-zA-Z0-9]/g, '-');
+  return name.length <= 200 ? dir === name : dir.startsWith(`${name.slice(0, 200)}-`);
+}
+
+/**
+ * Every transcript in Claude's projects folder by its session ID (`<projects>/<dir>/<id>.jsonl`, where Claude's listing
+ * finds them, `sdk.mjs` `Bve`, `cg`), with the names in that folder (for `claudeLog`). History's listing and the lookup of
+ * one session's transcript (`claudeTranscript`) both find transcripts by this.
+ */
+async function claudeFiles(root: string): Promise<{ names: string[] | null; files: Map<string, string[]> }> {
+  const files = new Map<string, string[]>();
+  const entries = await fs.promises.readdir(root, { withFileTypes: true }).catch(() => null);
+  if (!entries) return { names: null, files };
+  const dirs = entries.filter(entry => entry.isDirectory()).map(entry => entry.name);
+  for (let at = 0; at < dirs.length; at += 64) {
+    await Promise.all(dirs.slice(at, at + 64).map(async dir => {
+      for (const name of await fs.promises.readdir(path.join(root, dir)).catch(() => [] as string[])) {
+        const id = name.endsWith('.jsonl') ? name.slice(0, -6) : '';
+        if (!CLAUDE_ID.test(id)) continue;
+        const list = files.get(id);
+        if (list) list.push(path.join(root, dir, name));
+        else files.set(id, [path.join(root, dir, name)]);
+      }
+    }));
+  }
+  return { names: entries.map(entry => entry.name), files };
+}
+
+/**
+ * Every transcript by its session ID and the projects folder's names (`claudeFiles`), with each transcript's kind:
+ * `script` where every transcript of its ID is a programmatic session's (`claudeScripted`), else `terminal`, as Claude's
+ * listing without `includeProgrammatic` keeps a session any of whose transcripts is not.
+ */
+async function claudeTranscripts(root: string): Promise<{ names: string[] | null; files: Map<string, string[]>; kinds: Map<string, SessionKind> }> {
+  const { names, files } = await claudeFiles(root);
+  const kinds = new Map<string, SessionKind>();
+  const ids = [...files.keys()];
+  for (let at = 0; at < ids.length; at += 64) {
+    await Promise.all(ids.slice(at, at + 64).map(async id => {
+      const scripted = await Promise.all((files.get(id) ?? []).map(claudeScripted));
+      kinds.set(id, scripted.includes(true) && !scripted.includes(false) ? 'script' : 'terminal');
+    }));
+  }
+  return { names, files, kinds };
+}
+
 /** Maps a Codex thread's `SessionSource` and `originator` ("Codex Desktop") to a `SessionKind`. */
 function codexKind(thread: CodexThread): SessionKind {
   const source = thread.source;
@@ -422,16 +584,16 @@ function readAntigravityTitle(id: string): string | null {
 
 /**
  * Lists every session of one CLI on this machine, newest first, with its folder (`cwd`), branch, and History metadata
- * (`ListedSession`): Claude's `listSessions` with and without `includeProgrammatic` (sessions only in the former are
- * labeled `script`); Codex's `thread/list` across all providers, origins, live and archived threads via the pooled
- * app-server (`withCodex`); Antigravity's read-only `conversation_summaries.db` (top-level conversations).
- * The legacy `scripted` option returns an empty list since all kinds are returned in one listing. Sessions without an
- * absolute folder are skipped. An uninstalled CLI returns []; read errors throw in the CLI's words.
+ * (`ListedSession`): Claude's `listSessions` with `includeProgrammatic`, once, programmatic sessions labeled `script`
+ * (`claudeTranscripts`), a session whose folder it did not find kept with the folder its transcript or a sibling names,
+ * or with none (`folder` null); Codex's `thread/list` across all providers, origins, live and archived threads via the
+ * pooled app-server (`withCodex`); Antigravity's read-only `conversation_summaries.db` (top-level conversations).
+ * Other sessions without an absolute folder are skipped. An uninstalled CLI returns []; read errors throw in the CLI's
+ * words.
  */
-export async function listAllSessions(agent: Agent, options: { scripted: boolean; fresh?: boolean; acp?: AcpLaunch | null }): Promise<ListedSession[]> {
+export async function listAllSessions(agent: Agent, options: { fresh?: boolean; acp?: AcpLaunch | null } = {}): Promise<ListedSession[]> {
   const newest = <T extends CliSession>(sessions: T[]) => sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   const placed = (folder: string | undefined | null): folder is string => typeof folder === 'string' && path.isAbsolute(folder);
-  if (options.scripted) return [];
   const tree = new Map<string, ListedSession['worktree']>();
   const worktreeOf = (folder: string): ListedSession['worktree'] => {
     if (!tree.has(folder)) {
@@ -562,17 +724,61 @@ export async function listAllSessions(agent: Agent, options: { scripted: boolean
   if (agent === 'claude') {
     if (!resolveBinary('claude')) return [];
     const sdk = await import('@anthropic-ai/claude-agent-sdk');
-    // "IDE session pickers pass `false` for parity with terminal `/resume`" (`sdk.d.ts:1177-1187`): those are the terminal's.
-    const [terminal, every] = await Promise.all([sdk.listSessions({ includeProgrammatic: false }), sdk.listSessions({ includeProgrammatic: true })]);
-    const fromTerminal = new Set(terminal.map(session => session.sessionId));
-    const folders = await fs.promises.readdir(path.join(claudeHome(), 'projects')).catch(() => null);
-    return newest(every.filter(session => placed(session.cwd)).map((session): ListedSession => ({
-      agent: 'claude', id: session.sessionId, title: session.summary, folder: session.cwd as string, branch: session.gitBranch || null,
-      createdAt: iso(session.createdAt), updatedAt: iso(session.lastModified) ?? new Date(0).toISOString(),
-      size: typeof session.fileSize === 'number' ? session.fileSize : null, messages: null,
-      kind: fromTerminal.has(session.sessionId) ? 'terminal' : 'script', archived: false, parent: null,
-      log: claudeLog(session.cwd as string, session.sessionId, folders), model: null, worktree: worktreeOf(session.cwd as string),
-    })));
+    // One listing with every session; which are the terminal's ("IDE session pickers pass `false` for parity with
+    // terminal `/resume`", `sdk.d.ts`) read from each transcript's head as that listing would (`claudeTranscripts`).
+    const [every, { names, files, kinds }] = await Promise.all([sdk.listSessions({ includeProgrammatic: true }), claudeTranscripts(path.join(claudeHome(), 'projects'))]);
+    // A session whose folder Claude's listing did not find (its first `cwd` past the 64 KiB it reads): the first `cwd` in
+    // its transcript's first 1 MiB, else the folder every other session in its projects folder names, where Claude Code
+    // names that projects folder for it, else none (History's "Folder unknown"). Claude Code's name for a folder maps
+    // every character but letters and digits to `-`, so `foo_bar`, `foo-bar` and `foo.bar` share one: where the sessions
+    // there name more than one folder, which is this one's is not known (`null` below).
+    const found = new Map<string, { folder: string | null; log: string | null }>();
+    const unplaced = every.filter(session => !placed(session.cwd));
+    for (const session of unplaced) {
+      const own = files.get(session.sessionId) ?? [];
+      let folder: string | null = null;
+      let log = own[0] ?? null;
+      for (const file of own) {
+        folder = await claudeFirstCwd(file);
+        if (folder) { log = file; break; }
+      }
+      found.set(session.sessionId, { folder, log });
+    }
+    if (unplaced.some(session => found.get(session.sessionId)?.folder === null)) {
+      // Each projects folder's one folder named by every session there whose folder is known, or null where they name more.
+      const siblings = new Map<string, string | null>();
+      for (const other of every) {
+        const folder = placed(other.cwd) ? other.cwd : found.get(other.sessionId)?.folder ?? null;
+        if (folder === null) continue;
+        for (const file of files.get(other.sessionId) ?? []) {
+          const dir = path.dirname(file);
+          const named = siblings.get(dir);
+          siblings.set(dir, named === undefined || named === folder ? folder : null);
+        }
+      }
+      for (const session of unplaced) {
+        const kept = found.get(session.sessionId)!;
+        if (kept.folder !== null) continue;
+        for (const file of files.get(session.sessionId) ?? []) {
+          const folder = siblings.get(path.dirname(file)) ?? null;
+          if (folder && claudeDirOf(folder, path.basename(path.dirname(file)))) {
+            found.set(session.sessionId, { folder, log: file });
+            break;
+          }
+        }
+      }
+    }
+    return newest(every.map((session): ListedSession => {
+      const kept = placed(session.cwd) ? null : found.get(session.sessionId);
+      const folder = kept ? kept.folder : session.cwd as string;
+      return {
+        agent: 'claude', id: session.sessionId, title: session.summary, folder, branch: session.gitBranch || null,
+        createdAt: iso(session.createdAt), updatedAt: iso(session.lastModified) ?? new Date(0).toISOString(),
+        size: typeof session.fileSize === 'number' ? session.fileSize : null, messages: null,
+        kind: kinds.get(session.sessionId) ?? 'terminal', archived: false, parent: null,
+        log: kept ? kept.log : claudeLog(folder as string, session.sessionId, names), model: null, worktree: folder ? worktreeOf(folder) : null,
+      };
+    }));
   }
   // Every origin, every provider, with no `cwd`; live and archived, as Codex keeps them apart (`archived`).
   const threads = await withCodex(os.homedir(), async client => {
@@ -888,7 +1094,9 @@ export async function readSession(
   const messagesOf = (records: SessionRecord[]) => records.flatMap(record => (record.type === 'message' ? [{ role: record.role, text: record.text, at: record.at }] : []));
   if (agent === 'claude') {
     const sdk = await import('@anthropic-ai/claude-agent-sdk');
-    const [info, messages] = await Promise.all([sdk.getSessionInfo(id, { dir: folderPath }), sdk.getSessionMessages(id, { dir: folderPath })]);
+    // No folder (History's "Folder unknown"): Claude's functions look in every project folder for the ID.
+    const where = path.isAbsolute(folderPath) ? { dir: folderPath } : {};
+    const [info, messages] = await Promise.all([sdk.getSessionInfo(id, where), sdk.getSessionMessages(id, where)]);
     const records = await claudeRecords(messages as SessionMessage[], folderPath);
     return { title: info?.summary || null, messages: messagesOf(records), records };
   }
@@ -907,6 +1115,26 @@ export async function readSession(
 }
 
 /**
+ * Where Claude Code keeps a session's transcript: the project folder named for the folder the session began in, which
+ * need not be the chat's folder now (the chat follows its session to another working tree and back, `engine.ts`
+ * `follow`), while Claude Code resumes the session from any folder (CLI 2.1.340, run on 2026-12-09). The SDK's reader
+ * looks only under
+ * the folder it is given and the roots of that repository's worktrees, and gives no message at all for a session it does
+ * not find there (`getSessionMessages`: "empty array if session not found"; SDK 0.3.318 `ws`): a session begun in a
+ * subfolder of another worktree read 0 messages from the repository's or that worktree's root, and all 5 from its own
+ * folder or with no folder (`…/probes/sdk-dir-probe.out`). So the file is looked for under the chat's folder first,
+ * else among every project folder's transcripts (`claudeFiles`), as the reader does when given no folder (`dir` null).
+ */
+async function claudeTranscript(id: string, folderPath: string): Promise<{ file: string | null; dir: string | null }> {
+  const root = path.join(claudeHome(), 'projects');
+  const there = async (file: string | null) => Boolean(file) && (await fs.promises.stat(file!).then(stat => stat.isFile(), () => false));
+  const long = folderPath.replace(/[^a-zA-Z0-9]/g, '-').length > 200;
+  const own = claudeLog(folderPath, id, long ? await fs.promises.readdir(root).catch(() => null) : null);
+  if (await there(own)) return { file: own, dir: folderPath };
+  return { file: (await claudeFiles(root)).files.get(id)?.[0] ?? null, dir: null };
+}
+
+/**
  * Reads the minimal record the engine needs from a session's own store to tell what the session lacks: its messages'
  * roles and text in order, each with its image count (keeping image-only messages so none are missed), and its latest
  * compaction timestamp. For Claude, reads `getSessionMessages` (which starts at the latest `isCompactSummary` entry) and
@@ -916,12 +1144,10 @@ export async function ownRecord(agent: 'claude' | 'codex', id: string, folderPat
   if (agent === 'claude') {
     // Capture the transcript file's size and mtime before reading so the engine caches this read only until the file
     // changes (`src/engine.ts`, `sessionRecord`).
-    const name = folderPath.replace(/[^a-zA-Z0-9]/g, '-');
-    const folders = name.length > 200 ? await fs.promises.readdir(path.join(claudeHome(), 'projects')).catch(() => null) : null;
-    const file = claudeLog(folderPath, id, folders);
+    const { file, dir } = await claudeTranscript(id, folderPath);
     const stamp = await recordStamp(file);
     const sdk = await import('@anthropic-ai/claude-agent-sdk');
-    const read = await sdk.getSessionMessages(id, { dir: folderPath }) as (SessionMessage & { isCompactSummary?: boolean; timestamp?: string })[];
+    const read = await sdk.getSessionMessages(id, dir === null ? {} : { dir }) as (SessionMessage & { isCompactSummary?: boolean; timestamp?: string })[];
     const imagesOf = (message: unknown) => {
       const content = (message as { content?: unknown } | null)?.content;
       return Array.isArray(content) ? content.filter(block => block?.type === 'image').length : 0;
@@ -1166,9 +1392,9 @@ const CALLS = {
   // A session's own messages and latest compaction timestamp, used to determine what a resumed session lacks.
   ownRecord,
   // History's listing along with folder metadata for each session's working directory.
-  history: async (agent: Agent, options: { scripted: boolean; fresh?: boolean; acp?: AcpLaunch | null }) => {
+  history: async (agent: Agent, options: { fresh?: boolean; acp?: AcpLaunch | null }) => {
     const sessions = await listAllSessions(agent, options);
-    return { sessions, looks: await looks(sessions.map(session => session.folder)) };
+    return { sessions, looks: await looks(sessions.flatMap(session => (session.folder === null ? [] : [session.folder]))) };
   },
   // Resolves the folder and reads the session for Continue in Poly, checking real path and linked-worktree status
   // (skipping refused paths); read errors are returned for the engine to handle after its checks.

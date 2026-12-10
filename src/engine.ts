@@ -65,7 +65,7 @@ import { MailboxService, type MailboxChat, type MailboxMessage } from './service
 import {
   asked, carriedRecord, checkSelection, chosen, claudeServerName, codexProviderGone, copyFollowUp, decide, derive, followUpsOf, givenMode,
   storedFollowUp, gone, hidden, inPlace, keptRecord, lastOf, providerKey, providerKeys, providerOf, sameSelection, scopeMatches, sessionFor, shellOf, shown,
-  splitTurnPatch, stateOf, titleOf, withdrawnOf, type Choice, type Derived,
+  splitTurnPatch, stateOf, titleOf, withdrawnOf, type Choice, type Derived, type Reach,
 } from './services/log-derive.ts';
 import { codexModel, makerListFile, providerName } from './final-machines/provider-catalogue.ts';
 import { claudeProvider } from './final-machines/permissions.ts';
@@ -156,7 +156,7 @@ class PolyEngine implements Engine {
     this.remote = remote;
     fs.mkdirSync(path.join(path.resolve(dataDir), 'chats'), { recursive: true, mode: 0o700 });
     const root = fs.realpathSync(path.resolve(dataDir));
-    this.unlock = lockDataFolder(root);
+    this.unlock = lockDataFolder(root, { remote });
     this.root = root;
     this.chatsDir = path.join(root, 'chats');
     this.trashDir = path.join(root, 'trash');
@@ -165,7 +165,7 @@ class PolyEngine implements Engine {
     this.settingsFile = path.join(root, 'settings.json');
 
     this.settingsService = new SettingsService(root, this.settingsFile);
-    this.cuaStream = new CuaStreamService(event => this.emit(event));
+    this.cuaStream = new CuaStreamService(event => this.emit(event), pids => this.chatOfProcesses(pids));
     this.projectService = new ProjectService({
       root,
       remote,
@@ -281,6 +281,7 @@ class PolyEngine implements Engine {
       entries: this.entries,
       procs: this.procs,
       holderFor: (folder, real) => this.projectService.holderFor(folder, real),
+      holderResolver: () => this.projectService.holderResolver(),
       idOf: project => this.projectService.idOf(project),
       projectOf: entry => this.projectService.projectOf(entry),
       title: entry => this.title(entry),
@@ -403,7 +404,7 @@ class PolyEngine implements Engine {
       queueMicrotask(() => {
         const seq = this.cuaStream.reading();
         this.settingsService.integrations({ kind: 'cua', action: 'enabled' })
-          .then(result => this.cuaStream.follow(result, null, seq, true))
+          .then(result => this.cuaStream.follow(result, null, seq))
           .catch(error => {
             console.error('Poly could not read whether computer use is on:', (error as Error).message);
           });
@@ -1276,7 +1277,7 @@ class PolyEngine implements Engine {
     return this.projectService.moveChatProject(chatId, target, folders);
   }
   createStandaloneChat(): ChatSummary { return this.projectService.createStandaloneChat(); }
-  createProjectFolder(folder: string): void { this.projectService.createProjectFolder(folder); }
+  createProjectFolder(folder: string, options: { gitInit?: boolean } = {}): Promise<string | null> { return this.projectService.createProjectFolder(folder, options); }
   projectEnvironments(id: string, key?: string): Promise<ReturnType<typeof import('./final-projects/environments.ts').listEnvironments>> {
     return this.projectService.projectEnvironments(id, key);
   }
@@ -1293,7 +1294,7 @@ class PolyEngine implements Engine {
     return this.readerPool.read('importSources', from, this.root);
   }
   historyChats(): ChatSummary[] { return this.historyService.historyChats(); }
-  historySessions(agent: HistoryAgent, options: { scripted?: boolean; kept?: boolean; fresh?: boolean } = {}): Promise<HistorySession[]> {
+  historySessions(agent: HistoryAgent, options: { kept?: boolean; fresh?: boolean } = {}): Promise<HistorySession[]> {
     return this.historyService.historySessions(agent, options);
   }
   deleteSession(session: { agent: HistoryAgent; id: string; folder: string }): Promise<void> {
@@ -2069,13 +2070,51 @@ class PolyEngine implements Engine {
     // Said as the turn that would have started this session says it (`begin`), once, here, and for the person alone: the
     // note was written before them, and is the note of the turn this process takes (`give`), which they would change.
     const tell = (text: string) => this.append(entry, { type: 'message', id: randomUUID(), turn: null, role: 'notice', agent: null, text, displayOnly: true });
-    if (choice.why === 'unreadable') tell(`Poly could not read Claude Code's own record of its session (${choice.unreadable || 'no reason given'}), so Remote Control began a new session, given the whole conversation.`);
     if (note && choice.session === 'new' && this.sideOrigin(entry) === 'gone') {
       tell(entry.meta.sideParent
         ? "Poly cannot find this side chat's main chat, so Claude Code's new session for Remote Control was given only this side chat's own conversation, not the main chat's."
         : "Poly cannot find the chat this conversation branched from, so Claude Code's new session for Remote Control was given only this chat's own conversation.");
     }
     this.touched(entry);
+  }
+
+  /**
+   * The sessions a side chat (or one promoted before its first turn) holds only for its first turn to fork: its main
+   * chat's, named by its import (`createSideConversation`). Once a turn of another agent has made the side chat a session
+   * of its own (`sideForked`), a fork of that session would take the main chat's turns since the side chat branched off,
+   * and resuming it in place would write the side chat into the main chat's session; so that agent begins a session of
+   * its own, given the side chat's conversation (`sessionFor`), as it did before a return resumed a session.
+   */
+  private borrowed(entry: ChatEntry): ReadonlySet<string> | undefined {
+    if (!(entry.meta.sideParent || entry.meta.promotedFrom) || ofSession(entry) || !this.branchService.sideForked(entry)) return undefined;
+    const own = this.load(entry);
+    const imported = new Set(own.flatMap(record => (record.type === 'turn' && record.cause === 'import' ? [record.turn] : [])));
+    return new Set(own.flatMap(record => (record.type === 'session' && imported.has(record.turn) ? [record.id] : [])));
+  }
+
+  /**
+   * What the choice of session for a turn of `selection` needs beyond the chat's log (`sessionFor`): its borrowed sessions
+   * (`borrowed`), and whether that agent's live process of the chat takes the turn on its own session as `give` hands it
+   * one (`keeps`): the only one that can go on in an ACP session its agent cannot open again (`unresumable`), so that
+   * where `give` would end it (other folders, Message other chats switched, a mode it cannot change in place) the turn
+   * begins a new session, given the whole note, and its agent is never asked to resume.
+   */
+  private reach(entry: ChatEntry, selection: Selection): Reach {
+    // The process `give` looks at: the chat's first of that agent's that is not closing.
+    const proc = [...this.procs].find(item => item.chat === entry.id && !item.closing && item.agent === selection.agent);
+    const live = proc !== undefined && !proc.exiting && this.keeps(entry, proc, selection, this.projectService.otherFolders(entry), this.cwd(entry));
+    return { borrowed: this.borrowed(entry), live: new Set(live ? [selection.agent] : []) };
+  }
+
+  /**
+   * What of a live process lets `give` hand it a turn of `selection` on its own session: the folders it was started with,
+   * Message other chats as it started (or work it holds that an end would cut), the turn's settings taken in place, and
+   * neither a key to pick again nor a lost connection. `give` and `reach` decide by this one test.
+   */
+  private keeps(entry: ChatEntry, live: Proc, selection: Selection, folders: readonly string[], workspace: string): boolean {
+    return live.folders.join('\0') === folders.join('\0')
+      && ((live.token !== undefined) === this.speaks(entry, live.agent, workspace) || this.holding(live) || live.bare === true)
+      && !live.repick && inPlace(live.selection, selection) && live.child.connected;
   }
 
   /** Whether a start of the chat's agent's process on `session` forks it: a side chat's first (including one promoted before its first turn), or a sub-agent's transcript (`begin`'s `side`). */
@@ -2288,8 +2327,12 @@ class PolyEngine implements Engine {
     const live = entry.run?.turn.live;
     // An agent's session shows as null when a send to it now would start a new one (contract `AgentState.session`).
     const agents = Object.fromEntries(Object.keys(d.agents).map(agent => {
-      const next = sessionFor(d, this.pick(d, { agent }));
-      return [agent, { ...d.agents[agent], session: next.session === 'resume' ? d.agents[agent].session : null, mode: this.shownMode(entry, agent, d.selection), ...this.kept(entry, agent, d.selection) }];
+      const pick = this.pick(d, { agent });
+      const next = sessionFor(d, pick, this.reach(entry, pick));
+      return [agent, {
+        ...d.agents[agent], session: next.session === 'resume' ? d.agents[agent].session : null, mode: this.shownMode(entry, agent, d.selection),
+        ...this.kept(entry, agent, d.selection), ...(d.options[agent] ? { options: { ...d.options[agent] } } : {}),
+      }];
     })) as Record<Agent, AgentState>;
     const { subagents, sources } = this.extras(entry, records);
     // The last review's findings, from the newest message that carries them, for Changes to draw.
@@ -2470,17 +2513,26 @@ class PolyEngine implements Engine {
     // A new chat starts on what Settings › Agents names, as the user's CLI would otherwise: no permission settings
     // are given until the user picks one.
     const { start } = this.current;
-    let base: Selection = d.selection ?? { agent: start.agent, model: start.model, effort: start.effort, access: 'edit', approval: 'cli' };
+    let base: Selection = d.selection ?? { agent: start.agent, model: start.model, effort: start.effort, access: 'edit', approval: 'cli', ...(start.options ? { options: { ...start.options } } : {}) };
     if (input.agent !== undefined && input.agent !== base.agent) {
       // A speed is one agent's own (Codex's service tiers, Claude's fast mode), as T3 keeps it among each provider's
       // options (`ComposerModelEffort.tsx`, `splitSpeed`): another agent begins at its CLI's own. Plan mode stays chosen.
+      // An ACP agent's own picks in this chat come back with it. Where it has none, its Settings default's come with the
+      // agent named alone, as the offer's "Continue with {agent}" and "Always switch automatically" name it and as the
+      // takeover takes them (`takeover`); a switch that names its model and effort is the page's, its options with it,
+      // as its "When switching agents" says (`composer.js` `selectModel`).
       const { options: _options, speed: _speed, ...rest } = base;
-      const options = d.options[input.agent];
-      base = { ...rest, agent: input.agent, ...this.takesOverWith(d, input.agent), ...(options ? { options } : {}) };
+      const own = this.takesOverWith(d, input.agent);
+      const alone = input.model === undefined && input.effort === undefined && input.options === undefined;
+      const options = d.options[input.agent] ?? (alone ? own.options : undefined);
+      base = { ...rest, agent: input.agent, model: own.model, effort: own.effort, ...(options ? { options } : {}) };
     }
     // What the user picked among an agent's selectors stays that agent's in this chat, across its sessions: a pick is
-    // laid over the earlier ones, and none is taken back by a request that names fewer.
-    const options = input.options !== undefined ? { ...base.options, ...input.options } : base.options;
+    // laid over the earlier ones, and none is taken back by a request that names fewer; one given as null is taken back,
+    // so that the agent runs its own again ("Default").
+    const laid = input.options !== undefined ? { ...base.options, ...input.options } : base.options;
+    const options = laid && Object.values(laid).includes(null as unknown as string)
+      ? Object.fromEntries(Object.entries(laid).filter(([, value]) => value !== null)) : laid;
     const speed = input.speed !== undefined ? input.speed : base.speed;
     const plan = input.plan !== undefined ? input.plan : base.plan;
     return {
@@ -2510,9 +2562,9 @@ class PolyEngine implements Engine {
       const state = stateOf({ agents: { ...d.agents } }, agent);
       if (!removed(state.model)) return { model: state.model, effort: state.effort };
     }
-    const own = (this.current.agentDefaults as Partial<Record<Agent, StartWithModel>>)[agent];
+    const own = this.current.agentDefaults[agent];
     if (removed(own?.model ?? null)) return { model: null, effort: null };
-    return { model: own?.model ?? null, effort: own?.effort ?? null };
+    return { model: own?.model ?? null, effort: own?.effort ?? null, ...(own?.options ? { options: { ...own.options } } : {}) };
   }
 
   private resolve(entry: ChatEntry, input: Partial<Selection>): Selection {
@@ -2621,17 +2673,18 @@ class PolyEngine implements Engine {
       }
       // What a resumed session lacks, by its CLI's own record of it (`decide`), read only where Poly cannot know
       // (`sessionFor`): a chat opened or a turn ended after one that completed reads nothing.
-      const found = sessionFor(d, selection);
+      const reach = this.reach(entry, selection);
+      const found = sessionFor(d, selection, reach);
       if (found.brief === 'delta' && found.sessionId && own?.session !== found.sessionId) {
         own = { session: found.sessionId, record: await this.sessionRecord(entry, selection.agent, found.sessionId) };
         continue;
       }
-      const choice = decide(d, records, selection, own?.record);
+      const choice = decide(d, records, selection, own?.record, reach);
       if (choice.brief !== 'none' && read === null) {
         read = await readWorkspace(this.cwd(entry));
         continue;
       }
-      const text = choice.brief === 'none' || read === null ? '' : this.noteText(entry, d, records, selection, choice.brief, choice.lacked, read, '', false);
+      const text = choice.brief === 'none' || read === null ? '' : this.noteText(entry, d, records, selection, choice.brief, choice.lacked, read, '', false, true, choice.unread);
       return { entry, selection, d, records, running: false, choice, text, basis, read };
     }
   }
@@ -2659,7 +2712,10 @@ class PolyEngine implements Engine {
    * (Claude's transcript by the Agent SDK's `getSessionMessages`, Codex's thread by `thread/read`) and nothing more: its
    * messages' roles and words, and its latest compaction's time (`ownRecord`, via the reading child). A read
    * that fails is tried once more, as a passing failure (a child or an app-server that did not start, a timeout) should
-   * not cost the session; a record that holds no message is one its CLI no longer has. Either is `unreadable`, in words.
+   * not cost the session. A read that fails twice, or gives no message (the SDK's reader gives none for a transcript it
+   * does not find, `getSessionMessages`), is `unreadable`, in words, and written to the engine's log: it shows nothing of
+   * what the session holds, so the turn still resumes it (`decide`, `unheldSince`). Only the CLI's own words that the
+   * session is gone let it go (`session-gone`).
    */
   private async sessionRecord(entry: ChatEntry, agent: Agent, session: string): Promise<OwnRead> {
     if (agent !== 'claude' && agent !== 'codex') return { unreadable: `Poly reads no record of ${this.name(agent)}'s sessions` };
@@ -2672,12 +2728,15 @@ class PolyEngine implements Engine {
     let failure = '';
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        // A send waits on it: bounded (`READ_MS`), its failure said in the chat as any other (`decide`, `unreadable`).
+        // A send waits on it: bounded (`READ_MS`).
         const read = await this.readerPool.readWithin(READ_MS, 'ownRecord', agent, session, this.cwd(entry)) as { messages?: unknown; compactedAt?: unknown } | null;
         if (!Array.isArray(read?.messages)) throw new Error('its reader gave no record');
         const messages = (read.messages as { role?: unknown; text?: unknown; images?: unknown }[]).filter((item): item is OwnRecord['messages'][number] =>
           (item?.role === 'user' || item?.role === 'assistant') && typeof item.text === 'string' && (item.images === undefined || Number.isSafeInteger(item.images)));
-        if (!messages.length) return { unreadable: 'it holds no messages' };
+        if (!messages.length) {
+          failure = 'its reader gave no message';
+          break;
+        }
         const { file, stamp } = read as { file?: unknown; stamp?: unknown };
         const record: OwnRecord = { messages, compactedAt: typeof read.compactedAt === 'string' ? read.compactedAt : null,
           file: typeof file === 'string' ? file : null, stamp: typeof stamp === 'string' ? stamp : null };
@@ -2687,7 +2746,7 @@ class PolyEngine implements Engine {
         failure = (error as Error).message;
       }
     }
-    console.error(`Poly could not read ${this.name(agent)}'s own record of session ${session}:`, failure);
+    console.error(`Poly could not read ${this.name(agent)}'s own record of session ${session}, so the turn resumes it given what the chat's log says it may lack:`, failure);
     return { unreadable: failure };
   }
 
@@ -2697,14 +2756,14 @@ class PolyEngine implements Engine {
    * it lacks), so that the next agent misses nothing. `edits` false: built ignoring any edit, for a session given the
    * edited note already (`lackedSince`).
    */
-  private noteText(entry: ChatEntry, d: Derived, records: LogRecord[], selection: Selection, kind: BriefKind, lacked: ReadonlySet<number> | undefined, read: Workspace, message: string, continuing: boolean, edits = true): string {
+  private noteText(entry: ChatEntry, d: Derived, records: LogRecord[], selection: Selection, kind: BriefKind, lacked: ReadonlySet<number> | undefined, read: Workspace, message: string, continuing: boolean, edits = true, unread?: Choice['unread']): string {
     const parent = this.parentLog(entry, records);
     const input = {
       records, continuing, agent: selection.agent, names: (agent: Agent) => this.name(agent), workspace: read, attachments: this.attachments(entry),
       logPath: entry.file, ...(parent ? { parent: { logPath: parent.file, attachments: this.attachments(parent), upTo: lastEarlier(records) } } : {}), message, notes: d.notes,
     };
     const edited = edits ? d.edits[selection.agent] : undefined;
-    if (edited === undefined) return brief({ ...input, kind: kind as 'full' | 'delta', lacked });
+    if (edited === undefined) return brief({ ...input, kind: kind as 'full' | 'delta', lacked, unread });
     const editedAt = records.findLast(record => record.type === 'note-edit' && record.agent === selection.agent)?.seq ?? Infinity;
     const since = new Set(records.filter(record => record.seq > editedAt && carriedRecord(record) && (kind === 'full' || lacked?.has(record.seq))).map(record => record.seq));
     return since.size ? `${edited}\n\n${brief({ ...input, kind: 'delta', lacked: since, afterEdit: true })}` : edited;
@@ -3078,12 +3137,13 @@ class PolyEngine implements Engine {
       // What a resumed session lacks is read from its CLI's own record of it before the turn is decided.
       const whole = this.conversation(entry);
       const d = derive(whole, how.rewind ?? null);
-      const found = sessionFor(d, selection);
+      const reach = this.reach(entry, selection);
+      const found = sessionFor(d, selection, reach);
       if (found.brief === 'delta' && found.sessionId && own?.session !== found.sessionId) {
         own = { session: found.sessionId, record: await this.sessionRecord(entry, selection.agent, found.sessionId) };
         continue;
       }
-      if (workspace === null && decide(d, shown(whole, d.withdrawn), selection, own?.record).brief !== 'none') {
+      if (workspace === null && decide(d, shown(whole, d.withdrawn), selection, own?.record, reach).brief !== 'none') {
         workspace = await readWorkspace(this.cwd(entry));
         continue;
       }
@@ -3322,7 +3382,8 @@ class PolyEngine implements Engine {
     // Codex's `review/start` takes no text (`turn_processor.rs`, `review_start`): a review carries no note and no
     // words, its prompt empty, in a new session too. A resumed session's note carries what its own record lacks
     // (`decide`), read before the turn by every caller, a send and an automatic turn alike (`sessionRecord`).
-    const decided: Choice = how.review ? { ...sessionFor(d, selection), brief: 'none' } : decide(d, records, selection, own);
+    const reach = this.reach(entry, selection);
+    const decided: Choice = how.review ? { ...sessionFor(d, selection, reach), brief: 'none' } : decide(d, records, selection, own, reach);
     if (decided.brief === 'delta' && !decided.lacked) throw new Error('Poly began a turn on a resumed session without reading its record.');
     // A side chat's new session takes its parent's conversation in the note built here, from the parent as it is now; a
     // fork takes it when its process starts (`spawn`). One that another chat's message starts while the parent runs takes
@@ -3358,7 +3419,7 @@ class PolyEngine implements Engine {
       return whole;
     };
     // The note as the user edited it, else built, with their notes (`noteText`).
-    const write = (read: Workspace) => this.noteText(entry, noteD, noteRecords, selection, choice.brief, choice.lacked, read, message, how.cause !== 'send');
+    const write = (read: Workspace) => this.noteText(entry, noteD, noteRecords, selection, choice.brief, choice.lacked, read, message, how.cause !== 'send', true, choice.unread);
     // A process started for Remote Control holds the chat's note (`startBare`): whether it takes this turn is known only
     // when the turn is given (`give`). Its session has the conversation through that note, so in it the turn is given what
     // that session lacks since (`lackedSince`), as any resumed session is given what it lacks, never the switch's note again;
@@ -3396,8 +3457,6 @@ class PolyEngine implements Engine {
       ...(how.cause === 'continue' && same ? { words: message } : {}),
     }, choice.session === 'new' ? null : state.totals ?? unknownUsage());
     const notices: string[] = [];
-    // Noted in the chat when the session's own record could not be read and a new one began (`decide`).
-    if (choice.why === 'unreadable') notices.push(`Poly could not read ${this.name(selection.agent)}'s own record of its session (${choice.unreadable || 'no reason given'}), so this turn began a new session, given the whole conversation.`);
     // A side chat whose main chat is gone (left unreadable at start, or deleted while it stayed): a new session of it cannot
     // be given that chat's conversation (`sideBefore`), which is said, not left out unsaid. A resumed one holds it already.
     if (choice.session === 'new' && this.sideOrigin(entry) === 'gone') {
@@ -3424,7 +3483,7 @@ class PolyEngine implements Engine {
         ...(parentLog ? { parentLog: parentLog.file } : {}),
         held: choice.session === 'resume' ? d.held[selection.agent] ?? null : null,
         own: choice.session === 'resume' ? d.own[selection.agent] ?? null : null,
-        images: images.map(image => path.join(this.attachments(entry), image)), options: selection.options ?? {},
+        images: images.map(image => path.join(this.attachments(entry), image)), options: selection.options ?? {}, name: this.name(selection.agent),
         // A Codex chat's first message titles it as Codex's own TUI does.
         titleFor: selection.agent === 'codex' && !d.turns.length && how.text?.trim() && !entry.meta.title && how.shell === undefined && !how.nativeGoal ? how.text : null,
         ...(apart && brief ? { note: brief } : {}),
@@ -3598,7 +3657,7 @@ class PolyEngine implements Engine {
       if (this.closed || entry.run || !this.holds(entry)) return false;
       if (keying.stopped || this.chatWork(entry, false)) { said(line(to.name, false)); return false; }
       // As the switch at a limit reads a session it resumes first (`atLimit`), and Continue's own words (`begin`).
-      const session = sessionFor(derive(this.conversation(entry)), selection);
+      const session = sessionFor(derive(this.conversation(entry)), selection, this.reach(entry, selection));
       const own = session.brief === 'delta' && session.sessionId ? await this.sessionRecord(entry, agent, session.sessionId) : undefined;
       if (this.closed || entry.run || !this.holds(entry)) return false;
       if (keying.stopped || this.chatWork(entry, false)) { said(line(to.name, false)); return false; }
@@ -3657,8 +3716,8 @@ class PolyEngine implements Engine {
     const procs = [...this.procs].filter(proc => proc.chat === entry.id);
     const live = procs.find(proc => !proc.closing && proc.agent === run.agent);
     // A live process cannot be given other folders (Claude's live request takes only a folder inside one it has,
-    // `sdk.d.ts:5180`; an ACP agent's are its session's), so a change of them starts a new process on the same session.
-    const sameFolders = live !== undefined && live.folders.join('\0') === config.folders.join('\0');
+    // `sdk.d.ts:5180`; an ACP agent's are its session's), so a change of them starts a new process on the same session
+    // (`keeps`).
     // A session taken back to before a withdrawn turn is a start's (Claude's `resumeSessionAt`, Codex's resume then
     // `thread/revert`; `WorkerConfig.rewind`, which no turn of a live process carries), so it is a new process, except for one
     // started for Remote Control with that same rewind (`fresh`), which took the session back as it started.
@@ -3682,8 +3741,8 @@ class PolyEngine implements Engine {
     // same session, as after an idle reap. Checked here, not at the switch, so that every way the CLI's own settings change
     // (Settings, the CLI itself, a folder's `.mcp.json`) reaches the next turn, and a process that held work when it changed
     // still gives its first turn after that work to a new one. One holding what a retire would end (`holding`; a process
-    // started for Remote Control, `bare`, before its first turn) is never ended for this: it keeps its state and the turn.
-    const sameChats = live !== undefined && ((live.token !== undefined) === this.speaks(entry, run.agent, config.workspace) || this.holding(live) || live.bare === true);
+    // started for Remote Control, `bare`, before its first turn) is never ended for this: it keeps its state and the turn
+    // (`keeps`).
     // What ends with a process is reported: its commands, its sub-agents, its other tasks and its scheduled ones.
     const end = (proc: Proc): void => {
       const work = proc.tasks.filter(running);
@@ -3727,8 +3786,7 @@ class PolyEngine implements Engine {
     // itself applies one added or changed in its settings to its running process and keeps one taken out: `agentTurn`.)
     const sameProvider = live !== undefined && (live.provider === providerKey(config) || (live.agent === 'codex' && keptForWork));
     const { deferred, ...given } = config;
-    if (live && (live.bare ? fresh : own) && !live.run && !live.repick && sameFolders && sameProvider && sameChats && (!config.rewind || fresh) && inPlace(live.selection, selection)
-      && live.child.connected) {
+    if (live && (live.bare ? fresh : own) && !live.run && sameProvider && (!config.rewind || fresh) && this.keeps(entry, live, selection, config.folders, config.workspace)) {
       clearTimeout(live.idleTimer);
       live.run = run;
       live.bare = false;
@@ -3907,6 +3965,9 @@ class PolyEngine implements Engine {
           return;
         case 'selectors':
           proc.selectors = Array.isArray(message.list) ? message.list : [];
+          // Kept as the agent's settings on this machine, for its settings list once this process has ended and before
+          // its next chat (`acpModels`). Antigravity's controls are its own.
+          if (proc.agent !== 'antigravity') this.settingsService.sawSelectors(proc.agent, proc.selectors, message.opened === true);
           this.touched(entry);
           return;
         case 'usage':
@@ -4655,9 +4716,10 @@ class PolyEngine implements Engine {
       void readAfterTurn(folder).catch(error => console.error(`Poly could not read the pull request of ${folder}:`, (error as Error).message));
     }
     // When the CLI no longer has the session, replay the same message in a new session with the handoff note and say so,
-    // so that nobody sends it again (T3 Code's recovery). `derive` has let the session go.
+    // so that nobody sends it again (T3 Code's recovery). `derive` has let the session go. A switch at a limit resumes the
+    // other agent's session too (`sessionFor`), and goes on the same way.
     if (outcome?.status === 'failed' && outcome.error?.category === 'session-gone' && !this.closed && this.holds(entry)
-      && ['send', 'continue'].includes(derive(this.load(entry)).turns.at(-1)?.rec.cause ?? '')) {
+      && ['send', 'continue', 'limit'].includes(derive(this.load(entry)).turns.at(-1)?.rec.cause ?? '')) {
       try {
         this.sessionGone(entry);
       } catch (error) {
@@ -4746,8 +4808,12 @@ class PolyEngine implements Engine {
     // with what this chat last used for that agent, a maker's model included (`takesOverWith`): the person's pick in this
     // chat, under their own "Always switch automatically". The notice names where it goes on, where that is not the CLI's
     // own account or default provider: "Claude reached its usage limit, so Poly continues with Codex on Z.ai."
+    // An ACP agent's own picks in this chat, else its Settings default's (`takesOverWith`).
+    const own = this.takesOverWith(d, to);
+    const picks = d.options[to] ?? own.options;
     const selection: Selection = {
-      agent: to, ...this.takesOverWith(d, to), access: d.selection.access, approval: d.selection.approval, ...(d.selection.plan === true ? { plan: true } : {}),
+      agent: to, model: own.model, effort: own.effort, access: d.selection.access, approval: d.selection.approval,
+      ...(picks ? { options: { ...picks } } : {}), ...(d.selection.plan === true ? { plan: true } : {}),
     };
     const on = providerName(to, providerOf(selection));
     this.notice(entry, `${this.name(limited.agent)} reached its usage limit, so Poly continues with ${this.name(to)}${on ? ` on ${on}` : ''}.`);
@@ -4757,7 +4823,7 @@ class PolyEngine implements Engine {
     entry.switching = true;
     void (async () => {
       try {
-        const found = sessionFor(derive(this.conversation(entry)), selection);
+        const found = sessionFor(derive(this.conversation(entry)), selection, this.reach(entry, selection));
         const own = found.brief === 'delta' && found.sessionId ? await this.sessionRecord(entry, to, found.sessionId) : undefined;
         if (this.closed || entry.run) return;
         this.begin(entry, selection, { cause: 'limit', text: null, requestId: null }, null, own);
@@ -4801,8 +4867,20 @@ class PolyEngine implements Engine {
     return answer;
   }
   agents(): AgentInfo[] { return this.settingsService.agents(); }
+  acpModels(agent: Agent, options: { refresh?: boolean; wait?: boolean } = {}): Promise<Record<string, unknown>> { return this.settingsService.acpModels(agent, options); }
 
   cuaStatus(): Promise<CuaLiveStatus> { return this.cuaStream.status(); }
+  /**
+   * The chat whose agent's worker is among `pids`, a process and its parents as computer use's helper saw it act
+   * (`CuaHost.ancestry`): each CLI runs under its chat's worker, and its MCP servers, the `poly-cua` bridge among them,
+   * under the CLI. Null where none is: an agent Poly did not start.
+   */
+  private chatOfProcesses(pids: number[]): string | null {
+    for (const pid of pids) {
+      for (const proc of this.procs) if (proc.child.pid === pid) return proc.chat;
+    }
+    return null;
+  }
   cuaFrame(): Promise<CuaFrame> { return this.cuaStream.frame(); }
   cuaControl(input: CuaControlInput): Promise<CuaLiveStatus> {
     if (!input || typeof input !== 'object') throw invalid('Send an object.');

@@ -495,6 +495,10 @@ export function createComposer(view) {
   const { poly, make, button, svg, enc } = view;
   let sel = null;
   let seen;
+  // Whose selection `sel` is: a chat's id; 'new' for the new chat's draft, whose selection the chat made from it takes
+  // with its first message; null while an existing chat on screen is not read yet, whose own selection is not known
+  // (`unsettled`). The summary of a chat carries none, and the new chat's defaults are never another chat's.
+  let selOf = 'new';
   let picked = false;
   let saving = 0;
   let saves = Promise.resolve();
@@ -525,6 +529,8 @@ export function createComposer(view) {
   const flightFor = (key = draftKey()) => flightByChat.get(key) || null;
   // Antigravity exposes native models, permissions/plan/full-access, and plan usage alongside Claude and Codex.
   const hasNativeControls = id => !view.isAcp(id) || id === 'antigravity';
+  // Any other ACP agent: its settings are its own selectors (`src/acp-settings.ts`), its picks in `sel.options`.
+  const isGenericAcp = id => view.isAcp(id) && id !== 'antigravity';
   const running = () => view.chat()?.status === 'running';
   const locked = () => Boolean(currentPending()) || saving > 0;
   // Disable the composer when the active project's remote machine is disconnected or the chat failed to load.
@@ -562,13 +568,20 @@ export function createComposer(view) {
     const host = settingsForHost(view.connection());
     const agentDef = host?.agentDefaults?.[agent];
     const start = host?.start;
+    // An ACP agent's other defaults (its mode, its effort of its own): its own default's over "New chats start with"'s.
+    const options = { ...(start?.agent === agent ? start.options : null), ...agentDef?.options };
     return {
       model: agentDef?.model ?? (start?.agent === agent ? start.model : null) ?? null,
       effort: agentDef?.effort ?? (start?.agent === agent ? start.effort : null) ?? null,
+      options: Object.keys(options).length ? options : null,
     };
   }
   function adopt() {
     const chat = view.chat();
+    // An existing chat not read yet: the box draws none of it (`update`) and keeps what it held, which nothing sends or
+    // saves for this chat (`selectionReady`, `save`), until the chat's own comes (`syncSelection`).
+    if (poly.state.chatId && !chat && sel) { selOf = null; picked = false; return; }
+    selOf = chat ? chat.id : poly.state.chatId ? null : 'new';
     const saved = chat?.selection || null;
     seen = JSON.stringify(saved);
     picked = false;
@@ -577,13 +590,20 @@ export function createComposer(view) {
     const agent = saved ? named : installedHere(named);
     const fromStart = Boolean(start) && start.agent === agent;
     const defaults = !saved && useSettingsDefaults() ? settingsDefaultFor(agent) : null;
+    // An ACP agent's picks: the chat's; a new chat's, "New chats start with"'s over its own default's, whose effort, for
+    // its own default model, goes where the new chat starts on "New chats start with"'s model instead, as Claude's and
+    // Codex's (its effort's id known once its list is read, which adopts again: `models` below).
+    const own = fromStart && defaults?.options ? { ...defaults.options } : defaults?.options;
+    const ownEffort = fromStart && own ? picker.effortKey(agent, start.model) : null;
+    if (ownEffort && settingsForHost(view.connection())?.agentDefaults?.[agent]?.model !== start.model) delete own[ownEffort];
+    const startOptions = !saved && (fromStart || defaults) ? { ...own, ...(fromStart ? start.options : null) } : null;
     sel = {
       agent,
       model: (saved ? saved.model : fromStart ? start.model : (chat?.agents?.[agent]?.model ?? defaults?.model)) ?? null,
       effort: (saved ? saved.effort : fromStart ? start.effort : (chat?.agents?.[agent]?.effort ?? defaults?.effort)) ?? null,
       access: saved?.access === 'read' ? 'read' : 'edit',
       approval: ['ask', 'auto', 'full'].includes(saved?.approval) ? saved.approval : 'cli',
-      options: saved?.options ? { ...saved.options } : null,
+      options: saved?.options ? { ...saved.options } : startOptions && Object.keys(startOptions).length ? startOptions : null,
       speed: typeof saved?.speed === 'string' && saved.speed ? saved.speed : null,
       plan: saved?.plan === true,
     };
@@ -600,6 +620,24 @@ export function createComposer(view) {
     return shown.sort((a, b) => rank(a.id) - rank(b.id))[0]?.id || agent;
   }
   const selection = () => { if (!sel) adopt(); return sel; };
+  // The chat on screen is one whose own selection the box does not hold yet: a chat just switched to, read from its
+  // machine; never a chat made from this box's draft, which holds its selection.
+  const unsettled = () => Boolean(poly.state.chatId) && selOf === null;
+  // Waits until the box holds the chat's own selection: true then, false where another chat comes on screen meanwhile
+  // or the chat cannot be read (the person's words stay in the box).
+  async function selectionReady() {
+    const chatId = poly.state.chatId;
+    const until = Date.now() + 15000;
+    while (unsettled()) {
+      if (poly.state.chatId !== chatId || poly.state.failedChat === chatId) return false;
+      if (Date.now() > until) { view.fail('This chat is still loading. Try again in a moment.'); return false; }
+      await new Promise(resolve => setTimeout(resolve, 20));
+      syncSelection();
+    }
+    return poly.state.chatId === chatId;
+  }
+  // The selection a request names, the chat's own; null where it never comes (`selectionReady`).
+  const ownSelection = async () => ((await selectionReady()) ? selectionBody() : null);
   // Forward only user-chosen ACP selector overrides; omit them right after switching agents so the chat preserves its
   // stored picks for the target agent. Always send `speed` and `plan` alongside `access` and `approval` so stale server
   // values are never retained.
@@ -609,7 +647,9 @@ export function createComposer(view) {
     return body;
   }
   // A choice applies to the next message and is saved on the chat; a new chat carries it with its first send.
+  // A pick made before the chat's own selection is read is not kept: there is nothing of the chat's to lay it over.
   function save() {
+    if (unsettled()) { update(); return Promise.resolve(); }
     picked = true;
     picker.remember();
     const chatId = poly.state.chatId;
@@ -624,6 +664,8 @@ export function createComposer(view) {
   }
   // Switching agents restores the model and effort last used with that agent in this chat, or its Settings default when
   // "When switching agents" is set to "Use Settings defaults", with the CLI's default speed.
+  // An ACP agent's picks come back with it: those it last had in this chat, else its Settings default's (the engine keeps
+  // a chat's own when none are sent, `pick`).
   function selectModel(agent, model) {
     const switched = agent !== sel.agent;
     const applyDefaults = useSettingsDefaults();
@@ -631,7 +673,9 @@ export function createComposer(view) {
     const nextModel = model || (switched && applyDefaults ? defaults.model : null) || null;
     if (switched) {
       const nextEffort = view.chat()?.agents?.[agent]?.effort ?? (applyDefaults ? defaults.effort : null) ?? null;
-      sel = { ...sel, agent, model: nextModel, effort: nextEffort, options: null, speed: null };
+      const before = view.chat()?.agents?.[agent]?.options;
+      const nextOptions = before ? { ...before } : poly.state.chatId && !isGenericAcp(agent) ? null : defaults?.options ? { ...defaults.options } : null;
+      sel = { ...sel, agent, model: nextModel, effort: nextEffort, options: nextOptions, speed: null };
     } else {
       sel.model = nextModel;
       if (sel.effort == null && applyDefaults && defaults?.effort) {
@@ -641,16 +685,28 @@ export function createComposer(view) {
     }
     const allowed = picker.supportedEfforts(agent, sel.model);
     if (sel.effort && Array.isArray(allowed) && !allowed.includes(sel.effort)) sel.effort = null;
+    // An ACP agent's effort is the model's own: one the new model does not offer goes back to its default, a Settings
+    // default it offers taking its place; an older chat's model pick in `options` is taken back (`picker.fitOptions`).
+    if (isGenericAcp(agent)) sel.options = picker.fitOptions(agent, sel.model, sel.options, applyDefaults ? defaults?.options : null);
     return save();
   }
-  const setEffort = value => { sel.effort = value; return save(); };
-  const setOption = (id, value) => { sel.options = { ...(sel.options || {}), [id]: value }; return save(); };
+  // An ACP agent's effort is its own selector's pick (`options`), never `effort`, which takes Poly's effort names alone.
+  // With its effort not known yet (its list unread), an ACP agent's value is dropped: `effort` takes Poly's names alone.
+  const setEffort = value => {
+    const key = isGenericAcp(sel.agent) ? picker.effortKey(sel.agent, sel.model) : null;
+    if (key) return setOption(key, value || null);
+    if (isGenericAcp(sel.agent)) return Promise.resolve();
+    sel.effort = value;
+    return save();
+  };
+  // A pick of null takes the agent's own back ("Default"); the engine drops it from the chat's picks (`pick`).
+  const setOption = (id, value) => { sel.options = { ...(sel.options || {}), [id]: value ?? null }; return save(); };
   // Set a model-supported service tier (or null for CLI default) and toggle plan mode ("Implement this plan?" calls
   // `setPlan(false)` before sending).
   const setSpeed = value => { sel.speed = value || null; return save(); };
   const setPlan = value => { sel.plan = Boolean(value); return save(); };
   // Apply updates to "New chats start with" or newly loaded remote agent lists to an untouched empty chat.
-  for (const name of ['settings', 'agents']) poly.on(name, () => { if (!picked && !view.chat()?.selection) adopt(); update(); });
+  for (const name of ['settings', 'agents', 'models']) poly.on(name, () => { if (!picked && !view.chat()?.selection) adopt(); update(); });
 
   // ---- The parts ----------------------------------------------------------------------------------------------------
   const tasks = createTaskList(view);
@@ -1857,7 +1913,9 @@ export function createComposer(view) {
         const id = poly.state.chatId || await poly.ensureChat();
         if (!id) return;
         await saves;
-        await poly.post(view.chatPath(id, 'init-instructions'), selectionBody());
+        const body = await ownSelection();
+        if (!body) return;
+        await poly.post(view.chatPath(id, 'init-instructions'), body);
         await poly.openChat(id);
       } catch (error) { view.fail(error); }
     }, stuck || running());
@@ -2342,6 +2400,8 @@ export function createComposer(view) {
       const focused = document.activeElement === input;
       rich = mountRich(input, {
         keydown: boxKey, paste: boxPaste, blur: boxBlur, menuOpen: () => mention.open,
+        // Whether a page command holds this chord (`rich.js` gives the page the ones the box has no use for).
+        appKey: event => poly.commands.list().some(command => shell.parseKey(command.key).some(key => shell.matchesKey(key, event))),
         placeholder: () => input.placeholder, editable: () => !input.disabled,
         attributes: () => Object.fromEntries(['aria-label', 'aria-describedby', 'aria-controls', 'aria-activedescendant'].map(name => [name, input.getAttribute(name)]).filter(([, value]) => value !== null)),
       });
@@ -2358,6 +2418,9 @@ export function createComposer(view) {
   // typing on refusal (`giveBack`). Preserves original image filenames. When editing the last message, submits via
   // `POST …/edit` (`EditInput`); retries (`conversation.js` `retry`) reuse engine-saved `images` and `imageNames`.
   async function send({ continuing = false, offer = null, text: given = null, images: again = null, imageNames: againNames = null, selection: chosen = null, background = false } = {}) {
+    // A message right after another chat comes on screen goes once that chat's own agent, model, effort and permissions
+    // are read, never with the new chat's defaults the box held meanwhile.
+    if (unsettled() && !(await selectionReady())) return;
     const project = poly.state.project;
     const startChatId = poly.state.chatId;
     const startKey = chatKeyOf(startChatId, project?.id);
@@ -2578,7 +2641,8 @@ export function createComposer(view) {
   poly.commands.register('composer.submitInBackground', {
     title: 'Send in Background', key: '⌘⏎',
     run: () => {
-      if (poly.state.chatId || off() || currentPending() || document.activeElement !== input || sends(true) || (!input.value.trim() && !attachments.length)) return false;
+      const inBox = document.activeElement === input || Boolean(rich?.dom.contains(document.activeElement));
+      if (poly.state.chatId || off() || currentPending() || !inBox || sends(true) || (!input.value.trim() && !attachments.length)) return false;
       return send({ background: true });
     },
   });
@@ -2652,7 +2716,9 @@ export function createComposer(view) {
           activeKey = made;
         }
       }
-      const result = await poly.post(view.chatPath(chatId, 'review'), { ...selectionBody(), target, delivery });
+      const own = await ownSelection();
+      if (!own) throw new Error('This chat could not be read.');
+      const result = await poly.post(view.chatPath(chatId, 'review'), { ...own, target, delivery });
       view.announce(`${view.agentName(sel.agent)} is working.`);
       const opens = result?.chat && result.chat !== chatId ? result.chat : made;
       if (opens) await poly.openChat(opens);
@@ -2926,6 +2992,14 @@ export function createComposer(view) {
   // Remains usable while a turn runs: the engine applies live mode changes when supported by the CLI, or on the next turn.
   function openPermissions() {
     if (locked() || away()) return;
+    // An ACP agent's mode in the permissions control's place (`acpMode`): "Default" (its own), then each mode it offers.
+    const own = acpMode();
+    if (own) {
+      const picked = sel.options?.[own.selector.id] || null;
+      poly.ui.menu(permissions, own.choices(picked)
+        .map(item => ({ label: item.label, detail: item.detail, checked: picked === item.value, run: () => setOption(own.selector.id, item.value) })));
+      return;
+    }
     const lines = PERMISSION_LINE[sel.agent] || {};
     const offered = Object.entries(PERMISSION).filter(([value]) => value !== 'full' || fullAccessShown(poly.store));
     const cliInfo = cliPermissions(sel.agent);
@@ -2950,6 +3024,22 @@ export function createComposer(view) {
   // access (if enabled) → Approve for me (even mid-turn, starting at Ask for approval from CLI settings); Codex toggles
   // Plan mode while idle; Antigravity cycles Ask → Auto → Plan (and Full access if enabled). Other ACP agents use chips.
   function cycleMode() {
+    // An agent whose own app's ⇧Tab cycles its effort (Pi, `AgentInfo.cycle`): its effort, from the level it runs.
+    if (view.agents().find(item => item.id === sel.agent)?.cycle === 'thought_level') {
+      const said = currentPending() || away() || noAgent() ? null : picker.cycleEffort();
+      if (said) view.announce(said);
+      return Boolean(said);
+    }
+    // An ACP agent's modes, in its own order, as OpenCode's own ⇧Tab cycles its agents (`agent_cycle_reverse`).
+    const own = currentPending() || away() || noAgent() ? null : acpMode();
+    if (own) {
+      const values = own.selector.options.map(option => option.value);
+      const at = values.indexOf(sel.options?.[own.selector.id] || own.standard || '');
+      const next = values[(at + 1) % values.length];
+      setOption(own.selector.id, next);
+      view.announce(own.word(next));
+      return true;
+    }
     if (currentPending() || away() || !hasNativeControls(sel.agent) || noAgent()) return false;
     if (sel.agent === 'codex') {
       if (running()) return false;
@@ -3035,23 +3125,48 @@ export function createComposer(view) {
     if (cliModes.has(key)) return cliModes.get(key);
     return cliLatest.has(`${conn}:${agent}`) ? cliLatest.get(`${conn}:${agent}`) : null;
   }
-  // ACP selectors: mode replaces the permissions control, other selectors sit beside the model, and model lives in the
-  // model menu. While a session is active, chips reflect reported selectors with user overrides or agent defaults; when
-  // idle with no session, chips hide while preserving saved user overrides for the next send.
-  function drawSelectors() {
+  // ACP selectors: its live session's while its process runs, else its settings list's (`picker.acpSettings`, read
+  // without a session and kept from its sessions' reports), so they show before the first message and after its process
+  // ends. The model lives in the model menu, the effort the effort control shows in the effort control, the mode in the
+  // permissions control's place (`acpMode`); any other select option is a chip beside the model.
+  function acpSelectors() {
+    if (!view.isAcp(sel.agent)) return [];
+    const live = liveSelectors();
+    if (live.length || sel.agent === 'antigravity') return live;
+    return picker.acpSettings(sel.agent)?.selectors || [];
+  }
+  // The chat's live selectors where they are the chosen agent's: they are its saved agent's process's (`engine.ts`
+  // `selectors`), so a switch not yet saved shows the new agent's settings list, not the last agent's session.
+  function liveSelectors() {
     const chat = view.chat();
-    const acp = view.isAcp(sel.agent);
-    const reported = acp ? chat?.selectors || [] : [];
-    // Antigravity's model, thinking level and mode live in the unified model, effort and permissions controls so each is shown once.
-    const covered = sel.agent === 'antigravity' ? ['model', 'thought_level', 'mode'] : ['model'];
-    const list = reported.filter(item => !covered.includes(item.category));
-    list.sort((a, b) => Number(a.category === 'mode') - Number(b.category === 'mode'));
+    const owner = chat?.selection?.agent ?? settingsForHost(view.connection())?.start?.agent;
+    return chat && owner === sel.agent ? chat.selectors || [] : [];
+  }
+  // An ACP agent's mode selector, with what it starts with, what its session runs and its values' names; null for none.
+  function acpMode() { return picker.acpMode(sel.agent, liveSelectors()); }
+  // The permissions control showing an ACP agent's mode: the one picked, else "Default (<its own>)"; while its session
+  // runs one other than the pick (its own change, as Claude's "· {mode} chosen"), that one first.
+  function drawMode(own) {
+    const { chosen: word, now } = own.words(sel.options?.[own.selector.id] || null);
+    const shown = now || word;
+    if (permissionWord.textContent !== shown) permissionWord.textContent = shown;
+    const chosen = now ? `· ${word} chosen` : '';
+    if (permissionNow.textContent !== chosen) permissionNow.textContent = chosen;
+    permissionNow.hidden = !chosen;
+    permissions.classList.toggle('differs', Boolean(now));
+    permissions.title = `${own.selector.name}: ${now ? `${now} · ${word} chosen` : word} · ⇧Tab`;
+  }
+  function drawSelectors() {
+    const covered = sel.agent === 'antigravity' ? ['model', 'thought_level', 'mode'] : ['model', 'mode'];
+    // The effort control's own (the first thought level, Orca's and the protocol's one effort), never a chip as well.
+    const effort = isGenericAcp(sel.agent) ? acpSelectors().find(item => item.category === 'thought_level') : null;
+    const list = acpSelectors().filter(item => !covered.includes(item.category) && item !== effort);
     const chips = list.map(selector => {
-      const value = sel.options?.[selector.id] ?? selector.current;
-      const name = selector.options.find(option => option.value === value)?.name || value;
+      const value = sel.options?.[selector.id] || selector.current;
+      const name = value ? picker.optionName(selector.options.find(option => option.value === value)?.name || value, selector.name) : 'Default';
       const chip = button('composer-chip', '', () => {
         if (locked() || running() || away()) return;
-        poly.ui.menu(chip, selector.options.map(option => ({ label: option.name, detail: option.description || '', checked: option.value === value, run: () => setOption(selector.id, option.value) })));
+        poly.ui.menu(chip, selector.options.map(option => ({ label: picker.optionName(option.name, selector.name), detail: option.description || '', checked: option.value === value, run: () => setOption(selector.id, option.value) })));
       });
       chip.append(make('span', '', `${selector.name}: ${name}`), svg('chevron-down'));
       chip.title = `${selector.name}: ${name}`;
@@ -3256,7 +3371,7 @@ export function createComposer(view) {
   // reflect the chat's actual agent rather than the previously viewed chat's.
   function syncSelection() {
     const chat = view.chat();
-    if (!sel || (chat && saving === 0 && JSON.stringify(chat.selection || null) !== seen)) adopt();
+    if (!sel || (chat && (selOf === null || (saving === 0 && JSON.stringify(chat.selection || null) !== seen)))) adopt();
   }
   function update() {
     const chat = view.chat();
@@ -3279,21 +3394,28 @@ export function createComposer(view) {
     // Name the target agent in the placeholder so an upcoming harness switch is obvious before sending. When a remote
     // machine is disconnected, keep the standard placeholder because the disconnect banner above already explains why
     // (remote folders read as unavailable in `src/engine.ts`).
-    const ordinary = `Ask ${view.agentName(sel.agent)} to do anything`;
+    // While the chat's own selection is read (`unsettled`), its agent is its summary's (the last turn's), and the
+    // selection's controls are drawn blank: the box holds no selection of this chat to show.
+    const waiting = unsettled();
+    const named = waiting ? shell.chatSummary(poly.state.chatId)?.agent || sel.agent : sel.agent;
+    for (const node of [picker.trigger, picker.effort, selectors, permissions, readOnly, planMode]) node.toggleAttribute('data-unsettled', waiting);
+    const ordinary = `Ask ${view.agentName(named)} to do anything`;
     if (machine) input.placeholder = ordinary;
     else if (!poly.state.chatId && project?.available === false) input.placeholder = 'This project folder was deleted or moved';
     // What to do is said once, in the panel under the box, where its buttons are; the box says only why it is off.
     else if (noAgent()) input.placeholder = 'No agent installed';
     // Distinct placeholder text while editing the last message or while Plan mode is active.
     else if (editing) input.placeholder = 'Edit message';
-    else if (sel.plan) input.placeholder = 'Describe your task to generate a plan...';
+    else if (sel.plan && !waiting) input.placeholder = 'Describe your task to generate a plan...';
     else input.placeholder = ordinary;
-    input.setAttribute('aria-label', `Message ${view.agentName(sel.agent)}`);
+    input.setAttribute('aria-label', `Message ${view.agentName(named)}`);
     attach.disabled = off();
     // Show the user's chosen permissions mode (or resolved CLI default, e.g. "Bypass permissions · CLI settings").
     // Hidden along with Read only and Plan chips when no agent is installed (`noAgent`).
     const controls = hasNativeControls(sel.agent) && !noAgent();
-    permissions.hidden = !controls;
+    const own = noAgent() ? null : acpMode();
+    permissions.hidden = !controls && !own;
+    if (own) drawMode(own);
     const cliInfo = sel.approval === 'cli' ? cliPermissions(sel.agent) : null;
     // Put the resolved CLI mode name first so narrow layouts never truncate it into "CLI settings…".
     const word = sel.approval === 'cli' && cliInfo?.label ? `${cliInfo.label} (CLI)` : PERMISSION[sel.approval];
@@ -3308,21 +3430,21 @@ export function createComposer(view) {
     const kept = !controls ? null : view.chat()?.agents?.[sel.agent]?.kept || null;
     const keptName = kept ? (kept.access === 'read' ? 'Read only' : kept.plan ? 'Plan' : PERMISSION[kept.approval] || '') : '';
     const shown = keptName ? word : nowName || word;
-    if (permissionWord.textContent !== shown) permissionWord.textContent = shown;
+    if (!own && permissionWord.textContent !== shown) permissionWord.textContent = shown;
     const chosenWords = keptName ? `· now ${keptName}` : nowName ? `· ${word} chosen` : '';
-    if (permissionNow.textContent !== chosenWords) permissionNow.textContent = chosenWords;
-    permissionNow.hidden = !chosenWords;
-    permissions.classList.toggle('differs', Boolean(keptName || nowName));
+    if (!own && permissionNow.textContent !== chosenWords) permissionNow.textContent = chosenWords;
+    if (!own) permissionNow.hidden = !chosenWords;
+    if (!own) permissions.classList.toggle('differs', Boolean(keptName || nowName));
     // Highlight Full access (icon and label) in the warning colour so it stays unmistakable even when narrow layouts
     // collapse the control to icon-only.
     const blockedByMode = sel.access === 'read' || (sel.agent === 'antigravity' && sel.plan === true);
     const effectiveFull = shown === PERMISSION.full || (sel.approval === 'cli' && !keptName && !nowName && isCliFull(cliInfo));
-    permissions.classList.toggle('full', effectiveFull && !blockedByMode);
+    permissions.classList.toggle('full', !own && effectiveFull && !blockedByMode);
     permissions.disabled = locked() || away();
-    permissions.classList.toggle('unused', blockedByMode);
+    permissions.classList.toggle('unused', !own && blockedByMode);
     // Its key named on hover where it cycles these modes, as T3 Code's tooltip names its own ("Permissions · {key}").
     const overrideNote = sel.access === 'read' ? ' (Read only is on)' : (sel.agent === 'antigravity' && sel.plan ? ' (Plan mode is on)' : '');
-    permissions.title = `Permissions: ${keptName ? `${word} · now ${keptName}` : nowName ? `${nowName} · ${word} chosen` : word}${overrideNote}${sel.agent === 'claude' || sel.agent === 'antigravity' ? ' · ⇧Tab' : ''}`;
+    if (!own) permissions.title = `Permissions: ${keptName ? `${word} · now ${keptName}` : nowName ? `${nowName} · ${word} chosen` : word}${overrideNote}${sel.agent === 'claude' || sel.agent === 'antigravity' ? ' · ⇧Tab' : ''}`;
     readOnly.hidden = !controls || sel.access !== 'read';
     readOnly.disabled = locked() || away();
     planMode.hidden = !controls || !sel.plan;

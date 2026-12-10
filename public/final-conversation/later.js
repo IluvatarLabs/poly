@@ -3,7 +3,7 @@
 // diagnostics, a turn's hook stats, the project menu of the empty chat's line, the work of Copy Chat as Markdown, Copy
 // Last Code Block and Auto-fix. Each body but the hook stats' and the image tab's is the one `conversation.js` had.
 import { poly, shell } from '../core.js';
-import { addProject, addRemoteFolder, connectionMark, connectionOf, folderWords, machineName, machineState, newStandaloneChat, notConnected, projectMark } from '../projects.js';
+import { connectionMark, connectionOf, folderWords, localMark, machineName, machineState, newProject, newStandaloneChat, notConnected, openFolder, projectMark } from '../projects.js';
 
 // Its look arrives with it (`later.css`), before anything is drawn.
 if (!document.getElementById('conversation-later-style')) {
@@ -270,7 +270,6 @@ export function chooseProject(view, anchor) {
   let query = '';
   let activeId = null;
   let rows = [];
-  let addExpanded = false;
 
   const isDisabled = project => project.available === false || notConnected(project);
   const close = () => { if (popup.isConnected) popup.hidePopover(); };
@@ -422,33 +421,22 @@ export function chooseProject(view, anchor) {
     updateActive(keep || preferred || enabled[0]?.project.id || null, false);
   }
 
+  // Open Folder… and New Project… at its foot, as Codex's composer has them: on this Mac at once while no machine is
+  // connected, else each asks which machine (this Mac first) in a menu where the row stood.
   function drawFooter() {
-    if (!connectedMachines.length) {
-      foot.replaceChildren(el('button', {
-        type: 'button', class: 'project-picker-add',
-        onclick: () => { close(); adding(() => addProject())(); },
-      }, el('span', { class: 'project-picker-icon', 'aria-hidden': 'true' }, icon('plus')), el('span', { class: 'project-picker-name' }, 'Add new project…')));
-      return;
-    }
-    const toggle = el('button', {
-      type: 'button', class: `project-picker-add${addExpanded ? ' expanded' : ''}`, 'aria-expanded': String(addExpanded),
-      onclick: () => { addExpanded = !addExpanded; drawFooter(); sizeAndPlace(); },
-    },
-    el('span', { class: 'project-picker-icon', 'aria-hidden': 'true' }, icon('plus')),
-    el('span', { class: 'project-picker-name' }, 'Add new project'),
-    el('span', { class: 'project-picker-chevron', 'aria-hidden': 'true' }, icon('chevron-right')));
-
-    const extras = !addExpanded ? [] : [el('div', { class: 'project-picker-targets' },
-      el('button', {
-        type: 'button', class: 'project-picker-target',
-        onclick: () => { close(); adding(() => addProject())(); },
-      }, el('span', { class: 'project-picker-icon', 'aria-hidden': 'true' }, icon('folder')), el('span', { class: 'project-picker-name' }, 'Folder on this Mac…')),
-      ...connectedMachines.map(connection => el('button', {
-        type: 'button', class: 'project-picker-target',
-        onclick: () => { close(); adding(() => addRemoteFolder(connection.id))(); },
-      }, el('span', { class: 'project-picker-icon', 'aria-hidden': 'true' }, connectionMark(connection.id)), el('span', { class: 'project-picker-name' }, `Folder on ${connection.name}…`))),
-    )];
-    foot.replaceChildren(toggle, ...extras);
+    const row = (glyph, label, run) => el('button', {
+      type: 'button', class: 'project-picker-add', 'aria-haspopup': connectedMachines.length ? 'menu' : null,
+      onclick: event => {
+        if (!connectedMachines.length) { close(); adding(() => run(null))(); return; }
+        const at = event.currentTarget.getBoundingClientRect();
+        close();
+        poly.ui.menu({ x: at.left, y: at.top }, [
+          { label: 'This Mac', mark: localMark(), run: () => adding(() => run(null))() },
+          ...connectedMachines.map(connection => ({ label: connection.name, mark: connectionMark(connection.id), run: () => adding(() => run(connection.id))() })),
+        ]);
+      },
+    }, el('span', { class: 'project-picker-icon', 'aria-hidden': 'true' }, icon(glyph)), el('span', { class: 'project-picker-name' }, label));
+    foot.replaceChildren(row('folder', 'Open Folder…', openFolder), row('plus', 'New Project…', newProject));
   }
 
   search.addEventListener('input', () => {

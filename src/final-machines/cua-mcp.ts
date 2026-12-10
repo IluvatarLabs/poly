@@ -242,7 +242,8 @@ async function callMcpTool(name: string, args: Record<string, unknown>): Promise
       return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
     }
     if (name === 'cua_status') {
-      const result = await callCuaSocket('state', {}, 3_000);
+      // `driver`, the processes that last acted (the engine's, to name the chat acting, `cua-stream.ts`), is not the agent's.
+      const { driver: _driver, ...result } = await callCuaSocket('state', {}, 3_000);
       return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
     }
     if (name === 'cua_snapshot') {

@@ -263,7 +263,8 @@ const sheet = () => (pagesSheet ||= new Promise((resolve, reject) => {
 }));
 const pages = () => (pagesModule ||= Promise.all([import('./final-settings/pages.js'), sheet()]).then(([module]) => (loaded = module))
   .catch(error => { pagesModule = null; throw error; }));
-function open(name = '', row = null) { pages().then(module => module.open(name, row)).catch(shell.fail); return true; }
+// Where the focus goes back as Settings closes is taken now, as it is asked for, before its pages have loaded.
+function open(name = '', row = null) { const back = shell.focusBefore(); pages().then(module => module.open(name, row, back)).catch(shell.fail); return true; }
 const draw = name => loaded?.draw(name);
 const tell = (text, options = {}) => (loaded ? loaded.tell(text, options) : poly.ui.toast(text, options));
 // ⌘K asks for the rows at its first typed word and keeps the list it is given while it stays open (`palette.js`,

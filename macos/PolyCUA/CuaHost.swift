@@ -439,6 +439,7 @@ final class CuaHost {
 
     private nonisolated static func serveClient(fd: Int32, context: ClientContext) {
         let peer = peerProcess(fd)
+        let caller = peer.map(ancestry) ?? []
         var transferredToHub = false
         defer {
             if !transferredToHub { close(fd) }
@@ -467,7 +468,7 @@ final class CuaHost {
                 let lineData = buffer.subdata(in: buffer.startIndex..<newlineIndex)
                 buffer.removeSubrange(buffer.startIndex...newlineIndex)
                 if lineData.isEmpty { continue }
-                switch handleRequestLine(lineData, context: context, peer: peer) {
+                switch handleRequestLine(lineData, context: context, peer: peer, caller: caller) {
                 case .reply(let payload, let shouldClose):
                     writeResponse(fd: fd, payload: payload)
                     if shouldClose { return }
@@ -499,9 +500,26 @@ final class CuaHost {
         return getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) == 0 ? pid : nil
     }
 
-    private nonisolated static func handleRequestLine(_ data: Data, context: ClientContext, peer: pid_t?)
-        -> RequestOutcome
-    {
+    /// The process and each of its parents up to `launchd`, as the kernel holds them while it is connected: the agent's
+    /// bridge, its CLI, and the engine's worker for the chat, so that the engine can say which chat's agent is acting
+    /// (`src/services/cua-stream.ts`). The bridge may be a short-lived `--cli` call, so this is read at once, not later.
+    private nonisolated static func ancestry(_ pid: pid_t) -> [Int] {
+        var chain: [Int] = []
+        var current = pid
+        while current > 1, chain.count < 32 {
+            chain.append(Int(current))
+            var info = kinfo_proc()
+            var size = MemoryLayout<kinfo_proc>.stride
+            var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, current]
+            guard sysctl(&mib, u_int(mib.count), &info, &size, nil, 0) == 0, size > 0 else { break }
+            current = info.kp_eproc.e_ppid
+        }
+        return chain
+    }
+
+    private nonisolated static func handleRequestLine(
+        _ data: Data, context: ClientContext, peer: pid_t?, caller: [Int]
+    ) -> RequestOutcome {
         let engine = context.engine
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return .reply(["id": NSNull(), "error": ["code": -32700, "message": "Invalid JSON request."]], true)
@@ -567,7 +585,8 @@ final class CuaHost {
                 options: .userInitiated, reason: "PolyCUA is acting for an agent")
             defer { ProcessInfo.processInfo.endActivity(activity) }
             do {
-                box.value = .success(try await engine.call(method: method, params: payload, fromApp: fromApp))
+                box.value = .success(
+                    try await engine.call(method: method, params: payload, fromApp: fromApp, caller: caller))
             } catch {
                 box.value = .failure(error)
             }

@@ -140,6 +140,10 @@
 .wb-pdf-wrap { width: 100%; height: 100%; margin: 0 auto; }
 .wb-zoom-badge { font-variant-numeric: tabular-nums; }
 .wb-zoom-badge[hidden] { display: none; }
+/* A document's zoom at its foot's end: −, the level (a click resets it), +; the level keeps one width as it changes. */
+.wb-zoom-ctl { display: inline-flex; align-items: center; flex: none; gap: 2px; }
+.wb-zoom-ctl[hidden] { display: none; }
+.wb-zoom-ctl > .wb-zoom-badge { min-width: 52px; padding: 0 4px; text-align: center; }
 .wb-doc-body.wb-doc-zoomed .cm-editor.wb-md-live { font-size: var(--text-doc-body); }
 .wb-doc-body.wb-doc-zoomed .cm-editor.wb-md-live .cm-scroller { line-height: 1.54; }
 .wb-doc-body.wb-doc-zoomed .cm-editor.wb-md-live .wb-md-h1 { font-size: var(--text-doc-h1); }

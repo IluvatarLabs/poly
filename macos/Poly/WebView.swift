@@ -310,14 +310,21 @@ enum WebView {
                 // chat's folder and offering the page's name for the file, as a Mac app's Save As and VS Code's
                 // (`pickFileToSave`, the system's dialog by default). Its New Folder makes a folder that is not there
                 // yet, and a file already there is asked about by the panel itself (Replace). The answer is the file's
-                // whole path, or nothing when the panel was cancelled.
+                // whole path, or nothing when the panel was cancelled. New Project on this Mac uses the same panel for
+                // its name and location, with its own `title`, `prompt` (the button) and `nameFieldLabel`; a field not
+                // given keeps the panel's own.
                 let fields = message.body as? [String: Any]
                 let panel = NSSavePanel()
                 panel.canCreateDirectories = true
+                // `~` (New Project's start where this Mac has no project yet) is the home folder, as the page means it.
                 if let folder = fields?["folder"] as? String, !folder.isEmpty {
-                    panel.directoryURL = URL(filePath: folder, directoryHint: .isDirectory)
+                    let expanded = (folder as NSString).expandingTildeInPath
+                    panel.directoryURL = URL(filePath: expanded, directoryHint: .isDirectory)
                 }
                 if let name = fields?["name"] as? String, !name.isEmpty { panel.nameFieldStringValue = name }
+                if let title = fields?["title"] as? String, !title.isEmpty { panel.title = title }
+                if let prompt = fields?["prompt"] as? String, !prompt.isEmpty { panel.prompt = prompt }
+                if let label = fields?["nameFieldLabel"] as? String, !label.isEmpty { panel.nameFieldLabel = label }
                 let answer = await panel.beginSheetModal(for: window)
                 return (answer == .OK ? panel.url?.path : nil, nil)
             case "thumbnail":
@@ -332,7 +339,7 @@ enum WebView {
                 panel.canChooseDirectories = true
                 panel.canChooseFiles = false
                 panel.allowsMultipleSelection = false
-                // Allow creating a new folder in the picker when starting a project from scratch.
+                // New Folder in the panel, as Codex's and VS Code's Open Folder have it.
                 panel.canCreateDirectories = true
                 panel.prompt = "Open"
                 let answer = await panel.beginSheetModal(for: window)

@@ -56,6 +56,9 @@ export const copySelection = text => ({
 // for Claude via Claude Code's send-now request; skipped for Antigravity (keeps steers across cancels) and Codex.
 const SENDS_NOW = new Set(['claude']);
 export const sendsNow = (chat, live = chat?.status === 'running' ? chat.turn : null) => chat?.status === 'running' && SENDS_NOW.has(live?.agent);
+// Whether a chat's summary (`ChatSummary`) says it holds a conversation: not `empty`, and for a chat in its own worktree
+// (never `empty`) a turn that ran or runs.
+const holdsConversation = summary => Boolean(summary) && !summary.empty && (!summary.worktree || summary.status === 'running' || summary.last != null);
 // ---- Where a reader is, inside a message -------------------------------------------------------------------------------
 // A chat keeps the reader's place by the message at the top of the view (`placeIn`), and inside a message whose top is
 // above the view's, by the text at the top, as VS Code keeps an editor's place through a change of wrapping
@@ -1379,6 +1382,18 @@ export function createSteps(view) {
     const line = text.lastIndexOf('\n', SHOWN_MOST);
     return text.slice(0, line > 0 ? line : SHOWN_MOST);
   }
+  // A step of computer use through Poly's helper (the `poly-cua` MCP server): Claude Code's `mcp__poly-cua__cua_act`, Codex's
+  // `cua_act` on that server (its running step does not yet name the server). Its row offers the Live CUA viewer, opened
+  // beside this chat (`shell.js` `openCuaViewer`), as Orca's chat offers each browser run's page (`NativeChatBrowserPageButton`).
+  const CUA_STEP = /^(?:mcp__poly-cua__)?cua_(?:snapshot|act)$/;
+  const cuaStep = step => step.kind === 'tool' && CUA_STEP.test(step.title) && (!step.server || step.server === 'poly-cua');
+  function liveViewButton() {
+    const node = button('step-cua-btn', '', () => view.poly.commands.run('cua.viewer', { chat: view.chat()?.id ?? null }));
+    node.title = 'Open Live CUA Viewer beside this chat';
+    node.setAttribute('aria-label', 'Open Live CUA Viewer beside this chat');
+    node.append(view.svg('monitor'));
+    return node;
+  }
   // Collapsible 28 px step row expanding into its full output or diff on click.
   function stepLine(step, opened, shining = false) {
     const shown = stepView(step);
@@ -1395,6 +1410,10 @@ export function createSteps(view) {
       .then(answer => stepView({ ...step, output: String(answer?.output ?? ''), outputLength: undefined }))
       .catch(error => { asked = null; throw error; }));
     entry.append(line, view.copyButton('Copy', cut ? () => wholeStep().then(copyText) : copyText(shown)));
+    if (cuaStep(step)) {
+      entry.append(liveViewButton());
+      if (step.status === 'running') entry.dataset.running = '';
+    }
     if (!expandable) return entry;
     line.type = 'button';
     const output = make(shown.thought || shown.image ? 'div' : 'pre', shown.thought ? 'step-output step-thought markdown' : 'step-output');
@@ -2340,7 +2359,7 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
       if (!headCache || headCache.key !== hKey) headCache = { key: hKey, node: headNode(turn, running ? live : null) };
       parts.push(headCache.node);
     }
-    if (gone) parts.push(make('div', 'note', `${view.agentName(turn.agent)}'s session could not be found, so this turn went on in a new session, given the conversation so far.`));
+    if (gone) parts.push(make('div', 'note', `${view.agentName(turn.agent)} could not resume its session, so this turn went on in a new session, given the conversation so far.`));
     // Codex writer conflict (`session-busy` category from engine): replace raw error + diagnostics with one callout
     // offering Retry and Fork chat.
     const conflict = failed && isLast && category === 'session-busy';
@@ -3667,8 +3686,10 @@ export function mount(poly) {
     // Withdrawn turns do not count as started conversation content.
     const started = entries.some(entry => !entry.loose || entry.loose.type === 'message') || Boolean(currentSending);
     // A chat rewound to its first message is non-empty while Redo is available, and a chat with unloaded earlier pages
-    // may still have visible content above (`readEarlierAtTop`).
-    empty.hidden = !project || started || Boolean(live) || Boolean(chat?.rewound) || hasEarlierServer();
+    // may still have visible content above (`readEarlierAtTop`). A chat still being read whose summary says it holds a
+    // conversation is never drawn as a new one: until its records come its log stays blank and the box at the pane's foot.
+    empty.hidden = !project || started || Boolean(live) || Boolean(chat?.rewound) || hasEarlierServer()
+      || (!chat && !off && !failed && holdsConversation(openSummary()));
     if (project && projectName.textContent !== `${project.name}?`) projectName.textContent = `${project.name}?`;
     // While those are read with nothing drawn, the empty chat's layout stays, its heading held back: the box does not
     // drop to the pane's foot and come back up for a chat that turns out to hold no message.

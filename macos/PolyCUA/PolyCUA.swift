@@ -1,6 +1,8 @@
 // PolyCUA, Poly's computer-use helper app. While computer use is on, the engine has macOS start it (`/usr/bin/open -g -n
 // PolyCUA.app --args --socket <path> --token <path> --engine <pid> [--ask]`, `src/services/cua-stream.ts`), so it is no
-// process's child and macOS holds it, not Poly, responsible for its Accessibility and Screen Recording. It has no Dock
+// process's child and macOS holds it, not Poly, responsible for its Accessibility (listed as PolyCUA); its Screen
+// Recording macOS still gives to the app it is inside (listed as Poly). `--ask` comes only with the person's turning
+// computer use on, never with the engine's start. It has no Dock
 // icon, menu or window (`LSUIElement`), listens on one Unix socket (`CuaHost`), and quits on `quit`, when the engine that
 // started it ends (Poly's Quit, or a crash of the app or the engine), or when it cannot listen. Orca runs its own
 // computer use the same way, in `Orca Computer Use.app` (`native/computer-use-macos`, `AgentRuntime`).

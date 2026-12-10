@@ -96,10 +96,12 @@ function segmented(label, entries, value, set, disabled = () => false, title = (
   }, words)));
 }
 
-// `ctx`: `state(chat)`, the sidebar's end for a chat's row; `show()` and `hide({ focus })`, which give the list's place
-// to History and back. Answers `{ leave({ focus }) }`.
+// `ctx`: `state(chat)`, the sidebar's end for a chat's row; `show()` and `hide()`, which give the list's place to History
+// and back. Answers `{ leave({ focus }) }`: with `focus` (Esc, Back, History's row again), the focus goes back where it was
+// before History opened (`core.js` `returnFocus`), the message box if the person was typing there.
 export function mount(host, ctx) {
   let shown = false;
+  let focusBack = null;
   let projectScope = null;
   let show = 'all';
   let scope = poly.store.get('history-scope', 'folder');
@@ -207,8 +209,8 @@ export function mount(host, ctx) {
     return items;
   }
   // Build the unfiltered row list: Poly chats (nesting their held CLI sessions newest-first) and unattached CLI sessions
-  // (nesting any sub-agent sessions under their parent).
-  function collect() {
+  // (nesting any sub-agent sessions under their parent), as the Show switch (`showing`) has them.
+  function collect(showing = show) {
     const items = [];
     const sessions = allSessions();
     const held = new Map();
@@ -227,7 +229,7 @@ export function mount(host, ctx) {
     }
     const withChildren = item => ({ ...item, children: children.get(item.key) || [] });
     const parents = new Set(sessions.map(item => item.key));
-    if (show !== 'cli') {
+    if (showing !== 'cli') {
       for (const entry of machines.values()) {
         if (entry.away) continue;
         for (const chat of entry.chats?.list || []) {
@@ -237,7 +239,7 @@ export function mount(host, ctx) {
         }
       }
     }
-    if (show !== 'poly') {
+    if (showing !== 'poly') {
       for (const item of sessions) {
         if (holderOf(item)) continue;
         // A sub-agent stands under its parent where its parent is listed; alone where it is not, or where it is searched.
@@ -250,10 +252,16 @@ export function mount(host, ctx) {
   const projectOf = item => (item.kind === 'chat' ? item.chat.project : item.session.project);
   // The agents a row stands for: a session's CLI; a chat's own agent and each agent of the sessions it went through.
   const agentsOf = item => (item.kind === 'chat' ? [...new Set([item.chat.agent, ...item.held.map(entry => entry.session.agent)].filter(Boolean))] : [item.session.agent]);
-  const folderOf = item => (item.kind === 'chat' ? item.chat.checkout?.folder || shell.projectById(item.chat.project)?.path || '' : item.session.folder);
+  const folderOf = item => (item.kind === 'chat' ? item.chat.checkout?.folder || shell.projectById(item.chat.project)?.path || '' : item.session.folder || '');
+  // A Claude session whose file names no folder Poly could find (`importer.ts` `listAllSessions`): listed with its ID and
+  // log; nothing that needs its folder (Import, Resume) can act on it.
+  const unplaced = item => item.kind === 'session' && item.session.folder === null;
+  const UNPLACED = 'Folder unknown';
+  const UNPLACED_WHY = "Folder unknown: this session's file names no folder to resume it in";
+  const folderName = item => baseName(folderOf(item)) || (unplaced(item) ? UNPLACED : '');
   const projectWords = id => { const project = shell.projectById(id); return project ? (project.connection ? `${project.name} ${machineName(project.connection)}` : project.name) : ''; };
   // Display path prefixed with "{machine}:" on remote hosts.
-  const placeOf = item => (item.machine ? `${machineName(item.machine)}:${folderOf(item)}` : folderOf(item));
+  const placeOf = item => (unplaced(item) ? UNPLACED : item.machine ? `${machineName(item.machine)}:${folderOf(item)}` : folderOf(item));
   const timeOf = item => { const of = item.kind === 'chat' ? item.chat : item.session; return sort === 'created' ? of.createdAt || of.updatedAt : of.updatedAt; };
   const titleOf = item => (item.kind === 'chat' ? item.chat.title || 'New chat' : item.session.title || 'Untitled');
   const archivedOf = item => Boolean(item.kind === 'chat' ? item.chat.archived : item.session.archived);
@@ -299,19 +307,27 @@ export function mount(host, ctx) {
   const empty = item => item.kind === 'session' && !item.children?.length && (!item.session.title || item.session.size === 0);
   // Filter by session origin kind and archived status (Poly vs CLI filtering is handled by the top Show switch).
   const kindShown = item => (archivedOf(item) ? !hiddenKinds.has('archived') : item.kind === 'chat' || !hiddenKinds.has(item.session.kind || 'other'));
+  // The IDs a row answers to when one is typed whole: a session's own; a chat's own and those of the sessions it holds.
+  const idsOf = item => (item.kind === 'chat' ? [item.chat.id, ...item.held.map(entry => entry.session.id)] : [item.session.id]);
+  // The rows shown and, while searching in a narrower scope, how many more All would show (`more`).
   function filtered() {
     const words = field.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
     const all = collect();
-    // Searching, a sub-agent that matches stands on its own (as Orca's search lists hits as given).
-    const items = all.filter(item => (words.length || !item.child)
-      && inScope(item)
-      && agentsOf(item).some(agent => !hiddenAgents.has(agent))
+    const hit = item => words.every(word => searched(item).includes(word));
+    const viewed = item => agentsOf(item).some(agent => !hiddenAgents.has(agent))
       && kindShown(item)
       && (!tagFilter.size || (item.kind === 'chat' && (item.chat.tags || []).some(id => tagFilter.has(id))))
-      && (!hideEmpty || !empty(item))
-      && (!words.length || words.every(word => searched(item).includes(word))));
+      && (!hideEmpty || !empty(item));
+    // A word that is a session's or a chat's whole ID finds it on every machine, whatever the scope, Show and View options.
+    const named = item => words.some(word => idsOf(item).some(id => String(id).toLowerCase() === word)) && hit(item);
+    const exact = words.length ? (show === 'all' ? all : collect('all')).filter(named) : [];
+    const found = new Set(exact.map(item => item.key));
+    // Searching, a sub-agent that matches stands on its own (as Orca's search lists hits as given).
+    const items = [...exact, ...all.filter(item => !found.has(item.key) && (words.length || !item.child) && inScope(item) && viewed(item) && (!words.length || hit(item)))];
+    // What All would add to a search here, counted from the listings in so far.
+    const more = words.length && scopeIn() !== 'all' ? all.filter(item => !found.has(item.key) && !inScope(item) && viewed(item) && hit(item)).length : 0;
     const size = item => (item.kind === 'session' ? item.session.size : item.chat.size) ?? -1;
-    return { total: all.filter(item => !item.child).length, items: items.sort((a, b) => (sort === 'name'
+    return { total: all.filter(item => !item.child).length, more, items: items.sort((a, b) => (sort === 'name'
       ? titleOf(a).localeCompare(titleOf(b), undefined, { sensitivity: 'base' })
       : sort === 'size' ? size(b) - size(a)
         : String(timeOf(b)).localeCompare(String(timeOf(a))))) };
@@ -325,8 +341,8 @@ export function mount(host, ctx) {
       if (groupBy === 'project') {
         const id = projectOf(item);
         if (id) add(`project:${id}`, projectWords(id) || baseName(id), item);
-        else add(`folder:${placeOf(item)}`, baseName(folderOf(item)), item, placeOf(item));
-      } else if (groupBy === 'folder') add(`folder:${placeOf(item)}`, baseName(folderOf(item)) || 'No folder', item, placeOf(item));
+        else add(`folder:${placeOf(item)}`, folderName(item), item, placeOf(item));
+      } else if (groupBy === 'folder') add(`folder:${placeOf(item)}`, folderName(item) || 'No folder', item, placeOf(item));
       // The heading named by the agent alone, as Orca's `getGroupIdentity` names it; a Poly chat is told by its own mark.
       else if (groupBy === 'agent') { const agent = agentsOf(item)[0]; add(`agent:${agent}`, cliName(agent), item); }
       else add(bucketOf(timeOf(item)), bucketOf(timeOf(item)), item);
@@ -356,7 +372,7 @@ export function mount(host, ctx) {
   };
   function placeNode(item) {
     const gone = item.kind === 'session' && item.session.gone;
-    const name = (item.kind === 'chat' ? projectWords(item.chat.project) || baseName(folderOf(item)) : baseName(folderOf(item))) || 'No folder';
+    const name = (item.kind === 'chat' ? projectWords(item.chat.project) || baseName(folderOf(item)) : folderName(item)) || 'No folder';
     return el('span', { class: `hist-place${gone ? ' gone' : ''}`, title: placeOf(item) }, item.machine ? connectionMark(item.machine) : null, gone ? `${name} · Folder gone` : name);
   }
   // Compact row subtitle tailored to sidebar width (size and full ID live in details and the full-view columns): for a
@@ -497,7 +513,7 @@ export function mount(host, ctx) {
     const previewParts = !preview ? ['Loading…'] : preview.error ? [preview.error]
       : [preview.lastMessage && [el('strong', null, 'You: '), preview.lastMessage, '\n\n'], preview.lastReply && [el('strong', null, `${agentName(session.agent)}: `), preview.lastReply]].flat().filter(Boolean);
     const words = previewParts.length ? previewParts : ['No message preview available.'];
-    const gone = session.gone ? `There is no folder at ${session.folder}` : null;
+    const gone = session.gone ? `There is no folder at ${session.folder}` : unplaced(item) ? UNPLACED_WHY : null;
     // Import first, the row's main action (today's Continue in Poly, named for what it does): a Poly chat that continues
     // the session. Resume in New Tab beside it (Orca's "Resume in New Chat"): the session itself in an agent-session tab.
     return el('div', { class: 'hist-open' },
@@ -550,12 +566,16 @@ export function mount(host, ctx) {
     if (items.length > limit) nodes.push(el('button', { type: 'button', class: 'side-row show-more', onclick: () => { limit += PAGE; draw(); } }, 'Show more'));
     return nodes;
   }
-  function emptyNodes(total, reading) {
+  function emptyNodes(total, reading, more) {
     if (reading.length) return [];
     if (!total) return [el('p', { class: 'side-empty' }, show === 'poly' ? 'No Poly chats yet' : show === 'cli' ? 'Every session is in Poly' : 'No chats or sessions yet')];
-    const widen = scopeIn() !== 'all' ? el('button', { type: 'button', class: 'btn', onclick: () => setScope('all') }, 'Search all') : null;
+    const widen = scopeIn() !== 'all' && !more ? el('button', { type: 'button', class: 'btn', onclick: () => setScope('all') }, 'Search all') : null;
     return [el('p', { class: 'side-empty' }, field.value.trim() ? 'No matches' : 'Nothing here'), widen ? el('p', { class: 'side-empty' }, widen) : null].filter(Boolean);
   }
+  // Search hits the scope leaves out, after the rows, a click from showing them all (Orca scopes its search and says
+  // nothing of the rest), while listings still come in too.
+  const widenNodes = more => (more ? [el('button', { type: 'button', class: 'side-row show-more', title: 'Show the matches in every folder and machine', onclick: () => setScope('all') },
+    `${more.toLocaleString()} more in All`)] : []);
   const scopeSwitch = () => segmented('Scope', SCOPES, scopeIn(), setScope,
     value => (value === 'folder' && !scopeFolder()) || (value === 'project' && !scopeProject()),
     value => (value === 'folder' ? scopeFolder() || null : value === 'project' ? projectWords(scopeProject()) || null : null));
@@ -593,13 +613,13 @@ export function mount(host, ctx) {
     scopeHost.replaceChildren(scopeSwitch());
     showHost.replaceChildren(showSwitch());
     notes.replaceChildren(...noteNodes());
-    const { total, items } = filtered();
+    const { total, items, more } = filtered();
     count.textContent = countWords(items.length, total);
     drawSorter(sorter);
     const reading = readingNodes();
     refresh.setAttribute('aria-busy', String(reading.length > 0));
-    fill(list, [...listNodes(items, false), ...(items.length ? [] : emptyNodes(total, reading)), ...reading], '.hist-row, .hist-sub');
-    full?.draw(items, total, reading);
+    fill(list, [...listNodes(items, false), ...(items.length ? [] : emptyNodes(total, reading, more)), ...widenNodes(more), ...reading], '.hist-row, .hist-sub');
+    full?.draw(items, total, reading, more);
     // Scroll a newly expanded or deep-linked row (with its details) into view in whichever list is active.
     if (scrollTo) {
       const node = [...(full ? full.body : list).querySelectorAll('.hist-item, .hist-row, .hist-sub, .hist-cells')].find(each => each.dataset.key === scrollTo);
@@ -649,7 +669,7 @@ export function mount(host, ctx) {
       node,
       body,
       shut,
-      draw(items, total, reading) {
+      draw(items, total, reading, more) {
         fullRefresh.setAttribute('aria-busy', String(reading.length > 0));
         fullScopes.replaceChildren(scopeSwitch());
         fullShows.replaceChildren(showSwitch());
@@ -657,7 +677,7 @@ export function mount(host, ctx) {
         fullCount.textContent = count.textContent;
         drawHead();
         fullNotes.replaceChildren(...noteNodes());
-        fill(body, [...listNodes(items, true), ...(items.length ? [] : emptyNodes(total, reading)), ...reading], '.hist-cells[data-top], .hist-sub');
+        fill(body, [...listNodes(items, true), ...(items.length ? [] : emptyNodes(total, reading, more)), ...widenNodes(more), ...reading], '.hist-cells[data-top], .hist-sub');
       },
     };
     document.body.append(node);
@@ -693,7 +713,7 @@ export function mount(host, ctx) {
     if (item.kind === 'chat') { openChat(item.chat); return; }
     const held = holderOf(item);
     if (held) openChat(held);
-    else if (!item.session.gone) void importSession(item);
+    else if (!item.session.gone && !unplaced(item)) void importSession(item);
   }
   function findChatSummary(id) {
     for (const entry of machines.values()) {
@@ -720,7 +740,7 @@ export function mount(host, ctx) {
   function readPreview(item) {
     if (previews.get(item.key)?.lastMessage !== undefined) return;
     const { session, machine } = item;
-    poly.get(`/api/history/preview${query(machine, { agent: session.agent, id: session.id, folder: session.folder })}`).then(
+    poly.get(`/api/history/preview${query(machine, { agent: session.agent, id: session.id, folder: session.folder ?? '' })}`).then(
       answer => previews.set(item.key, { lastMessage: answer?.lastMessage || '', lastReply: answer?.lastReply || '' }),
       error => previews.set(item.key, { error: error.message }),
     ).then(() => { if (opened.has(item.key)) scrollTo = item.key; draw(); });
@@ -753,7 +773,8 @@ export function mount(host, ctx) {
       toast(error.message, { error: true });
     }
   }
-  const sessionBody = ({ session, machine }) => ({ agent: session.agent, id: session.id, folder: session.folder, ...(machine ? { connection: machine } : {}) });
+  // A session whose folder is unknown names none (''), which only its preview, log and deletion take.
+  const sessionBody = ({ session, machine }) => ({ agent: session.agent, id: session.id, folder: session.folder ?? '', ...(machine ? { connection: machine } : {}) });
   const copyResume = ({ session, machine }) => copyResult(poly.get(`/api/history/resume-command${query(machine, { agent: session.agent, id: session.id, folder: session.folder })}`)
     .then(answer => answer.command));
   // Reveal the session's folder in Finder via `/api/open`.
@@ -799,15 +820,15 @@ export function mount(host, ctx) {
     const away = machine ? `On ${machineName(machine)}` : null;
     const compressed = /\.zst$/.test(String(session.log || '')) ? 'The log is compressed' : null;
     const held = holderOf(item);
-    const gone = session.gone ? `There is no folder at ${session.folder}` : null;
-    const canResume = RESUMABLE_CLI.has(session.agent);
+    const gone = session.gone ? `There is no folder at ${session.folder}` : unplaced(item) ? UNPLACED_WHY : null;
+    const canResume = RESUMABLE_CLI.has(session.agent) && !unplaced(item);
     const canDelete = DELETABLE_CLI.has(session.agent);
     menu(anchor, [
       ...(held ? [{ label: 'Open chat', run: () => openChat(held) }]
         : [{ label: 'Import', disabled: Boolean(gone), title: gone, run: () => importSession(item) },
           { label: 'Resume in New Tab', disabled: Boolean(gone), title: gone, run: () => openTab(item) }]),
       '-',
-      { label: 'Copy resume command', disabled: !canResume, title: canResume ? null : `${cliName(session.agent)} has no command-line resume command`, run: () => copyResume(item) },
+      { label: 'Copy resume command', disabled: !canResume, title: canResume ? null : unplaced(item) ? UNPLACED_WHY : `${cliName(session.agent)} has no command-line resume command`, run: () => copyResume(item) },
       { label: 'Copy session ID', run: () => copyText(session.id) },
       '-',
       { label: 'Open log', disabled: !session.log || Boolean(away || compressed), title: away || compressed, run: () => openLog(item) },
@@ -900,7 +921,9 @@ export function mount(host, ctx) {
     historySummaries.clear();
     list.replaceChildren();
     notes.replaceChildren();
-    ctx.hide({ focus });
+    ctx.hide();
+    if (focus) shell.returnFocus(focusBack);
+    focusBack = null;
   }
   field.addEventListener('input', () => { limit = PAGE; draw(); });
   // Esc clears the search field first, then closes History without bubbling to approval/turn handlers.
@@ -964,7 +987,7 @@ export function mount(host, ctx) {
       limit = PAGE;
       opened.clear();
       if (chat) { opened.add(`chat:${chat}`); scrollTo = `chat:${chat}`; }
-      if (!shown) { shown = true; ctx.show(); }
+      if (!shown) { focusBack = shell.focusBefore(); shown = true; ctx.show(); }
       readAll();
       field.focus();
     },

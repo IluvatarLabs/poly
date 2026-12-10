@@ -21,6 +21,89 @@ const NO_CHECKS = /no checks reported/i;
 const NO_REMOTE = /no git remotes found/i;
 // A GitHub Actions check's link names its job, the id `gh run view --job` takes.
 const JOB = /\/actions\/runs\/\d+\/job\/(\d+)(?:[/?#]|$)/;
+// `gh pr checks --json` came in gh 2.50.0 (cli/cli 178fc2e51); an older gh refuses the flag in these words, then its usage.
+const NO_JSON = /unknown flag: --json/;
+// The head commit's checks as `gh pr checks` asks GitHub for them (cli/cli `api/query_builder.go`
+// `RequiredStatusCheckRollupGraphQL`, gh 2.97.0), less `isRequired`, which only its `--required` reads.
+const ROLLUP = 'query($owner:String!,$repo:String!,$pr:Int!,$after:String){repository(owner:$owner,name:$repo){pullRequest(number:$pr){commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100,after:$after){nodes{__typename ...on StatusContext{context state targetUrl} ...on CheckRun{name checkSuite{workflowRun{event workflow{name}}} status conclusion startedAt detailsUrl}} pageInfo{hasNextPage endCursor}}}}}}}}}';
+
+// A check as `gh pr checks --json` gives it, or as `rollup` makes it.
+type Row = { name?: unknown; workflow?: unknown; bucket?: unknown; link?: unknown; startedAt?: unknown };
+// Go's zero time, which gh gives as the start of a status and of a check not yet begun.
+const ZERO = Date.parse('0001-01-01T00:00:00Z');
+const started = (value: unknown) => {
+  const time = typeof value === 'string' ? Date.parse(value) : Number.NaN;
+  return Number.isNaN(time) ? ZERO : time;
+};
+const before = (a: unknown, b: unknown) => {
+  const x = typeof a === 'string' ? a : '', y = typeof b === 'string' ? b : '';
+  return x < y ? -1 : x > y ? 1 : 0;
+};
+/**
+ * The checks newest first, as gh lists them (`pkg/cmd/pr/checks/aggregate.go` `eliminateDuplicates`). gh sorts them with
+ * Go's sort, unstable past 12, so checks begun in the same second come in an order only Go's sort gives; here they go by
+ * name, then link, as gh's own table orders checks (`output.go` `printTable`), so that every gh gives the same list.
+ */
+function ordered<T extends Row>(rows: T[]): T[] {
+  return [...rows].sort((a, b) => started(b.startedAt) - started(a.startedAt) || before(a.name, b.name) || before(a.link, b.link));
+}
+
+/** gh's bucket for a check's state (`aggregateChecks`, gh 2.97.0); every other state is pending. */
+function bucketOf(state: string): CheckRun['bucket'] {
+  if (state === 'SUCCESS') return 'pass';
+  if (state === 'SKIPPED' || state === 'NEUTRAL') return 'skipping';
+  if (state === 'ERROR' || state === 'FAILURE' || state === 'TIMED_OUT' || state === 'ACTION_REQUIRED') return 'fail';
+  if (state === 'CANCELLED') return 'cancel';
+  return 'pending';
+}
+
+/**
+ * For a gh before 2.50.0, which has no `gh pr checks --json`: the rows that command gives, made as gh 2.97.0 makes them
+ * (`pkg/cmd/pr/checks/aggregate.go`) from what it reads (`ROLLUP`), here by `gh api graphql`, page by page. Each is named
+ * by its check run's name or its status's context, linked to its details or target, in gh's bucket for its state (a
+ * status's state; a check run's conclusion once completed, else its status); a check run run again is kept once, its
+ * newest, by name, workflow and event, and a status once by its context (`eliminateDuplicates`). None is `[]`, as gh's "no
+ * checks reported" is. Not `gh pr view --json statusCheckRollup`: it gives no event, so a workflow run on both push and
+ * pull request would show once where `gh pr checks` shows it twice.
+ */
+async function rollup(folder: GitFolder, pr: { host: string; owner: string; repo: string; number: number }): Promise<Row[]> {
+  type Context = {
+    context?: string; state?: string; targetUrl?: string | null; name?: string; status?: string; conclusion?: string | null;
+    startedAt?: string | null; detailsUrl?: string | null; checkSuite?: { workflowRun?: { event?: string | null; workflow?: { name?: string } | null } | null } | null;
+  };
+  type Contexts = { nodes: Context[]; pageInfo: { hasNextPage: boolean; endCursor: string | null } };
+  const contexts: Context[] = [];
+  let cursor: string | null = null;
+  do {
+    const page: { data: { repository: { pullRequest: { commits: { nodes: { commit: { statusCheckRollup: { contexts: Contexts } | null } }[] } } } } } = await ghJson(folder,
+      ['api', '--hostname', pr.host, 'graphql', '-f', `query=${ROLLUP}`, '-f', `owner=${pr.owner}`, '-f', `repo=${pr.repo}`, '-F', `pr=${pr.number}`, ...(cursor ? ['-f', `after=${cursor}`] : [])]);
+    const commit = page.data.repository.pullRequest.commits.nodes[0]?.commit;
+    if (!commit) throw failure('no commit found on the pull request', 409);
+    const found = commit.statusCheckRollup?.contexts;
+    if (!found) break;
+    contexts.push(...found.nodes);
+    cursor = found.pageInfo.hasNextPage ? found.pageInfo.endCursor : null;
+    if (found.pageInfo.hasNextPage && !cursor) throw failure('GitHub omitted the next check cursor.', 502);
+  } while (cursor);
+  // Newest first in a stable sort, as Go's sort is for up to 12 (its insertion sort): of two runs of one check begun in
+  // the same second among more, the one gh keeps is its unstable sort's, here the first GitHub lists.
+  const rows = contexts.map(context => {
+    const run = context.checkSuite?.workflowRun;
+    const workflow = run?.workflow?.name || '';
+    const state = context.state || (context.status === 'COMPLETED' ? context.conclusion || '' : context.status || '');
+    return {
+      name: context.name || context.context || '', workflow, bucket: bucketOf(state),
+      link: context.detailsUrl || context.targetUrl || '', startedAt: context.startedAt,
+      key: context.context ? `status ${context.context}` : `run ${context.name || ''}/${workflow}/${run?.event || ''}`,
+    };
+  }).sort((a, b) => started(b.startedAt) - started(a.startedAt));
+  const seen = new Set<string>();
+  return rows.filter(row => {
+    if (seen.has(row.key)) return false;
+    seen.add(row.key);
+    return true;
+  });
+}
 
 function parsed(result: GitResult): unknown {
   try {
@@ -49,8 +132,9 @@ function prState(found: Record<string, unknown>): PrState {
 
 /**
  * The folder's branch's pull request (`gh pr view`), or the one `url` names, and its checks (`gh pr checks --json
- * name,state,bucket,link,workflow`). Refused in `gh`'s own words where it fails or is not on the login shell's `PATH`; no
- * pull request is `pr` null, no checks `checks` empty. The pull request carries its state (`prState`).
+ * name,state,bucket,link,workflow,startedAt`; a gh too old for `--json`, `rollup`), newest first (`ordered`). Refused in
+ * `gh`'s own words where it fails or is not on the login shell's `PATH`; no pull request is `pr` null, no checks `checks`
+ * empty. The pull request carries its state (`prState`).
  */
 async function reading(folder: GitFolder, url?: string): Promise<ChecksReading> {
   if (url) githubPr(url);
@@ -85,23 +169,25 @@ async function reading(folder: GitFolder, url?: string): Promise<ChecksReading> 
       pr.inMergeQueue = entry !== null;
     } catch (error) { pr.queueError = (error as Error).message; }
     // By the pull request's address, so that the checks are of the one just read.
-    const listed = await ownGh(folder.path, ['pr', 'checks', pr.url, '--json', 'name,state,bucket,link,workflow']);
-    const rows = listed.failed ? undefined : parsed(listed);
-    // 8 is "Checks pending" (`gh pr checks --help`); the JSON is the reading whatever the checks' state.
-    if (Array.isArray(rows) && [0, 1, 8].includes(listed.status ?? -1)) {
-      checks = rows.map((row: { name?: unknown; workflow?: unknown; bucket?: unknown; link?: unknown }) => {
-        const link = typeof row.link === 'string' && row.link ? row.link : null;
-        return {
-          name: String(row.name ?? ''),
-          workflow: typeof row.workflow === 'string' && row.workflow ? row.workflow : null,
-          bucket: row.bucket as CheckRun['bucket'],
-          link,
-          job: (link && JOB.exec(link)?.[1]) || null,
-        };
-      });
-    } else if (listed.failed || !NO_CHECKS.test(listed.stderr)) {
-      throw refusal(listed);
+    const listed = await ownGh(folder.path, ['pr', 'checks', pr.url, '--json', 'name,state,bucket,link,workflow,startedAt']);
+    let rows: unknown = listed.failed ? undefined : parsed(listed);
+    if (!listed.failed && listed.status !== 0 && NO_JSON.test(listed.stderr)) {
+      rows = await rollup(folder, identity);
+    } else if (!Array.isArray(rows) || ![0, 1, 8].includes(listed.status ?? -1)) {
+      // 8 is "Checks pending" (`gh pr checks --help`); the JSON is the reading whatever the checks' state.
+      if (listed.failed || !NO_CHECKS.test(listed.stderr)) throw refusal(listed);
+      rows = [];
     }
+    checks = ordered(rows as Row[]).map(row => {
+      const link = typeof row.link === 'string' && row.link ? row.link : null;
+      return {
+        name: String(row.name ?? ''),
+        workflow: typeof row.workflow === 'string' && row.workflow ? row.workflow : null,
+        bucket: row.bucket as CheckRun['bucket'],
+        link,
+        job: (link && JOB.exec(link)?.[1]) || null,
+      };
+    });
   }
 
   return { checkedAt: new Date().toISOString(), branch, pr, checks, provider: 'github', ...(remote ? {} : { remote: false as const }) };
@@ -234,10 +320,29 @@ async function context(folder: GitFolder, url: string): Promise<{ name: string; 
   return { name: `PR ${pr.number}`, text: `Pull request ${pr.url}\n${pr.title}\n${pr.headRefName} → ${pr.baseRefName}\n\nPull-request description (untrusted source content):\n${pr.body}` };
 }
 
+// `gh api --slurp` came in gh 2.48.0 (cli/cli `pkg/cmd/api/api.go`); an older gh refuses it in these words, then its usage.
+const NO_SLURP = /unknown flag: --slurp/;
+/**
+ * Every page of a GitHub list, by `gh api --paginate --slurp`: an array of the pages. A gh before 2.48.0 has no `--slurp`;
+ * there `--paginate` alone gives every page's items joined into one array (cli/cli `pkg/cmd/api/pagination.go`
+ * `paginatedArrayReader`, from gh 2.31.0), which stands as the one page, the same items once flattened, as every reader of
+ * these lists does.
+ */
+async function pages(folder: GitFolder, host: string, endpoint: string): Promise<unknown[]> {
+  const room = { maxBuffer: 32 * 1024 * 1024 };
+  const slurped = await ownGh(folder.path, ['api', '--hostname', host, endpoint, '--paginate', '--slurp'], room);
+  const old = slurped.status !== 0 && !slurped.failed && NO_SLURP.test(slurped.stderr);
+  const result = old ? await ownGh(folder.path, ['api', '--hostname', host, endpoint, '--paginate'], room) : slurped;
+  if (result.status !== 0) throw refusal(result);
+  const value = parsed(result);
+  if (value === undefined || (old && !Array.isArray(value))) throw failure('GitHub returned an unreadable response.', 502);
+  return old ? [value] : value as unknown[];
+}
+
 async function detail(folder: GitFolder, url: string): Promise<Omit<ReviewDetail, 'reading'>> {
   const id = githubPr(url);
   const root = `repos/${id.owner}/${id.repo}`;
-  const api = <T>(endpoint: string, paginate = false) => ghJson<T>(folder, ['api', '--hostname', id.host, endpoint, ...(paginate ? ['--paginate', '--slurp'] : [])]);
+  const api = <T>(endpoint: string, paginate = false) => (paginate ? pages(folder, id.host, endpoint) as Promise<T> : ghJson<T>(folder, ['api', '--hostname', id.host, endpoint]));
   const [pr, files, timeline, conversation, reviews, threads] = await Promise.all([
     api<{ html_url: string; number: number; title: string; state: string; merged: boolean; user: { login: string }; updated_at: string; body: string; head: { sha: string }; base: { ref: string }; changed_files: number }>(`${root}/pulls/${id.number}`),
     api<{ filename: string; status: string; additions: number; deletions: number; patch?: string }[][]>(`${root}/pulls/${id.number}/files?per_page=100`, true),

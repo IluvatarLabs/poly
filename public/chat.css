@@ -150,6 +150,10 @@
   /* Its words ("Cut short", Sending…) at the secondary size; the time alone at the caption size, as the Codex app's. */
   & .message-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; height: 28px; font-size: var(--text-sm); color: var(--fg-muted); opacity: 0; transition: opacity 150ms ease; }
   & .message-actions > time { font-size: var(--text-xs); }
+  /* What frames the words is not selected or copied with them, as T3 Code's `select-none`: a message's time and buttons,
+     the agent's name over a reply, a turn's "Worked for…" and a code block's label; a selection across messages takes
+     only what was said and the code. */
+  & :is(.message-actions, .reply-head, .turn-fold > summary, .code-head) { -webkit-user-select: none; user-select: none; }
   & .message-reply .message-actions { justify-content: flex-start; }
   /* Proposed plan card framed like the turn's changed-files box: "Plan" label chip with the plan title beside it; long
      plans clamp at 416 px with a bottom fade over the expand toggle. */
@@ -160,8 +164,8 @@
   & .plan-message.folded > .message-text { max-height: 416px; overflow: hidden; -webkit-mask: linear-gradient(#000 calc(100% - 96px), transparent); mask: linear-gradient(#000 calc(100% - 96px), transparent); }
   & .plan-message-toggle { align-self: center; }
   & :is(.message:hover, .message:focus-within, .message-reply.last-reply, .message-user.sending) > .message-actions { opacity: 1; }
-  & .copy-btn { width: 28px; height: 28px; padding: 0; border: 0; border-radius: var(--radius-lg); background: none; display: grid; place-items: center; color: var(--fg-muted); }
-  & .copy-btn:hover { background: var(--hover); color: var(--fg); }
+  & :is(.copy-btn, .step-cua-btn) { width: 28px; height: 28px; padding: 0; border: 0; border-radius: var(--radius-lg); background: none; display: grid; place-items: center; color: var(--fg-muted); }
+  & :is(.copy-btn, .step-cua-btn):hover { background: var(--hover); color: var(--fg); }
   /* Copied, today's check (`styles.css:270`). */
   & .copy-btn.copied { color: var(--success); }
 
@@ -242,6 +246,10 @@
   & .step { position: relative; display: flex; flex-direction: column; }
   & .step > .copy-btn { position: absolute; right: 0; top: 0; opacity: 0; }
   & .step:hover > .copy-btn, & .step > .copy-btn:focus-visible { opacity: 1; }
+  /* A computer-use step's Live CUA viewer, beside Copy: shown while the step runs, else on hover or focus. */
+  & .step > .step-cua-btn { position: absolute; right: 28px; top: 0; opacity: 0; }
+  & .step[data-running] > .step-cua-btn, & .step:hover > .step-cua-btn, & .step > .step-cua-btn:focus-visible { opacity: 1; }
+  & .step:has(> .step-cua-btn) > .step-line { padding-right: 60px; }
   & .step-line { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 28px; padding: 0 32px 0 0; border: 0; background: none; font-size: var(--text-sm); color: var(--fg-muted); text-align: left; list-style: none; }
   & .step-verb { flex: none; font-weight: 500; }
   & .step-line.has-files { align-items: flex-start; padding-top: 4px; padding-bottom: 4px; line-height: 20px; }
@@ -500,6 +508,9 @@
   & .composer-bar.wrap .composer-controls { display: contents; }
   & .composer-bar.wrap .composer-controls > :first-child { margin-left: calc(-1 * var(--space-1)); }
   & .composer-bar.wrap .composer-actions { margin-left: auto; }
+  /* A chat just switched to, its own selection not read yet (`composer.js` `unsettled`): its model, effort and mode
+     controls keep their room, blank, so that no other chat's settings or the new chat's defaults show for it. */
+  & .composer-bar [data-unsettled] { visibility: hidden; }
   /* The last step: the model's name cut with an ellipsis, its control taking what its row leaves. */
   & .composer-bar.squeeze .composer-controls > .picker-trigger { flex: 1 1 0; min-width: 50px; max-width: max-content; overflow: hidden; }
   & .composer-bar.squeeze .picker-model { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
@@ -520,6 +531,12 @@
   & :is(.picker-trigger, .composer-chip) .icon { width: 14px; height: 14px; }
   & .picker-agent { color: var(--fg); font-weight: 500; }
   & .picker-model { color: var(--fg); }
+  /* A press on the model control, a chip, Send/Stop or the usage ring lands on the button itself, never on its logo,
+     icon or words: the composer draws those afresh as reads answer (a chat's branches, models or usage; `model-picker.js`
+     `update`, `composer.js` `drawAction`), and a click whose press began on a node since taken out of the page never
+     fires (WebKit drops it for new words in the same span too), so one landing mid-press was lost. None of these
+     children acts on its own: an on-chip's × is drawn inside the chip, whose own click turns the mode off. */
+  & :is(.picker-trigger, .composer-chip, .round-btn, .usage-ring) > * { pointer-events: none; }
   /* Effort label uses the model control's colour. */
   & .effort-word { color: var(--fg); }
   /* Read-only and Plan mode chips: filled pill with icon, label, and × to turn off; shown only while active. */

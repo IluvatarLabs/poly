@@ -131,7 +131,9 @@ export function mount(poly) {
     if (activeEl?.closest?.('.wb-term, .xterm, [data-kind="terminal"]')) return false;
     if (activeEl?.closest?.('.browser-page')) return Boolean(poly.browser?.zoom?.(step));
     if (activeEl?.closest?.('.wb-doc')) return Boolean(tree.zoomDoc(step, { focusedOnly: true }));
-    if (activeEl?.closest?.('input, textarea, select, [contenteditable=""], [contenteditable="true"]')) return false;
+    // From a chat's message box the keys reach the document on screen, as ⇧⌘V does (no ⌃ key types there); any other
+    // field keeps them.
+    if (!activeEl?.closest?.('.composer') && activeEl?.closest?.('input, textarea, select, [contenteditable=""], [contenteditable="true"]')) return false;
     const frontId = poly.tabs.active();
     const frontTab = frontId ? poly.tabs.list().find(item => item.id === frontId && item.shown) : null;
     if (frontTab?.kind === 'terminal') return false;

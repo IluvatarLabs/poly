@@ -1,5 +1,6 @@
-// Clean-room native macOS Computer Use (CUA) engine for Poly, run in PolyCUA, the helper app that holds
-// computer use's Accessibility and Screen Recording grants. Provides live TCC permission checks that ask only at the
+// Clean-room native macOS Computer Use (CUA) engine for Poly, run in PolyCUA, the helper app that uses computer use's
+// Accessibility grant (macOS lists it as PolyCUA) and Screen Recording grant (macOS gives a helper's screen capture to the
+// app it is inside, so it lists Poly). Provides live TCC permission checks that ask only at the
 // person's act (`askForPermissions`, `openPermissions`), a default deny-list for security and password
 // managers, deterministic diffed AXUIElement snapshots with `@eN` refs, scaled ScreenCaptureKit window previews,
 // non-focus-stealing background input via CGEvent `postToPid`, and an active-only global Escape kill switch.
@@ -58,6 +59,8 @@ struct CuaStatusSnapshot: Sendable {
     let target: String?
     let lastAction: String?
     let startedAt: String?
+    /// The process whose snapshot or act this session last ran, and its parents (`CuaHost.ancestry`); nil while idle.
+    let driver: [Int]?
     let permissions: CuaPermissionsSnapshot
     let updatedAt: String?
 
@@ -72,6 +75,7 @@ struct CuaStatusSnapshot: Sendable {
             "target": target ?? NSNull(),
             "lastAction": lastAction ?? NSNull(),
             "startedAt": startedAt ?? NSNull(),
+            "driver": driver ?? NSNull(),
             "permissions": permissions.dictionary,
             "updatedAt": updatedAt ?? NSNull(),
         ]
@@ -650,6 +654,8 @@ actor CuaEngine {
     private var targetPid: pid_t?
     private var lastAction: String?
     private var startedAt: String?
+    /// See `CuaStatusSnapshot.driver`.
+    private var driver: [Int]?
     private var updatedAt: String?
     private var lastFrame: CuaFrameSnapshot = .empty
     private var inFlightActions = 0
@@ -675,12 +681,16 @@ actor CuaEngine {
     // MARK: Dispatch
 
     /// `fromApp`: the request came from the engine that started this helper, which only Poly's page reaches (`CuaHost`);
-    /// only then is `resume` honoured.
-    func call(method: String, params: CuaPayload, fromApp: Bool = false) async throws -> CuaPayload {
-        CuaPayload(value: try await handle(method: method, params: params.value, fromApp: fromApp))
+    /// only then is `resume` honoured. `caller`: the requesting process and its parents (`CuaHost.ancestry`).
+    func call(
+        method: String, params: CuaPayload, fromApp: Bool = false, caller: [Int] = []
+    ) async throws -> CuaPayload {
+        CuaPayload(value: try await handle(method: method, params: params.value, fromApp: fromApp, caller: caller))
     }
 
-    private func handle(method: String, params: [String: Any], fromApp: Bool) async throws -> [String: Any] {
+    private func handle(
+        method: String, params: [String: Any], fromApp: Bool, caller: [Int]
+    ) async throws -> [String: Any] {
         switch method {
         case "permissions":
             return Self.readPermissions().dictionary
@@ -692,9 +702,9 @@ actor CuaEngine {
         case "apps":
             return ["apps": await listApps()]
         case "snapshot":
-            return try await snapshot(params: params)
+            return try await snapshot(params: params, caller: caller)
         case "act":
-            return try await act(params: params)
+            return try await act(params: params, caller: caller)
         case "state", "status":
             return statusDictionary()
         case "frame":
@@ -714,6 +724,7 @@ actor CuaEngine {
         targetLabel = nil
         targetPid = nil
         startedAt = nil
+        driver = nil
         await syncEscapeMonitor()
         notifyStatusChange()
     }
@@ -727,9 +738,9 @@ actor CuaEngine {
         )
     }
 
-    /// Asks macOS for each permission PolyCUA lacks, which also lists PolyCUA in its pane of Privacy & Security: macOS
-    /// shows its own question for each, once. Only at the person's act: turning computer use on (`--ask`) or Open
-    /// Settings (`openPermissions`).
+    /// Asks macOS for each permission PolyCUA lacks, never for one it has, which also lists it in its pane of Privacy &
+    /// Security: Accessibility as PolyCUA, Screen Recording as Poly, the app PolyCUA is inside, to which macOS gives its
+    /// screen capture. Only at the person's act: turning computer use on (`--ask`) or Open Settings (`openPermissions`).
     @MainActor
     static func askForPermissions(_ kinds: Set<String> = ["accessibility", "screenRecording"]) {
         // The option's name as a string: the framework's global for it is not concurrency-safe in Swift 6.
@@ -741,8 +752,8 @@ actor CuaEngine {
         }
     }
 
-    /// The permission's pane of Privacy & Security, PolyCUA asked for first so that the pane lists it, as Orca opens
-    /// Screen Recording's (`requestAndOpenSettings`).
+    /// The permission's pane of Privacy & Security, asked for first so that the pane lists PolyCUA (Accessibility) or Poly
+    /// (Screen Recording), as Orca opens Screen Recording's (`requestAndOpenSettings`).
     func openPermissions(kind: String) async throws {
         let urlString: String
         switch kind {
@@ -775,6 +786,7 @@ actor CuaEngine {
             target: targetLabel,
             lastAction: lastAction,
             startedAt: startedAt,
+            driver: driver,
             permissions: Self.readPermissions(),
             updatedAt: updatedAt
         )
@@ -807,6 +819,7 @@ actor CuaEngine {
         targetLabel = nil
         targetPid = nil
         startedAt = nil
+        driver = nil
         updatedAt = Self.isoNow()
         await syncEscapeMonitor()
         notifyStatusChange()
@@ -856,6 +869,7 @@ actor CuaEngine {
             autoIdleTask = nil
             active = false
             mode = nil
+            driver = nil
             paused = true
             takenOver = false
             killed = true
@@ -879,6 +893,7 @@ actor CuaEngine {
         autoIdleTask = nil
         active = false
         mode = nil
+        driver = nil
         paused = true
         killed = true
         takenOver = false
@@ -912,9 +927,10 @@ actor CuaEngine {
     /// A snapshot or an act begins, unless the person has stopped computer use: checked here, before any `await`, so a
     /// stop that came during the caller's own awaits is never undone by marking the session active again. While active,
     /// the Esc kill switch listens, as an agent reads the screen as well as while it acts, until `endActivity`.
-    private func beginActivity(_ refused: String) async throws {
+    private func beginActivity(_ refused: String, caller: [Int]) async throws {
         try ensureRunning(refused)
         if !active || startedAt == nil { startedAt = Self.isoNow() }
+        if !caller.isEmpty { driver = caller }
         active = true
         mode = "desktop"
         updatedAt = Self.isoNow()
@@ -999,7 +1015,7 @@ actor CuaEngine {
 
     // MARK: AX Snapshot & Optional ScreenCaptureKit Preview
 
-    func snapshot(params: [String: Any]) async throws -> [String: Any] {
+    func snapshot(params: [String: Any], caller: [Int] = []) async throws -> [String: Any] {
         try ensureRunning("Snapshot refused")
         pruneDeadCaches()
         let app = try await resolveTargetApp(params: params)
@@ -1011,7 +1027,7 @@ actor CuaEngine {
                 "Accessibility permission is required. Allow PolyCUA in System Settings > Privacy & Security > Accessibility."
             )
         }
-        try await beginActivity("Snapshot refused")
+        try await beginActivity("Snapshot refused", caller: caller)
         defer { endActivity() }
 
         let includeScreenshot = (params["includeScreenshot"] as? Bool) ?? true
@@ -1148,7 +1164,8 @@ actor CuaEngine {
             } else {
                 response["screenshot"] = NSNull()
                 response["screenshotError"] =
-                    "Screen Recording permission is not granted. AX snapshot succeeded without a visual preview."
+                    "Screen Recording permission is not granted. Allow Poly in System Settings > Privacy & Security > "
+                    + "Screen & System Audio Recording. AX snapshot succeeded without a visual preview."
             }
         }
 
@@ -1157,7 +1174,7 @@ actor CuaEngine {
 
     // MARK: Background Non-Focus-Stealing Actions
 
-    func act(params: [String: Any]) async throws -> [String: Any] {
+    func act(params: [String: Any], caller: [Int] = []) async throws -> [String: Any] {
         try ensureRunning("Action refused")
         guard AXIsProcessTrusted() else {
             throw CuaError.permissionDenied(
@@ -1198,7 +1215,7 @@ actor CuaEngine {
         targetPid = app.pid
         let actionSummary = Self.describeAction(action: action, params: params, refEntry: resolvedTarget.refEntry)
         lastAction = actionSummary
-        try await beginActivity("Action refused")
+        try await beginActivity("Action refused", caller: caller)
         defer { endActivity() }
 
         let inputTarget = BackgroundInput.Target(

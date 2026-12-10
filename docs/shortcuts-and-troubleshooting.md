@@ -21,7 +21,7 @@ Open **Settings › Appearance & Keys › Keyboard shortcuts** to customize bind
 | Command Menu | `⌘K`, `⇧⌘P` |
 | Settings | `⌘,` |
 | Keyboard Shortcuts | `⌘/` |
-| Add Project | `⌘O` |
+| Open Folder | `⌘O` |
 | Toggle Sidebar | `⌘B` |
 | Cycle Workspace Layout | `⇧⌘B` |
 | Full View / Maximize Pane | `⇧⌘F` |

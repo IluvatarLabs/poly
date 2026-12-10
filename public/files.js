@@ -100,7 +100,7 @@ export function files(poly, kit) {
   });
   const ownHandle = {
     togglePreview: focusedOnly => (pane ? pane.togglePreview(focusedOnly) : false),
-    zoomDoc: (step, options) => (pane ? pane.zoomDoc(step, options) : false),
+    zoomTarget: options => (pane ? pane.zoomTarget(options) : null),
   };
   panes.add(ownHandle);
   return {
@@ -133,7 +133,16 @@ export function files(poly, kit) {
     // ⌘L answers at once: with no file tab yet, it belongs to the composer.
     gotoLine: () => (pane ? pane.gotoLine() : false),
     togglePreview: () => acrossPanes(ownHandle, handle => handle.togglePreview(true)) || acrossPanes(ownHandle, handle => handle.togglePreview(false)),
-    zoomDoc: (step, options = {}) => acrossPanes(ownHandle, handle => handle.zoomDoc(step, options)),
+    // A zoom key's document of every chat's Files on screen: the focused one, else the one last used (`zoomTarget`),
+    // this chat's first among equals.
+    zoomDoc: (step, options = {}) => {
+      let best = null;
+      for (const handle of new Set([ownHandle, ...panes])) {
+        const target = handle.zoomTarget(options);
+        if (target && (!best || target.at > best.at)) best = target;
+      }
+      return best ? best.run(step) : false;
+    },
   };
 }
 

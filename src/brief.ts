@@ -163,6 +163,12 @@ export interface BriefInput {
    * (`src/engine.ts`, `lackedBy`), or those since the user's edit of the note (`afterEdit`).
    */
   lacked?: ReadonlySet<number>;
+  /**
+   * For `delta`, where `lacked` is what the chat's record says the session may lack (`log-derive.ts` `unheldSince`), not
+   * what its own record lacks: `failed`, its record could not be read; `acp`, an ACP agent's, whose record Poly never
+   * reads. The note says which, rather than that the session's own record lacks it.
+   */
+  unread?: 'failed' | 'acp';
   /** Records after the user's edited note, which goes first: the part that follows it. */
   afterEdit?: boolean;
   /** A Continue, or an automatic switch, which continues the same way. */
@@ -300,7 +306,7 @@ const joined = (items: string[]) => (items.length < 2 ? items.join('') : `${item
 
 // The agents the chat has had, and the one the note is for, by name. For a session that
 // resumes (`delta`), names who answered while it was away, so that turns it did not see read as this conversation's own.
-function opening(records: LogRecord[], range: LogRecord[], kind: BriefInput['kind'], agent: Agent, words: Words): string {
+function opening(records: LogRecord[], range: LogRecord[], kind: BriefInput['kind'], agent: Agent, words: Words, unread?: BriefInput['unread']): string {
   const turnAgents = (from: LogRecord[]) => [...new Set(from.flatMap(record => (record.type === 'turn' ? [record.agent] : [])))];
   const agents = [...new Set([...turnAgents(records), agent])].map(words.names);
   const who = agents.length > 1 ? `${joined(agents)} take turns in this chat` : `${agents[0]} works in this chat`;
@@ -314,7 +320,10 @@ function opening(records: LogRecord[], range: LogRecord[], kind: BriefInput['kin
   }
   if (kind === 'delta') {
     const away = [...new Set(range.flatMap(record => ((record.type === 'step' || (record.type === 'message' && record.role === 'assistant')) && record.agent && record.agent !== agent ? [record.agent] : [])))].map(other => words.names(other));
-    lines.push(`You have worked in this chat before. This note lists only what your session's own record does not hold.${away.length ? ` While you were away, ${joined(away)} answered the user.` : ''}`);
+    const lists = unread === 'failed' ? "Poly could not read your session's own record, so this note lists what the chat's record says your session may not hold."
+      : unread === 'acp' ? 'This note lists what happened in this chat since your last turn.'
+        : "This note lists only what your session's own record does not hold.";
+    lines.push(`You have worked in this chat before. ${lists}${away.length ? ` While you were away, ${joined(away)} answered the user.` : ''}`);
   }
   return lines.join('\n');
 }
@@ -368,7 +377,7 @@ function unfinishedTask(records: LogRecord[], from: number, words: Words): strin
 }
 
 /** The brief for an agent, as plain text. Throws `invalid` when the prompt cannot stay within its limit. */
-export function brief({ records: all, kind, lacked, afterEdit = false, continuing, agent, names, workspace: read, attachments, logPath, parent, message, notes = '' }: BriefInput): string {
+export function brief({ records: all, kind, lacked, unread, afterEdit = false, continuing, agent, names, workspace: read, attachments, logPath, parent, message, notes = '' }: BriefInput): string {
   const words: Words = { names, attachments, ...(parent ? { parent: parent.attachments } : {}) };
   const records = standing(all).filter(record => record.type !== 'message' || (!record.displayOnly && (!record.autoReview || record.autoReview.approved === true)));
   const range = kind === 'full' ? records : records.filter(record => lacked?.has(record.seq));
@@ -383,7 +392,7 @@ export function brief({ records: all, kind, lacked, afterEdit = false, continuin
   // The user's own notes, whole, beside the note's opening: they are the user's, not the log's.
   // After the user's edited note, which already opens it, include only a line that says what follows.
   const head = afterEdit ? 'After the note above was written, the chat went on:'
-    : [opening(records, range, kind, agent, words), ...(notes.trim() ? [part('owner-notes', notes.trim())] : [])].join('\n\n');
+    : [opening(records, range, kind, agent, words, unread), ...(notes.trim() ? [part('owner-notes', notes.trim())] : [])].join('\n\n');
   const task = opener ? unfinishedTask(records, opener.seq, words) : '';
   const tail = [
     workspace(read, kind === 'delta' ? range : null),

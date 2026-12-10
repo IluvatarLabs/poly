@@ -43,6 +43,8 @@ export interface WorkerConfig {
   images: string[];
   /** For an ACP agent: what the user picked among its selectors (`Selection.options`). */
   options: Record<string, string>;
+  /** The agent's name as Poly shows it, for what an ACP agent's adapter says in the chat ("OpenCode doesn't offer …"). */
+  name?: string;
   /** A Codex chat's first message, when the thread has no title yet: the adapter makes the title thread. */
   titleFor: string | null;
   /**
@@ -97,6 +99,8 @@ export interface ProviderEvent { tool_use_result?: unknown }
 /** Who sent a `relay.remote-message` that is not the user's (`LogRecord`'s `from`). */
 export interface ProviderEvent { from?: { name: string; text: string } }
 export interface ProviderEvent { displayOnly?: true; hook?: import('./contract.ts').ConversationHook; generated?: { id: string; path?: string; data?: string } }
+/** An ACP agent whose `initialize` offers neither `session/load` nor `session/resume` (`acp.ts` `runAcp`), on its session's report. */
+export interface ProviderEvent { unresumable?: true }
 /**
  * With an ACP `usage_update`: the agent's reply so far is whole. Antigravity ends every model reply with one (T3 Code's
  * `replyEndsWithUsageUpdate`), so the reply is written there and what comes after it, its answer to a message sent into
@@ -311,8 +315,11 @@ export interface WorkerCallbacks {
   controls(handlers: AdapterControls | null): void;
   /** The permission mode the CLI reports for the session, each time it changes (Claude's `system/status`). */
   mode(mode: string): void;
-  /** An ACP agent's selectors, whole, each time its session reports them. */
-  selectors(list: AgentSelector[]): void;
+  /**
+   * An ACP agent's selectors, whole, each time its session reports them; `opened`, the report of a new session as it
+   * opened, before any pick (`src/acp-settings.ts`, `remember`).
+   */
+  selectors(list: AgentSelector[], opened?: boolean): void;
   /** A plan-usage reading the CLI sent (Claude's `rate_limit_event`, Codex's `account/rateLimits/updated`). */
   usage(reading: PlanUsage): void;
   /** The title the CLI wrote for the session (Claude's own; Codex's title thread). */
@@ -459,7 +466,7 @@ export type ChildMessage =
   | { type: 'tasks'; list: TaskInfo[] }
   | { type: 'scheduled'; count: number | null }
   | { type: 'mode'; mode: string }
-  | { type: 'selectors'; list: AgentSelector[] }
+  | { type: 'selectors'; list: AgentSelector[]; opened?: true }
   | { type: 'usage'; reading: PlanUsage }
   | { type: 'title'; text: string }
   /** As `WorkerCallbacks.mcp`, whenever it comes. */

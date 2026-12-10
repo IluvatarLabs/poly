@@ -295,6 +295,33 @@ export function CuaViewer({ api, host }: CuaViewerProps) {
   const missingAccessibility = loaded && status.permissions.accessibility === false;
   const missingScreenRecording = loaded && status.permissions.screenRecording === false;
   const needsPermissions = missingAccessibility || missingScreenRecording;
+  // A card only for what the helper read, never one while unknown. `listed` is the entry macOS lists in that pane:
+  // PolyCUA's own for Accessibility; for Screen Recording, Poly's, as macOS gives a helper's screen capture to its app.
+  const permCard = (kind: 'accessibility' | 'screenRecording', label: string, listed: string) => {
+    const granted = status.permissions[kind];
+    if (typeof granted !== 'boolean') return null;
+    return (
+      <div class="poly-cua-perm-card">
+        <div class="poly-cua-perm-info">
+          <span class="poly-cua-perm-name">{label}</span>
+          <span class="poly-cua-perm-status" data-granted={String(granted)}>
+            {granted ? 'Granted' : `Turn on ${listed}`}
+          </span>
+        </div>
+        {!granted && (
+          <button
+            type="button"
+            class="btn btn-primary"
+            disabled={busy !== null}
+            onClick={() => void sendControl({ action: 'open-permissions', kind })}
+          >
+            <Icon path={ICONS.external} size={14} />
+            <span>Open {label} Settings</span>
+          </button>
+        )}
+      </div>
+    );
+  };
   const hostOffline =
     loaded &&
     (status.available === false ||
@@ -442,57 +469,9 @@ export function CuaViewer({ api, host }: CuaViewerProps) {
               <Icon path={ICONS.shield} size={22} />
             </span>
             <h2 class="poly-cua-empty-title">macOS permissions required</h2>
-            <p class="poly-cua-empty-desc">Allow PolyCUA in Privacy &amp; Security, once.</p>
             <div class="poly-cua-perms">
-              <div class="poly-cua-perm-card">
-                <div class="poly-cua-perm-info">
-                  <span class="poly-cua-perm-name">Accessibility</span>
-                  <span
-                    class="poly-cua-perm-status"
-                    data-granted={String(status.permissions.accessibility)}
-                  >
-                    {status.permissions.accessibility ? 'Granted' : 'Permission required'}
-                  </span>
-                </div>
-                {!status.permissions.accessibility && (
-                  <button
-                    type="button"
-                    class="btn btn-primary"
-                    disabled={busy !== null}
-                    onClick={() =>
-                      void sendControl({ action: 'open-permissions', kind: 'accessibility' })
-                    }
-                  >
-                    <Icon path={ICONS.external} size={14} />
-                    <span>Open Accessibility Settings</span>
-                  </button>
-                )}
-              </div>
-
-              <div class="poly-cua-perm-card">
-                <div class="poly-cua-perm-info">
-                  <span class="poly-cua-perm-name">Screen Recording</span>
-                  <span
-                    class="poly-cua-perm-status"
-                    data-granted={String(status.permissions.screenRecording)}
-                  >
-                    {status.permissions.screenRecording ? 'Granted' : 'Permission required'}
-                  </span>
-                </div>
-                {!status.permissions.screenRecording && (
-                  <button
-                    type="button"
-                    class="btn btn-primary"
-                    disabled={busy !== null}
-                    onClick={() =>
-                      void sendControl({ action: 'open-permissions', kind: 'screenRecording' })
-                    }
-                  >
-                    <Icon path={ICONS.external} size={14} />
-                    <span>Open Screen Recording Settings</span>
-                  </button>
-                )}
-              </div>
+              {permCard('accessibility', 'Accessibility', 'PolyCUA')}
+              {permCard('screenRecording', 'Screen Recording', 'Poly')}
             </div>
             <button
               type="button"

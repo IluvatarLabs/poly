@@ -145,9 +145,12 @@ function copyLater(words, done) {
 export const copyText = (text, done = () => toast('Copied')) => navigator.clipboard.writeText(text).then(done, shell.fail);
 
 // ---- Adding a project ------------------------------------------------------------------------------------------------
-// In the app the system's folder panel opens at once; a typed path goes in the panel's own ⇧⌘G. The browser backup,
-// which has no panel, has a small dialog with the path.
-export function addProject(...args) { return import('./final-projects/dialogs.js').then(module => module.addProject(...args)); }
+// Each machine's three ways in: Open Folder… (this Mac in the app: the system's folder panel; elsewhere Poly's folder
+// browser), New Project… (a folder made with `git init`: this Mac in the app, the system's save panel; elsewhere the
+// browser with a Name), Clone Repository…; their dialogs are `final-projects/dialogs.js`. A folder dropped, or given to
+// the Dock icon, is added by its path (`project.add` with an argument).
+export function openFolder(...args) { return import('./final-projects/dialogs.js').then(module => module.openFolder(...args)); }
+export function newProject(...args) { return import('./final-projects/dialogs.js').then(module => module.newProject(...args)); }
 export function cloneRepository(...args) { return import('./final-projects/dialogs.js').then(module => module.cloneRepository(...args)); }
 export function startPrChat(...args) { return import('./final-projects/dialogs.js').then(module => module.startPrChat(...args)); }
 // Adds a folder or resolves an existing project for it; `known` is true if the engine returned an already-listed project.
@@ -162,8 +165,8 @@ export async function afterAdding(added, { at = null } = {}) {
   if (fresh.length && at !== null) await placeProjects(fresh, at);
   const first = added[0];
   if (!first) return;
-  if (first.known) await poly.openProject(first.project.id, { reveal: true });
-  else await poly.newChat(first.project.id, { reveal: true });
+  if (first.known) await poly.openProject(first.project.id, { reveal: true, focus: true });
+  else await poly.newChat(first.project.id, { reveal: true, focus: true });
 }
 // Add folders dropped onto the window or Dock icon, opening the first and reporting any refusals.
 export async function addFolders(paths, { at = null } = {}) {
@@ -175,10 +178,33 @@ export async function addFolders(paths, { at = null } = {}) {
   await afterAdding(added, { at });
   if (refused.length) toast(refused.join(' '), { error: true });
 }
-// Remote folder picker: lets the user type or browse folders on a remote host (`GET /api/folders`, with `~` resolved on
-// that host) and add the selected path as a project.
-export function addRemoteFolder(...args) { return import('./final-projects/dialogs.js').then(module => module.addRemoteFolder(...args)); }
-// Register one `connection.add-folder:{id}` command ("Add folder on {name}…") per configured connection.
+// The add menu, built here for every place that offers it (the sidebar's + and This Mac's ⋯, a machine's menu, the
+// Projects page): one machine's three items, null for this Mac, run by its commands; `away` (why the machine waits)
+// disables them.
+const connectedMachines = () => (poly.state.connections || []).filter(connection => connection.state === 'connected');
+export function machineAddItems(connectionId = null, { away = null } = {}) {
+  const command = (local, remote) => () => poly.commands.run(connectionId ? `${remote}:${connectionId}` : local);
+  return [
+    { label: 'Open Folder…', key: connectionId ? null : keyOf('project.add'), disabled: Boolean(away), title: away, run: command('project.add', 'connection.add-folder') },
+    { label: 'New Project…', disabled: Boolean(away), title: away, run: command('project.new-folder', 'connection.new-project') },
+    { label: 'Clone Repository…', disabled: Boolean(away), title: away, run: command('project.clone', 'connection.clone') },
+  ];
+}
+// This Mac's mark, as the sidebar's machine row draws it.
+export const localMark = () => el('span', { class: 'connection-mark', dataset: { tone: 'local' } }, icon('server'));
+// A group per machine, this Mac first and then each connected machine, as Orca's menu offers its three for a host and
+// Zed its entries per server; with no machine connected, the three alone. Import Projects… last.
+export function addProjectItems() {
+  const machines = connectedMachines();
+  const groups = machines.length
+    ? [{ heading: el('span', null, localMark(), 'This Mac') }, ...machineAddItems(null),
+      ...machines.flatMap(connection => ['-', { heading: connectionLabel(connection.id, connection.name) }, ...machineAddItems(connection.id)])]
+    : machineAddItems(null);
+  return [...groups, '-', { label: 'Import Projects…', run: () => importProjects() }];
+}
+export const addProjectMenu = anchor => menu(anchor, addProjectItems());
+// A machine's three commands for ⌘K (`connection.add-folder:{id}` and its two beside it), for each configured
+// connection; one run while it is not connected says so.
 const folderCommands = new Map();
 function syncFolderCommands() {
   const connections = poly.state.connections || [];
@@ -188,8 +214,14 @@ function syncFolderCommands() {
   }
   for (const connection of connections) {
     if (folderCommands.has(connection.id)) continue;
-    const remove = poly.commands.register(`connection.add-folder:${connection.id}`, { title: `Add folder on ${connection.name}…`, run: () => addRemoteFolder(connection.id) });
-    folderCommands.set(connection.id, { name: connection.name, remove });
+    const { id, name } = connection;
+    const there = run => () => (connectionOf(id)?.state === 'connected' ? run(id) : toast(`${machineName(id)} is not connected.`, { error: true }));
+    const removers = [
+      poly.commands.register(`connection.add-folder:${id}`, { title: `Open Folder on ${name}…`, run: there(openFolder) }),
+      poly.commands.register(`connection.new-project:${id}`, { title: `New Project on ${name}…`, run: there(newProject) }),
+      poly.commands.register(`connection.clone:${id}`, { title: `Clone Repository on ${name}…`, run: there(cloneRepository) }),
+    ];
+    folderCommands.set(id, { name, remove: () => removers.forEach(remove => remove()) });
   }
 }
 
@@ -219,25 +251,25 @@ export function importProjects(...args) { return import('./final-projects/dialog
 export async function projectMenu(anchor, projectId, extra = []) {
   const project = shell.projectById(projectId);
   if (!project) return;
-  if (project.standalone) return menu(anchor, [{ label: 'New chat', run: () => poly.newChat(projectId, { reveal: false }).catch(shell.fail) }, ...(!project.connection ? [{ label: 'Choose default folder…', run: () => poly.settings.open('general', 'projectless-folder') }] : [])]);
+  if (project.standalone) return menu(anchor, [{ label: 'New chat', run: () => poly.newChat(projectId, { reveal: false, focus: true }).catch(shell.fail) }, ...(!project.connection ? [{ label: 'Choose default folder…', run: () => poly.settings.open('general', 'projectless-folder') }] : [])]);
   // Shared "Open in" submenu from `shell.openInItem` (`shell.js`); omitted cleanly if unavailable.
   const openIn = await shell.openInItem?.({ projectId });
   const missing = project.available === false;
   const remote = Boolean(project.connection);
   const name = remote ? machineName(project.connection) : '';
   const away = notConnected(project);
-  // Project context menu: Edit project… handles renaming (with undo), History shows both Poly chats and CLI sessions for
-  // the project, and Mark all as read clears unread badges in the project.
+  // Project context menu: Edit project… handles renaming (with undo), Import session… opens History on the project's CLI
+  // sessions not yet in Poly (`show: 'cli'`), and Mark all as read clears unread badges in the project.
   const unread = new Set(poly.store.get('unread', []) || []);
   menu(anchor, [
-    { label: 'New chat', disabled: missing || away, title: away ? `${name} is not connected` : null, run: () => poly.newChat(projectId, { reveal: false }) },
+    { label: 'New chat', disabled: missing || away, title: away ? `${name} is not connected` : null, run: () => poly.newChat(projectId, { reveal: false, focus: true }) },
     ...(project.repo !== false ? [{ label: 'Start chat on PR…', disabled: missing || away, title: away ? `${name} is not connected` : null, run: () => startPrChat(projectId).catch(shell.fail) }] : []),
     '-',
     { label: 'Edit project…', run: () => editProject(projectId) },
     { label: project.pinned ? 'Unpin project' : 'Pin project', run: () => pinProject(projectId).catch(shell.fail) },
     { label: 'Mark all as read', disabled: !(project.chats || []).some(chat => unread.has(chat.id)), run: () => poly.commands.run('project.mark-read', projectId) },
     '-',
-    { label: 'History', run: () => poly.history.open({ project: projectId }) },
+    { label: 'Import session…', run: () => poly.history.open({ project: projectId, show: 'cli' }) },
     { label: 'Local environment…', run: () => editActions(projectId) },
     '-',
     { label: 'Archive chats…', disabled: !(project.chats || []).length, run: () => archiveAll(projectId).catch(shell.fail) },
@@ -843,10 +875,9 @@ export function mount() {
   commands.register('chat.fork', { title: 'Fork Chat…', run: () => poly.state.chatId ? forkChat(poly.state.chatId).catch(shell.fail) : false });
   commands.register('chat.open-terminal', { title: 'Open CLI in Terminal', run: () => (poly.state.chatId ? openChatInTerminal(poly.state.chatId).catch(shell.fail) : false) });
   // `project.add` with a path argument adds it directly without opening the folder picker (e.g. Dock drop), waiting for ready.
-  commands.register('project.add', { title: 'Add Project…', key: '⌘O', run: path => (typeof path === 'string' && path ? shell.ready.then(() => addProject(path)) : addProject()) });
-  // Command for creating a new folder from scratch (Add project opens the native folder picker directly).
-  commands.register('project.new-folder', { title: 'New Project from Scratch…', run: () => addProject(null, { scratch: true }) });
-  commands.register('project.clone', { title: 'Clone Repository…', run: () => cloneRepository().catch(shell.fail) });
+  commands.register('project.add', { title: 'Open Folder…', key: '⌘O', run: path => (typeof path === 'string' && path ? shell.ready.then(() => addFolders([path])) : openFolder()) });
+  commands.register('project.new-folder', { title: 'New Project…', run: () => newProject() });
+  commands.register('project.clone', { title: 'Clone Repository…', run: () => cloneRepository() });
   commands.register('chat.from-pr', { title: 'Start Chat on Pull Request…', run: () => (poly.state.project && !poly.state.project.standalone ? startPrChat(poly.state.project.id).catch(shell.fail) : false) });
   commands.register('project.import', { title: 'Import Projects…', run: () => importProjects() });
   commands.register('project.action', {
@@ -875,6 +906,6 @@ export function mount() {
 }
 export async function newStandaloneChat() {
   const chat = await poly.post('/api/standalone-chat', {});
-  await shell.readProjects(); await poly.openChat(chat.id, { reveal: true });
+  await shell.readProjects(); await poly.openChat(chat.id, { reveal: true, focus: true });
 }
 export function openProjects(...args) { return import('./final-projects/dialogs.js').then(module => module.openProjects(...args)); }

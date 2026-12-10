@@ -11,6 +11,7 @@ import { buildCustomizePanel } from './customize.js';
 import { mountSchedules } from '../schedules.js';
 import { agentMakers, gatewayGroup, keyGroup, keysField, makerFields, makerLabel, makersOf, makerWords, namedWords, providerSaved, readCatalogue, readKeys } from './provider-catalogue.js';
 import { readItems as readStatusBarItems } from '../status-bar.js';
+import { optionName, rereadAfterConnect, rereadAnswered, rereadWanted } from '../model-picker.js';
 
 const { el, icon } = poly.ui;
 // 7 settings pages grouped by area, with ALIASES preserving retired/merged page IDs.
@@ -69,7 +70,7 @@ const enc = encodeURIComponent;
 
 let page = null;
 let pageName = 'general';
-let returnFocus = null;
+let focusBack = null;
 let content;
 let title;
 let search;
@@ -476,19 +477,46 @@ function general() {
 // Agents eligible for automatic usage-limit failover: installed agents shown in menus, in priority order across both
 // native and ACP agents (`settings.order`, traversed by the engine's `takeover`).
 const canTakeOver = (agent, hidden) => agent.installed && !hidden.includes(agent.id);
-// Native agent model lists (`GET /api/providers/:agent/models`, cached once per engine run), excluding "{agent} default".
+// Claude's, Codex's and Antigravity's own catalogs (their usage, providers and configuration rows).
 const hasModelCatalog = agent => agent.kind === 'native' || agent.id === 'antigravity';
+// Any other ACP agent: its settings list (`src/acp-settings.ts`), its models, its effort and its mode, read without a session.
+const ownSettings = agent => agent.kind === 'acp' && agent.id !== 'antigravity';
+// Each agent's models (`GET /api/providers/:agent/models`), excluding "{agent} default": Claude's, Codex's and Antigravity's
+// read once an engine run; another ACP agent's, with its `effort` and `selectors`, asked again each time Agents shows
+// (`again`; the engine reads it again once 5 minutes old), and, while one is still read (Kilo's takes 13 s), what is
+// known until it is.
 const models = new Map();
-function readModels() {
+const asking = new Set();
+function readModels(again = false) {
   const selected = settingsHost;
   for (const agent of hostAgentsList()) {
     // A list read, or being read, is not asked again; one that failed is, as the composer asks again (`model-picker.js`).
-    if (!hasModelCatalog(agent) || !agent.installed || (models.has(agent.id) && !models.get(agent.id).error)) continue;
-    models.set(agent.id, { loading: true });
-    poly.get(hostAddress(`/api/providers/${enc(agent.id)}/models`, selected)).then(
-      data => { if (selected === settingsHost) models.set(agent.id, { list: (Array.isArray(data?.models) ? data.models : []).filter(row => row.value !== 'default') }); },
-      () => { if (selected === settingsHost) models.set(agent.id, { error: 'Couldn’t load models' }); },
-    ).then(() => draw('agents'));
+    const known = models.get(agent.id);
+    const key = `${selected}:${agent.id}`;
+    if (!agent.installed || asking.has(key) || (known && !known.error && !(again && ownSettings(agent)))) continue;
+    asking.add(key);
+    if (!known) models.set(agent.id, { loading: true });
+    // An ACP agent just connected to a provider is read again (`rereadAfterConnect`); the slow second ask waits on that reading.
+    const reread = ownSettings(agent) && rereadWanted(agent.id, selected || null);
+    const address = hostAddress(`/api/providers/${enc(agent.id)}/models`, selected);
+    // The page drawn again only where what is known changed, so that an open menu of its rows stays open.
+    const store = entry => {
+      if (selected !== settingsHost) return;
+      const before = JSON.stringify(models.get(agent.id) ?? null);
+      models.set(agent.id, entry);
+      if (JSON.stringify(entry) !== before) draw('agents');
+    };
+    // A list that could not be read says so as Claude's, Codex's and Antigravity's do, the agent's own words in its tooltip.
+    const keep = data => {
+      const list = (Array.isArray(data?.models) ? data.models : []).filter(row => row.value !== 'default');
+      if (ownSettings(agent)) rereadAnswered(agent.id, selected || null, data);
+      store(ownSettings(agent) && data?.error && !list.length ? { error: 'Couldn’t load models', detail: data.error }
+        : { list, effort: data?.effort || null, selectors: Array.isArray(data?.selectors) ? data.selectors : [], pending: data?.pending === true && !list.length });
+    };
+    poly.get(reread ? `${address}${address.includes('?') ? '&' : '?'}refresh=1` : address)
+      .then(data => { keep(data); return data?.pending ? poly.get(`${address}${address.includes('?') ? '&' : '?'}wait=1`).then(keep) : null; })
+      .catch(() => store({ error: 'Couldn’t load models' }))
+      .finally(() => asking.delete(key));
   }
 }
 const idOf = row => row.id || row.model || row.value || '';
@@ -1122,7 +1150,7 @@ function agents() {
     id: 'start', title: 'Agent, model and effort', keywords: 'new chat start default agent model effort harness',
     controls: () => {
       const host = el('span', { class: 'settings-models' });
-      const control = hostModelControl(host, { value: settings.start, heading: 'New chats start with', onChange: value => saveEngine(rowOf('start'), { start: value }) });
+      const control = hostModelControl(host, { value: settings.start, heading: 'New chats start with', acpOptions: true, onChange: value => saveEngine(rowOf('start'), { start: value }) });
       disposers.get('agents').push(() => control.dispose());
       return host;
     },
@@ -1203,43 +1231,47 @@ function agents() {
       keywords: `agent program executable path binary install ${agent.id} ${agent.name} ${agent.command || ''}`,
       controls: () => [!agent.installed ? installButton(agent) : null, button('Change…', () => changeProgram(agent))],
     };
-    const listed = hasModelCatalog(agent) ? models.get(agent.id) : null;
+    const listed = agent.installed ? models.get(agent.id) : null;
     const unticked = new Set(settings.hiddenModels?.[agent.id] || []);
     const shownCount = listed?.list ? listed.list.filter(row => !unticked.has(idOf(row))).length : 0;
     const menu = {
       id: `menu:${agent.id}`, title: 'Show in the model menu',
-      hint: !hasModelCatalog(agent) ? '' : listed?.list ? `${shownCount} of ${listed.list.length} models` : listed?.error || '',
+      hint: listed?.list?.length ? `${shownCount} of ${listed.list.length} models` : listed?.error ? el('span', { title: listed.detail || listed.error }, listed.error) : '',
       keywords: `agent model menu picker hidden shown ${agent.name} models`,
       controls: () => [
-        hasModelCatalog(agent) ? button('Edit models…', () => editModels(agent), { disabled: !listed?.list }) : null,
+        agent.installed ? button('Edit models…', () => editModels(agent), { disabled: !listed?.list?.length }) : null,
         toggle(!hidden.includes(agent.id), `Show ${agent.name} in the model menu`, checked => saveEngine(rowOf(`menu:${agent.id}`),
           { hidden: checked ? hidden.filter(id => id !== agent.id) : [...hidden, agent.id] })),
       ],
     };
-    // Default takeover model and effort for Claude, Codex, and Antigravity (using the shared model picker control,
-    // defaulting to "{agent} default"). Omitted for generic ACP agents whose selectors come from live sessions.
-    const fallback = hasModelCatalog(agent) ? {
+    // Each agent's default model and effort, for a new chat on it, a switch to it and a takeover (the shared model picker
+    // control, defaulting to "{agent} default"); another ACP agent's effort is its own, kept with its other defaults
+    // (`options`). Shown for such an agent once its settings list names a model, or one is picked.
+    const saved = settings.agentDefaults?.[agent.id];
+    const named = !ownSettings(agent) || !listed || listed.loading || listed.pending || listed.list?.length || saved?.model || saved?.options;
+    const fallback = named ? {
       id: `default-model:${agent.id}`, title: 'Default model & effort',
       keywords: `agent default model effort takeover limit switch ${agent.name}`,
       controls: () => {
         const host = el('span', { class: 'settings-models' });
-        const saved = settings.agentDefaults?.[agent.id];
         const control = hostModelControl(host, {
-          value: { agent: agent.id, model: saved?.model ?? null, effort: saved?.effort ?? null }, heading: `${agent.name} default model & effort`, agent: agent.id,
-          // The field is both agents' at once: the other agent's entry goes back as the engine holds it.
+          value: { agent: agent.id, model: saved?.model ?? null, effort: saved?.effort ?? null, ...(saved?.options ? { options: saved.options } : {}) },
+          heading: `${agent.name} default model & effort`, agent: agent.id, acpOptions: true,
+          // The field is every agent's at once: the others' entries go back as the engine holds them.
           onChange: value => saveEngine(rowOf(`default-model:${agent.id}`),
-            { agentDefaults: { ...(selectedSettings()?.agentDefaults || {}), [agent.id]: { model: value.model, effort: value.effort } } }),
+            { agentDefaults: { ...(selectedSettings()?.agentDefaults || {}), [agent.id]: { model: value.model, effort: value.effort, ...(value.options ? { options: value.options } : {}) } } }),
         });
         disposers.get('agents').push(() => control.dispose());
         return host;
       },
     } : null;
+    const mode = ownSettings(agent) ? modeRow(agent, listed, saved) : null;
     const provider = agent.kind === 'native' && agent.installed ? providerRow(agent) : null;
     const defined = agent.id === 'codex' && agent.installed ? codexProviderRows() : [];
     const subagentDefault = (agent.id === 'claude' || agent.id === 'codex') && agent.installed ? subagentDefaultsRow(agent) : null;
     const config = hasModelCatalog(agent) && !settingsHost ? configRow(agent) : null;
     const connect = connectRow(agent);
-    return { heading: el('span', { class: 'settings-agent-heading' }, agentMark(agent.id), agent.name, runsOn(agent)), rows: [program, provider, ...defined, connect, menu, fallback, subagentDefault, chatsRow(agent), config].filter(Boolean) };
+    return { heading: el('span', { class: 'settings-agent-heading' }, agentMark(agent.id), agent.name, runsOn(agent)), rows: [program, provider, ...defined, connect, menu, fallback, mode, subagentDefault, chatsRow(agent), config].filter(Boolean) };
   });
   // Built-in agents not currently detected: each row offers Install (running the agent's installer in a terminal tab)
   // and Choose program… (entering a custom executable path outside PATH, using its launch recipe from
@@ -1316,7 +1348,11 @@ async function connectAgent(agent, host = '') {
     body: [el('pre', { class: 'settings-command' }, el('code', null, line)), el('p', { class: 'setting-hint' }, ...hint), list].filter(Boolean) });
   if (!ok) return;
   close();
-  try { await poly.workbench.terminal({ command: line }); } catch (error) { tell(error.message); }
+  try {
+    await poly.workbench.terminal({ command: line });
+    // Its sign-in ends in the terminal tab, unseen: its list is read again at each ask until it changes (`model-picker.js`).
+    if (agent.kind === 'acp') { rereadAfterConnect(agent.id, host || null); shell.emit('provider', { agent: agent.id, connection: host || null }); }
+  } catch (error) { tell(error.message); }
 }
 
 // "Executable path for {agent}": custom binary override checked before `POLY_<AGENT>_BIN` and PATH lookup.
@@ -1447,6 +1483,30 @@ function reviewPreferences() {
     id: 'force-push', title: 'Always force push', tip: 'With --force-with-lease', keywords: 'git push force lease',
     controls: () => toggle(poly.state.settings?.forcePush === true, 'Always force push', value => saveEngine(rowOf('force-push'), { forcePush: value })),
   }];
+}
+// An ACP agent's default mode (OpenCode's and Kilo's agents), its settings list's, kept with its other defaults by the
+// selector's id, as a chat's pick (`options`): "Default (<the one it starts with>)", then each mode it offers.
+function modeRow(agent, listed, saved) {
+  const selector = (listed?.selectors || []).find(item => item.category === 'mode');
+  if (!selector?.options.length) return null;
+  const id = `default-mode:${agent.id}`;
+  const word = value => optionName(selector.options.find(option => option.value === value)?.name || value, selector.name);
+  return {
+    id, title: 'Default mode', keywords: `agent default mode agent build plan ${agent.name}`,
+    controls: () => {
+      const picked = saved?.options?.[selector.id] || '';
+      const choices = [['', selector.current ? `Default (${word(selector.current)})` : 'Default'], ...selector.options.map(option => [option.value, word(option.value)])];
+      if (picked && !choices.some(([value]) => value === picked)) choices.push([picked, `${word(picked)} (unavailable)`]);
+      return select(choices, picked, value => {
+        const all = selectedSettings()?.agentDefaults || {};
+        const own = all[agent.id] || {};
+        const options = { ...own.options };
+        if (value) options[selector.id] = value; else delete options[selector.id];
+        return saveEngine(rowOf(id), { agentDefaults: { ...all, [agent.id]: {
+          model: own.model ?? null, effort: own.effort ?? null, ...(Object.keys(options).length ? { options } : {}) } } });
+      }, 'Default mode');
+    },
+  };
 }
 function editModels(agent) {
   const list = models.get(agent.id)?.list || [];
@@ -2826,19 +2886,32 @@ function hostSections(name, parts) {
 function hostModelControl(host, options) {
   if (!settingsHost) return poly.models.control(host, { ...options, cliDefaults: id => starts.get(id) || null });
   const value = { ...options.value };
+  // Another ACP agent's effort is its own selector's pick, in `options` under its id, named in its own words.
+  const effortOf = () => (options.acpOptions && ownSettings(hostAgentsList().find(agent => agent.id === value.agent) || {}) ? models.get(value.agent)?.effort || null : null);
+  const pickEffort = effort => {
+    const own = effortOf();
+    if (!own) { value.effort = effort || null; return; }
+    const next = { ...value.options };
+    if (effort) next[own.id] = effort; else delete next[own.id];
+    if (Object.keys(next).length) value.options = next; else delete value.options;
+  };
   const render = () => {
     const listed = models.get(value.agent)?.list || [];
     const choices = [['', 'CLI default'], ...listed.map(model => [idOf(model), nameOf(model)])];
     if (value.model && !choices.some(([id]) => id === value.model)) choices.push([value.model, value.model]);
     const current = listed.find(model => idOf(model) === value.model);
+    const own = effortOf();
     const efforts = current?.supportedEffortLevels || current?.supportedReasoningEfforts || [];
-    const effortChoices = [['', 'CLI default'], ...efforts.map(item => [item.reasoningEffort || item.reasoning_effort || item, item.reasoningEffort || item.reasoning_effort || item])];
-    if (value.effort && !effortChoices.some(([id]) => id === value.effort)) effortChoices.push([value.effort, value.effort]);
+    const effortChoices = [['', 'CLI default'], ...efforts.map(item => item.reasoningEffort || item.reasoning_effort || item)
+      .map(level => [level, own ? optionName(own.labels?.[level] || level, own.name) : level])];
+    const picked = own ? value.options?.[own.id] || '' : value.effort || '';
+    if (picked && !effortChoices.some(([id]) => id === picked)) effortChoices.push([picked, picked]);
+    const ownAgent = ownSettings(hostAgentsList().find(agent => agent.id === value.agent) || {});
     host.replaceChildren(
       ...(!options.agent ? [select(hostAgentsList().filter(agent => agent.installed && !(selectedSettings()?.hidden || []).includes(agent.id)).map(agent => [agent.id, agent.name]), value.agent,
-        agent => { Object.assign(value, { agent, model: null, effort: null }); render(); options.onChange({ ...value }); }, 'Agent')] : []),
-      select(choices, value.model || '', model => { Object.assign(value, { model: model || null, effort: null }); render(); options.onChange({ ...value }); }, 'Model'),
-      select(effortChoices, value.effort || '', effort => { value.effort = effort || null; options.onChange({ ...value }); }, 'Effort'));
+        agent => { Object.assign(value, { agent, model: null, effort: null }); delete value.options; render(); options.onChange({ ...value }); }, 'Agent')] : []),
+      select(choices, value.model || '', model => { pickEffort(null); Object.assign(value, { model: model || null, effort: null }); render(); options.onChange({ ...value }); }, 'Model'),
+      ...(!ownAgent || own ? [select(effortChoices, picked, effort => { pickEffort(effort); options.onChange({ ...value }); }, own ? own.name : 'Effort')] : []));
   };
   render();
   return { dispose() { host.replaceChildren(); } };
@@ -3115,17 +3188,17 @@ function cuaRows() {
   const here = Boolean(poly.state.project && !poly.state.project.connection);
 
   const perms = cuaPermissions();
-  const permCard = (kind, label, granted) => el('div', { class: 'cua-perm-card' },
+  // A card only for what the helper read: none while unknown. `listed` is the entry macOS lists in that pane: PolyCUA's
+  // own for Accessibility; for Screen Recording, Poly's, as macOS gives a helper's screen capture to the app it is inside.
+  const permCard = (kind, label, granted, listed) => typeof granted !== 'boolean' ? null : el('div', { class: 'cua-perm-card' },
     el('div', { class: 'cua-perm-info' },
-      el('span', { class: `cua-perm-name${granted === true ? ' ok' : granted === false ? ' warn' : ''}` }, el('i'), label),
-      el('span', { class: `cua-perm-status${granted === true ? ' ok' : granted === false ? ' warn' : ''}` },
-        granted === true ? 'Granted' : granted === false ? 'Required' : 'Not checked')),
-    granted === true ? null : button('Open Settings', () => openMacPermission(kind)));
+      el('span', { class: `cua-perm-name ${granted ? 'ok' : 'warn'}` }, el('i'), label),
+      el('span', { class: `cua-perm-status ${granted ? 'ok' : 'warn'}` }, granted ? 'Granted' : `Turn on ${listed}`)),
+    granted ? null : button('Open Settings', () => openMacPermission(kind)));
 
   const permissionsRow = {
     id: 'cua-permissions', title: 'macOS permissions & live viewer',
-    tip: 'Accessibility and Screen Recording, held by Poly’s computer-use helper, PolyCUA, while computer use is on',
-    hint: perms.accessibility === false || perms.screenRecording === false ? 'Allow PolyCUA in Privacy & Security, once.' : '',
+    tip: 'Accessibility (listed as PolyCUA) and Screen Recording (listed as Poly), read by Poly’s computer-use helper while computer use is on',
     keywords: 'cua permissions tcc accessibility screen recording macos live viewer computer use',
     controls: () => [
       button('Open Live Viewer', () => { close(); poly.commands.run('cua.viewer'); }),
@@ -3133,8 +3206,8 @@ function cuaRows() {
         'aria-busy': String(cuaLoading), disabled: cuaLoading, onclick: () => readCua({ fresh: true }) }, icon('refresh')),
     ],
     body: perms.accessibility === null && perms.screenRecording === null ? null : () => el('div', { class: 'cua-perm-cards' },
-      permCard('accessibility', 'Accessibility', perms.accessibility),
-      permCard('screenRecording', 'Screen Recording', perms.screenRecording)),
+      permCard('accessibility', 'Accessibility', perms.accessibility, 'PolyCUA'),
+      permCard('screenRecording', 'Screen Recording', perms.screenRecording, 'Poly')),
   };
 
   const prereqRow = {
@@ -3332,7 +3405,7 @@ async function editPrompt(id) {
 const DRAW = { general, agents, appearance, git: gitPage, terminal, extensions: extensionsPage, connections: connectionsPage };
 const ON_SHOW = {
   general: () => { readEditors(); readSitrep(); readCua(); },
-  agents: () => { readStarts(); readSubagentDefaults(); if (settingsHost) readModels(); else shell.readAgents().catch(shell.fail); },
+  agents: () => { readStarts(); readSubagentDefaults(); if (settingsHost) readModels(true); else shell.readAgents().then(() => readModels(true), shell.fail); },
   git: readReviewWorktrees,
   extensions: loadExtensionsTab,
 };
@@ -3443,6 +3516,7 @@ function show(rawName, row = null) {
   if (line && !line.hidden) {
     line.classList.add('marked');
     line.scrollIntoView({ block: 'center' });
+    return line;
   } else if (!row) {
     // Scroll cleanly to merged sub-section when navigated via legacy alias.
     const anchorSelector = requested === 'notifications' ? '.settings-notifications-section'
@@ -3455,6 +3529,15 @@ function show(rawName, row = null) {
     const anchor = anchorSelector ? sections.get(pageName)?.querySelector(anchorSelector) : null;
     if (anchor) anchor.scrollIntoView({ block: 'start' });
   }
+  return null;
+}
+// Settings takes the keys whenever it opens, as VS Code's and a Mac app's settings window do: the control of the row it
+// opened at, else its search field; never the chat's box behind it, which would send what is typed here.
+const CONTROLS = 'input:not([type="hidden"]), select, textarea, button, [role="switch"], [tabindex]:not([tabindex="-1"])';
+function focusIn(line) {
+  const control = [...(line?.querySelector('.setting-control')?.querySelectorAll(CONTROLS) || [])]
+    .find(node => !node.disabled && node.getClientRects().length > 0);
+  (control || search).focus({ preventScroll: true });
 }
 function onEscape(event) {
   if (event.key !== 'Escape' || event.defaultPrevented || !page || capturing || document.querySelector('dialog[open], :popover-open')) return;
@@ -3474,12 +3557,17 @@ function close() {
   capturing = null;
   sections.clear();
   runsOnNodes.clear();
-  (returnFocus?.isConnected ? returnFocus : null)?.focus({ preventScroll: true });
+  const app = document.getElementById('shell');
+  if (app) app.inert = false;
+  shell.returnFocus(focusBack);
+  focusBack = null;
 }
-function open(name = '', row = null) {
+// `back`: where the focus goes back as it closes (`core.js` `focusBefore`), taken as Settings was asked for (`settings.js`
+// `open`), before its pages had loaded.
+function open(name = '', row = null, back = undefined) {
   const target = typeof name === 'string' ? name : '';
-  if (page) { show(target, row); if (!row) search.focus(); return true; }
-  returnFocus = document.activeElement;
+  if (page) { focusIn(show(target, row)); return true; }
+  focusBack = back === undefined ? shell.focusBefore() : back;
   search = el('input', { class: 'input settings-search', type: 'search', placeholder: 'Search settings', autocomplete: 'off', 'aria-label': 'Search settings' });
   navButtons = PAGES.map(([key, label]) => el('button', { type: 'button', class: 'side-row', dataset: { page: key }, onclick: () => show(key) }, el('span', { class: 'side-label' }, label)));
   title = el('h1', { class: 'settings-title' });
@@ -3496,9 +3584,11 @@ function open(name = '', row = null) {
   page.addEventListener('pointerdown', unmark);
   document.addEventListener('keydown', onEscape, true);
   document.body.append(page);
+  // The app behind is out of reach until Settings closes: no key or click reaches its box or its rows.
+  const app = document.getElementById('shell');
+  if (app) app.inert = true;
   for (const [key] of PAGES) draw(key);
-  show(target, row);
-  if (!row) search.focus();
+  focusIn(show(target, row));
   return true;
 }
 

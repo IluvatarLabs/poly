@@ -17,6 +17,15 @@ const CSV_MAX_ROWS = 5000;
 const DOC_ZOOM_MIN = 50;
 const DOC_ZOOM_MAX = 300;
 const DOC_ZOOM_STEP = 10;
+// A picture's pinch zoom (`zoomable`): 50% to 1600% of its fitted size.
+const PICTURE_ZOOM_MIN = 50;
+const PICTURE_ZOOM_MAX = 1600;
+// The zoom keys (⌃= ⌃⇧= ⌃- ⌃0, `workbench.js` `ZOOM_KEYS`) pressed inside a PDF's frame, which the page does not hear.
+const ZOOM_CODES = new Set(['Equal', 'NumpadAdd', 'Minus', 'NumpadSubtract', 'Digit0', 'Numpad0']);
+// When each document or Folder Browser tab was last focused, clicked (it or its tab) or opened by the person, counted
+// across every chat's Files, so that a zoom key from outside any of them reaches the one last used (`zoomTarget`).
+let touches = 0;
+const touch = item => { item.touched = ++touches; };
 
 // Encode SVG XML text safely as a base64 data: URL for <img> rendering (CSP & XSS safe; scripts cannot execute in <img>).
 function svgDataUrl(text) {
@@ -1480,6 +1489,7 @@ export function files(poly, kit, seen) {
     if (current !== scope.key) setScope();
     const doc = untitledDoc(takeUntitledName(), scope);
     doc.focusOnFill = true;
+    touch(doc);
     open.push(doc);
     poly.tabs.open({ ...tabOf(doc), ...(pane ? { pane } : {}) });
     backUp(doc);
@@ -1552,6 +1562,7 @@ export function files(poly, kit, seen) {
       else doc.view = shownAs;
     }
     goTo(doc, lineAt);
+    touch(doc);
     poly.tabs.open({ ...tabOf(doc), pane, ...(preview ? { preview: true } : {}) });
     return doc.id;
   }
@@ -1611,6 +1622,7 @@ export function files(poly, kit, seen) {
       else doc.view = shownAs;
     }
     goTo(doc, lineAt);
+    touch(doc);
     poly.tabs.open({ ...tabOf(doc), pane, ...(preview ? { preview: true } : {}) });
     return doc.id;
   }
@@ -1625,13 +1637,23 @@ export function files(poly, kit, seen) {
     doc.foot = make('div', 'wb-foot');
     doc.facts = make('span', 'wb-foot-facts');
     doc.facts.title = doc.untitled ? '' : doc.path;
-    doc.zoomBtn = button('', 'wb-link wb-zoom-badge', () => zoomDocTarget(doc, 0));
-    doc.zoomBtn.hidden = true;
-    doc.zoomBtn.title = 'Click to reset zoom (⌃0)';
+    // The document's zoom, always in its foot's end where it zooms (`syncZoomBadge`): −, the level (a click puts it back
+    // to 100%), +, each naming its key, as Preview's and VS Code's image zoom show it.
+    doc.zoomBox = make('div', 'wb-zoom-ctl');
+    doc.zoomBox.setAttribute('role', 'group');
+    doc.zoomBox.setAttribute('aria-label', 'Zoom');
+    doc.zoomBox.hidden = true;
+    doc.zoomOut = iconButton('minus', 'Zoom out (⌃-)', () => zoomDocTarget(doc, -1));
+    doc.zoomBtn = button('100%', 'wb-link wb-zoom-badge', () => zoomDocTarget(doc, 0));
+    doc.zoomBtn.title = 'Reset zoom (⌃0)';
+    doc.zoomIn = iconButton('plus', 'Zoom in (⌃=)', () => zoomDocTarget(doc, 1));
+    doc.zoomBox.append(doc.zoomOut, doc.zoomBtn, doc.zoomIn);
     // No standalone ⋯ button here: file options and actions live in the pane's ⋯ menu (`core.js` `partsOf`) and tab
     // right-click menu.
-    doc.foot.append(doc.facts, doc.zoomBtn);
+    doc.foot.append(doc.facts, doc.zoomBox);
     doc.el.append(doc.head, doc.bar, doc.body, doc.foot);
+    doc.el.addEventListener('focusin', () => touch(doc));
+    doc.el.addEventListener('pointerdown', () => touch(doc), true);
     // The file is read again when its tab comes in front, in case it changed meanwhile; a large file's edits are saved as
     // its tab leaves view (`edited`).
     new IntersectionObserver(entries => {
@@ -1659,11 +1681,17 @@ export function files(poly, kit, seen) {
       image.addEventListener('load', () => { doc.facts.textContent = `${image.naturalWidth} × ${image.naturalHeight}`; });
       // Fetch once and inspect status first: server refusals display verbatim (offering Open Anyway past the size limit),
       // and undecodable images show an inline error. Rendered via `data:` URL permitted by CSP (`img-src 'self' data:`).
-      image.addEventListener('error', () => { if (!doc.leaving) doc.body.replaceChildren(line('This image can’t be shown')); });
+      image.addEventListener('error', () => {
+        if (doc.leaving) return;
+        doc.zoomControl = null;
+        syncZoomBadge(doc);
+        doc.body.replaceChildren(line('This image can’t be shown'));
+      });
       doc.body.replaceChildren(image);
       doc.body.classList.add('wb-doc-picture');
-      doc.zoomControl = zoomable(doc.body, image, pct => updateZoomBadge(doc, pct));
-      doc.foot.replaceChildren(doc.facts, doc.zoomBtn);
+      doc.zoomControl = zoomable(doc.body, image, () => syncZoomBadge(doc));
+      doc.foot.replaceChildren(doc.facts, doc.zoomBox);
+      syncZoomBadge(doc);
       try {
         const blob = await (await poly.raw(query(doc, '/api/files/raw'))).blob();
         const address = await new Promise((resolve, reject) => {
@@ -1686,21 +1714,36 @@ export function files(poly, kit, seen) {
       frame.addEventListener('load', () => {
         let page = null;
         try { page = frame.contentDocument; } catch { page = null; }
+        hearZoomKeys();
         if (!page || !/json/.test(page.contentType || '')) return;
         let answer = null;
         try { answer = JSON.parse(page.body?.textContent || ''); } catch { answer = null; }
         if (answer?.error) failed(doc, Object.assign(new Error(answer.error), { status: answer.status ?? (/very large/.test(answer.error) ? 413 : 400) }));
       });
+      // The zoom keys pressed inside the PDF go to the page as if pressed on its frame (`workbench.js`
+      // `bindDocZoomKeys`) where the frame's document hears them (WebKit's PDF view); the PDF keeps every other key.
+      // Chromium's viewer runs in a process of its own and keeps them all: there the foot's control zooms. Heard from the
+      // frame's first window on and again on each load (one listener a window).
+      const hearZoomKeys = () => {
+        try { frame.contentWindow?.addEventListener('keydown', passZoomKey, true); } catch { /* not of the page's origin */ }
+      };
+      const passZoomKey = event => {
+        if (!event.ctrlKey || event.metaKey || event.altKey || !ZOOM_CODES.has(event.code)) return;
+        const { key, code, ctrlKey, shiftKey, repeat } = event;
+        const passed = new KeyboardEvent('keydown', { key, code, ctrlKey, shiftKey, repeat, bubbles: true, cancelable: true });
+        frame.dispatchEvent(passed);
+        if (passed.defaultPrevented) { event.preventDefault(); event.stopPropagation(); }
+      };
       const stage = make('div', 'wb-pdf-stage');
       const wrap = make('div', 'wb-pdf-wrap');
       wrap.append(frame);
       stage.append(wrap);
       doc.pdfWrap = wrap;
       doc.body.replaceChildren(stage);
+      hearZoomKeys();
       doc.facts.textContent = kit.base(doc.path);
-      const zoomOutBtn = iconButton('minus', 'Zoom out (⌃-)', () => zoomDocTarget(doc, -1));
-      const zoomInBtn = iconButton('plus', 'Zoom in (⌃=)', () => zoomDocTarget(doc, 1));
-      doc.foot.replaceChildren(doc.facts, zoomOutBtn, doc.zoomBtn, zoomInBtn);
+      doc.foot.replaceChildren(doc.facts, doc.zoomBox);
+      syncZoomBadge(doc);
       return;
     }
     if (MEDIA.test(doc.path)) {
@@ -1893,17 +1936,25 @@ export function files(poly, kit, seen) {
     doc.csvNote = null;
     doc.body?.classList.remove('wb-preview-editing', 'wb-previewing');
   }
-  function updateZoomBadge(doc, pct) {
-    if (!doc?.zoomBtn) return;
-    const rounded = Math.round(pct);
-    doc.zoomBtn.hidden = rounded === 100;
-    doc.zoomBtn.textContent = `${rounded}%`;
+  // How a document zooms now, by what `zoomDocTarget` acts on: a picture (an image, an SVG's preview) by its pinch zoom,
+  // a PDF and text by `doc.zoom`; null where nothing in the tab zooms (media, a file that could not be read).
+  function zoomOf(doc) {
+    if (IMAGE.test(doc.path) && doc.zoomControl) return { pct: doc.zoomControl.pct(), min: PICTURE_ZOOM_MIN, max: PICTURE_ZOOM_MAX };
+    if (SVG.test(doc.path) && doc.view === 'preview' && doc.svgZoom) return { pct: doc.svgZoom.pct(), min: PICTURE_ZOOM_MIN, max: PICTURE_ZOOM_MAX };
+    if ((PDF.test(doc.path) && doc.pdfWrap) || doc.editor) return { pct: doc.zoom ?? 100, min: DOC_ZOOM_MIN, max: DOC_ZOOM_MAX };
+    return null;
   }
+  // The foot's zoom control as the document stands: shown wherever it zooms, its level, − and + dimmed at the ends.
   function syncZoomBadge(doc) {
-    if (!doc) return;
-    if (SVG.test(doc.path) && doc.view === 'preview' && doc.svgZoom) { updateZoomBadge(doc, doc.svgZoom.pct()); return; }
-    if (doc.zoomControl) { updateZoomBadge(doc, doc.zoomControl.pct()); return; }
-    updateZoomBadge(doc, doc.zoom ?? 100);
+    if (!doc?.zoomBox) return;
+    const now = zoomOf(doc);
+    doc.zoomBox.hidden = !now;
+    if (!now) return;
+    const pct = Math.round(now.pct);
+    doc.zoomBtn.textContent = `${pct}%`;
+    doc.zoomBtn.setAttribute('aria-label', `Reset zoom, now ${pct}%`);
+    doc.zoomOut.disabled = pct <= now.min;
+    doc.zoomIn.disabled = pct >= now.max;
   }
   function applyTextZoom(doc) {
     if (!doc?.body) return;
@@ -1946,7 +1997,7 @@ export function files(poly, kit, seen) {
       if (pct > 100) doc.pdfWrap.style.minWidth = `${pct}%`;
       else doc.pdfWrap.style.removeProperty('min-width');
     }
-    updateZoomBadge(doc, pct);
+    syncZoomBadge(doc);
   }
   function zoomDocTarget(doc, step) {
     if (!doc) return false;
@@ -2044,12 +2095,13 @@ export function files(poly, kit, seen) {
     doc.langButton = null;
     doc.facts.title = doc.untitled ? '' : doc.path;
     doc.foot.hidden = false;
-    doc.foot.replaceChildren(doc.facts, doc.zoomBtn);
+    doc.foot.replaceChildren(doc.facts);
     if (doc.untitled) {
       syncHeader(doc);
       const saveButton = button('Save…', 'wb-link', () => { void saveAs(doc); });
       saveButton.title = 'Save file (⌘S)';
-      doc.foot.append(buildLangButton(doc), saveButton);
+      doc.foot.append(buildLangButton(doc), saveButton, doc.zoomBox);
+      syncZoomBadge(doc);
       return;
     }
     syncHeader(doc);
@@ -2068,8 +2120,9 @@ export function files(poly, kit, seen) {
         showBar(doc);
       } else view(doc, 'preview', { explicit: false });
     }
-    doc.foot.append(buildLangButton(doc));
+    doc.foot.append(buildLangButton(doc), doc.zoomBox);
     if (doc.zoom !== 100) applyTextZoom(doc);
+    syncZoomBadge(doc);
   }
   // What a text file's tab shows once its editor is made: its facts in its foot, its options in its menu, a Markdown
   // file's views, an HTML file's Open in default browser, and the syntax-mode picker in its foot.
@@ -2175,7 +2228,7 @@ export function files(poly, kit, seen) {
       });
       doc.svgImg = img;
       doc.svgStage.replaceChildren(img);
-      doc.svgZoom = zoomable(doc.svgStage, img, pct => { if (doc.view === 'preview') updateZoomBadge(doc, pct); });
+      doc.svgZoom = zoomable(doc.svgStage, img, () => syncZoomBadge(doc));
     } else if (!doc.svgImg.isConnected) {
       doc.svgStage.replaceChildren(doc.svgImg);
     }
@@ -2414,6 +2467,10 @@ export function files(poly, kit, seen) {
   const missing = error => error?.status === 404 || /ENOENT|no such file/i.test(error?.message || '');
   function failed(doc, error) {
     if (missing(error)) { gone(doc); return; }
+    // What could not be shown does not zoom: the foot's control goes with it.
+    doc.zoomControl = null;
+    doc.pdfWrap = null;
+    syncZoomBadge(doc);
     // Browser memory failure fallback: offer opening the file in the system default app.
     if (error?.memory) {
       const item = openIn(doc, '');
@@ -3262,6 +3319,8 @@ export function files(poly, kit, seen) {
         shellBox.append(make('p', 'wb-held', 'Loading…'));
         entry.el = shellBox;
         host.append(shellBox);
+        host.addEventListener('focusin', () => touch(entry));
+        host.addEventListener('pointerdown', () => touch(entry), true);
         loadFolderTab().then(({ createFolderTab }) => {
           if (entry.leaving || !shellBox.isConnected) return;
           const isRemote = Boolean(remoteNameFor(entry.scope));
@@ -3325,6 +3384,7 @@ export function files(poly, kit, seen) {
     if (!foreign && current !== scope.key) setScope();
     const existing = folderTabs.find(item => item.foreign === foreign && item.scope.key === scope.key && (item.ctrl?.path() || item.path) === absPath);
     if (existing) {
+      touch(existing);
       poly.tabs.open({ ...folderTabSpec(existing), pane, front });
       if (front) existing.ctrl?.refresh();
       return existing.id;
@@ -3332,6 +3392,7 @@ export function files(poly, kit, seen) {
     let id = folderIdFor(scope, absPath);
     if (folderTabs.some(item => item.id === id)) id = `${id}#${Date.now().toString(36)}`;
     const entry = { id, path: absPath, scope, foreign, ctrl: null, el: null, leaving: false };
+    touch(entry);
     folderTabs.push(entry);
     if (!foreign) saveTabs();
     poly.tabs.open({ ...folderTabSpec(entry), pane, front });
@@ -3397,26 +3458,41 @@ export function files(poly, kit, seen) {
     return false;
   }
 
-  function zoomDoc(step, { focusedOnly = false, tabId = null } = {}) {
+  // A click on a document's or Folder Browser's tab uses it (`touch`), as a click inside it does.
+  document.addEventListener('pointerdown', event => {
+    const id = event.target?.closest?.('.pane-tab')?.dataset.tab;
+    const item = id ? open.find(doc => doc.id === id) || folderTabs.find(entry => entry.id === id) : null;
+    if (item) touch(item);
+  }, true);
+  // What a zoom key acts on here, `{ at, run(step) }`, or null: the document or Folder Browser tab holding the focus;
+  // else, unless `focusedOnly`, the tab `tabId`; else, of those on screen that zoom, the one last focused, clicked (it
+  // or its tab) or opened (`touch`), the front file tab of the pane last in focus first among equals. `at` ranks it
+  // against other chats' Files beside (`files.js` `zoomDoc`).
+  function zoomTarget({ focusedOnly = false, tabId = null } = {}) {
+    const ofDoc = (doc, at = doc.touched || 0) => ({ id: doc.id, at, run: step => zoomDocTarget(doc, step) });
+    const ofFolder = (entry, at = entry.touched || 0) => ({ id: entry.id, at, run: step => entry.ctrl.zoom(step) });
     const activeEl = document.activeElement;
     const focusedDoc = activeEl ? open.find(item => item.el?.contains(activeEl)) : null;
-    if (focusedDoc && poly.tabs.isShown(focusedDoc.id)) return zoomDocTarget(focusedDoc, step);
+    if (focusedDoc && poly.tabs.isShown(focusedDoc.id)) return ofDoc(focusedDoc, Infinity);
     const focusedFolder = activeEl ? folderTabs.find(item => item.el?.contains(activeEl)) : null;
-    if (focusedFolder?.ctrl && poly.tabs.isShown(focusedFolder.id)) return focusedFolder.ctrl.zoom(step);
-    if (focusedOnly) return false;
-    const wantedId = tabId || poly.tabs.active('file');
-    if (wantedId) {
-      const byDoc = open.find(item => item.id === wantedId);
-      if (byDoc && poly.tabs.isShown(byDoc.id)) return zoomDocTarget(byDoc, step);
-      const byFolder = folderTabs.find(item => item.id === wantedId);
-      if (byFolder?.ctrl && poly.tabs.isShown(byFolder.id)) return byFolder.ctrl.zoom(step);
+    if (focusedFolder?.ctrl && poly.tabs.isShown(focusedFolder.id)) return ofFolder(focusedFolder, Infinity);
+    if (focusedOnly) return null;
+    if (tabId) {
+      const byDoc = open.find(item => item.id === tabId);
+      if (byDoc && poly.tabs.isShown(byDoc.id)) return ofDoc(byDoc, Infinity);
+      const byFolder = folderTabs.find(item => item.id === tabId);
+      return byFolder?.ctrl && poly.tabs.isShown(byFolder.id) ? ofFolder(byFolder, Infinity) : null;
     }
-    if (tabId) return false;
-    const shownDoc = open.find(item => poly.tabs.isShown(item.id));
-    if (shownDoc) return zoomDocTarget(shownDoc, step);
-    const shownFolder = folderTabs.find(item => item.ctrl && poly.tabs.isShown(item.id));
-    if (shownFolder) return shownFolder.ctrl.zoom(step);
-    return false;
+    const front = poly.tabs.active('file');
+    const shown = [
+      ...open.filter(doc => poly.tabs.isShown(doc.id) && zoomOf(doc)).map(doc => ofDoc(doc)),
+      ...folderTabs.filter(entry => entry.ctrl && poly.tabs.isShown(entry.id)).map(entry => ofFolder(entry)),
+    ];
+    return shown.sort((a, b) => (b.at - a.at) || (Number(b.id === front) - Number(a.id === front)))[0] || null;
+  }
+  function zoomDoc(step, options = {}) {
+    const target = zoomTarget(options);
+    return target ? target.run(step) : false;
   }
 
   poly.on('prefs', event => {
@@ -3578,6 +3654,7 @@ export function files(poly, kit, seen) {
     folderMenu,
     togglePreview,
     zoomDoc,
+    zoomTarget,
     // ⇧⌘E toggles the Files tab (shows it, or hides the right panel if already active).
     show() {
       if (panel().isOpen() && panel().active() === 'files') panel().toggle();

@@ -28,6 +28,8 @@ export interface AgentInfo {
   freeModels: boolean;
   /** The binary path found by searching the login shell's `PATH` and standard locations, regardless of `Settings.programs`; null for a custom agent. */
   found: string | null;
+  /** What the message box's ⇧Tab cycles, as the agent's own app's does: its effort (Pi) or its mode (`src/providers.ts`, `HARNESSES`). */
+  cycle: 'mode' | 'thought_level';
   /**
    * Where the last process of this agent the engine started said it is an OpenCode or Kilo too old to give its local
    * server a password (`src/agent-server.ts`): that report; else absent.
@@ -565,9 +567,11 @@ export type RecordBody =
   /**
    * The agent reported its own session: a Claude session id or a Codex thread id. `own`: for a Codex thread that Poly
    * started, what Codex said it starts with. A record without it leaves the session's own settings as an earlier
-   * one gave them; a session none gave them to has own settings that are not known.
+   * one gave them; a session none gave them to has own settings that are not known. `unresumable`: an ACP agent whose
+   * `initialize` offers neither `session/load` nor `session/resume`, so that only the process that opened the session can
+   * go on in it (`log-derive.ts` `sessionFor`).
    */
-  | { type: 'session'; turn: string; agent: Agent; id: string; own?: OwnSettings }
+  | { type: 'session'; turn: string; agent: Agent; id: string; own?: OwnSettings; unresumable?: true }
   /**
    * The fork of the chat's resumed Claude session that a process started for Remote Control opened, given the switch's
    * note (`src/engine.ts`, `startBare`; `WorkerConfig.fork`), named from its start: History holds it as the chat's
@@ -646,6 +650,8 @@ export interface AgentState {
    * the turn ends; the next turn takes the choice. Absent where the running turn runs with the chat's choice.
    */
   kept?: Pick<Selection, 'access' | 'approval' | 'plan'>;
+  /** For an ACP agent, what the user last picked among its selectors in this chat (`Selection.options`); absent for none. */
+  options?: Record<string, string>;
   /** Its current session's figure, from the last `turn-end` that gave one in that session; null where none did. */
   spend: Spend | null;
 }
@@ -672,7 +678,8 @@ export interface Engine {
   branchPoints(chatId: string): BranchPoint[];
   forkChat(chatId: string, input: BranchChatInput): Promise<ChatSummary>;
   projectEnvironments(id: string, key?: string): Promise<ReturnType<typeof import('./final-projects/environments.ts').listEnvironments>>;
-  createProjectFolder(folder: string): void;
+  /** Makes a new project's folder (and missing parents); with `gitInit`, `git init` in it. Answers a warning, or null. */
+  createProjectFolder(folder: string, options?: { gitInit?: boolean }): Promise<string | null>;
   projectEnvironment(id: string, value?: unknown): Promise<import('./final-projects/environments.ts').Environment>;
 }
 export type CompareMode = 'worktree' | 'shared';
@@ -861,7 +868,10 @@ export interface ChatState {
   pending: PendingRequest[];
   /** What the chat's agent has left running: commands, sub-agents, other tasks; between turns too. */
   background: BackgroundTask[];
-  /** For a chat on an ACP agent: the selectors its session reports, empty until it has one. */
+  /**
+   * For a chat on an ACP agent: the selectors its live session reports, empty while it has no live process; the page then
+   * shows the agent's settings list (`acpModels`).
+   */
   selectors: AgentSelector[];
   /** As `ChatSummary.tags`. */
   tags: string[];
@@ -1158,10 +1168,11 @@ export interface Settings {
   /** "Worktrees to keep", a whole number of 1 or more. Default 15. */
   worktreesToKeep: number;
   /**
-   * Claude's, Codex's and Antigravity's own default model and effort, used when taking over a chat it has not
-   * worked in; an agent left out takes over with its CLI's own default. Default none.
+   * Each agent's own default model and effort (Settings › Agents, "Default model & effort"), and an ACP agent's other
+   * defaults ("Default mode", an effort of its own) in `options`: used by a new chat and when switching or taking over to
+   * an agent the chat has not worked in; an agent left out takes its CLI's own. Default none.
    */
-  agentDefaults: { claude?: StartWithModel; codex?: StartWithModel; antigravity?: StartWithModel };
+  agentDefaults: Partial<Record<Agent, StartWithModel>>;
   /**
    * "Worktree root": the absolute folder a chat's worktree is made in, at `{root}/{chat id}/{the repository's folder
    * name}`; '' for the default, `<data folder>/worktrees`. This machine's own. Default ''.
@@ -1174,10 +1185,13 @@ export interface Settings {
  * taken by `POST`, never carried to another machine.
  */
 export type SettingsAnswer = Settings & { worktreeRootDefault: string };
-/** `model` and `effort` null mean the CLI's own defaults ("{agent} default", "Default"). */
-export interface StartWith { agent: Agent; model: string | null; effort: string | null }
-/** An agent's own default; `model` and `effort` null mean its CLI's own defaults ("{agent} default", "Default"). */
-export interface StartWithModel { model: string | null; effort: string | null }
+/**
+ * `model` and `effort` null mean the CLI's own defaults ("{agent} default", "Default"); `options`, an ACP agent's picks
+ * among its selectors by id (`Selection.options`), its effort among them.
+ */
+export interface StartWith { agent: Agent; model: string | null; effort: string | null; options?: Record<string, string> }
+/** An agent's own default; `model` and `effort` null mean its CLI's own defaults ("{agent} default", "Default"); `options`, as `StartWith`'s. */
+export interface StartWithModel { model: string | null; effort: string | null; options?: Record<string, string> }
 /** A tag, its `id` engine-generated so that a rename changes no chat. */
 export interface Tag { id: string; name: string; color: TagColor }
 /** Tag swatch colours: grey, blue, amber, green, red, purple, teal and pink, each readable on every theme. */
@@ -1428,9 +1442,10 @@ export type HistoryAgent = Agent;
 
 /**
  * A CLI session as its harness's own listing gives it, read with no folder.
- * `folder` is its `cwd`; `createdAt` null where the CLI gives none, and `updatedAt` empty when omitted.
+ * `folder` is its `cwd`, null for a Claude session whose transcript names none Poly could find ("Folder unknown" in
+ * History); `createdAt` null where the CLI gives none, and `updatedAt` empty when omitted.
  */
-export interface CliSession { agent: HistoryAgent; id: string; title: string; folder: string; branch: string | null; createdAt: string | null; updatedAt: string }
+export interface CliSession { agent: HistoryAgent; id: string; title: string; folder: string | null; branch: string | null; createdAt: string | null; updatedAt: string }
 /** A session History lists that no chat holds; `project` is the project that holds its folder, or null where none does. */
 export interface HistorySession extends CliSession { project: string | null }
 
@@ -1544,6 +1559,12 @@ export interface CuaLiveStatus {
   available?: boolean;
   takenOver?: boolean;
   killed?: boolean;
+  /**
+   * The chat whose agent acted last in this session: the chat whose worker is among the process that acted and its
+   * parents, as the helper saw them (`CuaHost.ancestry`, `cua-stream.ts`). Null while idle, and where no chat's worker is
+   * among them (an agent Poly did not start, as one in a terminal).
+   */
+  chat?: string | null;
 }
 export interface CuaFrame {
   image: string | null;
@@ -1762,11 +1783,11 @@ export interface Engine {
   /**
    * The CLI's sessions on this machine that no chat holds, through its own listing with no folder (`listAllSessions`
    * of `src/importer.ts`), excluding worktree folders and protected folders where no project holds the folder.
-   * `scripted` (Claude only): those its first listing left out. `kept`: returns the last listing of this run, starting
-   * nothing ([] before one). The held set is read from every log once a run, and kept as `session` records are written.
+   * `kept`: returns the last listing of this run, starting nothing ([] before one). The held set is read from every log
+   * once a run, and kept as `session` records are written.
    * A CLI not installed gives []; one whose listing fails throws in its own words.
    */
-  historySessions(agent: HistoryAgent, options?: { scripted?: boolean; kept?: boolean; fresh?: boolean }): Promise<HistorySession[]>;
+  historySessions(agent: HistoryAgent, options?: { kept?: boolean; fresh?: boolean }): Promise<HistorySession[]>;
   /** Where a session left off, read through its CLI in its folder: its last message and the start of its last reply. */
   historyPreview(session: { agent: HistoryAgent; id: string; folder: string }): Promise<{ lastMessage: string | null; lastReply: string | null }>;
   /**
@@ -1917,6 +1938,12 @@ export interface Engine {
   setSettings(patch: SettingsPatch): Promise<SettingsAnswer>;
   /** Claude, Codex, built-in ACP agents (including those not found on PATH), and user-added custom agents. */
   agents(): AgentInfo[];
+  /**
+   * An ACP agent's settings list on this machine (`GET /api/providers/:agent/models`, `src/acp-settings.ts`): its models,
+   * each with its own effort values; `effort`, the selector an effort pick goes under in `Selection.options`; `selectors`,
+   * its mode and other choices; `pending` while a slow list is still read (`wait` waits for it); `error`, what failed.
+   */
+  acpModels(agent: Agent, options?: { refresh?: boolean; wait?: boolean }): Promise<Record<string, unknown>>;
   /** The engine's shells. */
   terminals: Terminals;
   /** The engine's remote machines. */

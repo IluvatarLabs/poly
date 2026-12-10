@@ -30,10 +30,11 @@ Sign in to each CLI through its own terminal login command (`claude`, `codex`, `
 
 ## Add a project and start your first chat
 
-1. Press `⌘O` (**File › Add Project…**) or drag a folder onto Poly's Dock icon to add a project.
+1. Press `⌘O` (**File › Open Folder…**) or drag a folder onto Poly's Dock icon to add a project.
+   - The sidebar's **+** opens the add menu: **Open Folder…**, **New Project…** and **Clone Repository…** for this Mac and for each connected machine, then **Import Projects…**.
+   - To start a brand-new project, choose **New Project…** (also **File › New Project…**): Poly makes the folder and runs `git init` in it.
+   - To clone a GitHub repository (`gh repo list` / `gh repo clone`) or any Git URL (`git clone`) directly into a new project, choose **Clone Repository…**.
    - To add several repositories at once, choose **File › Import Projects…**.
-   - To clone a GitHub repository (`gh repo list` / `gh repo clone`) or any Git URL (`git clone`) directly into a new project, run **Clone Repository…** from `⌘K`, **Projects**, or the **Create project** dialog.
-   - To create a brand-new folder, open the Command Menu (`⌘K`) and run **New Project from Scratch…**.
 2. Press `⌘N` (**File › New Chat**) to start a chat in the current project.
    - Need a quick chat outside any repository? Press `⌥⌘O` (**File › New Standalone Chat**). Standalone chats start in `~` by default (configurable in **Settings › General › General chat folder**).
 3. In the composer, pick your **agent, model, and reasoning effort** (`⌃⇧M` or click the model picker) and choose whether the chat runs directly in the **local folder** or in an isolated **Git worktree**.

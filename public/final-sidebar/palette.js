@@ -49,6 +49,15 @@ function score(query, values) {
   }
   return meaningful > 0 && covered * 2 <= meaningful ? 0 : total;
 }
+// Actions & Settings: an action whose title is what was typed comes first, as VS Code's command palette and Codex's ⌘K put
+// the command: Return on "New Chat" starts a chat, never opens Settings at the Keyboard Shortcuts row of the same name.
+// The rest by score, in their order (`ranked`).
+function rankedActions(query, entries, values) {
+  const typed = query.join(' ');
+  const exact = entry => Boolean(entry.command) && words(entry.command.title).join(' ') === typed;
+  const found = ranked(query, entries, values);
+  return [...found.filter(exact), ...found.filter(entry => !exact(entry))];
+}
 // Matching rows sorted by score, then by last updated; rows without timestamps keep their original order.
 function ranked(query, items, values, updated = () => '') {
   return items.map(item => ({ item, score: score(query, values(item)) })).filter(entry => entry.score > 0)
@@ -164,7 +173,7 @@ export function open() {
     return item({
       mark: chatMark(chat, true, unread), label: chat.title || 'New chat', detail: [connectionMark(project?.connection), detail],
       end: [tagDots(chat.tags, 3), state, key ? el('kbd', { class: 'menu-key' }, key) : null],
-      run: () => poly.openChat(chat.id, { reveal: true }),
+      run: () => poly.openChat(chat.id, { reveal: true, focus: true }),
     });
   }
   const tabItem = tab => item({ mark: icon((KINDS[tab.kind] || ['file'])[0]), label: tab.title, title: tab.tooltip, run: () => poly.tabs.front(tab.id) });
@@ -173,13 +182,13 @@ export function open() {
   const hitItem = hit => item({
     mark: hit.agent ? agentMark(hit.agent) : icon('search'), label: hit.snippet, className: 'palette-hit',
     detail: `${hit.title || 'New chat'}${hit.archived ? ' · Archived' : ''}`, end: ageOf(hit.at),
-    run: async () => { await poly.openChat(hit.chat, { reveal: true }); poly.conversation?.reveal?.(hit.chat, hit.seq, hit.query); },
+    run: async () => { await poly.openChat(hit.chat, { reveal: true, focus: true }); poly.conversation?.reveal?.(hit.chat, hit.seq, hit.query); },
   });
   const archivedItem = ({ chat }) => {
     const project = shell.projectById(chat.project);
     return chatItem({ chat, project }, { detail: [projectLabel(project), 'Archived'].filter(Boolean).join(' · ') });
   };
-  const projectItem = project => item({ mark: project.standalone ? icon('chat') : projectMark(project), label: project.name, detail: [connectionMark(project.connection), onMachine(project.connection, project.path)], run: () => poly.openProject(project.id, { reveal: true }) });
+  const projectItem = project => item({ mark: project.standalone ? icon('chat') : projectMark(project), label: project.name, detail: [connectionMark(project.connection), onMachine(project.connection, project.path)], run: () => poly.openProject(project.id, { reveal: true, focus: true }) });
   const keyOf = spec => String(spec || '').split(/,\s+/).map(shell.keyLabel).filter(Boolean)[0] || '';
   const actionItem = command => item({ mark: icon('keyboard'), label: command.title, end: keyOf(command.key) ? el('kbd', { class: 'menu-key' }, keyOf(command.key)) : null, run: () => poly.commands.run(command.id) });
   // Settings row with "Settings › {page}" context label, opening directly to that setting.
@@ -256,7 +265,7 @@ export function open() {
       { id: 'files', title: 'Files', items: fileHits, row: fileItem },
       { id: 'archived', title: 'Archived chats', items: past, row: archivedItem },
       { id: 'projects', title: 'Projects', items: ranked(query, shell.ordered(poly.state.projects).filter(project => inFilter(project.id)), project => [project.name]), row: projectItem },
-      { id: 'middle', title: 'Actions & Settings', items: ranked(query, middle, entry => (entry.setting ? [entry.setting.title, ...keywords(entry.setting)] : [entry.command.title])), row: entry => (entry.setting ? settingItem(entry.setting) : actionItem(entry.command)) },
+      { id: 'middle', title: 'Actions & Settings', items: rankedActions(query, middle, entry => (entry.setting ? [entry.setting.title, ...keywords(entry.setting)] : [entry.command.title])), row: entry => (entry.setting ? settingItem(entry.setting) : actionItem(entry.command)) },
     ].filter(section => section.items.length && (scope === 'All'
       || (scope === 'Chats' && ['chats', 'archived'].includes(section.id))
       || (scope === 'Actions' && section.id === 'middle')

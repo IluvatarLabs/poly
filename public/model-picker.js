@@ -1,10 +1,12 @@
 // Model selector and effort/speed controls for the composer and Settings.
 // Trigger button (⌃⇧M) opens a popover with a provider rail, search box, and flat model list per installed/visible
-// agent (`poly.agentsOf`, `GET /api/providers/:agent/models`, honoring hidden agents/models from Settings; ACP agents
-// expose their session's `model` selector). Picking another agent's model switches the conversation to that agent.
+// agent (`poly.agentsOf`, `GET /api/providers/:agent/models`, honoring hidden agents/models from Settings; an ACP agent's
+// list is its settings list, `src/acp-settings.ts`, its live session's own models before that is read). Picking another
+// agent's model switches the conversation to that agent.
 // Beside it sits the effort/speed control ("{Level} effort" or "Effort") using the selected model's (or CLI default
-// model's) supported effort levels and service tiers/fast mode; hidden for models without effort/speed options and for
-// generic ACP agents (which render their own selector chips).
+// model's) supported effort levels and service tiers/fast mode; hidden for models without effort/speed options. An ACP
+// agent's effort is its own thought level, in its own words ("Medium thinking"), picked into `options` under the
+// selector's id (its values are not Poly's effort names).
 // Also provides `@` model mention completions, `/reasoning` & `/fast` helpers, and `createModelControl` for Settings.
 import { settingsForHost, shell } from './core.js';
 import { agentMark } from './marks.js';
@@ -13,6 +15,37 @@ import { makersOf } from './final-settings/provider-catalogue.js';
 // Display labels for reasoning effort levels.
 export const EFFORT_WORD = { none: 'None', minimal: 'Minimal', low: 'Light', medium: 'Medium', high: 'High', xhigh: 'Extra High', max: 'Max', ultra: 'Ultra' };
 export const effortWord = value => EFFORT_WORD[value] || String(value).charAt(0).toUpperCase() + String(value).slice(1);
+// An ACP agent's value by its own name without its selector's name before it (pi-acp names its levels "Thinking:
+// medium"), its first letter capitalized ("build" "Build"); the composer's and Settings' word for it.
+export const optionName = (name, selector) => {
+  const words = String(name ?? '');
+  const bare = selector && words.toLowerCase().startsWith(`${String(selector).toLowerCase()}: `) ? words.slice(String(selector).length + 2) : words;
+  return bare.charAt(0).toUpperCase() + bare.slice(1);
+};
+
+// Each machine's ACP agents' settings lists as last read by any picker (`<connection>:<agent>`), with which a picker made
+// anew (Settings draws its controls again as each list arrives) starts, reading again once, rather than with nothing.
+const acpLists = new Map();
+// Agents a provider was just connected to through their own CLI in a terminal tab (Settings' "Set up…"), whose end Poly
+// does not see: each ask of their list reads it again (`refresh=1`) until the list changes or ten minutes pass.
+const rereads = new Map();
+export function rereadAfterConnect(agent, connection = null) {
+  rereads.set(`${connection || ''}:${agent}`, { until: Date.now() + 10 * 60_000, seen: null });
+}
+// Whether an ask of an agent's list reads it again; told each answer, which ends the re-reading once the list changes.
+export function rereadWanted(agent, connection = null) {
+  const entry = rereads.get(`${connection || ''}:${agent}`);
+  if (entry && Date.now() > entry.until) rereads.delete(`${connection || ''}:${agent}`);
+  return Boolean(entry) && Date.now() <= entry.until;
+}
+export function rereadAnswered(agent, connection, answer) {
+  const key = `${connection || ''}:${agent}`;
+  const entry = rereads.get(key);
+  if (!entry || answer?.pending) return;
+  const words = JSON.stringify(answer?.models ?? []);
+  if (entry.seen === null) entry.seen = words;
+  else if (entry.seen !== words) rereads.delete(key);
+}
 
 // `composer` provides `selection()`, `selectModel`, `setEffort`, `setOption`, `locked()`, `off()` (e.g. disconnected
 // host), `focus()`, `node`, and optionally `setSpeed`. `heading` titles both popovers; `project: false` is used outside
@@ -23,6 +56,7 @@ export function createPicker(view, composer, { heading = null, project: inProjec
   const fetching = new Set();
   const failures = new Map();
   let scope = null;
+  const seeded = new Set();
   let query = '';
   let highlighted = -1;
   let saving = false;
@@ -140,6 +174,14 @@ export function createPicker(view, composer, { heading = null, project: inProjec
   const keyOf = agent => `${scopeKey()}:${agent}`;
   const isAcp = id => view.isAcp(id);
   const hasModelList = id => !isAcp(id) || id === 'antigravity';
+  // An ACP agent other than Antigravity (whose controls are Poly's unified ones): its list is its settings list.
+  const isGeneric = id => isAcp(id) && id !== 'antigravity';
+  // The chat's live session's selector of a category, for the agent the chat is on, while its process runs.
+  // The chat's selectors are its saved agent's (else the start's) live process's (`engine.ts` `selectors`): read by that
+  // agent's, not by the box's choice, so that a switch not yet saved never reads the last agent's, and asking needs no
+  // selection of the box's (adopting one asks this).
+  const liveAgent = () => view.chat()?.selection?.agent ?? settingsForHost(view.connection?.() || null)?.start?.agent ?? null;
+  const liveOf = (agent, category) => (view.chat() && agent === liveAgent() ? view.chat().selectors?.find(item => item.category === category) || null : null);
   const hiddenAgents = () => settingsForHost(view.connection())?.hidden || [];
   // Agents offered in the menu: installed on the project's machine and not hidden in Settings (always keeping the currently
   // selected agent visible so a chat on a hidden agent remains readable). With `only`, returns that agent alone.
@@ -189,7 +231,6 @@ export function createPicker(view, composer, { heading = null, project: inProjec
       picks[(at + (event.key === 'ArrowDown' ? 1 : -1) + picks.length) % picks.length]?.click();
     } else if (event.key === 'ArrowRight') { event.preventDefault(); search.focus(); }
   });
-  const modelSelector = agent => (agent === composer.selection().agent ? view.chat()?.selectors?.find(item => item.category === 'model') || null : null);
   // A model by any of the names the CLI gives it, in any project's list: the lists are the agent's own, read once.
   const matchIn = (models, id) => (models || []).find(row => [row.id, row.model, row.value, row.resolvedModel].includes(id))
     || (models || []).find(row => row.resolvedModel && String(id).startsWith(`${row.resolvedModel}-`)) || null;
@@ -198,7 +239,33 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     const own = matchIn(catalog.get(keyOf(agent))?.models, id);
     if (own) return own;
     for (const [key, value] of catalog) if (key.endsWith(`:${agent}`)) { const found = matchIn(value.models, id); if (found) return found; }
+    // An ACP agent's model its live session lists and its list does not (yet).
+    const option = isGeneric(agent) ? liveOf(agent, 'model')?.options.find(item => item.value === id) : null;
+    return option ? { id: option.value, displayName: option.name } : null;
+  }
+  // An ACP agent's settings list as last read for this scope, else for any.
+  function settingsOf(agent) {
+    const own = catalog.get(keyOf(agent));
+    if (own) return own;
+    for (const [key, value] of catalog) if (key.endsWith(`:${agent}`)) return value;
     return null;
+  }
+  // An ACP agent's effort for a model (none: its default): its selector's id and name, the model's values and their
+  // names, and the value it runs at with none picked: its live session's where that runs the model, else its list's.
+  function acpEffort(agent, model) {
+    const listed = settingsOf(agent);
+    const live = liveOf(agent, 'thought_level');
+    const liveModel = liveOf(agent, 'model');
+    const running = Boolean(live) && (!model || model === liveModel?.current);
+    const row = model ? rowFor(agent, model) : defaultRow(agent);
+    const id = running ? live.id : listed?.effort?.id || null;
+    const name = running ? live.name : listed?.effort?.name || 'Effort';
+    const values = running ? live.options.map(option => option.value) : (row?.supportedEffortLevels || []);
+    // An agent's own value named "Default" (OpenCode's `default`: no variant of the model's, so its provider's own effort)
+    // is "Model default", never the same word as Poly's "Default", the level it runs with none picked.
+    const named = value => optionName((running ? live.options.find(option => option.value === value)?.name : null) || listed?.effort?.labels?.[value] || value, name);
+    const label = value => (/^default$/i.test(named(value)) ? 'Model default' : named(value));
+    return { id, name, values, label, standard: row?.defaultReasoningEffort || null };
   }
   const chosenRow = () => rowFor(composer.selection().agent, composer.selection().model);
   // A Codex model of a maker's, `<model>@<provider id>` (the engine's `codexModel`): its model and its maker's name, read by
@@ -216,8 +283,16 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     const row = rowFor(agent, id);
     if (row) return row.providerName ? `${row.providerName} / ${nameOf(row)}` : nameOf(row);
     const maker = makerOf(agent, id);
-    if (!maker) return String(id);
+    if (!maker) return isGeneric(agent) && acpGone(agent, id) ? `${id} (unavailable)` : String(id);
     return gone(agent, id) ? `${maker.model} (unavailable)` : `${maker.name} / ${maker.model}`;
+  }
+  // An ACP agent's model it no longer offers: not in its live session's list while one runs, else not in its settings
+  // list, read in full (not while a reading is under way).
+  function acpGone(agent, id) {
+    const live = liveOf(agent, 'model');
+    if (live) return !live.options.some(option => option.value === id);
+    const listed = settingsOf(agent);
+    return Boolean(listed?.models?.length) && !listed.pending && !matchIn(listed.models, id);
   }
   // A maker's model whose maker is no longer added to the agent: its list, read, has none of that maker's rows.
   function gone(agent, id) {
@@ -238,12 +313,36 @@ export function createPicker(view, composer, { heading = null, project: inProjec
   const selected = (agent, row) => {
     const selection = composer.selection();
     if (selection.agent !== agent.id) return false;
-    if (row.selector) return (selection.options?.[row.selector] ?? modelSelector(agent.id)?.current) === row.id;
-    return (selection.model || '') === idOf(row);
+    return (selection.model || olderPick(selection) || '') === idOf(row);
   };
-  // Resolve actual CLI-configured default model/effort so "Default" labels show what will actually run.
+  // A model an older chat picked into `options` (the menu before this one put an ACP agent's there, under its model
+  // selector's id: its live session's, else `model` or `models`), which its next turn still runs while `model` is unset.
+  const olderIds = agent => [...new Set([liveOf(agent, 'model')?.id, 'model', 'models'].filter(Boolean))];
+  const olderPick = selection => (isGeneric(selection.agent) && !selection.model
+    ? olderIds(selection.agent).map(id => selection.options?.[id]).find(Boolean) || null : null);
+  // An ACP agent's picks after a model pick (`selectModel`): an older chat's model pick in `options` taken back, so that
+  // `model` alone names it; and an effort the model does not offer back to its own default, a default of Settings'
+  // (`fallback`, its picks) that the model offers in its place. Null for none.
+  function fitOptions(agent, model, options, fallback = null) {
+    if (!isGeneric(agent)) return options || null;
+    const next = { ...options };
+    for (const id of olderIds(agent)) if (next[id]) next[id] = null;
+    const key = acpEffort(agent, model).id;
+    const allowed = supportedEfforts(agent, model);
+    if (key && Array.isArray(allowed)) {
+      const usable = fallback?.[key] && allowed.includes(fallback[key]) ? fallback[key] : null;
+      if (next[key] ? !allowed.includes(next[key]) : usable) next[key] = usable;
+    }
+    return Object.keys(next).length ? next : null;
+  }
+  // Resolve actual CLI-configured default model/effort so "Default" labels show what will actually run; an ACP agent's,
+  // the model its settings list says it starts with.
   function defaultModelLabel(agentId) {
     const raw = composer.cliDefaults?.(agentId)?.defaultModel;
+    if (!raw && isGeneric(agentId)) {
+      const row = defaultRow(agentId);
+      return row ? `Default (${nameOf(row)})` : 'Default model';
+    }
     if (!raw) return 'Default model';
     const direct = rowFor(agentId, raw);
     const matched = direct || (catalog.get(keyOf(agentId))?.models || []).find(item =>
@@ -262,21 +361,15 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     return info.defaultEffort || null;
   }
   function rowsOf(agent) {
-    if (!hasModelList(agent.id)) {
-      const selector = modelSelector(agent.id);
-      if (selector) return selector.options.map(option => ({ id: option.value, displayName: option.name, description: option.description, selector: selector.id }));
-      return [{ id: '', displayName: 'Default model' }];
-    }
     // Filter out models hidden in Settings while always keeping "Default model" and the currently selected model.
     const unticked = settingsForHost(view.connection())?.hiddenModels?.[agent.id] || [];
     const hidden = row => unticked.some(id => [row.id, row.model, row.value].includes(id));
-    const reported = (catalog.get(keyOf(agent.id))?.models || []).filter(row => row.value !== 'default' && (!hidden(row) || selected(agent, row)));
-    const defaultLabel = defaultModelLabel(agent.id);
-    if (!reported.length && agent.kind === 'acp') {
-      const selector = modelSelector(agent.id);
-      if (selector) return [{ id: '', displayName: defaultLabel }, ...selector.options.map(option => ({ id: option.value, displayName: option.name, description: option.description }))];
-    }
-    return [{ id: '', displayName: defaultLabel }, ...reported];
+    let listed = catalog.get(keyOf(agent.id))?.models || [];
+    // An ACP agent's live session's own models, while its settings list names none.
+    const live = isGeneric(agent.id) && !listed.length ? liveOf(agent.id, 'model') : null;
+    if (live) listed = live.options.map(option => ({ id: option.value, displayName: option.name, description: option.description }));
+    const reported = listed.filter(row => row.value !== 'default' && (!hidden(row) || selected(agent, row)));
+    return [{ id: '', displayName: defaultModelLabel(agent.id) }, ...reported];
   }
   const modelOf = agent => (agent === composer.selection().agent ? composer.selection().model : view.chat()?.agents?.[agent]?.model);
 
@@ -296,27 +389,51 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     return exhausted(windows(agent, model));
   }
   async function fetchModels(agent) {
-    const targetProject = inProject ? scope || poly.state.project?.id : fixedProjectId;
-    if (inProject && !targetProject) return;
-    const targetConnection = inProject ? null : view.connection?.() || null;
+    const project = inProject ? scope || poly.state.project?.id : fixedProjectId;
+    if (inProject && !project) return;
+    // An ACP agent's list is its machine's, the project's or the control's (`?connection=`), whatever its folder.
+    const own = isGeneric(agent);
+    const targetProject = own ? null : project;
+    const targetConnection = own || !inProject ? view.connection?.() || null : null;
     const key = keyOf(agent);
+    const before = JSON.stringify(catalog.get(key) ?? null);
     fetching.add(agent);
     try {
       const params = new URLSearchParams();
       if (targetProject) params.set('projectId', targetProject);
       if (targetConnection) params.set('connection', targetConnection);
+      // Just connected to a provider: read again (`rereadAfterConnect`); its slow second ask waits on the same reading.
+      const reread = own && rereadWanted(agent, targetConnection);
       const query = params.toString();
-      const data = await poly.get(`/api/providers/${enc(agent)}/models${query ? `?${query}` : ''}`);
-      catalog.set(key, { models: Array.isArray(data?.models) ? data.models : [] });
-      failures.delete(agent);
+      const address = `/api/providers/${enc(agent)}/models${query ? `?${query}` : ''}`;
+      let data = await poly.get(reread ? `${address}${query ? '&' : '?'}refresh=1` : address);
+      // An ACP agent's list still read (Kilo's takes 13 s): what is known now, then the list once it is read.
+      const keep = answer => {
+        const entry = { models: Array.isArray(answer?.models) ? answer.models : [], effort: answer?.effort || null, selectors: Array.isArray(answer?.selectors) ? answer.selectors : [], ...(answer?.pending ? { pending: true } : {}) };
+        catalog.set(key, entry);
+        if (own && (entry.models.length || entry.selectors.length || !entry.pending)) acpLists.set(`${targetConnection || ''}:${agent}`, entry);
+      };
+      if (data?.pending) {
+        keep(data);
+        if (isOpen()) draw();
+        update();
+        data = await poly.get(`${address}${query ? '&' : '?'}wait=1`);
+      }
+      keep(data);
+      if (own) rereadAnswered(agent, targetConnection, data);
+      // What failed where an ACP agent's settings list names nothing, as for a list that could not be read.
+      if (data?.error && !data.models?.length) failures.set(agent, data.error);
+      else failures.delete(agent);
     } catch (error) {
       failures.set(agent, error.message);
     } finally {
       fetching.delete(agent);
+      // An ACP agent's list asked again at each opening and answered as before redraws nothing.
+      const changed = !own || JSON.stringify(catalog.get(key) ?? null) !== before || failures.has(agent);
       if (isOpen()) draw();
       update();
       // Notify listeners so existing UI using raw model IDs (headers, switch dividers) can redraw with display names.
-      shell.emit('models', agent);
+      if (changed) shell.emit('models', agent);
     }
   }
   // Fetch each agent's model list once per project scope (cached by the engine; retried on menu open after failure).
@@ -324,19 +441,38 @@ export function createPicker(view, composer, { heading = null, project: inProjec
   function preload(retry = false) {
     if (inProject && !poly.state.project) return;
     if (view.away?.() || (view.connection?.() && !view.agents().length)) return;
+    let known = false;
     for (const agent of agents()) {
-      if (!hasModelList(agent.id) || catalog.has(keyOf(agent.id)) || fetching.has(agent.id) || (failures.has(agent.id) && !retry)) continue;
+      // An ACP agent's list another picker read on this machine, at once, then read again.
+      const last = isGeneric(agent.id) && !catalog.has(keyOf(agent.id)) ? acpLists.get(`${view.connection?.() || ''}:${agent.id}`) : null;
+      if (last) { catalog.set(keyOf(agent.id), last); seeded.add(agent.id); known = true; }
+      if (seeded.delete(agent.id) && !fetching.has(agent.id)) { fetchModels(agent.id); continue; }
+      if (catalog.has(keyOf(agent.id)) || fetching.has(agent.id) || (failures.has(agent.id) && !retry)) continue;
       fetchModels(agent.id);
     }
     // The foot's row for Claude Code says "Add" or "Change" by what its settings name (`providerWords`).
     if (inProject && agents().some(agent => agent.id === 'claude')) readClaudeKind();
+    if (known) update();
   }
 
   // ---- Effort levels (Default plus the model's supported levels) -----------------------------------------------------
   // Falls back to the CLI's default model when no explicit model is chosen (except single-agent `only` controls in
-  // Settings). Retains any saved effort level not in the current list so the user can clear it.
+  // Settings). Retains any saved effort level not in the current list so the user can clear it. `current` is the level
+  // picked, `word` a level's name and `noun` what the control calls it: Poly's for Claude, Codex and Antigravity; an ACP
+  // agent's own, its pick in `options` under its selector's id (`acpEffort`), offered where the control can carry it.
   function levels() {
     const selection = composer.selection();
+    if (isGeneric(selection.agent)) {
+      // The model the chat runs: its pick, else an older chat's pick of it in `options` (`olderPick`).
+      const own = acpEffort(selection.agent, selection.model || olderPick(selection));
+      const current = own.id ? selection.options?.[own.id] || null : null;
+      const list = own.values.map(value => ({ value, label: own.label(value) }));
+      if (current && !own.values.includes(current)) list.push({ value: current, label: own.label(current) });
+      // Off where the control cannot carry an ACP agent's own effort (`createModelControl` without `acpOptions`), and, as
+      // for Claude's and Codex's, in Settings' one-agent control while its "Default model" is chosen.
+      const offered = Boolean(own.id) && list.length > 0 && composer.acpOptions !== false && !(only && !selection.model && !current);
+      return { list, standard: own.standard, offered, current, word: own.label, noun: own.name.toLowerCase(), key: own.id };
+    }
     const row = selection.model ? chosenRow() : only ? null : defaultRow(selection.agent);
     const supported = (row?.supportedEffortLevels || row?.supportedReasoningEfforts?.map(item => item.reasoningEffort) || []).filter(Boolean);
     const hidden = poly.store.get('hidden-efforts', []);
@@ -345,9 +481,13 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     // The level the CLI runs at when none is chosen: CLI-configured effort (`cliDefaultEffort`) first, else model default.
     const cliEff = cliDefaultEffort(selection.agent, selection.model);
     const standard = cliEff || (typeof row?.defaultReasoningEffort === 'string' && row.defaultReasoningEffort ? row.defaultReasoningEffort : null);
-    return { list: shown, standard, offered: hasModelList(selection.agent) && (supported.length > 0 || Boolean(selection.effort)) };
+    return { list: shown, standard, offered: hasModelList(selection.agent) && (supported.length > 0 || Boolean(selection.effort)), current: selection.effort || null, word: effortWord, noun: 'effort', key: null };
   }
   function supportedEfforts(agent, model) {
+    if (isGeneric(agent)) {
+      const own = acpEffort(agent, model);
+      return own.id && (own.values.length || settingsOf(agent)) ? own.values : null;
+    }
     if (!hasModelList(agent)) return null;
     const row = model ? rowFor(agent, model) : only ? null : defaultRow(agent);
     if (!row) return null;
@@ -371,11 +511,13 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     if (!offered) return null;
     return list.find(item => ['fast', 'priority'].includes(String(item.value).toLowerCase())) || list.find(item => String(item.label).toLowerCase() === 'fast') || null;
   }
+  // A level's name for an agent's model: an ACP agent's own, else Poly's (`effortWord`).
+  const effortName = (agent, model, value) => (isGeneric(agent) ? acpEffort(agent, model).label(value) : effortWord(value));
   // Lazy-load the effort menu, recent models picker (⌃⌘M), and `@` model mentions from `final-compose/picker.js` on first use.
   let partsLoad = null, parts = null;
   function load() {
     return (partsLoad ||= import('./final-compose/picker.js')
-      .then(module => (parts = module.pickerParts({ view, composer, heading, effort, levels, speeds, poly, agents, show, trigger, ordered, rowsOf, rowFor, nameOf, idOf, choose, wordsOf })))
+      .then(module => (parts = module.pickerParts({ view, composer, heading, effort, levels, speeds, poly, agents, show, trigger, ordered, rowsOf, rowFor, nameOf, idOf, choose, wordsOf, effortName })))
       .catch(error => { partsLoad = null; throw error; }));
   }
   function openEffort(...args) { load().then(part => part.openEffort(...args), error => view.fail(error)); }
@@ -386,9 +528,9 @@ export function createPicker(view, composer, { heading = null, project: inProjec
   }
 
   function remember() {
-    if (!inProject || !hasModelList(composer.selection().agent)) return;
-    const { agent, model, effort, speed } = composer.selection();
-    const pick = { agent, model: model || null, effort: effort || null, speed: speed || null };
+    if (!inProject) return;
+    const { agent, model, speed } = composer.selection();
+    const pick = { agent, model: model || null, effort: levels().current, speed: speed || null };
     const old = poly.store.get('recent-models', []);
     poly.store.set('recent-models', [pick, ...old.filter(item => JSON.stringify(item) !== JSON.stringify(pick))].slice(0, 12));
   }
@@ -397,9 +539,49 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     const { list, offered } = levels();
     if (!offered || !list.length) return false;
     const values = [null, ...list.map(item => item.value)];
-    const at = Math.max(0, values.indexOf(composer.selection().effort || null));
+    const at = Math.max(0, values.indexOf(levels().current));
     const next = direction === 0 ? (at + 1) % values.length : Math.max(0, Math.min(values.length - 1, at + direction));
     composer.setEffort(values[next]);
+  }
+  // ⇧Tab where the agent's own app cycles its effort with it (Pi's `app.thinking.cycle`): from the level it runs, the pick
+  // else its default, to the next, as its own does. The next level's words, or null where there is no effort to cycle.
+  function cycleEffort() {
+    if (composer.locked() || composer.off()) return null;
+    const { list, offered, current, standard, word } = levels();
+    if (!offered || !list.length) return null;
+    const values = list.map(item => item.value);
+    const next = values[(values.indexOf(current || standard || '') + 1) % values.length];
+    composer.setEffort(next);
+    return word(next);
+  }
+  // An ACP agent's mode selector for a message box: its live session's (`live`, the box's chat's while its process runs),
+  // else its settings list's; with what it starts with (the list's, else the session's own, so that a session the list is
+  // not read for yet never reads as a change of its own), what it runs now, and a value's name, "(unavailable)" after one
+  // it no longer offers. Null for none.
+  function acpMode(agent, live = []) {
+    if (!isGeneric(agent)) return null;
+    const listedAll = settingsOf(agent)?.selectors || [];
+    const selector = (live.length ? live : listedAll).find(item => item.category === 'mode');
+    if (!selector?.options.length) return null;
+    const listed = listedAll.find(item => item.id === selector.id);
+    const running = live.includes(selector);
+    const word = value => {
+      const option = selector.options.find(item => item.value === value);
+      return option ? optionName(option.name || value, selector.name) : `${optionName(value, selector.name)} (unavailable)`;
+    };
+    const standard = listed?.current || selector.current || null;
+    const now = running ? selector.current : null;
+    // The closed control's words: the pick, else "Default (<its own>)"; and, while its session runs another (its own
+    // change, as Claude's "· {mode} chosen"), that one.
+    const words = picked => {
+      const chosen = picked ? word(picked) : standard ? `Default (${word(standard)})` : 'Default';
+      return { chosen, now: now && now !== (picked || standard) ? word(now) : '' };
+    };
+    // Its menu: "Default (<its own>)", each mode it offers, and a pick it no longer offers, as "<mode> (unavailable)".
+    const choices = picked => [{ value: null, label: words(null).chosen, detail: `${view.agentName(agent)}'s own` },
+      ...selector.options.map(option => ({ value: option.value, label: word(option.value), detail: option.description || '' })),
+      ...(picked && !selector.options.some(option => option.value === picked) ? [{ value: picked, label: word(picked), detail: '' }] : [])];
+    return { selector, standard, now, word, words, choices };
   }
 
 
@@ -486,9 +668,11 @@ export function createPicker(view, composer, { heading = null, project: inProjec
       // Agent mark before its section name.
       section.append(view.mark(agent.id), make('span', 'picker-section-name', agent.name), note);
       const rows = [];
-      if (fetching.has(agent.id) && !catalog.has(keyOf(agent.id))) note.textContent = 'Loading…';
+      const listed = catalog.get(keyOf(agent.id));
+      if (fetching.has(agent.id) && (!listed || (listed.pending && !listed.models.length))) note.textContent = 'Loading…';
       else {
-        if (failures.has(agent.id)) note.textContent = 'Couldn’t load models';
+        // What failed in its own words in the tooltip.
+        if (failures.has(agent.id)) { note.textContent = 'Couldn’t load models'; note.title = failures.get(agent.id); }
         // Flat model list: native models first, then configured third-party provider models separated by a hairline rule.
         const all = rowsOf(agent).filter(row => matches(agent, row));
         for (const [at, row] of all.entries()) {
@@ -499,7 +683,7 @@ export function createPicker(view, composer, { heading = null, project: inProjec
           }
           rows.push(optionRow(agent, row));
         }
-        if (!query && all.length === 1 && hasModelList(agent.id) && !failures.has(agent.id)) note.textContent = 'No models reported';
+        if (!query && all.length === 1 && !failures.has(agent.id)) note.textContent = 'No models reported';
       }
       if (query && !rows.length) continue;
       kids.push(section, ...rows);
@@ -517,8 +701,7 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     failure = '';
     draw();
     try {
-      if (row.selector) await composer.setOption(row.selector, row.id);
-      else await composer.selectModel(agent.id, idOf(row) || null);
+      await composer.selectModel(agent.id, idOf(row) || null);
       const then = purpose?.onChoose;
       close();
       if (then) await then(agent.id); else composer.focus();
@@ -565,6 +748,9 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     anchor.setAttribute('aria-expanded', 'true');
     pointerAt = null;
     preload(true);
+    // An ACP agent's settings list asked again at each opening: the engine answers from its own reading, reading again once
+    // it is 5 minutes old (`src/acp-settings.ts`), so that a provider connected since shows.
+    for (const agent of agents()) if (isGeneric(agent.id) && catalog.has(keyOf(agent.id)) && !fetching.has(agent.id)) fetchModels(agent.id);
     draw();
     const current = navigable().findIndex(row => row.getAttribute('aria-selected') === 'true');
     highlight(current >= 0 ? current : 0);
@@ -616,12 +802,14 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     if (isOpen() && drawnFor !== turnOf()) draw();
     const selection = composer.selection();
     const agent = agents().find(item => item.id === selection.agent) || { id: selection.agent, name: view.agentName(selection.agent), kind: isAcp(selection.agent) ? 'acp' : 'native' };
-    const selector = !hasModelList(agent.id) ? modelSelector(agent.id) : null;
-    // Generic ACP agents without an active session have no known model selector yet; their picks show as composer chips.
+    // An ACP agent's model: the one picked; else an older chat's pick of it in `options` (`olderPick`), or, while its
+    // session runs, the one it runs; else its default's.
+    const live = isGeneric(agent.id) && !selection.model ? liveOf(agent.id, 'model') : null;
+    const older = olderPick(selection);
     let model = defaultModelLabel(agent.id);
-    if (selector) model = selector.options.find(option => option.value === (selection.options?.[selector.id] ?? selector.current))?.name || selector.current;
-    else if (!hasModelList(agent.id) && Object.keys(selection.options || {}).length) model = '';
-    else if (selection.model) model = wordsOf(agent.id, selection.model);
+    if (selection.model) model = wordsOf(agent.id, selection.model);
+    else if (live) model = live.options.find(option => option.value === (older || live.current))?.name || (older ? wordsOf(agent.id, older) : live.current);
+    else if (older) model = wordsOf(agent.id, older);
     // The middle dot is its own, so that a narrow row that drops the agent's name (`composer.js`, `fit`) drops it too.
     trigger.replaceChildren(view.mark(agent.id), make('span', 'picker-agent', agent.name), ...(model ? [make('span', 'picker-dot', '·'), make('span', 'picker-model', model)] : []), svg('chevron-down'));
     // Off too while the new chat shows the panel for a person with no agent (`view.noAgent`, `composer.js`), and marked so,
@@ -635,30 +823,35 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     const key = inProject && poly.state.project ? poly.commands.keyLabel('model.pick') : '';
     trigger.title = `${words.join(' · ')}${key ? ` ${key}` : ''}`;
     trigger.setAttribute('aria-label', `Select model. Current: ${words.join(', ')}`);
-    const { list: shown, offered, standard } = levels();
+    const { list: shown, offered, standard, current, word: wordOf, noun, key: ownKey } = levels();
+    const Noun = noun.charAt(0).toUpperCase() + noun.slice(1);
     const fast = speeds();
     effort.hidden = !offered && !fast.offered;
     if (!effort.hidden) {
-      // Label the chosen effort ("High effort"), or "Default (Extra High)" when using the CLI's configured default;
-      // falls back to "Effort" when no CLI default is known.
-      const level = offered ? (selection.effort ? shown.find(item => item.value === selection.effort)?.label || effortWord(selection.effort) : standard ? `Default (${effortWord(standard)})` : 'Default') : '';
+      // Label the chosen effort ("High effort", an ACP agent's in its own words, "Medium thinking"), or "Default (Extra
+      // High)" when using the CLI's configured default; falls back to "Effort" when no CLI default is known.
+      const level = offered ? (current ? shown.find(item => item.value === current)?.label || wordOf(current) : standard ? `Default (${wordOf(standard)})` : 'Default') : '';
       const speed = selection.speed ? fast.list.find(item => item.value === selection.speed)?.label || speedWord(selection.speed) : offered ? '' : 'Standard';
-      const defaultShown = !selection.effort && standard ? `Default (${effortWord(standard)})` : '';
-      const word = [offered ? (selection.effort ? `${level} effort` : defaultShown || 'Effort') : '', speed].filter(Boolean).join(' · ');
+      const defaultShown = !current && standard ? `Default (${wordOf(standard)})` : '';
+      // An ACP agent's "off" or "none" after its name ("Thinking off"), not before it ("Off thinking").
+      const nameFirst = Boolean(ownKey) && /^(off|none)$/i.test(current || '');
+      const word = [offered ? (current ? (nameFirst ? `${Noun} ${level.toLowerCase()}` : `${level} ${noun}`) : defaultShown || Noun) : '', speed].filter(Boolean).join(' · ');
       if (effortWords.dataset.word !== word) {
         effortWords.dataset.word = word;
         const parts = offered
-          ? (selection.effort
-            ? [make('span', 'effort-level', level), make('span', 'effort-suffix', ' effort')]
-            : [make('span', 'effort-level', defaultShown || 'Effort')])
+          ? (current
+            ? (nameFirst ? [make('span', 'effort-suffix', `${Noun} `), make('span', 'effort-level', level.toLowerCase())]
+              : [make('span', 'effort-level', level), make('span', 'effort-suffix', ` ${noun}`)])
+            : [make('span', 'effort-level', defaultShown || Noun)])
           : [];
         if (speed) parts.push(make('span', 'effort-speed', `${offered ? ' · ' : ''}${speed}`));
         effortWords.replaceChildren(...parts);
       }
-      const what = [offered ? 'Effort' : '', fast.offered ? 'speed' : ''].filter(Boolean).join(' and ');
+      const what = [offered ? Noun : '', fast.offered ? 'speed' : ''].filter(Boolean).join(' and ');
       const label = what.charAt(0).toUpperCase() + what.slice(1);
-      const current = [level, speed].filter(Boolean).join(' · ');
-      effort.title = `${label}: ${current}`;
+      // ⇧Tab named where it cycles the effort, as the agent's own app's does (Pi's, `AgentInfo.cycle`).
+      const cycles = inProject && offered && agent.cycle === 'thought_level';
+      effort.title = `${label}: ${[level, speed].filter(Boolean).join(' · ')}${cycles ? ' · ⇧Tab' : ''}`;
       effort.setAttribute('aria-label', `${label}. Current: ${[level, speed].filter(Boolean).join(', ')}`);
       effort.disabled = off;
     }
@@ -682,7 +875,7 @@ export function createPicker(view, composer, { heading = null, project: inProjec
 
   composer.node.append(popup);
   return {
-    trigger, effort, update, close, dispose, remember, recent, stepEffort,
+    trigger, effort, update, close, dispose, remember, recent, stepEffort, cycleEffort, acpMode,
     open: () => show(trigger),
     openFor: (anchor, options) => show(anchor, options),
     // Display name for a model (with provider prefix for third-party Codex models unless `bare` is true), falling back
@@ -703,6 +896,12 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     // True when a third-party Codex model references a provider that has been removed from Codex config.
     gone: (agent, id) => gone(agent, id),
     supportedEfforts,
+    // An ACP agent's settings list as read (`{ models, effort, selectors }`), its effort selector's id for a model, its
+    // picks fitted to a model (`fitOptions`), and a value's name as the composer shows it.
+    acpSettings: agent => settingsOf(agent),
+    effortKey: (agent, model) => (isGeneric(agent) ? acpEffort(agent, model).id : null),
+    fitOptions,
+    optionName,
     names: () => catalog.size,
     // Helpers for `/reasoning` and `/fast` slash commands.
     openEffort: anchor => openEffort(anchor),
@@ -715,11 +914,13 @@ export function createPicker(view, composer, { heading = null, project: inProjec
 }
 
 // Reusable model + effort control rendered outside the composer (exposed as `poly.models.control`) for Settings'
-// "New chats start with" and per-agent default model settings. `value` is `{ agent, model, effort }` (null means CLI
-// default); when `only` is set, restricts to that agent and hides effort while "Default model" is selected.
+// "New chats start with" and per-agent default model settings. `value` is `{ agent, model, effort, options }` (null means
+// CLI default); when `only` is set, restricts to that agent and hides effort while "Default model" is selected. With
+// `acpOptions`, an ACP agent's own effort is offered, picked into `options` under its selector's id (Settings carries it);
+// without, as for Compare and scheduled tasks, which carry no `options`, it is not.
 export function createModelControl(view) {
   const { poly, make } = view;
-  return function control(host, { value, heading = null, onChange, agent: only = null, cliDefaults = null, connection = null, projectId = null } = {}) {
+  return function control(host, { value, heading = null, onChange, agent: only = null, cliDefaults = null, connection = null, projectId = null, acpOptions = false } = {}) {
     const conn = connection || (projectId ? shell.projectById?.(projectId)?.connection || null : null);
     const agentsFor = () => {
       if (projectId && typeof poly.agentsOf === 'function') {
@@ -745,14 +946,22 @@ export function createModelControl(view) {
     own.isAcp = id => own.agents().find(agent => agent.id === id)?.kind === 'acp';
     own.mark = id => agentMark(id, own.agentName(id));
     const hostOrder = (conn ? settingsForHost(conn)?.order : poly.state.settings?.order) || [];
-    const normal = next => ({ agent: next?.agent || hostOrder[0] || 'claude', model: next?.model ?? null, effort: next?.effort ?? null });
+    const normal = next => ({ agent: next?.agent || hostOrder[0] || 'claude', model: next?.model ?? null, effort: next?.effort ?? null, ...(next?.options ? { options: { ...next.options } } : {}) });
     const fixed = next => normal(only ? { ...next, agent: only } : next);
     let current = fixed(value);
     const node = make('div', 'model-control');
+    // An ACP agent's effort pick, under its selector's id for the chosen model; null where it has none.
+    const acpKey = () => (acpOptions && own.isAcp(current.agent) && current.agent !== 'antigravity' ? picker.effortKey(current.agent, current.model) : null);
+    const withPick = (key, pick) => {
+      const options = { ...current.options };
+      if (pick) options[key] = pick; else delete options[key];
+      return Object.keys(options).length ? options : undefined;
+    };
     const self = {
       node,
       selection: () => current,
       ...(typeof cliDefaults === 'function' ? { cliDefaults } : {}),
+      acpOptions,
       locked: () => false,
       off: () => false,
       // Another agent starts on its own model and effort; another model of the same agent keeps the effort, as in a chat.
@@ -760,11 +969,17 @@ export function createModelControl(view) {
         current = agent === current.agent ? { ...current, model: model || null, ...(only && !model ? { effort: null } : {}) } : { agent, model: model || null, effort: null };
         const allowed = picker.supportedEfforts(current.agent, current.model);
         if (current.effort && Array.isArray(allowed) && !allowed.includes(current.effort)) current.effort = null;
+        const key = acpKey();
+        const pick = key ? current.options?.[key] : null;
+        if (key && pick && ((only && !model) || (Array.isArray(allowed) && !allowed.includes(pick)))) current = { ...current, options: withPick(key, null) };
+        if (!current.options) delete current.options;
         picker.update();
         return Promise.resolve(onChange?.({ ...current }));
       },
       setEffort(effort) {
-        current = { ...current, effort: effort ?? null };
+        const key = acpKey();
+        current = key ? { ...current, options: withPick(key, effort || null) } : { ...current, effort: effort ?? null };
+        if (!current.options) delete current.options;
         picker.update();
         return Promise.resolve(onChange?.({ ...current }));
       },

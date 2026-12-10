@@ -419,6 +419,8 @@ export class Turn {
   private cut = false;
   private session: string | null = null;
   private terminal = false;
+  /** A stop cut a sub-agent this turn started while it still worked: the CLI's success before it no longer stands. */
+  private heldCut = false;
   private limitSeen = false;
   /** Rate limit model and reset timestamp when reported by the CLI. */
   private limitDetail: { model?: string; resetsAt?: string } = {};
@@ -478,11 +480,12 @@ export class Turn {
   }
 
   // `own`: initial thread settings reported by Codex when starting a thread, persisted on its session record.
-  private sessionIs(id: string, own?: OwnSettings): void {
+  // `unresumable`: an ACP agent that cannot open the session again in another process (`acp.ts` `runAcp`).
+  private sessionIs(id: string, own?: OwnSettings, unresumable = false): void {
     if (!id || id === this.session) return;
     this.session = id;
     this.sessionSeen = true;
-    this.o.append({ type: 'session', turn: this.o.id, agent: this.o.agent, id, ...(own ? { own } : {}) });
+    this.o.append({ type: 'session', turn: this.o.id, agent: this.o.agent, id, ...(own ? { own } : {}), ...(unresumable ? { unresumable: true as const } : {}) });
     if (this.live.phase === 'starting') this.live.phase = 'working';
   }
 
@@ -862,6 +865,7 @@ export class Turn {
       // Record tool uses, tokens, and duration reported by Claude Code on sub-agent completion.
       const usage = task.usage;
       const sub = this.o.subs.get(id)!;
+      if (this.stopped && sub.turn === this.o.id && SUB_STATUS[task.status] === 'interrupted') this.heldCut = true;
       if (usage && typeof usage === 'object') {
         sub.step.input = {
           ...(sub.step.input && typeof sub.step.input === 'object' ? sub.step.input as Record<string, unknown> : {}),
@@ -1039,7 +1043,7 @@ export class Turn {
   // ACP agent session updates (`type: 'acp'`, update in `item`). The prompt result carries the stop reason: only
   // `end_turn` completes the turn; any other stop reason fails the turn.
   private acp(event: ProviderEvent): void {
-    if (typeof event.session_id === 'string' && event.session_id) this.sessionIs(event.session_id);
+    if (typeof event.session_id === 'string' && event.session_id) this.sessionIs(event.session_id, undefined, event.unresumable === true);
     if (typeof event.result === 'string') {
       if (event.usage) {
         const read = turnUsage(this.o.agent, event.usage, this.o.baseline);
@@ -1194,8 +1198,12 @@ export class Turn {
    */
   end({ over, exit, signal, diagnostic }: { over: boolean; exit: number | null; signal: string | null; diagnostic: string }): { status: TurnStatus; error: ({ category: ErrorCategory; message: string } & TurnErrorDetail) | null; http: number | null } {
     const stopped = this.stopped;
-    // A Stop that arrives after the CLI reported success does not undo it.
-    const succeeded = this.terminal && !this.failure;
+    // A Stop that arrives after the CLI reported success does not undo it, unless it cut a sub-agent this turn started
+    // that still worked: Claude Code keeps the turn open while one runs in the background, and its reply only said the
+    // sub-agent was launched. Cut, as by Quit, the turn ends stopped and can be resumed. A sub-agent of this turn's still
+    // open here was cut without its end being told (its CLI killed).
+    const held = stopped && (this.heldCut || [...this.o.subs.values()].some(sub => sub.turn === this.o.id));
+    const succeeded = this.terminal && !this.failure && !held;
     // The CLI interrupted the turn on its own (for example, Codex after a refusal that ends the turn).
     const cut = !succeeded && !stopped && !this.agentError && this.failure?.category === 'interrupted';
     const status: TurnStatus = succeeded && (stopped || over || exit === 0) ? 'completed' : stopped || cut ? 'interrupted' : 'failed';

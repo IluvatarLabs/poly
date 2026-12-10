@@ -524,10 +524,14 @@ export function mount(frame) {
     const label = takeover ? 'CUA · Takeover' : paused ? 'CUA · Paused' : 'CUA';
     setData(cua, 'tone', paused ? 'warn' : 'work');
     cua.replaceChildren(el('span', { class: 'status-cua-dot', 'aria-hidden': 'true' }), icon('monitor'), el('span', { class: 'status-words' }, label));
+    // The chat whose agent is using the computer, where Poly started it (`CuaLiveStatus.chat`); the viewer opens beside it.
+    const chat = cuaState?.chat ? shell.chatSummary(cuaState.chat) : null;
     const lines = [
       cuaState?.target ? `${label} · ${cuaState.target}` : label,
+      chat ? `Chat: ${chat.title || 'New chat'}` : '',
       cuaState?.pauseReason || cuaState?.lastAction || '',
-      'Click to open Live CUA Viewer',
+      chat ? 'Click to open Live CUA Viewer beside its chat' : 'Click to open Live CUA Viewer',
+      paused ? '' : 'Esc stops it',
     ].filter(Boolean);
     cua.title = lines.join('\n');
     cua.setAttribute('aria-label', `${label}. Open Live CUA Viewer`);
@@ -555,8 +559,9 @@ export function mount(frame) {
     const readOnlyEl = watched?.[4] || focused('.read-only');
     const chat = focusedChat();
     const sel = chat?.selection || null;
-    // No agent installed (the new chat's box, `model-picker.js`): no agent or mode named, as the box names none.
-    if (trigger?.hasAttribute('data-no-agent')) { model.hidden = true; return; }
+    // No agent installed (the new chat's box, `model-picker.js`): no agent or mode named, as the box names none; nor
+    // while a chat just switched to is read, whose own selection the box does not hold yet (`composer.js` `unsettled`).
+    if (trigger?.hasAttribute('data-no-agent') || trigger?.hasAttribute('data-unsettled')) { model.hidden = true; return; }
 
     let mark = null;
     let agentLabel = '';

@@ -92,6 +92,7 @@ export async function readChecks(folder: GitFolder, options: { refresh: boolean;
   const key = readingKey(folder.path, options.url);
   if (!options.refresh) return kept.get(key) ?? null;
   const reading = await (await providerFor(folder, options.url)).reading(folder, options.url);
+  if (!options.url) said.delete(path.resolve(folder.path));
   rememberReading(folder.path, options.url, reading);
   for (const listener of [...readers]) {
     try { listener(path.resolve(folder.path)); } catch (error) { console.error('A listener of Checks failed:', error); }
@@ -132,8 +133,24 @@ export async function readAfterTurn(folder: string): Promise<void> {
   try {
     await readChecks({ id: folder, name: path.basename(folder), path: folder }, { refresh: true });
   } catch (error) {
-    console.error(`Poly could not read the pull request of ${folder}:`, (error as Error).message);
+    sayReadFailure(folder, error);
   }
+}
+
+// The failure each folder's reading of its branch's pull request last put in the engine's log, by its first line.
+const said = new Map<string, string>();
+/**
+ * Logs a reading no one waits on (a turn's end, a pull request just made) that failed: one line, the failure's first, so
+ * that no tool's usage text follows; and only where the folder's last failure said was another, or a reading of its branch
+ * has gone through since (`readChecks`), so that the same failure is not said again at every turn's end.
+ */
+export function sayReadFailure(folder: string, error: unknown): void {
+  const words = error instanceof Error ? error.message : String(error);
+  const cause = words.split('\n').map(line => line.trim()).find(Boolean) || 'It gave no reason.';
+  const key = path.resolve(folder);
+  if (said.get(key) === cause) return;
+  said.set(key, cause);
+  console.error(`Poly could not read the pull request of ${folder}: ${cause}`);
 }
 
 /** The comments on the folder's branch's pull or merge request, or the one `url` names, oldest first; none where there is none. */

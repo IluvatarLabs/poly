@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { findCommand, resolveBinary, setPrograms } from '../binaries.ts';
 import {
-  AGENTS, PolyError, type Agent, type AgentInfo, type ChatSession, type ChatSitrep, type Connection, type CustomAgent,
+  AGENTS, PolyError, type Agent, type AgentInfo, type AgentSelector, type ChatSession, type ChatSitrep, type Connection, type CustomAgent,
   type HostAgent, type NativeConfigAction, type NativeConfigResult, type ServerAuth, type Settings, type SettingsAnswer,
   type SettingsPatch, type SitrepStatus, type SitrepTrace, type Tag,
 } from '../contract.ts';
@@ -18,6 +18,7 @@ import { keyText, ProviderKeys } from '../final-machines/keys.ts';
 import { claudeKeyHeld, claudeProviderChanges, type ClaudeProviderChoice } from '../final-machines/permissions.ts';
 import { askedFields, chosen, filled, gatewayGroup, keyGroup } from '../final-machines/provider-catalogue.ts';
 import { readJson, writeJson } from '../log.ts';
+import { acpModels, forgetAcpSettings, remember, rememberedOf, type RememberedSettings } from '../acp-settings.ts';
 import { agentInfos, invalidateAgentProbes } from '../providers.ts';
 import { refusedPaths } from '../../server/explorer.ts';
 import { NAMES } from '../turn.ts';
@@ -57,9 +58,12 @@ export function checkSettings(settings: Settings, known: Set<Agent> | null): voi
   const plain = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
   const names = (value: unknown, most: number, length: number) => Array.isArray(value) && value.length <= most
     && value.every(item => typeof item === 'string' && item && item.length <= length) && new Set(value).size === value.length;
+  // An ACP agent's picks among its selectors by id, as a chat's (`log-derive.ts` `checkSelection`), its effort among them.
+  const picks = (value: unknown) => value === undefined || (plain(value) && Object.keys(value).length <= 50
+    && Object.entries(value).every(([id, chosen]) => id.length <= 200 && typeof chosen === 'string' && chosen.length <= 1000));
   if (!plain(start) || typeof start.agent !== 'string' || !start.agent || start.agent.length > 100
     || (start.model !== null && (typeof start.model !== 'string' || !start.model.trim() || start.model.length > 200))
-    || (start.effort !== null && !EFFORTS.includes(start.effort as string))) {
+    || (start.effort !== null && !EFFORTS.includes(start.effort as string)) || !picks(start.options)) {
     throw invalid('New chats start with an agent, its model or its own, and an effort or its own.');
   }
   if (!plain(programs) || !Object.entries(programs).every(([agent, file]) => agent.length <= 100 && typeof file === 'string' && file && file.length <= 1000)) {
@@ -79,10 +83,10 @@ export function checkSettings(settings: Settings, known: Set<Agent> | null): voi
   const { autoDeleteWorktrees, worktreesToKeep, agentDefaults } = settings;
   if (typeof autoDeleteWorktrees !== 'boolean') throw invalid('Automatically delete old worktrees is on or off.');
   if (!Number.isSafeInteger(worktreesToKeep) || worktreesToKeep < 1) throw invalid('Worktrees to keep is a whole number of 1 or more.');
-  if (!plain(agentDefaults) || !Object.entries(agentDefaults).every(([agent, own]) => (isNative(agent) || agent === 'antigravity') && plain(own)
+  if (!plain(agentDefaults) || !Object.entries(agentDefaults).every(([agent, own]) => agent.length <= 100 && plain(own)
     && (own.model === null || (typeof own.model === 'string' && own.model.trim() && own.model.length <= 200))
-    && (own.effort === null || EFFORTS.includes(own.effort as string)))) {
-    throw invalid('An agent\'s default is its model or its own, and an effort or its own.');
+    && (own.effort === null || EFFORTS.includes(own.effort as string)) && picks(own.options))) {
+    throw invalid('An agent\'s default is its model or its own, an effort or its own, and its other choices by id.');
   }
   if (typeof settings.worktreeRoot !== 'string' || settings.worktreeRoot.length > 1000) throw invalid('The worktree root is a folder\'s path, or empty for the default.');
   if (settings.deleteAgentHistory !== undefined && typeof settings.deleteAgentHistory !== 'boolean') throw invalid('Delete agent history with a chat is on or off.');
@@ -346,6 +350,51 @@ export class SettingsService {
     else this.oldServers.delete(agent);
   }
 
+  /**
+   * Each ACP agent's settings as a real session of it last reported them on this machine (`agent-options.json`,
+   * `src/acp-settings.ts` `remember`), kept across restarts: the settings list's last source (`acpModels`), by which the
+   * message box and the model menu keep an agent's choices once its process has ended, and before its first chat where
+   * nothing else reads them. Written at each report that changes it; one that cannot be read is moved aside, to
+   * `agent-options.json.unreadable`, and started again empty.
+   */
+  private remembered: Record<string, RememberedSettings> | null = null;
+  private memory(): Record<string, RememberedSettings> {
+    if (this.remembered) return this.remembered;
+    const file = path.join(this.root, 'agent-options.json');
+    let saved: unknown = null;
+    try { saved = readJson(file); } catch (error) {
+      console.error('Poly could not read agent-options.json, so it is kept as agent-options.json.unreadable and each agent\'s last reported settings start again:', (error as Error).message);
+      try { fs.renameSync(file, `${file}.unreadable`); } catch { /* Left where it is; the next write replaces it. */ }
+    }
+    // Without a prototype, so that an added agent named "constructor" finds only its own entry; an entry not of the shape
+    // `remember` writes is read as absent, and said once (the next report writes it whole again).
+    const all = Object.create(null) as Record<string, RememberedSettings>;
+    for (const [agent, entry] of Object.entries(saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {})) {
+      const kept = rememberedOf(entry);
+      if (kept) all[agent] = kept;
+      else console.error(`Poly read ${agent}'s entry in agent-options.json as absent: it is not the shape Poly writes.`);
+    }
+    this.remembered = all;
+    return this.remembered;
+  }
+  sawSelectors(agent: Agent, list: AgentSelector[], opened: boolean): void {
+    const all = this.memory();
+    const next = remember(all[agent], list, opened);
+    const { at: _at, ...was } = all[agent] ?? { at: '' };
+    const { at: _now, ...is } = next;
+    if (JSON.stringify(was) === JSON.stringify(is)) return;
+    all[agent] = next;
+    try { writeJson(path.join(this.root, 'agent-options.json'), all); } catch (error) {
+      console.error(`Poly could not keep ${this.name(agent)}'s reported settings in agent-options.json:`, (error as Error).message);
+    }
+  }
+  /** An ACP agent's settings list (`GET /api/providers/:agent/models`, `src/acp-settings.ts` `acpModels`). */
+  acpModels(agent: Agent, options: { refresh?: boolean; wait?: boolean }): Promise<Record<string, unknown>> {
+    const info = this.agents().find(item => item.id === agent);
+    if (!info || info.kind !== 'acp') throw new PolyError('not-found', 'No such agent.');
+    return acpModels(info, this.memory()[agent], options);
+  }
+
   hostAgents(): Promise<HostAgent[]> {
     return hostAgents(this.agents());
   }
@@ -562,8 +611,14 @@ export class SettingsService {
     this.currentValue = structuredClone(next);
     this.infosValue = infos;
     const host = this.host!;
+    // An added agent changed or removed is read again at its next ask (`src/acp-settings.ts`), the others' readings kept.
+    if (given('agents') && !given('programs')) {
+      const now = new Map(next.agents.map(agent => [agent.id, JSON.stringify(agent)]));
+      for (const agent of before.agents) if (now.get(agent.id) !== JSON.stringify(agent)) forgetAcpSettings(agent.id);
+    }
     if (given('programs')) {
       invalidateAgentProbes();
+      forgetAcpSettings();
       host.reader.invalidateReadCache();
       host.reader.retireIfIdle();
     }

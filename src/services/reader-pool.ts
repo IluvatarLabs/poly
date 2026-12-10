@@ -10,6 +10,20 @@ import { killProcessGroup } from '../platform/index.ts';
 
 const IMPORTER = fileURLToPath(new URL('../importer.ts', import.meta.url));
 
+/**
+ * A reading child, its stderr a pipe of its own whose lines go into the engine's log. Never the engine's own stderr:
+ * libuv makes a standard descriptor a child inherits blocking (`uv__process_child_init`, `uv__nonblock_fcntl(fd, 0)`),
+ * and the open file is the engine's, which then stays blocking once the child has gone (Node's exit restores the mode
+ * the child started with). The engine's next write to a stderr nobody reads (an ssh channel that stalled) then stops
+ * its whole event loop: no request is answered, and neither the end of its input nor its idle end can end it
+ * (`server/stdio.ts`).
+ */
+function forkReader(env: NodeJS.ProcessEnv): ChildProcess {
+  const child = fork(IMPORTER, [], { stdio: ['ignore', 'ignore', 'pipe', 'ipc'], detached: process.platform !== 'win32', execArgv: [], env });
+  child.stderr?.on('data', (chunk: Buffer) => process.stderr.write(chunk));
+  return child;
+}
+
 export interface DiskCacheOptions<T = unknown> {
   file: string;
   ttlMs: number;
@@ -90,7 +104,7 @@ export class ReaderPool {
     }
     const env: NodeJS.ProcessEnv = { ...process.env };
     if (!env.UV_THREADPOOL_SIZE) env.UV_THREADPOOL_SIZE = '64';
-    const child = fork(IMPORTER, [], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'], detached: process.platform !== 'win32', execArgv: [], env });
+    const child = forkReader(env);
     this.readerChild = child;
     this.readers.add(child);
     const failAll = (error: Error) => {
@@ -363,7 +377,7 @@ export class ReaderPool {
    * 1024 and exits once it answers; every other read reuses the warm reader (`ensureReader`).
    */
   private readAlone(call: keyof Calls, args: unknown[]): Promise<unknown> {
-    const child = fork(IMPORTER, [], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'], detached: process.platform !== 'win32', execArgv: [], env: { ...process.env, UV_THREADPOOL_SIZE: '1024' } });
+    const child = forkReader({ ...process.env, UV_THREADPOOL_SIZE: '1024' });
     this.readers.add(child);
     return new Promise((resolve, reject) => {
       child.on('message', (reply: { id?: number; value?: unknown; error?: Failure }) => {

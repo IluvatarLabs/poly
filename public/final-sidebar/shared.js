@@ -16,7 +16,7 @@ export function machineState(status) {
   const why = state === 'sign-in' ? 'Sign in once in a terminal with the sign-in command.'
     : state === 'cannot-connect' || state === 'needs-node' ? status?.line || null
     : state === 'install-failed' ? `Poly could not install its engine on ${name}.`
-    : state === 'in-use' ? `Another Poly is using ~/.poly on ${name}. Quit it there, then Connect.`
+    : state === 'in-use' ? `Poly on another computer, or one running on ${name}, is using ${name}. Poly connects by itself once it lets go.`
     : null;
   const tone = TONES[state] || 'bad';
   return { word: STATE_WORDS[state] || state, tone, why, busy: tone === 'busy', problem: tone === 'bad' || tone === 'warn' };
@@ -51,11 +51,6 @@ export function refreshConnectionColors() {
   for (const mark of document.querySelectorAll('[data-connection-color]')) paintConnection(mark);
 }
 export const connectionLabel = (id, text) => poly.ui.el('span', null, connectionMark(id), text);
-export function connectionOption(connection) {
-  return poly.ui.el('option', { value: connection.id,
-    style: /^#[0-9a-f]{6}$/i.test(connection.color || '') ? { color: connection.color } : {},
-  }, connection.name);
-}
 export function copyResult(words) {
   const blob = words.then(text => new Blob([text], { type: 'text/plain' }));
   return navigator.clipboard.write([new ClipboardItem({ 'text/plain': blob })]).then(() => poly.ui.toast('Copied'),

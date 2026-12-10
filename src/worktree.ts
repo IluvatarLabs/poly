@@ -882,6 +882,12 @@ export function workingTreeOf(folder: string): { root: string; main: string; pri
  * Compares both given and real paths. Returns null if nothing matches.
  */
 export function holderFolder(folder: string, folders: readonly string[]): string | null {
+  return holderFinder(folders)(folder);
+}
+
+/** `holderFolder` for many folders against the same `folders`: those resolved once (`realpathSync` each), then one
+ *  answer per folder asked. History's listing asks it for every session (`ProjectService.holderResolver`). */
+export function holderFinder(folders: readonly string[]): (folder: string) => string | null {
   const real = (value: string) => { try { return fs.realpathSync(value); } catch { return path.resolve(value); } };
   const candidates = folders.flatMap(item => { const resolved = path.resolve(item); const actual = real(item); return actual === resolved ? [[item, resolved]] : [[item, resolved], [item, actual]]; });
   const longest = (at: string): string | null => {
@@ -891,14 +897,16 @@ export function holderFolder(folder: string, folders: readonly string[]): string
     }
     return best ? best[0] : null;
   };
-  const given = path.resolve(folder);
-  const found = longest(given) ?? longest(real(folder));
-  if (found) return found;
-  const tree = treeOf(folder);
-  if (!tree?.linked) return null;
-  const inside = path.relative(tree.top, real(folder));
-  const there = inside && !inside.startsWith('..') ? path.join(tree.main, inside) : tree.main;
-  return longest(there) ?? longest(real(there));
+  return folder => {
+    const given = path.resolve(folder);
+    const found = longest(given) ?? longest(real(folder));
+    if (found) return found;
+    const tree = treeOf(folder);
+    if (!tree?.linked) return null;
+    const inside = path.relative(tree.top, real(folder));
+    const there = inside && !inside.startsWith('..') ? path.join(tree.main, inside) : tree.main;
+    return longest(there) ?? longest(real(there));
+  };
 }
 
 /** One working tree of a repository, as `git worktree list --porcelain` gives it, with its one name (`treeName`). */

@@ -32,6 +32,7 @@ export async function showHostAgents(connection) {
 }
 
 import { actLabel, connectionLabel, machineState } from './final-sidebar/shared.js';
+import { machineAddItems } from './projects.js';
 // Shared dialog for adding and editing an SSH host (modeled on Orca's `SshTargetForm.tsx`: Label, Host or alias, Port,
 // Identity file). The username goes in the host (`user@host`) or comes from SSH config for an alias; nothing under
 // `~/.ssh` is read directly here.
@@ -166,7 +167,8 @@ export function machineItems(status, { place = 'sidebar', ...options } = {}) {
     ? [{ label: 'Edit…', run: () => connectionDialog(options.after || (() => {}), '', status).catch(error => (options.fail || shell.fail)(error.message)) }, ...offWhile, '-']
     : [...(act ? [act] : []), ...(problem || busy ? offWhile : []), ...(status.state === 'sign-in' ? [{ label: 'Copy sign-in command', run: () => copySignIn(status, options) }] : []), '-'];
   items.push(
-    { label: 'Add folder…', disabled: !connected, title: away, run: () => poly.commands.run(`connection.add-folder:${status.id}`) },
+    // Its three ways to add a project (`projects.js`), waiting while it is not connected.
+    ...machineAddItems(status.id, { away }),
     ...(place === 'settings' ? [] : [{ label: 'Edit…', run: () => connectionDialog(options.after || (() => {}), '', status).catch(error => (options.fail || shell.fail)(error.message)) }]),
     ...editor,
     { label: 'CLI versions…', disabled: !connected, title: away, run: () => showHostAgents(status).catch(error => (options.fail || shell.fail)(error.message)) },

@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { findCommand } from '../src/binaries.ts';
-import { checkLog, readChecks } from '../src/checks.ts';
+import { checkLog, readChecks, sayReadFailure } from '../src/checks.ts';
 import { readImageFile } from '../src/engine.ts';
 import { openExternal, revealInFileManager } from '../src/platform/index.ts';
 import { destination, shellWord } from '../src/remote.ts';
@@ -640,9 +640,9 @@ async function addThere(poly: Engine, url: URL, body: Body): Promise<Reply> {
   const machine = connectionIn(body);
   const reply = await carried(poly, machine, url, body);
   if (reply.status >= 300) return reply;
-  const there = answerOf<Project>(reply);
+  const there = answerOf<Project & { warning?: string }>(reply);
   const kept = poly.addProject(there.path, there.name, { connection: machine });
-  return json(201, { ...kept, available: there.available, repo: there.repo, folders: there.folders });
+  return json(201, { ...kept, available: there.available, repo: there.repo, folders: there.folders, ...(there.warning ? { warning: there.warning } : {}) });
 }
 
 // Continues a remote session on its machine, mirroring any newly created project locally.
@@ -913,7 +913,7 @@ const WRITES: Record<string, (where: Folder, body: Body) => unknown> = {
       title: body.title as string, body: body.body as string, draft: body.draft === true, ...(base ? { base } : {}),
     };
     const made = await gitPr(where, asked);
-    void readChecks(where, { refresh: true }).catch(error => console.error(`Poly could not read the pull request of ${where.path}:`, (error as Error).message));
+    void readChecks(where, { refresh: true }).catch(error => sayReadFailure(where.path, error));
     return made;
   },
   // File explorer mutations: create empty file, create directory, rename/move in place.
@@ -923,9 +923,11 @@ const WRITES: Record<string, (where: Folder, body: Body) => unknown> = {
 };
 
 // Validates a History session reference (`agent`, `id`, `folder`) against any agent known to the engine.
-function sessionOf(poly: Engine, value: { agent: unknown; id: unknown; folder: unknown }): { agent: HistoryAgent; id: string; folder: string } {
+// `folderless`: a folder of '' passes, for a session whose folder is unknown, which the engine takes only where none is
+// needed (`HistoryService.checkSession`).
+function sessionOf(poly: Engine, value: { agent: unknown; id: unknown; folder: unknown }, { folderless = false }: { folderless?: boolean } = {}): { agent: HistoryAgent; id: string; folder: string } {
   if (typeof value.agent !== 'string' || !poly.agents().some(item => item.id === value.agent)) throw invalid('Name a known agent.');
-  if (typeof value.id !== 'string' || !value.id || typeof value.folder !== 'string' || !value.folder) throw invalid('Name the session and its folder.');
+  if (typeof value.id !== 'string' || !value.id || typeof value.folder !== 'string' || (!value.folder && !folderless)) throw invalid('Name the session and its folder.');
   return { agent: value.agent, id: value.id, folder: value.folder };
 }
 
@@ -989,13 +991,12 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}): Promise<Re
   if (where === '/api/connections') return json(200, poly.remotes.list());
   // `ChatSummary[]`: chats for the History view.
   if (where === '/api/history/chats') return json(200, machine ? await theirChats(poly, machine) : poly.historyChats());
-  // `?agent=<id>[&scripted=1][&kept=1][&fresh=1]`: `HistorySession[]`.
+  // `?agent=<id>[&kept=1][&fresh=1]`: `HistorySession[]`.
   if (where === '/api/history/sessions') {
     if (machine) return carried(poly, machine, url);
     const agent = query.get('agent');
     if (typeof agent !== 'string' || !poly.agents().some(item => item.id === agent)) throw invalid('Name a known agent.');
     return json(200, await poly.historySessions(agent, {
-      scripted: query.get('scripted') === '1',
       kept: query.get('kept') === '1',
       fresh: query.get('fresh') === '1',
     }));
@@ -1003,7 +1004,7 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}): Promise<Re
   // `?agent=&id=&folder=`: `{ lastMessage, lastReply }`.
   if (where === '/api/history/preview') {
     if (machine) return carried(poly, machine, url);
-    return json(200, await poly.historyPreview(sessionOf(poly, { agent: query.get('agent'), id: query.get('id'), folder: query.get('folder') })));
+    return json(200, await poly.historyPreview(sessionOf(poly, { agent: query.get('agent'), id: query.get('id'), folder: query.get('folder') }, { folderless: true })));
   }
   if (where === '/api/git/github-repos') {
     if (machine) return carried(poly, machine, url);
@@ -1182,8 +1183,8 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}): Promise<Re
     const id = segment(terminal[1]);
     return json(200, { info: poly.terminals.info(id), ...poly.terminals.snapshot(id) });
   }
-  // Models and usage probes; ACP agents expose models from their session so their list here is empty. `first=1` skips
-  // re-reading if already cached this run.
+  // Models and usage probes; an ACP agent's models are its settings list (`acpModels`: `wait=1` waits for a slow list
+  // under way). `first=1` skips re-reading if already cached this run.
   const compareGet = /^\/api\/compare\/([^/]+)$/.exec(where);
   if (compareGet) return machine ? carried(poly, machine, url) : json(200, await poly.compareStatus(segment(compareGet[1])));
   const navigation = /^\/api\/chats\/([^/]+)\/navigation$/.exec(where);
@@ -1201,6 +1202,9 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}): Promise<Re
       workspace: query.has('projectId') ? projectById(poly, query.get('projectId')).path : undefined,
       refresh: query.get('refresh') === '1', first: query.get('first') === '1',
     };
+    if (probe[2] === 'models' && agent !== 'antigravity' && poly.agents().some(item => item.id === agent && item.kind === 'acp')) {
+      return json(200, await poly.acpModels(agent, { refresh: options.refresh, wait: query.get('wait') === '1' }));
+    }
     return json(200, probe[2] === 'models' ? await listModels(agent, options) : await conversationUsage(agent, options));
   }
   return json(404, { error: 'Not found.' });
@@ -1302,12 +1306,17 @@ export async function post(poly: Engine, url: URL, body: Body): Promise<Reply> {
       return json(201, poly.restoreProject(body.restore));
     }
     if (body.connection !== undefined) return addThere(poly, url, body);
-    if (body.createFolder === true) await poly.writeIn(null, async () => poly.createProjectFolder(homeExpanded(body.path) as string));
+    // A new project's folder (`createFolder`), with `git init` in it (`gitInit`): an init that failed leaves the folder
+    // made and the project added, its words the answer's `warning`.
+    const warning = body.createFolder === true
+      ? await poly.writeIn(null, () => poly.createProjectFolder(homeExpanded(body.path) as string, { gitInit: body.gitInit === true }))
+      : null;
     const options = {
       ...(body.folders !== undefined ? { folders: homeExpandedEach(body.folders) } : {}),
       ...(body.source !== undefined ? { source: body.source } : {}),
     };
-    return json(201, poly.addProject(homeExpanded(body.path) as string, body.name as string | undefined, options as Parameters<Engine['addProject']>[2]));
+    const project = poly.addProject(homeExpanded(body.path) as string, body.name as string | undefined, options as Parameters<Engine['addProject']>[2]);
+    return json(201, warning ? { ...project, warning } : project);
   }
   // Settings updates propagate to connected remote machines (`setSettings`); expand leading `~/` on folder paths.
   if (where === '/api/settings') {
@@ -1353,7 +1362,7 @@ export async function post(poly: Engine, url: URL, body: Body): Promise<Reply> {
       if (history[1] === 'reveal-log') throw invalid("Finder can't show a file on another machine.");
       return carried(poly, connectionIn(body), url, body);
     }
-    const session = sessionOf(poly, { agent: body.agent, id: body.id, folder: body.folder });
+    const session = sessionOf(poly, { agent: body.agent, id: body.id, folder: body.folder }, { folderless: history[1] !== 'archive' });
     if (history[1] === 'delete') await poly.deleteSession(session);
     else if (history[1] === 'archive') await poly.archiveSession(session, body.archived as boolean);
     else await poly.revealSessionLog(session);

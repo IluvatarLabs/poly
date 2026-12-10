@@ -1,7 +1,7 @@
 // Git review, PR checks/actions, PR link persistence, and file-inspection tool helpers.
 import fs from 'node:fs';
 import path from 'node:path';
-import { actOnPr, readChecks, readComments } from '../checks.ts';
+import { actOnPr, readChecks, readComments, sayReadFailure } from '../checks.ts';
 import {
   PolyError, type ChecksReading, type Engine, type GitContents, type GitPatch, type GitPatchSource, type HunkInput,
   type PrAction, type PrActionResult, type PrComment, type PrInput, type ReviewWrite, type WorkFolder,
@@ -146,7 +146,7 @@ export class GitReviewService {
     if (typeof input.title !== 'string' || !input.title.trim() || typeof input.body !== 'string') throw invalid('Write a title and description.');
     if (input.includeLocal) await (await import('../git.ts')).preparePr(folder, input.message || '');
     const made = await (await import('../checks.ts')).createPr(folder, input);
-    void readChecks(folder, { refresh: true }).catch(error => console.error('Could not refresh created PR:', error));
+    void readChecks(folder, { refresh: true }).catch(error => sayReadFailure(folder.path, error));
     return made;
   }
 

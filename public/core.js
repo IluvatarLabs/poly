@@ -219,6 +219,7 @@ const ICONS = {
   // Customize icon: Lucide `sliders-horizontal` (lucide-react 0.561.0, `icons/sliders-horizontal.js`; ISC, THIRD_PARTY_NOTICES.md).
   sliders: 'M10 5H3M12 19H3M14 3v4M16 17v4M21 12h-9M21 19h-5M21 5h-7M8 10v4M8 12H3',
   folder: 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z',
+  home: 'M4 10.5 12 4l8 6.5M6 9v10a1 1 0 0 0 1 1h3.5v-5.5h3V20H17a1 1 0 0 0 1-1V9',
   import: 'M12 4v11M7.5 10.5 12 15l4.5-4.5M5 19h14',
   more: 'M5.5 12h.01M12 12h.01M18.5 12h.01',
   // Restore a maximized pane: two corners drawn in (VS Code's `screenNormal`).
@@ -328,11 +329,12 @@ function notice(host, text, { actions = [], error = false, gone = null, title = 
 // Toast notice: message, optional Undo/Retry or up to two `{ label, run }` actions, and ×; error/Retry notices use
 // danger ink and announce to screen readers. Returns a dismiss handle.
 // Displayed as an unobtrusive stack in the lower-right corner over the page without shifting layout. Plain notices
-// auto-dismiss after 4 seconds (pausing while hovered, focused, or window-inactive); error notices and notices with
-// actions stay until acted on or dismissed. Newest appears nearest the corner, capped at three (a fourth evicts the
-// oldest auto-dismissing one, else the oldest). Cleared on chat switch. Positioned clear of the composer's Send button
-// and the right panel's Commit button.
+// auto-dismiss after 4 seconds, notices with an action (Undo, Open Setting) after 8 (T3 Code's undo notice goes after 5),
+// each pausing while hovered, focused, or window-inactive; only error notices stay until answered or dismissed. Newest
+// appears nearest the corner, capped at three (a fourth evicts the oldest auto-dismissing one, else the oldest). Cleared
+// on chat switch. Positioned clear of the composer's Send button and the right panel's Commit button.
 const TOAST_LIFE = 4000;
+const ACTION_TOAST_LIFE = 8000;
 const TOAST_MOST = 3;
 const toasts = [];
 let toastsHeld = false;
@@ -384,7 +386,7 @@ function toast(text, { action = null, run = null, error = false, actions = null 
   const failure = error || action === 'Retry';
   const slot = el('div', { class: 'toast' });
   host.append(slot);
-  const entry = { slot, sticky: failure || buttons.length > 0, left: TOAST_LIFE, timer: 0, started: 0, dismiss: null };
+  const entry = { slot, sticky: failure, left: buttons.length ? ACTION_TOAST_LIFE : TOAST_LIFE, timer: 0, started: 0, dismiss: null };
   entry.dismiss = notice(slot, text, { actions: buttons, error: failure, gone: () => {
     clearTimeout(entry.timer);
     slot.remove();
@@ -964,10 +966,11 @@ const app = {
   async pickFolder() { return (await ask('pickFolder')) || null; },
   // Save As of an untitled document (New File): the Mac's own save panel, in `folder`, offering `name`; the file's whole
   // path, or null where it was cancelled. Only in an app whose build has the panel (`canPickSave`); a browser, or an
-  // older build, asks for a typed path instead (`final-files/pane.js` `askWhere`).
+  // older build, asks for a typed path instead (`final-files/pane.js` `askWhere`). New Project on this Mac gives the
+  // panel its own `title`, `prompt` (its button) and `nameFieldLabel` (`final-projects/dialogs.js` `newProject`).
   canPickSave: Boolean(handlers?.pickSaveFile),
-  async pickSaveFile({ folder = '', name = '' } = {}) {
-    const path = await ask('pickSaveFile', { folder, name });
+  async pickSaveFile({ folder = '', name = '', title = '', prompt = '', nameFieldLabel = '' } = {}) {
+    const path = await ask('pickSaveFile', { folder, name, ...(title ? { title } : {}), ...(prompt ? { prompt } : {}), ...(nameFieldLabel ? { nameFieldLabel } : {}) });
     return typeof path === 'string' && path ? path : null;
   },
   // `sound` is `default` (or absent), `none`, or a macOS sound name (Basso, Glass, Ping, Pop, Purr, Tink) passed through
@@ -1041,12 +1044,15 @@ function announceRoute({ reveal = false } = {}) {
   dismissToasts();
   emit('route', { projectId: state.project?.id ?? null, chatId: state.chatId, reveal: Boolean(reveal) });
 }
-async function openChat(id, { reveal = false } = {}) {
+// `focus`: the person opened this chat by their own act (its row clicked or Returned, New chat, a chat chosen in ⌘K), so it
+// takes the keys once it shows (`focusOpened`), as does the chat the window opens at launch (`firstRoute`); a chat opened
+// on its own (by a notice, by the engine) leaves the focus where it is.
+async function openChat(id, { reveal = false, focus = false } = {}) {
   if (!id) return;
   // A chat on screen in a tab beside the middle's own is not opened twice: its tab takes the focus. Any other chat opens
   // in the middle's own (`scopes[0]`), whose panes the middle shows, as a chat opened from the sidebar always did.
   const holder = activeScope && scopes.find(scope => scope.enabled && scope !== scopes[0] && ownOf(scope).chatId === id);
-  if (holder) { showScope(holder, { reveal }); return; }
+  if (holder) { showScope(holder, { reveal }); if (focus) focusOpened(); return; }
   if (activeScope && activeScope !== scopes[0]) focusScope(scopes[0]);
   // Clicking the already-open chat's row restores and focuses its Chat tab; switching to another chat restores that
   // chat's remembered active tab and focused pane (reopening Chat only if every tab in its saved layout was closed).
@@ -1064,7 +1070,7 @@ async function openChat(id, { reveal = false } = {}) {
   // redundant full-list fetch on startup.
   if (listSeq < indexSeq) readProjects().catch(fail);
   // A chat the sidebar lists moves the screen at once; one it does not (archived, found by search) once it is read.
-  if (summary) { state.project = projectById(summary.project) || state.project; askRemoved(); announceRoute({ reveal }); emit('chat', { replace: true }); }
+  if (summary) { state.project = projectById(summary.project) || state.project; askRemoved(); announceRoute({ reveal }); emit('chat', { replace: true }); if (focus) focusOpened(); }
   loading = true;
   try {
     const view = await get(`/api/chats/${enc(id)}`);
@@ -1074,6 +1080,7 @@ async function openChat(id, { reveal = false } = {}) {
     if (!summary || (project && project !== state.project)) { state.project = project || state.project; askRemoved(); announceRoute({ reveal }); }
     else if (view.chat?.folderMissing) askRemoved();
     emit('chat', { replace: true });
+    if (focus && !summary) focusOpened();
     speak(`Opened ${view.chat?.title || 'New chat'}.`);
   } catch (error) {
     // If the screen is on this chat, notify views that the read failed so the conversation renders the offline state or
@@ -1081,7 +1088,7 @@ async function openChat(id, { reveal = false } = {}) {
     if (version === route) {
       state.failedChat = id;
       if (summary) { state.failedReason = error.message; emit('chat', {}); }
-      else toast(error.message, { action: 'Retry', run: () => openChat(id, { reveal }) });
+      else toast(error.message, { action: 'Retry', run: () => openChat(id, { reveal, focus }) });
     }
   } finally {
     if (version === route) {
@@ -1091,23 +1098,23 @@ async function openChat(id, { reveal = false } = {}) {
   }
 }
 // A project opens at its most recent chat, or a new one, as today (`selectProject`, `public/app.js:1647` on `main`).
-function openProject(id, { reveal = false } = {}) {
+function openProject(id, { reveal = false, focus = false } = {}) {
   const project = projectById(id);
   if (!project) return undefined;
   const newest = [...(project.chats || [])].sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))[0];
-  return newest ? openChat(newest.id, { reveal }) : newChat(id, { reveal });
+  return newest ? openChat(newest.id, { reveal, focus }) : newChat(id, { reveal, focus });
 }
 // A new chat is persisted on its first send or first terminal: New chat opens the composer, offering Local or Worktree
 // when the project is a Git repository. If the project already has an empty draft chat (created by an earlier terminal),
 // reuse that chat instead of creating a second one.
-async function newChat(projectId, { reveal = false } = {}) {
+async function newChat(projectId, { reveal = false, focus = false } = {}) {
   const project = projectById(projectId);
   if (!project) return;
   // A new chat opens in the middle's own chat, as any chat not on screen does (`openChat`).
   if (activeScope && activeScope !== scopes[0]) focusScope(scopes[0]);
   const empty = [...(project.chats || [])].filter(chat => chat.empty === true && !chat.worktree)
     .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))[0];
-  if (empty) { reopenChat(empty.id); await openChat(empty.id, { reveal }); bringFront('chat'); return; }
+  if (empty) { reopenChat(empty.id); await openChat(empty.id, { reveal }); bringFront('chat'); if (focus) focusOpened(); return; }
   reopenChat(`new:${project.id}`);
   ++route;
   loading = false;
@@ -1116,7 +1123,85 @@ async function newChat(projectId, { reveal = false } = {}) {
   askStart();
   announceRoute({ reveal });
   emit('chat', { replace: true });
+  if (focus) focusOpened();
 }
+// The chat just opened takes the keys, as Codex's, Claude's and T3 Code's do (T3 Code's `useFocusComposerOnThreadOpen`):
+// the caret goes to its message box; where another of its tabs is in front instead (its layout kept a file or a terminal
+// there), to that tab, as a key bringing a tab forward does (`focusTab`).
+// A dialog holding the focus as the chat opens (Open Folder…, Clone, Import Projects opening the chat they added) keeps
+// it; the chat takes it as that dialog closes (`returnFocus`), never the button the dialog came from.
+let openedUnder = null;
+function focusOpened() {
+  const holder = document.activeElement?.closest?.('dialog[open]');
+  if (holder) { openedUnder = holder; return; }
+  openedUnder = null;
+  poly.composer?.focus?.();
+  if (chatRecord.body.contains(document.activeElement)) return;
+  const leaf = byRecency(currentLayout()).find(shownLeaf);
+  const front = leaf && frontOf(leaf);
+  if (front) focusTab(front);
+}
+// ---- Where the focus goes back (`focusBefore`, `returnFocus`) ---------------------------------------------------------
+// One rule for all that takes the focus and gives it back (a menu, a dialog, History, Settings, a closed tab): a chat the
+// person opened while a dialog held the focus (`openedUnder`); else the element that had it before, where it is still in
+// the page, shown, enabled and not inert; else the message box of the chat on screen; else the front tab of the pane last
+// used; else nothing, and the page's selection is cleared so that no key types into a box out of sight (WebKit types
+// where its selection was left). A press of the pointer moves the focus before the
+// act it starts (Chromium focuses a pressed button, WebKit does not), so the element that had the focus as the press began
+// is kept for a moment (`pressed`): a menu opened by a click gives the focus back where the person was typing, as a Mac
+// app's menus and T3 Code's thread actions leave the caret in its box.
+let pressed = null;
+document.addEventListener('pointerdown', () => { pressed = { from: document.activeElement, at: Date.now() }; }, true);
+document.addEventListener('keydown', () => { pressed = null; }, true);
+// Each menu or dialog open now, with where its focus goes back: one opened from inside another (a dialog from a menu's
+// item) gives it back where that one would.
+const focusHomes = new WeakMap();
+const canFocus = node => node instanceof HTMLElement && node !== document.body && node.isConnected && !node.disabled
+  && !node.closest('[inert], [hidden]') && node.getClientRects().length > 0;
+function focusBefore(node = null) {
+  const recent = pressed && Date.now() - pressed.at < 1000 && pressed.from?.isConnected && pressed.from !== document.body ? pressed.from : null;
+  let from = recent || document.activeElement;
+  for (let at = from; at; at = at.parentElement) if (focusHomes.has(at)) { from = focusHomes.get(at); break; }
+  if (from === document.body) from = null;
+  if (node) focusHomes.set(node, from);
+  return from;
+}
+function returnFocus(before = null) {
+  if (openedUnder && !openedUnder.open) {
+    focusOpened();
+    if (canFocus(document.activeElement)) return document.activeElement;
+  }
+  if (canFocus(before)) {
+    before.focus({ preventScroll: true });
+    if (document.activeElement === before) return before;
+  }
+  if (canFocus(chatRecord.body)) {
+    poly.composer?.focus?.();
+    if (chatRecord.body.contains(document.activeElement)) return document.activeElement;
+  }
+  const leaf = byRecency(currentLayout()).find(shownLeaf);
+  const front = leaf && frontOf(leaf);
+  if (front && canFocus(tabRecords.get(front)?.body)) {
+    focusTab(front);
+    if (canFocus(document.activeElement)) return document.activeElement;
+  }
+  if (document.activeElement !== document.body) document.activeElement?.blur?.();
+  const selection = document.getSelection();
+  const at = selection?.anchorNode;
+  if (at && !canFocus(at.nodeType === Node.ELEMENT_NODE ? at : at.parentElement)) selection.removeAllRanges();
+  return null;
+}
+// The window coming back to the front with nothing focused gives the keys to the chat on screen's box, as T3 Code does
+// (`ChatView.tsx`, `shouldRefocusComposerOnWindowFocus`): not over a selection being kept, a dialog, or Settings.
+window.addEventListener('focus', () => {
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    if (document.activeElement && document.activeElement !== document.body) return;
+    if (document.getSelection()?.isCollapsed === false) return;
+    if ([...document.body.children].some(node => (node.localName === 'dialog' && node.open) || node.classList.contains('settings-page'))) return;
+    if (!canFocus(chatRecord.body)) return;
+    poly.composer?.focus?.();
+  }));
+});
 // Materialize the on-screen new chat if it has not been created yet: coalesces concurrent callers into a single request
 // so a first send and a terminal opened simultaneously never create two chats. Returns null (with a notice) if no
 // project is selected. When Worktree mode is selected in the composer, creates the chat in its own worktree once the
@@ -1559,13 +1644,15 @@ function renderOffline() {
 import { connectionLabel } from './final-sidebar/shared.js';
 on('route', renderOffline);
 on('index', renderOffline);
-// At startup restore the last open chat or project, otherwise the first project.
+// At startup restore the last open chat or project, otherwise the first project; its box takes the keys, as a launched
+// Codex, Claude or T3 Code window's does, so the first letters typed are not lost (unless the person is already in a field).
 async function firstRoute() {
   const last = store.get('route', null) || {};
-  if (last.chatId && chatSummary(last.chatId)) return openChat(last.chatId, { reveal: false });
-  if (last.projectId && projectById(last.projectId)) return openProject(last.projectId, { reveal: false });
+  const focus = !document.activeElement || document.activeElement === document.body;
+  if (last.chatId && chatSummary(last.chatId)) return openChat(last.chatId, { reveal: false, focus });
+  if (last.projectId && projectById(last.projectId)) return openProject(last.projectId, { reveal: false, focus });
   const first = ordered(state.projects)[0];
-  if (first) return openProject(first.id, { reveal: false });
+  if (first) return openProject(first.id, { reveal: false, focus });
   announceRoute({ reveal: false });
   emit('chat', { replace: true });
   return undefined;
@@ -2138,7 +2225,12 @@ function openTab(tab) {
       if (leaf === from) toast('No room for a pane beside this one');
     }
   }
-  leaf ||= placeTab(record.id, placeFor(layout, record, owner, tab.place), opening);
+  if (!leaf) {
+    // A tab opened by itself (`room: false`, the Live CUA viewer's) never closes the right panel to make room beside the chat.
+    const where = placeFor(layout, record, owner, tab.place);
+    if (tab.room === false && where?.room) where.room = false;
+    leaf = placeTab(record.id, where, opening);
+  }
   // Preview tabs (single-click in Files) replace any existing preview tab in the pane; permanent opens or edits keep it.
   if (record.preview && (placed || !kept)) {
     const old = liveIn(leaf).map(item => tabRecords.get(item.id)).find(other => other?.preview && other.id !== record.id);
@@ -2315,13 +2407,14 @@ async function closeByOwner(id, choice) {
   if (focused) refocus(leaf);
   return true;
 }
-// Where the focus was in what went away: the pane's tab now in front, else the composer.
+// Where the focus was in what went away: the pane's tab now in front, else where `returnFocus` gives it (the box of the
+// chat on screen, else the front tab), never a box closed out of sight.
 function refocus(leaf) {
   const layout = currentLayout();
   const front = leaf && leavesOf(layout.root).includes(leaf) && shownLeaf(leaf) ? frontOf(leaf) : null;
   const item = front && tabRecords.get(front)?.item;
   if (item?.isConnected && item.offsetParent) item.focus();
-  else poly.composer?.focus?.();
+  else returnFocus();
 }
 // The tab before or after in a pane, brought to the front; answers its id.
 function stepIn(leaf, delta) {
@@ -3155,10 +3248,12 @@ function placePanes() {
 // Used between split panes, beside the sidebar and right panel, and above the sidebar's "This chat" section. A 7 px hit
 // strip with no grip at rest, highlighting in focus colour after 300 ms of hover or while dragging; dragging resizes via
 // `start`/`move`, Esc ends the drag in place, double-click resets (`reset`, never collapsing), and arrow keys nudge by
-// 16 px (48 px with ⇧) while focused (`step`).
+// 16 px (48 px with ⇧) while focused (`step`). Out of the Tab order, as VS Code's sashes, T3 Code's sidebar rail and
+// terminal handle (`tabIndex={-1}`) and a Mac split view's divider are: in WebKit, where Tab skips buttons, it was the
+// first stop after the message box. A press never focuses it either, so a drag leaves the caret where it was.
 function sash({ axis, label, start = () => {}, move = () => {}, end = () => {}, reset = () => {}, step = () => {} }) {
   const handle = el('div', {
-    class: `divider divider-${axis}`, role: 'separator', tabIndex: 0, 'aria-orientation': axis === 'x' ? 'vertical' : 'horizontal', 'aria-label': label,
+    class: `divider divider-${axis}`, role: 'separator', tabIndex: -1, 'aria-orientation': axis === 'x' ? 'vertical' : 'horizontal', 'aria-label': label,
   });
   let drag = null;
   const at = event => (axis === 'x' ? event.clientX : event.clientY);
@@ -3682,7 +3777,7 @@ poly.tabs = {
   },
   // Open a tab: `{ id, kind, title, tooltip?, closable? (default true), mount(body) -> dispose | Promise | undefined,
   // closing?() -> false | Promise<false>, tools?(host) -> dispose, menu?() -> menu items, focus?(), pane?, front? (true),
-  // preview?, agent?, reopen?() -> id | Promise<id> }`.
+  // preview?, agent?, reopen?() -> id | Promise<id>, place?, room? (false: never closes the right panel for room) }`.
   // If `id` is already open, activates it (or moves it to an explicit drop target) and updates title/tooltip; otherwise
   // places it according to `placeFor` and saved pane layouts. `preview` marks single-click preview tabs replaced by the
   // next preview until kept; `agent` renders the agent's logo for agent-session tabs. Returns the tab id.
@@ -3723,6 +3818,8 @@ poly.tabs = {
   },
   // Whether a tab of that id is open.
   has(id) { return tabRecords.has(ownId(id)); },
+  // Whether the open tab is pinned in its pane's row (the tab menu's Pin), in whichever chat's panes it is.
+  isPinned(id) { return tabRecords.get(ownId(id))?.pinned === true; },
   // Whether the tab's body is on screen now: open, in front of its pane, its pane shown.
   isShown(id) {
     id = ownId(id);
@@ -3851,7 +3948,7 @@ function keysChanged() {
 
 // ---- History (`poly.history`), populated by `history.js` --------------------------------------------------------------
 poly.history = {
-  // Opens History in the sidebar: `{ project?, show? ('all' | 'archived' | 'cli' | 'scripted'), chat?, session? }`.
+  // Opens History in the sidebar: `{ project?, show? ('all' | 'poly' | 'cli' | 'archived'), chat? }`.
   open(options = {}) { throw new Error('not built'); },
 };
 
@@ -3910,9 +4007,10 @@ poly.usage = {
 
 // ---- Standalone model/effort picker (`poly.modelControl`), populated by `model-picker.js` -----------------------------
 poly.models = {
-  // Mount model and effort controls inside `host` for `{ agent, model, effort }`, invoking `onChange(value)` on update.
-  // Passing `agent` restricts the menu to that agent alone, with "{agent} default" omitting effort. Returns `{ set, dispose }`.
-  control(host, { value, heading, onChange, agent }) { throw new Error('not built'); },
+  // Mount model and effort controls inside `host` for `{ agent, model, effort, options }`, invoking `onChange(value)` on
+  // update. Passing `agent` restricts the menu to that agent alone, with "{agent} default" omitting effort; `acpOptions`
+  // offers another ACP agent's own effort, picked into `options`. Returns `{ set, dispose }`.
+  control(host, { value, heading, onChange, agent, acpOptions }) { throw new Error('not built'); },
 };
 // ---- App-level undo/redo (`poly.undo`) --------------------------------------------------------------------------------
 // Handles undoable sidebar and composer actions (pin, rename, archive, remove project, delete follow-up): pushing an
@@ -4554,6 +4652,9 @@ const chatTabs = {
   openToSide,
   // Whether a chat is on screen in a chat's tab.
   onScreen: id => scopes.some(scope => scope.enabled && ownOf(scope).chatId === id),
+  // The tabs of a chat on screen (the middle's own, or one beside it): a tab opened through them is that chat's and is
+  // placed by its pane (`inPaneScope`), as one its own parts open; null where the chat is not on screen.
+  tabsOf: id => scopes.find(scope => scope.enabled && ownOf(scope).chatId === id)?.api.tabs || null,
   use(make) { makeChatTab = make; },
 };
 
@@ -4563,6 +4664,7 @@ export const shell = {
   // The chat menu's first items for a chat, `items(chatId)`, given by shell.js, read by `projects.js` `chatMenu`.
   columns: {},
   emit, dialog, askToSave, fail, ordered, applySummary, readProjects, readSettings, readAgents, keyLabel, parseKey, matchesKey, isMac,
+  focusBefore, returnFocus,
   chatSummary, projectById, ready, moveChatFolder,
   panel(name, host) { panelParts[name] = makePanel(name, host); return panelParts[name]; },
   panelParts,
@@ -4742,4 +4844,4 @@ export const shell = {
 
 export { start };
 // Internal helpers passed to lazily loaded `final-frame/hand.js`.
-export { el, icon, keyLabel, place, state, commands, fail, chatOfTab, tabRecords, paneHolding, recordLayout, liveIn, splitTab, maximizePane, restorePanes, frontOf, closableIn, closeMany, chatMenuOf, chatRenameOf, keepTab, contentPins, toggleContentPin, closeByOwner, shownTitle, nameTab, drawItem, bringFront, currentLayout, leavesOf, placeTab, changed, openToSide, newChatToSide, openableChats, toast };
+export { el, icon, keyLabel, place, state, commands, fail, focusBefore, returnFocus, chatOfTab, tabRecords, paneHolding, recordLayout, liveIn, splitTab, maximizePane, restorePanes, frontOf, closableIn, closeMany, chatMenuOf, chatRenameOf, keepTab, contentPins, toggleContentPin, closeByOwner, shownTitle, nameTab, drawItem, bringFront, currentLayout, leavesOf, placeTab, changed, openToSide, newChatToSide, openableChats, toast };

@@ -36,15 +36,18 @@ interface CuaHostSubscription {
   close(): void;
 }
 
+/** The helper's status as it gives it: with the processes that last acted (`driver`), which the engine turns into a chat. */
+type HostStatus = Partial<CuaLiveStatus> & { driver?: number[] | null };
+
 interface CuaHostBridge {
-  cuaHostStatus?: () => Promise<Partial<CuaLiveStatus> | null>;
+  cuaHostStatus?: () => Promise<HostStatus | null>;
   cuaHostFrame?: () => Promise<Partial<CuaFrame> | null>;
   cuaHostControl?: (
     action: CuaControlAction,
     opts?: { kind?: 'accessibility' | 'screenRecording'; reason?: string },
-  ) => Promise<Partial<CuaLiveStatus> | null>;
+  ) => Promise<HostStatus | null>;
   subscribeCuaHost?: (
-    onStatus: (status: Partial<CuaLiveStatus>) => void,
+    onStatus: (status: HostStatus) => void,
     onClose?: () => void,
   ) => CuaHostSubscription | null;
 }
@@ -80,8 +83,14 @@ function offlineStatus(): CuaLiveStatus {
   };
 }
 
-function normalizeStatus(raw: Partial<CuaLiveStatus> | null | undefined, fallback: CuaLiveStatus): CuaLiveStatus {
+/**
+ * `chatOf`: the chat whose agent's worker is among the processes given, else null (`engine.ts` `chatOfProcesses`). The
+ * helper gives the process that last acted and its parents (`driver`, `CuaHost.ancestry`), so the chat named is the one
+ * whose agent acts, whether or not its chat is open on the page; an agent Poly did not start is no chat's.
+ */
+function normalizeStatus(raw: HostStatus | null | undefined, fallback: CuaLiveStatus, chatOf: (pids: number[]) => string | null): CuaLiveStatus {
   if (!raw || typeof raw !== 'object') return { ...fallback, permissions: { ...fallback.permissions } };
+  const driver = Array.isArray(raw.driver) ? raw.driver.filter(pid => Number.isSafeInteger(pid) && pid > 1) : [];
   const perms = raw.permissions;
   const accessibility = typeof perms?.accessibility === 'boolean' ? perms.accessibility : null;
   const screenRecording = typeof perms?.screenRecording === 'boolean' ? perms.screenRecording : null;
@@ -98,6 +107,7 @@ function normalizeStatus(raw: Partial<CuaLiveStatus> | null | undefined, fallbac
     available: raw.available !== false,
     ...(typeof raw.takenOver === 'boolean' ? { takenOver: raw.takenOver } : {}),
     ...(typeof raw.killed === 'boolean' ? { killed: raw.killed } : {}),
+    chat: raw.active === true && driver.length ? chatOf(driver) : null,
   };
 }
 
@@ -116,6 +126,7 @@ function normalizeFrame(raw: Partial<CuaFrame> | null | undefined): CuaFrame {
 
 export class CuaStreamService {
   private readonly emit: (event: EngineEvent) => void;
+  private readonly chatOf: (pids: number[]) => string | null;
   private lastStatus: CuaLiveStatus = offlineStatus();
   private lastStatusKey = JSON.stringify(offlineStatus());
   private lastFrameAt: string | null = null;
@@ -132,8 +143,9 @@ export class CuaStreamService {
   /** Why the helper could not start, until it starts or computer use goes off; shown where the switch is. */
   private startFailure: string | null = null;
 
-  constructor(emit: (event: EngineEvent) => void) {
+  constructor(emit: (event: EngineEvent) => void, chatOf: (pids: number[]) => string | null) {
     this.emit = emit;
+    this.chatOf = chatOf;
     if (process.platform === 'darwin' || Boolean(process.env.POLY_CUA_SOCK)) {
       void this.ensureSubscribed();
     }
@@ -214,7 +226,7 @@ export class CuaStreamService {
       pushed => {
         if (this.closed) return;
         live = true;
-        this.publish(normalizeStatus(pushed, DEFAULT_STATUS));
+        this.publish(normalizeStatus(pushed, DEFAULT_STATUS, this.chatOf));
       },
       () => {
         if (this.sub === handle) this.sub = null;
@@ -247,21 +259,22 @@ export class CuaStreamService {
   /**
    * The helper made to follow the `poly-cua` preset as reading `seq` of it found it (`cua.ts`, `listCua`, `enabled`):
    * computer use is on while the preset is on for any agent. On, the helper is started where none of this engine's
-   * answers; `act` is the person's own switch, `'on'` or `'off'`, or none for a reading. The person's turning it on, and
-   * the engine's start with it on (`launch`, before any task), have the helper ask macOS for the permissions it lacks, so
-   * that macOS asks then, never in the middle of a task, and a helper new since an upgrade is asked for at once. Off for
-   * every agent, the helper quits: at the person's switch, or at a reading that read every installed CLI's settings
-   * (`allRead`), never at one where a CLI's settings could not be read, which would end computer use under an agent
-   * using it. A reading begun before one already followed is passed over, so a stale one never undoes a later switch.
+   * answers; `act` is the person's own switch, `'on'` or `'off'`, or none for a reading. Only the person's turning it on
+   * has the helper ask macOS for the permissions it lacks (`--ask`), so that macOS asks then, never in the middle of a
+   * task; never the engine's start, which no one chose at that moment: computer use is on in the CLIs' own settings, so
+   * every Poly on the Mac, a test copy's or a debug build's among them, would ask on each launch. Off for every agent,
+   * the helper quits: at the person's switch, or at a reading that read every installed CLI's settings (`allRead`), never
+   * at one where a CLI's settings could not be read, which would end computer use under an agent using it. A reading
+   * begun before one already followed is passed over, so a stale one never undoes a later switch.
    */
-  async follow(state: unknown, act: 'on' | 'off' | null, seq: number, launch = false): Promise<void> {
+  async follow(state: unknown, act: 'on' | 'off' | null, seq: number): Promise<void> {
     if (!HELPER_APP || this.closed || seq < this.followed) return;
     this.followed = seq;
     const presets = (state as { presets?: { id?: unknown; installed?: unknown; allRead?: unknown }[] } | null)?.presets;
     const preset = Array.isArray(presets) ? presets.find(item => item?.id === 'poly-cua') : undefined;
     if (!preset) return;
     if (preset.installed === true) {
-      await this.startHelper(act === 'on' || launch);
+      await this.startHelper(act === 'on');
     } else if (act === 'off' || preset.allRead === true) {
       this.startFailure = null;
       await this.quitHelper();
@@ -365,7 +378,7 @@ export class CuaStreamService {
     try {
       const live = await cuaHostStatus();
       if (!live) return this.publish(offlineStatus());
-      return this.publish(normalizeStatus(live, DEFAULT_STATUS));
+      return this.publish(normalizeStatus(live, DEFAULT_STATUS, this.chatOf));
     } catch {
       return this.publish(offlineStatus());
     }
@@ -411,7 +424,7 @@ export class CuaStreamService {
       if ((process.platform === 'darwin' || Boolean(process.env.POLY_CUA_SOCK)) && typeof cuaHostControl === 'function') {
         triedHostOpenPermissions = true;
         const result = await cuaHostControl(action, controlOpts);
-        if (result) return this.publish(normalizeStatus(result, this.lastStatus), undefined, true);
+        if (result) return this.publish(normalizeStatus(result, this.lastStatus, this.chatOf), undefined, true);
       }
       if (process.platform !== 'darwin') throw new PolyError('unavailable', 'macOS privacy settings are available only on a Mac.');
       if (!triedHostOpenPermissions) {
@@ -427,6 +440,6 @@ export class CuaStreamService {
     }
     const result = await cuaHostControl(action, controlOpts);
     if (!result) throw new PolyError('unavailable', "Poly's computer-use host gave no state, so nothing is known to have changed.");
-    return this.publish(normalizeStatus(result, this.lastStatus), undefined, true);
+    return this.publish(normalizeStatus(result, this.lastStatus, this.chatOf), undefined, true);
   }
 }

@@ -600,10 +600,30 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
     const barObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(fit) : null;
     barObserver?.observe(bar);
     barObserver?.observe(actions);
-    const offModelsFit = poly.on('models', () => requestAnimationFrame(fit));
+    // An ACP agent's settings list arriving brings its mode control (`acpMode`).
+    const offModelsFit = poly.on('models', () => { drawPerms(); requestAnimationFrame(fit); });
+    // An ACP agent's mode in the permissions control's place, as in the message box (`composer.js` `drawMode`): this
+    // session's live selectors while its process runs the agent picked, else the agent's settings list.
+    const acpMode = () => {
+      const live = session()?.selection?.agent === sel.agent ? session()?.selectors || [] : [];
+      return hasNativePerms(sel.agent) ? null : picker?.acpMode(sel.agent, live) || null;
+    };
     drawPerms = () => {
       const native = hasNativePerms(sel.agent);
-      permissions.hidden = !native;
+      const mode = acpMode();
+      permissions.hidden = !native && !mode;
+      if (mode) {
+        const { chosen, now } = mode.words(sel.options?.[mode.selector.id] || null);
+        const shown = now ? `${now} · ${chosen} chosen` : chosen;
+        permissionWord.textContent = shown;
+        permissions.classList.remove('full', 'unused');
+        permissions.title = `${mode.selector.name}: ${shown}`;
+        permissions.disabled = pending;
+        readOnly.hidden = true;
+        planMode.hidden = true;
+        requestAnimationFrame(fit);
+        return;
+      }
       const approval = sel.approval || 'cli';
       const cliInfo = approval === 'cli' ? cliPermissions(sel.agent) : null;
       const word = approval === 'cli' && cliInfo?.label ? `${cliInfo.label} (CLI)` : (PERMISSION[approval] || PERMISSION.cli);
@@ -647,6 +667,13 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
     };
     function openPermissions() {
       if (pending) return;
+      const mode = acpMode();
+      if (mode) {
+        const picked = sel.options?.[mode.selector.id] || null;
+        poly.ui.menu(permissions, mode.choices(picked).map(item => ({ label: item.label, detail: item.detail, checked: picked === item.value,
+          run: () => saveSelection({ options: { ...(sel.options || {}), [mode.selector.id]: item.value } }) })));
+        return;
+      }
       const lines = PERMISSION_LINE[sel.agent] || {};
       const showFull = poly.store.get('allow-full-access', false) === true || sel.approval === 'full';
       const offered = Object.entries(PERMISSION).filter(([value]) => value !== 'full' || showFull);
@@ -669,13 +696,18 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
       poly.ui.menu(permissions, items);
     }
     const useSettingsDefaults = () => poly.store.get('switch-defaults', 'settings') !== 'cli';
+    // An ACP agent's (not Antigravity's) effort is its own selector's pick in `options`, as in the message box
+    // (`composer.js` `setEffort`, `selectModel`; `model-picker.js` `fitOptions`).
+    const isGenericAcp = id => Boolean(view.isAcp?.(id)) && id !== 'antigravity';
     const settingsDefaultFor = targetAgent => {
       const host = settingsForHost(view.connection?.() || null);
       const agentDef = host?.agentDefaults?.[targetAgent];
       const start = host?.start;
+      const options = { ...(start?.agent === targetAgent ? start.options : null), ...agentDef?.options };
       return {
         model: agentDef?.model ?? (start?.agent === targetAgent ? start.model : null) ?? null,
         effort: agentDef?.effort ?? (start?.agent === targetAgent ? start.effort : null) ?? null,
+        options: Object.keys(options).length ? options : null,
       };
     };
     const pickerComposer = {
@@ -701,12 +733,21 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
         const next = changed
           ? { agent: nextAgent, model: nextModel, effort: nextEffort, speed: null }
           : { agent: nextAgent, model: nextModel, effort: nextEffort };
+        // Another agent's picks: those it had in this chat, else, an ACP agent's, its Settings default's.
+        const before = changed ? session()?.agents?.[nextAgent]?.options : null;
+        const options = !changed ? sel.options : before ? { ...before } : isGenericAcp(nextAgent) && applyDefaults && defaults?.options ? { ...defaults.options } : null;
+        next.options = isGenericAcp(nextAgent) ? picker.fitOptions(nextAgent, nextModel, options, applyDefaults ? defaults?.options : null) : options;
         if (changed) onAgentChange?.(nextAgent);
         return saveSelection(next);
       },
-      setEffort: effort => saveSelection({ effort: effort ?? null }),
+      setEffort: effort => {
+        const key = isGenericAcp(sel.agent) ? picker.effortKey(sel.agent, sel.model) : null;
+        if (key) return saveSelection({ options: { ...(sel.options || {}), [key]: effort || null } });
+        if (isGenericAcp(sel.agent)) return Promise.resolve();
+        return saveSelection({ effort: effort ?? null });
+      },
       setSpeed: speed => saveSelection({ speed: speed ?? null }),
-      setOption: (id, value) => saveSelection({ options: { ...(sel.options || {}), [id]: value } }),
+      setOption: (id, value) => saveSelection({ options: { ...(sel.options || {}), [id]: value ?? null } }),
       focus: () => (rich || input).focus(),
     };
     const pickerView = typeof view.windowsFor === 'function' ? view : over(view, { windowsFor: () => [] });

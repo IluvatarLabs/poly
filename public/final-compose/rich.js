@@ -304,14 +304,35 @@ function splitOrLift(state, dispatch) {
   return move(state, tr => { alignItem(tr); dispatch(tr.scrollIntoView()); });
 }
 const newLine = pm.chainCommands(splitOrLift, pm.baseKeymap.Enter);
-// ⌘B bolds selected text; with nothing selected it is not the box's, and goes on to the page's own ⌘B, Toggle Sidebar, as
-// T3 Code gives its rich message box the chord (`apps/web/src/keybindings.ts` `isRichTextBoldShortcut`: "With no
-// selection an app binding on the chord wins (the sidebar toggle by default)"; `AppSidebarLayout.tsx`). The editor then
-// leaves the key alone (`handleDOMEvents`): ProseMirror's own keydown keeps ⌘B from the page whether it bolds or not
-// (`captureKeyDown` takes ⌘B, ⌘I, ⌘Y and ⌘Z from the browser), and the page's keys are heard after a field that did not
-// take the key (`keys.js`). ⌃B stays the caret's, as a Mac text field's.
+// A chord of the page's commands that means nothing to the box goes past the editor to the page (`keys.js`): Delete
+// Chat's ⇧⌘⌫, Terminal's ⌃`, Send in Background's ⌘⏎, Toggle Sidebar's ⌘B over no selection, Next Tab's ⌃Tab. ProseMirror's
+// own keydown would keep most of them from the page whether it acts on them or not (its `captureKeyDown` takes every
+// Backspace and Enter; its keymap ⌃` and ⌘B), and the page hears keys after the box (`keys.js`). T3 Code's rich box lets a
+// bound app command run the same way (`ComposerPromptEditorTiptap.tsx` `handleDOMEvents.keydown`, `hasCommandForKeyDown`;
+// `keybindings.ts` `isRichTextBoldShortcut`: "With no selection an app binding on the chord wins"). The box keeps its own
+// (`ownChord`): undo and redo, select all and the clipboard, the caret's moves and deletions (an arrow or ⌫ with one of ⌘,
+// ⌥ or ⌃, ⇧ extending the selection; a Mac field's ⌃ letters), a new line (⇧⏎, ⌥⏎), and a mark's chord (⌘B, ⌘I, ⌃`) over
+// selected text.
 const MAC = typeof navigator !== 'undefined' && /Mac|iP(hone|[oa]d)/.test(navigator.platform);
-const boldKey = event => event.code === 'KeyB' && !event.altKey && !event.shiftKey && (MAC ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey);
+const MOVES = new Set(['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown']);
+const EMACS = new Set(['KeyA', 'KeyB', 'KeyD', 'KeyE', 'KeyF', 'KeyH', 'KeyK', 'KeyL', 'KeyN', 'KeyO', 'KeyP', 'KeyT', 'KeyV', 'KeyY']);
+function ownChord(event, selected) {
+  const held = Number(event.metaKey) + Number(event.altKey) + Number(event.ctrlKey);
+  if (MOVES.has(event.key)) return held <= 1;
+  if (event.key === 'Backspace' || event.key === 'Delete') return held <= 1 && !(event.shiftKey && held === 1);
+  if (event.key === 'Enter') return !event.metaKey && !event.ctrlKey;
+  const primary = MAC ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+  if (primary && !event.altKey) {
+    if (['KeyZ'].includes(event.code)) return true;
+    if (!event.shiftKey && ['KeyY', 'KeyA', 'KeyC', 'KeyV', 'KeyX'].includes(event.code)) return true;
+    if (!event.shiftKey && ['KeyB', 'KeyI'].includes(event.code)) return selected;
+  }
+  if (event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
+    if (event.code === 'Backquote') return selected;
+    if (MAC && EMACS.has(event.code)) return true;
+  }
+  return false;
+}
 // Escape belongs to the page, as in the plain textarea: ProseMirror's default selects the parent node and its keydown
 // handler (`captureKeyDown`) swallows the key before it can reach the page's turn-stop handler.
 const { Escape: _parentNode, ...baseKeys } = pm.baseKeymap;
@@ -378,8 +399,15 @@ export function mountRich(textarea, hooks) {
     },
     handleDOMEvents: {
       keydown: (editorView, event) => {
-        if (event.key === 'Escape' && !event.isComposing && event.keyCode !== 229) { hooks.keydown(event); return true; }
-        return boldKey(event) && editorView.state.selection.empty;
+        if (event.isComposing || event.keyCode === 229) return false;
+        if (event.key === 'Escape') { hooks.keydown(event); return true; }
+        // A page command's chord the box has no use for: the composer's own keys first, then the editor leaves it alone,
+        // calling no `preventDefault`, so the page's command runs (above).
+        if ((event.metaKey || event.ctrlKey || event.altKey) && !ownChord(event, !editorView.state.selection.empty) && hooks.appKey?.(event)) {
+          hooks.keydown(event);
+          return true;
+        }
+        return false;
       },
       blur: () => { hooks.blur(); return false; },
       // A file from Finder or from Files is the composer's (`drop` on the box): the editor puts nothing in for it.

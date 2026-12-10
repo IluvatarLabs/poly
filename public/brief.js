@@ -5,7 +5,7 @@
 // The next note can be edited in place before sending (`POST /api/chats/:id/brief` `{ agent, text }`; Reset restores the
 // generated note), and per-chat user notes (`/api/chats/:id/notes`) are included in every switch note. A message sent
 // while the target agent's turn is already running joins that turn without sending a switch note.
-const WHY = { 'no-session': 'no session in this chat yet', 'same-agent': 'it ran the last turn', 'warm-cache': 'its cache is still warm', 'other-agent': 'another agent worked since', 'own-settings': 'back to its own settings', unreadable: "its session's own record could not be read" };
+const WHY = { 'no-session': 'no session in this chat yet', 'same-agent': 'it ran the last turn', return: 'it worked in this chat before', provider: 'it runs on another provider now', 'no-resume': 'it cannot resume its earlier session', 'own-settings': 'back to its own settings' };
 const NOTE = { none: '; nothing is added.', delta: ' and is told what it missed.', full: ' and is told the whole chat.' };
 const size = text => `${Math.max(0.1, new TextEncoder().encode(text).length / 1024).toFixed(1)} KB`;
 

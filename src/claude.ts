@@ -497,7 +497,11 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
   const readTitle = () => {
     if (titled || !session) return;
     titled = true;
-    sdk.getSessionInfo(session, { dir: config.workspace }).then(info => { if (info?.customTitle) title(info.customTitle); }, () => {});
+    // Its transcript is kept under the folder the session began in (`importer.ts` `claudeTranscript`): where the folder's
+    // own lookup finds none, every project folder is searched (no `dir`).
+    const id = session;
+    sdk.getSessionInfo(id, { dir: config.workspace }).then(info => info ?? sdk.getSessionInfo(id))
+      .then(info => { if (info?.customTitle) title(info.customTitle); }, () => {});
   };
   // The turn is over with nothing left that could start another: the worker records its end, then gives the next
   // turn or ends the process. A turn that could have changed what is scheduled and ended without Claude's own stop

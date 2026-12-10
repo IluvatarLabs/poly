@@ -61,6 +61,8 @@ interface SessionCapabilities {
   close?: unknown;
   load?: unknown;
   additionalDirectories?: unknown;
+  /** The protocol's Preview `session/options` (`docs/rfds/session-options.mdx`), with `configOptions` on a session's start. */
+  options?: unknown;
 }
 interface Initialized {
   protocolVersion?: unknown;
@@ -751,6 +753,19 @@ class AcpClient extends EventEmitter {
     this.stop(this.child);
   }
 
+  /** Ends the process at once with every process under it, as at a restart (`endTree`), for a short read Poly started. */
+  async end(): Promise<void> {
+    if (!this.closed) {
+      this.closed = true;
+      for (const entry of this.pending.values()) {
+        clearTimeout(entry.timer);
+        entry.reject(new Error('The agent\'s process has ended.'));
+      }
+      this.pending.clear();
+    }
+    await this.endTree(this.child);
+  }
+
   /**
    * Ends the process being replaced at `initialize` at once, with every process under it. Behind a wrapper that does not
    * `exec` (a script, npm's launcher) the CLI is a grandchild, which a signal to the direct child alone leaves running, its
@@ -899,6 +914,42 @@ export async function listAcpSessions(agent: string, bin: string, args: string[]
 }
 
 /**
+ * An agent's settings read without a chat's session (`src/acp-settings.ts`), in its own process started in `cwd` and
+ * ended with everything under it once read: its `initialize`; where it advertises the protocol's Preview `session/options`
+ * (`sessionCapabilities.options`), that, which "MUST NOT create or resume a session" nor add an entry to `session/list`
+ * (`docs/rfds/session-options.mdx`); else `extension`, a session-free method of the agent's own (Cursor's
+ * `cursor/list_available_models`), its answer as it is; else, only with `probe`, for an agent shown to list no session it
+ * opened and left unused, a `session/new`, never deleted (AGENTS.md lets Poly delete a CLI's session only at the user's
+ * act). `none` where its `initialize` offers none of these; null where it speaks no protocol 1; an agent's refusal is
+ * thrown in its own words.
+ */
+export async function readAcpSettings(agent: string, bin: string, args: string[], cwd: string, { probe = false, extension }: { probe?: boolean; extension?: string } = {}):
+  Promise<{ from: 'options' | 'probe'; selectors: AgentSelector[] } | { from: 'extension'; answer: unknown } | { from: 'none' } | null> {
+  const client = new AcpClient(agent, bin, args, cwd);
+  rejectClientRequests(client);
+  const read = (answer: Opened | null): AgentSelector[] => selectorsOf(
+    Array.isArray(answer?.configOptions) ? answer.configOptions : [],
+    answer?.modes && Array.isArray(answer.modes.availableModes) ? answer.modes : null,
+    answer?.models && Array.isArray(answer.models.availableModels) ? answer.models : null,
+  );
+  try {
+    const init = await client.initialize(15_000);
+    if (init?.protocolVersion !== 1) return null;
+    if (sessionCaps(init).options) return { from: 'options', selectors: read(await client.request<Opened | null>('session/options', { cwd }, 30_000)) };
+    if (extension) return { from: 'extension', answer: await client.request<unknown>(extension, {}, 30_000) };
+    if (!probe) return { from: 'none' };
+    return { from: 'probe', selectors: read(await client.request<Opened | null>('session/new', { cwd, mcpServers: [] }, 30_000)) };
+  } finally {
+    await client.end();
+  }
+}
+
+/** A config option list as the protocol says to read it (`selectorsOf`), for one an agent gives outside a session. */
+export function selectorsIn(configOptions: unknown): AgentSelector[] {
+  return selectorsOf(Array.isArray(configOptions) ? configOptions as ConfigOption[] : [], null, null);
+}
+
+/**
  * Reads an ACP session's conversation history by replaying `session/load`, or verifies the session via `session/resume`
  * when the agent offers resume without replay (such as DeepSeek Harness `dsh`).
  */
@@ -1014,10 +1065,12 @@ export async function forkAcpSession(
 }
 
 /**
- * The selectors as the protocol says to read them: the session's config options where it sends any, and otherwise its
- * `modes` and `models` (`session-config-options.mdx:460-471`); beside config options, a `modes` list where no option of
- * category `mode` is sent, as Pi sends its thinking levels (H8). Only `select` options: Poly advertises no other kind,
- * and one of a kind not known is left out (`:251`). A group of values is read as its values.
+ * The selectors as the protocol says to read them: the session's config options where it sends any, its older `modes`
+ * and `models` then left alone ("If the agent sends configOptions, clients SHOULD use them and ignore modes",
+ * `session-config-options.mdx:8-13`, `:460-471`): Pi sends its thinking levels both ways, which read twice drew one
+ * control twice. An agent that sends no config options, as Hermes, is read by `modes` and `models` (H8). Only `select`
+ * options: Poly advertises no other kind, and one of a kind not known is left out (`:251`). A group of values is read as
+ * its values.
  */
 function selectorsOf(config: ConfigOption[], modes: ModeState | null, models: ModelState | null): AgentSelector[] {
   const list = config.filter(option => option?.type === 'select' && typeof option.id === 'string').map((option): AgentSelector => ({
@@ -1029,13 +1082,14 @@ function selectorsOf(config: ConfigOption[], modes: ModeState | null, models: Mo
       .flatMap(entry => ('options' in entry && Array.isArray(entry.options) ? entry.options : [entry as SelectValue]))
       .map(value => ({ value: String(value.value), name: String(value.name ?? value.value), description: value.description ?? null })),
   }));
-  if (modes && !list.some(selector => selector.category === 'mode')) {
+  if (config.length) return list;
+  if (modes) {
     list.push({
       id: MODES, name: 'Mode', category: 'mode', current: String(modes.currentModeId),
       options: modes.availableModes.map(mode => ({ value: String(mode.id), name: String(mode.name ?? mode.id), description: mode.description ?? null })),
     });
   }
-  if (models && !config.length) {
+  if (models) {
     list.push({
       id: MODELS, name: 'Model', category: 'model', current: String(models.currentModelId),
       options: models.availableModels.map(model => ({ value: String(model.modelId), name: String(model.name ?? model.modelId), description: model.description ?? null })),
@@ -1146,7 +1200,22 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
   let modes: ModeState | null = null;
   let models: ModelState | null = null;
   const current = () => selectorsOf(configOptions, modes, models);
-  const report = () => selectors(current());
+  // `opened`: the report of a new session as it opened, before any pick, which the engine keeps as what the agent runs
+  // with when nothing is picked (`src/acp-settings.ts`, `remember`).
+  const report = (opened = false) => selectors(current(), opened);
+  // What the user picked for a selector, if anything: the model menu's model (an older chat's pick in `options` after it);
+  // an ACP agent's effort in `options` under its thought level's id, which `effort` cannot carry (`log-derive.ts`
+  // `checkSelection` takes Poly's own effort names alone), else `effort`; any other in `options`. For Antigravity, model,
+  // thought level and mode come from the unified controls alone (`input.model`, `input.effort`, `antigravityModeFor`), so
+  // that stale `options` keys cannot hijack them.
+  const picked = (selector: AgentSelector, input: TurnInput): string | undefined => {
+    const pick = input.options?.[selector.id] || undefined;
+    if (selector.category === 'model') return input.model || (isAntigravity ? undefined : pick);
+    if (isAntigravity && selector.category === 'thought_level') return input.effort || undefined;
+    if (isAntigravity && selector.category === 'mode') return antigravityModeFor(input) ?? undefined;
+    if (selector.category === 'thought_level') return pick ?? (input.effort || undefined);
+    return pick;
+  };
   // Each tool call as the agent last reported it, for the turn: a request for permission may name only its id
   // (`tool-calls.mdx:169-171`).
   const calls = new Map<string, Record<string, unknown>>();
@@ -1538,12 +1607,18 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     const caps = sessionCaps(init);
     const roots = config.folders?.length && caps.additionalDirectories
       ? { additionalDirectories: [...config.folders] } : {};
+    // Whether a later process can open this session again: said with each report of the session (below), so that the
+    // engine never asks one that cannot to resume it, and starts a new session instead (`log-derive.ts` `sessionFor`).
+    const canLoad = init.agentCapabilities?.loadSession === true;
+    const canResume = Boolean(caps.resume);
     let opened: Opened | null;
+    // The picks a new session was given as it started, and what `session/options` said it would open with before them.
+    const initial: { configId: string; type: 'id'; value: string }[] = [];
+    const ownValues = new Map<string, string>();
     if (config.sessionId) {
       // Load via `session/load` when advertised, or resume via `session/resume` for agents (such as `dsh`) that expose
-      // `sessionCapabilities.resume` without replay.
-      const canLoad = init.agentCapabilities?.loadSession === true;
-      const canResume = Boolean(caps.resume);
+      // `sessionCapabilities.resume` without replay. A session recorded before its agent's capability was (or an agent
+      // that has stopped offering both) is refused here, in words `providers.ts` takes as a session gone.
       if (!canLoad && !canResume) throw new Error('This agent cannot resume its earlier session: it offers neither session/load nor session/resume.');
       sessionId = config.sessionId;
       replaying = canLoad;
@@ -1555,8 +1630,23 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
         replaying = false;
       }
     } else {
+      // Where the agent takes picks as a session starts (`sessionCapabilities.options`, the protocol's Preview
+      // `docs/rfds/session-options.mdx`), the first turn's go with `session/new` as `configOptions`, in the order its
+      // `session/options` lists them; what it opens with before them is its own (`initialValues`). A value it does not
+      // take it ignores, and `apply` says so as for any agent.
+      if (caps.options && !isAntigravity) {
+        try {
+          const before = await client.request<Opened | null>('session/options', { cwd: config.workspace, ...roots }, STARTUP_MS);
+          const listed = selectorsOf(Array.isArray(before?.configOptions) ? before.configOptions : [], null, null);
+          for (const selector of listed) ownValues.set(selector.id, selector.current);
+          for (const selector of [...listed.filter(item => item.category === 'model'), ...listed.filter(item => item.category !== 'model')]) {
+            const value = picked(selector, config);
+            if (value !== undefined) initial.push({ configId: selector.id, type: 'id', value });
+          }
+        } catch { /* None sent: `apply` gives the picks after the session opens, as for any agent. */ }
+      }
       try {
-        opened = await client.request<Opened | null>('session/new', { cwd: config.workspace, mcpServers: [], ...roots }, STARTUP_MS);
+        opened = await client.request<Opened | null>('session/new', { cwd: config.workspace, mcpServers: [], ...roots, ...(initial.length ? { configOptions: initial } : {}) }, STARTUP_MS);
       } catch (error) {
         throw withSignIn(starting(error), init.authMethods);
       }
@@ -1579,11 +1669,12 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     // Drain notifications received before `sessionId` was assigned (both new and resumed sessions) after `opened` state is populated.
     for (const pending of earlyNotifications.splice(0)) handleNotification(pending);
     if (isKilo && !sawCommands) emitCommands([]);
-    report();
+    report(!config.sessionId && !initial.length);
     // Initial CLI defaults reported by the fresh session, so returning to "Default model", "Default" effort, or
     // "CLI settings" restores them in place without restarting or sticking on an earlier pick.
-    const initialValues = new Map(current().map(selector => [selector.id, selector.current]));
-    let modelDefaultThought = current().find(selector => selector.category === 'thought_level')?.current ?? null;
+    const initialValues = new Map(current().map(selector => [selector.id, ownValues.get(selector.id) ?? selector.current]));
+    const thoughtAtOpen = current().find(selector => selector.category === 'thought_level');
+    let modelDefaultThought = thoughtAtOpen ? initialValues.get(thoughtAtOpen.id) ?? null : null;
     const explicitApplied = new Set<string>();
     const takesImages = init.agentCapabilities?.promptCapabilities?.image === true;
     const buildPrompt = async (text: string, images: string[]): Promise<Record<string, unknown>[]> => [
@@ -1757,32 +1848,44 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
 
     // What the user picked among the agent's selectors, given where it differs from what the session runs with: model
     // first (re-reading selectors afterward, since changing models can add, remove or reset `thought_level`), then the
-    // remaining selectors. For Antigravity, model / thought_level / mode come exclusively from the unified controls
-    // (`input.model`, `input.effort`, `antigravityModeFor`) so stale `options` keys cannot hijack them.
+    // remaining selectors (`picked`). A selector picked before and no longer picked goes back to what the session opened
+    // with (`initialValues`; a thought level to the model's own after a model change), so that "Default" is the agent's own
+    // again without a restart. A pick the session does not offer is said in the chat, once for each value, and left.
+    const told = new Map<string, string>();
+    const unoffered = (selector: AgentSelector, value: string) => {
+      if (told.get(selector.id) === value) return;
+      told.set(selector.id, value);
+      // Its words for the value it runs, without its selector's name before them (pi-acp's "Thinking: medium").
+      const named = selector.options.find(option => option.value === selector.current)?.name ?? selector.current;
+      const now = named.toLowerCase().startsWith(`${selector.name.toLowerCase()}: `) ? named.slice(selector.name.length + 2) : named;
+      const what = selector.name.toLowerCase();
+      event({ type: 'relay.notice', text: `${config.name ?? 'The agent'} doesn't offer ${what} “${value}” here; it runs “${now || 'its own'}”.`, displayOnly: true });
+    };
+    // A pick for a setting the session has none of (an effort kept from a model that had one): said once, by the name the
+    // session last gave that setting, else its id.
+    const seen = new Map<string, string>();
+    const missing = (id: string, value: string) => {
+      if (told.get(id) === value) return;
+      told.set(id, value);
+      const what = (seen.get(id) ?? id).toLowerCase();
+      event({ type: 'relay.notice', text: `${config.name ?? 'The agent'} has no ${what} setting here, so “${value}” isn't used.`, displayOnly: true });
+    };
     const apply = async (input: TurnInput) => {
-      const picks = input.options;
+      for (const selector of current()) seen.set(selector.id, selector.name);
       const desired = (selector: AgentSelector): { value: string | undefined; explicit: boolean } => {
-        if (isAntigravity && selector.category === 'model') {
-          if (input.model) return { value: input.model, explicit: true };
-          return { value: explicitApplied.has(selector.id) ? initialValues.get(selector.id) : undefined, explicit: false };
-        }
-        if (isAntigravity && selector.category === 'thought_level') {
-          if (input.effort) return { value: input.effort, explicit: true };
-          return { value: explicitApplied.has(selector.id) ? (modelDefaultThought ?? initialValues.get(selector.id)) : undefined, explicit: false };
-        }
-        if (isAntigravity && selector.category === 'mode') {
-          const target = antigravityModeFor(input);
-          if (target) return { value: target, explicit: true };
-          return { value: explicitApplied.has(selector.id) ? initialValues.get(selector.id) : undefined, explicit: false };
-        }
-        if (picks?.[selector.id] !== undefined) return { value: picks[selector.id], explicit: true };
-        if (selector.category === 'model' && input.model) return { value: input.model, explicit: true };
-        if (selector.category === 'thought_level' && input.effort) return { value: input.effort, explicit: true };
-        return { value: undefined, explicit: false };
+        const value = picked(selector, input);
+        if (value !== undefined) return { value, explicit: true };
+        const back = selector.category === 'thought_level' ? (modelDefaultThought ?? initialValues.get(selector.id)) : initialValues.get(selector.id);
+        return { value: explicitApplied.has(selector.id) ? back : undefined, explicit: false };
       };
       const applyOne = async (selector: AgentSelector): Promise<boolean> => {
         const { value, explicit } = desired(selector);
-        if (value === undefined || !selector.options.some(option => option.value === value)) return false;
+        if (value === undefined) return false;
+        if (!selector.options.some(option => option.value === value)) {
+          if (explicit) unoffered(selector, value);
+          return false;
+        }
+        told.delete(selector.id);
         const changed = selector.current !== value;
         if (changed) await setOption(selector.id, value);
         if (explicit) explicitApplied.add(selector.id);
@@ -1794,7 +1897,7 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
         if (!now) continue;
         const modelChanged = await applyOne(now);
         if (modelChanged) {
-          // Changing models resets `thought_level` to the new model's own default; capture it before applying `input.effort`.
+          // Changing models resets `thought_level` to the new model's own default; capture it before applying the effort.
           const thought = current().find(selector => selector.category === 'thought_level');
           modelDefaultThought = thought?.current ?? null;
           if (thought) explicitApplied.delete(thought.id);
@@ -1803,6 +1906,13 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
       for (const id of current().filter(selector => selector.category !== 'model').map(selector => selector.id)) {
         const now = current().find(selector => selector.id === id);
         if (now) await applyOne(now);
+      }
+      if (isAntigravity) return;
+      const after = current();
+      for (const selector of after) seen.set(selector.id, selector.name);
+      if (input.model && !after.some(selector => selector.category === 'model')) missing('model', input.model);
+      for (const [id, value] of Object.entries(input.options ?? {})) {
+        if (value && !after.some(selector => selector.id === id)) missing(id, value);
       }
     };
     // One turn: the user's picks, then the prompt. It ends as the agent's answer to the prompt says
@@ -1884,8 +1994,8 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
 
     let sessionReadyAt: string | null = new Date().toISOString();
     for (let next: TurnInput | null = config; next !== null;) {
-      // Each turn reports the session it runs on, which is open from here on.
-      event({ type: 'acp', session_id: session });
+      // Each turn reports the session it runs on, which is open from here on, and whether a later process could open it.
+      event({ type: 'acp', session_id: session, ...(canLoad || canResume ? {} : { unresumable: true as const }) });
       metadata({ transport: 'acp', ...(sessionReadyAt ? { sessionReadyAt } : {}) });
       sessionReadyAt = null;
       const failure: Error | null = await Promise.race([turn(next), dead]);

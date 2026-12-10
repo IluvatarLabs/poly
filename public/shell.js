@@ -509,12 +509,15 @@ shell.columns.items = chatId => (shell.chatTabs.onScreen(chatId) || !shell.chatS
   : [{ label: 'Open to the side', run: () => shell.chatTabs.openToSide(chatId) }]);
 
 // ---- Empty window ----------------------------------------------------------------------------------------------------
-// Welcome screen shown when no projects exist: Add project button, Import projects…, and drag-and-drop folder target.
+// Welcome screen shown when no projects exist: Open Folder… (⌘O), New Project…, Import projects…, and drag-and-drop
+// folder target.
 const welcome = document.getElementById('welcome');
-const openFolder = el('button', { type: 'button', class: 'btn btn-primary', onclick: () => poly.commands.run('project.add') }, icon('folder'), 'Add project');
-titled.push({ node: openFolder, label: 'Add project', command: 'project.add' });
+const openFolder = el('button', { type: 'button', class: 'btn btn-primary', onclick: () => poly.commands.run('project.add') }, icon('folder'), 'Open Folder…');
+titled.push({ node: openFolder, label: 'Open Folder…', command: 'project.add' });
 welcome.append(el('h1', { class: 'welcome-title' }, 'Add a project to start'),
-  el('div', { class: 'welcome-actions' }, openFolder, el('button', { type: 'button', class: 'btn', onclick: () => importProjects() }, icon('import'), 'Import projects…')));
+  el('div', { class: 'welcome-actions' }, openFolder,
+    el('button', { type: 'button', class: 'btn', onclick: () => poly.commands.run('project.new-folder') }, icon('plus'), 'New Project…'),
+    el('button', { type: 'button', class: 'btn', onclick: () => importProjects() }, icon('import'), 'Import projects…')));
 let listed = false;
 // Show the empty screen only when no projects exist and no non-chat tab (e.g. a resumed History session) is open.
 function renderEmpty() {
@@ -550,22 +553,87 @@ function loadPolyUi() {
   uiBundle ||= import('./ui/poly-ui.js').catch(error => { uiBundle = null; throw error; });
   return Promise.all([uiBundle, uiStyle]).then(([mod]) => mod);
 }
+// One viewer of the one helper, shown as Codex shows a chat's computer use (its preview `shown` for the chat whose step
+// uses it, held for that chat while the person is on another, never taking the focus): by itself only for a chat Poly
+// started (`status.chat`), beside that chat, behind whatever a pane it joins shows, and not again in a session in which
+// the person closed it. The status bar's CUA, a computer-use step's Live view and ⌘K open it at the person's act.
 const CUA_TAB_ID = 'cua:live';
-let cuaWasActive = false;
-async function openCuaViewer({ pane = null, front = true, title = 'Live CUA' } = {}) {
+// The latest live status: `chat` the chat whose agent acts (the engine's, from the process that acted, `cua-stream.ts`).
+let cuaStatus = null;
+// The session of computer use followed (its `startedAt`), and the session in which the person closed the viewer.
+let cuaSession = null;
+let cuaClosed = null;
+const cuaTitle = () => (cuaStatus?.active && cuaStatus.target ? `Live CUA · ${cuaStatus.target}` : 'Live CUA');
+const cuaHome = chat => (chat ? shell.chatSummary(chat)?.sideParent || chat : null);
+const cuaInView = () => poly.tabs.list().some(tab => tab.id === CUA_TAB_ID);
+// Opens the viewer beside `chat` (by default the chat whose agent acts now; a side chat's by its main chat), in that chat's
+// panes. At the person's act (`itself` false): in front of its pane, that chat opened first where it is not on screen, as
+// its row opens it, and beside the chat on screen where no chat is known (an agent Poly did not start) and for Reopen Closed
+// Tab. By itself: only where that chat is on screen, behind the tab in front of a pane it joins. Open in other panes, the
+// one viewer moves here, but by itself never one the person pinned there. It never takes the focus.
+async function openCuaViewer({ chat, itself = false } = {}) {
+  if (!cuaStatus) {
+    const read = await poly.get('/api/cua/status').catch(() => null);
+    cuaStatus ??= read;
+  }
+  if (chat === undefined) chat = cuaStatus?.active ? cuaStatus.chat || null : null;
   const mod = await loadPolyUi();
   const cuaApi = { get: poly.get, post: poly.post, on: poly.on, toast: poly.ui.toast };
-  return poly.tabs.open({
+  const home = cuaHome(chat);
+  let tabs = home ? shell.chatTabs.tabsOf(home) : null;
+  if (itself && !tabs) return null;
+  if (home && !tabs && shell.chatSummary(home)) {
+    await poly.openChat(home);
+    tabs = shell.chatTabs.tabsOf(home);
+  }
+  tabs ||= poly.tabs;
+  if (!itself) cuaClosed = null;
+  if (poly.tabs.has(CUA_TAB_ID) && !cuaInView()) {
+    if (itself && poly.tabs.isPinned(CUA_TAB_ID)) return null;
+    await poly.tabs.close(CUA_TAB_ID, { forget: true });
+  }
+  const id = tabs.open({
     id: CUA_TAB_ID,
     kind: 'cua',
-    title,
+    title: cuaTitle(),
     tooltip: 'Live Computer & Browser Use',
-    pane,
-    front,
+    place: 'right',
+    front: !itself,
+    ...(itself ? { room: false } : {}),
     mount: host => mod.mountCuaViewer(host, cuaApi),
-    reopen: () => openCuaViewer({ front: true }),
+    // The person's close: no opening by itself again until this session of computer use ends.
+    closing: () => { if (cuaStatus?.active) cuaClosed = cuaSession; },
+    reopen: () => openCuaViewer({ chat: null }),
+  });
+  drawCuaTab();
+  return id;
+}
+function drawCuaTab() {
+  if (!poly.tabs.has(CUA_TAB_ID)) return;
+  const active = Boolean(cuaStatus?.active);
+  const paused = Boolean(cuaStatus?.paused);
+  poly.tabs.update(CUA_TAB_ID, {
+    title: cuaTitle(),
+    tooltip: cuaStatus?.pauseReason || cuaStatus?.lastAction || 'Live Computer & Browser Use',
+    busy: active && !paused,
+    warning: active && paused,
   });
 }
+// Where a chat Poly started acts, the viewer comes beside that chat by itself: at a status while that chat is on screen,
+// else when the person opens it while it still acts (`route`), in a session in which they have not closed the viewer.
+function cuaArrives() {
+  const home = cuaHome(cuaStatus?.active ? cuaStatus.chat : null);
+  if (!home || !cuaSession || cuaClosed === cuaSession || cuaInView() || !shell.chatTabs.tabsOf(home)) return;
+  openCuaViewer({ chat: cuaStatus.chat, itself: true }).catch(shell.fail);
+}
+// A status: the viewer, where it is open, says it; then it may come by itself.
+function followCua(status) {
+  cuaStatus = status;
+  drawCuaTab();
+  cuaSession = status.active ? status.startedAt || 'active' : null;
+  cuaArrives();
+}
+poly.on('route', cuaArrives);
 
 // ---- Views and tabs --------------------------------------------------------------------------------------------------
 function registerCommands() {
@@ -675,21 +743,10 @@ poly.on('connection', () => renderHeader());
 poly.on('tabs', () => { renderEmpty(); renderHeader(); fit(); });
 poly.on('cua', event => {
   const status = event?.status || event;
-  const active = Boolean(status?.active);
-  const paused = Boolean(status?.paused);
-  const label = status?.target ? `Live CUA · ${status.target}` : 'Live CUA';
-  if (active && !cuaWasActive && !poly.tabs.has(CUA_TAB_ID)) {
-    openCuaViewer({ front: true, title: label }).catch(shell.fail);
-  } else if (poly.tabs.has(CUA_TAB_ID)) {
-    poly.tabs.update(CUA_TAB_ID, {
-      title: active ? label : 'Live CUA',
-      tooltip: status?.pauseReason || status?.lastAction || 'Live Computer & Browser Use',
-      busy: active && !paused,
-      warning: active && paused,
-    });
-  }
-  cuaWasActive = active;
+  if (status && typeof status === 'object') followCua(status);
 });
+// A session already running as the page loads is followed as one that starts now.
+shell.ready.then(() => poly.get('/api/cua/status')).then(status => { if (status && typeof status === 'object' && !cuaStatus) followCua(status); }, () => {});
 poly.on('keys', () => { drawTitles(); renderHeader(); });
 drawTitles();
 renderHeader();

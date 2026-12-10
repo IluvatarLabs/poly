@@ -27,6 +27,10 @@
 // the Mac's engine is its app. The engine is told its connection (a project's id then hashes it in) and connects to no
 // machine. A line with no method, the Mac's `{}` every 5 s, is not answered; 60 s after the last line it received the host
 // ends as when its input ends, as Herdr's bridge closes after a minute with no traffic (`src/platform/remote_bridge.rs:8`).
+// Each line it hears is marked on the lock's holder file (`src/lock.ts`, `heard`), so that a new engine there can tell
+// it from an engine whose Mac is gone; one that finds the lock held by such an engine ends it and takes its place
+// (`endStaleHolder`), and one held by an engine a Mac is using, or by another Mac's whose ssh session lives, refuses, in
+// words naming it.
 // Once its engine holds that machine's lock, it removes the other versions under `~/.poly/engine/` and `~/.poly/node/`.
 import fs from 'node:fs';
 import os from 'node:os';
@@ -99,7 +103,8 @@ function removeOtherVersions(): void {
 }
 
 import { eachLine } from '../src/final-machines/lines.ts';
-function main(): void {
+const { FolderInUse, closing: closingHolder, endStaleHolder, heard: heardHolder } = await import('../src/lock.ts');
+async function main(): Promise<void> {
   const dataDir = process.env.POLY_DATA || path.join(os.homedir(), '.poly');
   const flag = process.argv.indexOf('--remote');
   const remote = flag >= 0 ? process.argv[flag + 1] : undefined;
@@ -108,15 +113,35 @@ function main(): void {
     process.exitCode = 2;
     return;
   }
+  const open = () => openEngine(remote ? { dataDir, remote } : { dataDir });
   let engine: Engine;
   try {
-    engine = openEngine(remote ? { dataDir, remote } : { dataDir });
+    engine = open();
   } catch (error) {
-    // The lock's refusal, or the file that could not be read, in the engine's words; nothing went to stdout.
-    console.error((error as Error).message);
-    process.exitCode = 1;
-    return;
+    // The lock's refusal, or the file that could not be read, in the engine's words; nothing went to stdout. On another
+    // machine, the lock held by an earlier engine of this account's whose Mac is gone: that one is ended and this one
+    // takes its place; held by one a Mac is using, or by a Poly run there, the words name it (`src/remote.ts` reads
+    // "Another Poly is using" in them, and tries again by itself).
+    if (!remote || !(error instanceof FolderInUse)) {
+      console.error((error as Error).message);
+      process.exitCode = 1;
+      return;
+    }
+    const held = await endStaleHolder(error.folder, remote);
+    console.error(held.words);
+    if (!held.freed) {
+      process.exitCode = 1;
+      return;
+    }
+    try {
+      engine = open();
+    } catch (again) {
+      console.error((again as Error).message);
+      process.exitCode = 1;
+      return;
+    }
   }
+  const root = fs.realpathSync(path.resolve(dataDir));
 
   async function answer(request: Record<string, unknown>): Promise<Reply> {
     try {
@@ -198,9 +223,12 @@ function main(): void {
   // The app has gone (its input ended, or a write to it failed), or it asks the engine to end. Reading stops, every
   // running turn stops and its processes are waited for, so no agent is left; then the process exits once every line
   // written has gone out (`process.exit` alone would drop what the pipe has not taken: Node's `process.exit`
-  // documentation). When the app itself has gone nothing reads the pipe, so that moment never comes: the process then
-  // ends by itself, with nothing left to wait for. The same signal a second time finds no listener and ends the
-  // process at once.
+  // documentation). Where nothing reads the pipe any more (an app gone, an ssh channel that stalled), a line it has not
+  // taken holds the process open for good, so it exits 3 s after its engine closed whatever the pipe has taken: by then
+  // every process of its own has ended and the lock is let go. SIGTERM stays handled until the process exits, so that a
+  // second one (two new engines there ending this one at once, `src/lock.ts`, `endStaleHolder`) cannot cut the shutdown
+  // short and lose its turns' ends; what does not end in time is ended by SIGKILL. A second SIGINT (a terminal's ^C
+  // again) finds no listener and ends the process at once.
   let closing = false;
   // On another machine, shut down 60 s after the last line from the Mac, armed once the engine is ready.
   let idle: NodeJS.Timeout | null = null;
@@ -208,6 +236,8 @@ function main(): void {
     if (closing) return;
     closing = true;
     if (idle) clearTimeout(idle);
+    // A new engine there waits for this one to end rather than refusing (`src/lock.ts`, `endStaleHolder`).
+    closingHolder(root);
     process.stdin.destroy();
     let code = 0;
     try {
@@ -217,6 +247,7 @@ function main(): void {
       code = 1;
     }
     stdout.end(() => process.exit(code));
+    setTimeout(() => process.exit(code), 3_000);
   };
 
   stdout.on('error', shutdown);
@@ -230,7 +261,7 @@ function main(): void {
   eachLine(process.stdin, line => { heard(); handle(line).catch(error => console.error('A request could not be answered:', error)); });
   process.stdin.on('end', shutdown).on('error', shutdown);
   process.once('SIGINT', shutdown);
-  process.once('SIGTERM', shutdown);
+  process.on('SIGTERM', shutdown);
 
   // Idle shutdown counts the lines that reached this engine, not only those it has handled. The timer is libuv's, which runs
   // before the input waiting in the pipe is read; so after a request that held the event loop past 60 s, it would end an
@@ -238,9 +269,15 @@ function main(): void {
   // it) and comes only if no line came; a line re-arms the timer. Herdr's bridge counts what its reader takes off the
   // link, on a thread of its own (`src/platform/remote_bridge.rs:29-55`, `:82-88`).
   let received = 0;
+  let marked = 0;
   function heard(): void {
     received += 1;
     idle?.refresh();
+    // At most once each 4 s: with the Mac's line every 5 s, a holder a Mac is using reads as heard within 9 s.
+    if (remote && Date.now() - marked >= 4_000) {
+      marked = Date.now();
+      heardHolder(root);
+    }
   }
   function quiet(): void {
     const before = received;
@@ -248,4 +285,4 @@ function main(): void {
   }
 }
 
-main();
+await main();

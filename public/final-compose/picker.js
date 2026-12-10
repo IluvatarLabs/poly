@@ -1,17 +1,15 @@
 // Lazy-loaded menus for the model picker: the effort/speed menu, recent models (⌃⌘M), and `@` model mentions.
 // `model-picker.js` imports this module on first use.
-import { effortWord } from '../model-picker.js';
-
-export function pickerParts({ view, composer, heading, effort, levels, speeds, poly, agents, show, trigger, ordered, rowsOf, rowFor, nameOf, idOf, choose, wordsOf }) {
+export function pickerParts({ view, composer, heading, effort, levels, speeds, poly, agents, show, trigger, ordered, rowsOf, rowFor, nameOf, idOf, choose, wordsOf, effortName }) {
   // Effort and speed menu (pointer or keyboard): Default first, then each effort level (current ticked), followed by
   // available service tiers (Standard with `Selection.speed` null, then each CLI-advertised speed). Anchored at the
   // effort button, or at the target element when opened via `/reasoning`.
   function openEffort(anchor = effort) {
-    const { list: shown, offered, standard } = levels();
+    // `current` and `word`: the level picked and a level's name, an ACP agent's its own (`model-picker.js` `levels`).
+    const { list: shown, offered, standard, current, word } = levels();
     const fast = speeds();
     if ((!offered && !fast.offered) || composer.locked() || composer.off()) return;
-    const current = composer.selection().effort || null;
-    const defaultLabel = standard ? `Default (${effortWord(standard)})` : 'Default';
+    const defaultLabel = standard ? `Default (${word(standard)})` : 'Default';
     const items = offered ? [{ value: null, label: defaultLabel }, ...shown].map(item => ({ label: item.label, checked: current === item.value, run: () => composer.setEffort(item.value) })) : [];
     if (fast.offered) {
       const speed = composer.selection().speed || null;
@@ -32,7 +30,7 @@ export function pickerParts({ view, composer, heading, effort, levels, speeds, p
       // A combination of model, effort and speed, as the Codex app's are (`composer.recentModelConfigurations`): the
       // effort said, "Default" for none, as the effort control says it, so that two of one model are told apart (a row
       // whose model is the default already says "Default" once).
-      detail: [item.effort ? effortWord(item.effort) : item.model && 'Default', item.speed].filter(Boolean).join(' · '),
+      detail: [item.effort ? effortName(item.agent, item.model, item.effort) : item.model && 'Default', item.speed].filter(Boolean).join(' · '),
       disabled: view.chat()?.status === 'running' && item.agent !== composer.selection().agent,
       run: async () => {
         await composer.selectModel(item.agent, item.model);

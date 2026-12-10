@@ -147,6 +147,20 @@
 #sidebar .activity-count[data-tone="warn"] { background: var(--warn); }
 /* Filter, with the count of filters on at its corner (Orca's `SidebarFilter.tsx`). */
 #sidebar .filter-button { position: relative; }
+/* The filter field above the list (T3 Code's sidebar search field): a quiet well on the view switch's ground, with the
+   view switch's muted words, its edge drawn while it holds the caret. */
+#sidebar .filter-box {
+  display: flex; align-items: center; gap: var(--space-2); flex: none; height: 28px; margin: var(--space-1) var(--space-3) 2px; padding: 0 2px 0 var(--space-2);
+  border: 1px solid transparent; border-radius: var(--radius-md); background: var(--hover); color: var(--fg-muted); cursor: text;
+}
+#sidebar .filter-box:focus-within { border-color: var(--focus); }
+#sidebar .filter-box > .icon { flex: none; width: 14px; height: 14px; }
+#sidebar .filter-input { flex: 1; min-width: 0; height: 100%; padding: 0; border: 0; background: transparent; color: var(--fg); font-size: var(--text-sm); }
+#sidebar .filter-input::placeholder { color: var(--fg-muted); opacity: 1; }
+#sidebar .filter-input:focus-visible { outline: none; }
+#sidebar .filter-input::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }
+#sidebar .filter-box .icon-btn { flex: none; width: 22px; height: 22px; }
+#sidebar .filter-box .icon-btn .icon { width: 12px; height: 12px; }
 #sidebar .filter-count {
   position: absolute; top: -3px; right: -3px; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px; background: var(--primary); color: var(--on-primary);
   font-size: var(--text-xs); font-weight: var(--weight-medium); line-height: 16px; text-align: center; font-variant-numeric: tabular-nums;
@@ -185,22 +199,12 @@
 #sidebar .active-pill .icon-activity { width: 13px; height: 13px; color: var(--link); }
 #sidebar .active-pill .agent-mark { width: 14px; height: 14px; }
 #sidebar .active-pill-words { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-#sidebar .active-pill-split { padding: 0; gap: 0; overflow: hidden; }
-#sidebar .active-pill-main {
-  display: inline-flex; align-items: center; gap: 5px; min-width: 0; height: 100%; padding: 0 4px 0 var(--space-2);
-  border: 0; background: transparent; color: inherit; font: inherit; white-space: nowrap; overflow: hidden;
-}
-#sidebar .active-pill-x {
-  display: inline-grid; place-items: center; flex: none; width: 20px; height: 100%; padding: 0;
-  border: 0; background: transparent; color: var(--fg-muted);
-}
-#sidebar .active-pill-x:hover { color: var(--fg-strong); background: color-mix(in srgb, var(--fg) 8%, transparent); }
 #sidebar .active-clear {
   height: 24px; padding: 0 6px; border: 0; border-radius: var(--radius-sm); background: transparent;
   color: var(--fg-muted); font-size: var(--text-sm); font-weight: var(--weight-medium); white-space: nowrap;
 }
 #sidebar .active-clear:hover { background: var(--hover); color: var(--fg-strong); }
-/* Stay-open Filter popover (`popover="auto"`): search input, live state/agent/tag/scope pills, and footer Clear all. */
+/* Stay-open Filter popover (`popover="auto"`) under the filter field: live state/agent/tag/scope pills, footer Clear all. */
 .filter-pop {
   position: fixed; inset: auto; margin: 0; max-height: calc(100vh - 24px); overflow-y: auto; overscroll-behavior: contain;
   padding: var(--space-2); border: 1px solid var(--border-strong); border-radius: var(--radius-menu);
@@ -208,17 +212,6 @@
   --mark-ground: var(--overlay-bg);
 }
 .filter-pop:popover-open { display: flex; flex-direction: column; gap: var(--space-2); }
-.filter-pop-search {
-  display: flex; align-items: center; gap: var(--space-1); height: var(--control); padding: 0 var(--space-1) 0 var(--space-2);
-  border: 1px solid var(--input-border); border-radius: var(--radius-md); background: var(--input-bg);
-}
-.filter-pop-search:focus-within { border-color: var(--focus); }
-.filter-pop-search > .icon { flex: none; width: 14px; height: 14px; color: var(--fg-muted); }
-.filter-pop-input { flex: 1; min-width: 0; height: 100%; padding: 0; border: 0; background: transparent; color: var(--fg); font-size: var(--text-sm); }
-.filter-pop-input:focus-visible { outline: none; }
-.filter-pop-input::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }
-.filter-pop-search .icon-btn { flex: none; width: 22px; height: 22px; }
-.filter-pop-search .icon-btn .icon { width: 12px; height: 12px; }
 .filter-pop-body { display: flex; flex-direction: column; gap: var(--space-2); }
 .filter-pop-section { display: flex; flex-direction: column; gap: 6px; }
 .filter-pop-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
@@ -674,14 +667,16 @@
 #sidebar .pinned-project-group .chat-row { padding-left: calc(var(--nest) + var(--space-6) + var(--space-2)); }
 #sidebar .pinned-project-group .chat-row .chat-mark { left: calc(var(--nest) + var(--space-2)); }
 
-/* ---- Remote folder browser ----------------------------------------------------------------------------------------- */
-/* The path's field with "Go to parent folder" before it, and under them that folder's folders, a list of a fixed height
-   so that the dialog keeps its size from one folder to the next. */
-.remote-folder .folder-path { display: flex; align-items: center; gap: var(--space-1); }
-.remote-folder .folder-path .input { flex: 1; min-width: 0; }
-.remote-folder .folder-list { height: 280px; max-height: 40vh; }
-.remote-folder .folder-row { width: 100%; border: 0; background: transparent; color: var(--fg); text-align: left; }
-.remote-folder .folder-row > .icon { flex: none; color: var(--fg-muted); }
+/* ---- Poly's folder browser (`final-projects/dialogs.js` `folderBrowser`) ------------------------------------------- */
+/* Up and Home before the path's field, and under them that folder's folders, a list of a fixed height so that the
+   dialog keeps its size from one folder to the next; the row the arrow keys highlight in the list's selected colour. */
+.folder-browser .folder-path { display: flex; align-items: center; gap: var(--space-1); }
+.folder-browser .folder-path .input { flex: 1; min-width: 0; }
+.folder-browser .folder-list { height: 280px; max-height: 40vh; }
+.folder-browser .folder-row { color: var(--fg); cursor: default; }
+.folder-browser .folder-row > .icon { flex: none; color: var(--fg-muted); }
+.folder-browser .folder-row[aria-selected="true"] { background: var(--active); }
+.folder-browser .setting-hint { margin: 0; overflow-wrap: anywhere; }
 
 /* ---- The Tags dialog ----------------------------------------------------------------------------------------------- */
 .tags-dialog .tag-rows { display: flex; flex-direction: column; gap: 2px; }

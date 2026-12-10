@@ -25,6 +25,7 @@ export interface HistoryHost {
   entries: Map<string, ChatEntry>;
   procs: Set<Proc>;
   holderFor: (folder: string, real?: string | null) => StoredProject | undefined;
+  holderResolver: () => (folder: string, real?: string | null) => StoredProject | undefined;
   idOf: (project: StoredProject) => string;
   projectOf: (entry: ChatEntry) => string;
   title: (entry: ChatEntry) => string;
@@ -121,11 +122,14 @@ export class HistoryService {
     return this.heldRead;
   }
 
-  checkSession(session: unknown): { agent: HistoryAgent; id: string; folder: string } {
+  // `folderless`: also a Claude session whose folder is unknown, named with folder '' (History's "Folder unknown"), for
+  // what needs none: its preview, its log, and its deletion, which Claude's own functions find by its ID alone.
+  checkSession(session: unknown, { folderless = false }: { folderless?: boolean } = {}): { agent: HistoryAgent; id: string; folder: string } {
     const given = session as { agent?: unknown; id?: unknown; folder?: unknown } | null;
     if (!given || typeof given !== 'object' || typeof given.agent !== 'string' || !this.host.agentLaunch(given.agent).known || typeof given.id !== 'string' || !given.id || given.id.length > 200) {
       throw invalid('Name a known agent session.');
     }
+    if (folderless && given.agent === 'claude' && given.folder === '') return { agent: given.agent, id: given.id, folder: '' };
     if (typeof given.folder !== 'string' || !path.isAbsolute(given.folder)) throw invalid('Give the session\'s folder as an absolute path.');
     return { agent: given.agent, id: given.id, folder: given.folder };
   }
@@ -137,28 +141,28 @@ export class HistoryService {
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
-  async historySessions(agent: HistoryAgent, options: { scripted?: boolean; kept?: boolean; fresh?: boolean } = {}): Promise<HistorySession[]> {
+  async historySessions(agent: HistoryAgent, options: { kept?: boolean; fresh?: boolean } = {}): Promise<HistorySession[]> {
     const launch = this.host.agentLaunch(agent);
     if (!launch.known) throw invalid(`Unknown agent "${agent}".`);
     const acp = this.acpFor(agent);
     if (!CORE_HISTORY.has(agent) && !acp && options?.kept !== true) return [];
-    const scripted = options?.scripted === true;
-    const key = scripted ? `${agent}:scripted` : agent;
-    let listing = this.listed.get(key) ?? this.listed.get(agent) ?? { sessions: [], looks: {} };
+    let listing = this.listed.get(agent) ?? { sessions: [], looks: {} };
     let held: Map<string, string>;
     if (options?.kept === true) held = await this.heldSessions();
     else {
-      const cacheKey = `history:${agent}:${scripted ? '1' : '0'}`;
       [held, listing] = await Promise.all([
         this.heldSessions(),
-        this.host.reader.cachedRead(cacheKey, () => this.host.reader.read('history', agent, { scripted, fresh: options?.fresh === true, acp }), { fresh: options?.fresh === true }),
+        this.host.reader.cachedRead(`history:${agent}`, () => this.host.reader.read('history', agent, { fresh: options?.fresh === true, acp }), { fresh: options?.fresh === true }),
       ]);
-      this.listed.set(key, listing);
+      this.listed.set(agent, listing);
     }
+    // The projects' folders resolved once for the whole listing, and each session folder's project found once.
+    const holderFor = this.host.holderResolver();
     const answer = listing.sessions.map((session): HistorySession => {
-      const look = listing.looks[session.folder] as { real?: string | null; main?: string | null } | undefined;
+      // A session whose folder is unknown (Claude's, `listAllSessions`) has no folder to look at, nor a project.
+      const look = session.folder === null ? undefined : listing.looks[session.folder] as { real?: string | null; main?: string | null } | undefined;
       const gone = look !== undefined && look.real === null;
-      const holder = this.host.holderFor(session.folder, look?.real ?? null) ?? (look?.main ? this.host.holderFor(look.main) : undefined);
+      const holder = session.folder === null ? undefined : holderFor(session.folder, look?.real ?? null) ?? (look?.main ? holderFor(look.main) : undefined);
       const chat = held.get(session.id) ?? null;
       const holding = chat !== null && !ofSession(this.host.entries.get(chat) ?? { meta: {} }) ? chat : null;
       return { ...session, title: ownWords(session.title), project: holder ? this.host.idOf(holder) : null, chat: holding, gone };
@@ -183,16 +187,11 @@ export class HistoryService {
   }
 
   private listedSession(session: { agent: HistoryAgent; id: string }): (HistorySession & { log?: string | null }) | undefined {
-    for (const [key, listing] of this.listed) {
-      if (!key.startsWith(session.agent)) continue;
-      const found = listing.sessions.find(item => item.id === session.id);
-      if (found) return found as HistorySession & { log?: string | null };
-    }
-    return undefined;
+    return this.listed.get(session.agent)?.sessions.find(item => item.id === session.id) as (HistorySession & { log?: string | null }) | undefined;
   }
 
   async deleteSession(session: { agent: HistoryAgent; id: string; folder: string }): Promise<void> {
-    const { agent, id, folder } = this.checkSession(session);
+    const { agent, id, folder } = this.checkSession(session, { folderless: true });
     if (!CORE_HISTORY.has(agent)) throw invalid(`Poly cannot delete ${this.host.name(agent)} sessions. Delete them from ${this.host.name(agent)} directly.`);
     const live = new Set([...this.host.procs].filter(proc => proc.agent === agent && !proc.exiting).map(proc => proc.chat));
     const holders = [...this.host.entries.values()].filter(entry => (entry.run?.agent === agent || live.has(entry.id)) && stateOf(derive(this.host.load(entry)), agent).session === id);
@@ -221,7 +220,7 @@ export class HistoryService {
   }
 
   async revealSessionLog(session: { agent: HistoryAgent; id: string; folder: string }): Promise<void> {
-    const { agent, id } = this.checkSession(session);
+    const { agent, id } = this.checkSession(session, { folderless: true });
     const log = this.listedSession({ agent, id })?.log;
     if (typeof log !== 'string' || !path.isAbsolute(log) || !fs.existsSync(log)) throw new PolyError('not-found', "This session's file was not found. Refresh History.");
     try {
@@ -232,7 +231,7 @@ export class HistoryService {
   }
 
   async historyPreview(session: { agent: HistoryAgent; id: string; folder: string }): Promise<{ lastMessage: string | null; lastReply: string | null }> {
-    const { agent, id, folder } = this.checkSession(session);
+    const { agent, id, folder } = this.checkSession(session, { folderless: true });
     const { messages } = await this.host.reader.read('readSession', agent, id, folder, this.acpFor(agent));
     const lastReply = messages.findLast(message => message.role === 'assistant')?.text ?? null;
     return { lastMessage: messages.findLast(message => message.role === 'user')?.text ?? null, lastReply: lastReply === null ? null : lastReply.slice(0, 400) };

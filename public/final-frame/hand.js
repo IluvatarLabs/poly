@@ -1,6 +1,6 @@
 // Interactive overlays loaded lazily on first use (`core.js` `hand`): modal dialogs, context menus, tab menus
 // (rename, pin, close all), pane + menus, tab drag helpers, and the ⌘/ shortcut sheet (`keys.js`).
-import { poly, shell, el, icon, keyLabel, place, state, commands, fail, chatOfTab, tabRecords, paneHolding, recordLayout, liveIn, splitTab, maximizePane, restorePanes, frontOf, closableIn, closeMany, chatMenuOf, chatRenameOf, keepTab, contentPins, toggleContentPin, closeByOwner, shownTitle, nameTab, drawItem, bringFront, currentLayout, leavesOf, placeTab, changed, openToSide, newChatToSide, openableChats, toast } from '../core.js';
+import { poly, shell, el, icon, keyLabel, place, state, commands, fail, focusBefore, returnFocus, chatOfTab, tabRecords, paneHolding, recordLayout, liveIn, splitTab, maximizePane, restorePanes, frontOf, closableIn, closeMany, chatMenuOf, chatRenameOf, keepTab, contentPins, toggleContentPin, closeByOwner, shownTitle, nameTab, drawItem, bringFront, currentLayout, leavesOf, placeTab, changed, openToSide, newChatToSide, openableChats, toast } from '../core.js';
 
 // Its look comes first: the module is handed out once its sheet has come (`hand.css`), so nothing it draws shows unstyled.
 await new Promise((resolve, reject) => {
@@ -19,7 +19,9 @@ await new Promise((resolve, reject) => {
 // back (`refocus`) on the control of it that last had the focus (`focusOf`), else on its first field: at once where the
 // one under it was not saving, and where it was (this one asked from its Save, which is off meanwhile), once that Save
 // has ended and is on again (`saving`, `waited`), whether it stays open with its words or the person is back at it. One
-// with no form of its own (History's full view) stays in sight.
+// with no form of its own (History's full view) stays in sight. One with none under it gives the focus back where it was
+// before it opened, by the page's one rule (`core.js` `returnFocus`), before its answer is acted on: the message box if the
+// person was typing there, never the menu's item it was opened from.
 const FIELDS = 'input:not([type="checkbox"]), textarea, select';
 const focusOf = new WeakMap();
 const saving = new WeakSet();
@@ -41,6 +43,7 @@ export function dialog({ title, body = [], submit = 'OK', cancel = 'Cancel', dan
       el('h2', { class: 'dialog-title' }, title), ...[body].flat(), error,
       el('div', { class: 'dialog-actions' }, ...[extra].flat(), el('span', { class: 'spacer' }), dismiss, primary));
     const node = el('dialog', { class: `dialog ${className}`.trim() }, form);
+    const home = under ? null : focusBefore(node);
     node.addEventListener('focusin', event => focusOf.set(node, event.target));
     let done = false;
     function finish(value) {
@@ -49,6 +52,7 @@ export function dialog({ title, body = [], submit = 'OK', cancel = 'Cancel', dan
       under?.classList.remove('dialog-covered');
       node.close();
       node.remove();
+      if (!under) returnFocus(home);
       resolve(value);
       // The one under it saving: its own Save's end puts the focus back. Else after it has run on this answer.
       if (under && saving.has(under)) waited.add(under);
@@ -120,7 +124,9 @@ export function prompt({ title, value = '', placeholder = '' }) {
 
 // A menu anchored at an element or point (a context menu event, or `{ x, y }`). Items are `{ label, detail?, key?,
 // danger?, checked?, keepOpen?, disabled?, title?, run }`, where `detail` is a line under the label; null or '-' draws
-// a separator. Stays open until selection, Esc, or pointerdown outside it, then returns focus to the opener. Uses a
+// a separator. Stays open until selection, Esc, or pointerdown outside it, then gives the focus back where it was before
+// the menu opened (`core.js` `returnFocus`: the message box if the person was typing there, not the ⋯ or the row that was
+// clicked), unless its item put the focus somewhere of its own (a field, a dialog). Uses a
 // manual popover dismissed on pointerdown outside: browser light-dismiss closes on pointerup, which would immediately
 // close a right-click menu opened on pointerdown. Esc closes it and stops propagation so it does not also deny an
 // approval or stop a turn. An item may also be `{ heading }` (non-focusable section label) or `{ label, items }`
@@ -139,11 +145,11 @@ document.addEventListener('pointerdown', event => {
   if (openMenu?.isConnected && !openMenu.contains(event.target)) openMenu.hidePopover();
 }, true);
 export function menu(anchor, items) {
-  // Where focus goes back: the anchor, or for a right-click the element right-clicked; where that cannot take focus (a
-  // row's ⋯, shown only under the pointer), its nearest focusable ancestor.
-  const FOCUSABLE = '[tabindex], button, a[href], input, textarea, select';
-  const home = anchor instanceof Element ? anchor : anchor?.target?.closest?.(FOCUSABLE) || null;
   const node = el('div', { class: 'menu has-scroll', role: 'menu', popover: 'manual' });
+  // Where the focus goes back as it closes (`focusBefore`), and the element the browser itself gives it back to as the
+  // popover hides (the one focused as it opened: a clicked ⋯ or row in Chromium).
+  const home = focusBefore(node);
+  const opener = document.activeElement;
   const rootBody = el('div', { class: 'menu-scroll' });
   node.append(rootBody);
   // Each level's buttons, and the submenus open now, outermost first: `{ box, opener, level }`.
@@ -257,10 +263,8 @@ export function menu(anchor, items) {
   node.addEventListener('toggle', event => {
     if (event.newState !== 'closed') return;
     if (anchor instanceof Element) anchor.setAttribute('aria-expanded', 'false');
-    if (home && (node.contains(document.activeElement) || document.activeElement === document.body)) {
-      home.focus({ preventScroll: true });
-      if (document.activeElement !== home) home.parentElement?.closest(FOCUSABLE)?.focus({ preventScroll: true });
-    }
+    const at = document.activeElement;
+    if (!at || at === document.body || node.contains(at) || at === opener) returnFocus(home);
     node.remove();
     if (openMenu === node) openMenu = null;
   });

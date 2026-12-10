@@ -55,31 +55,57 @@ const antigravityBinary = (override?: string | null): string | null => {
  * Cursor, whose Free plan is limited usage without third-party models (https://cursor.com/docs/models-and-pricing), a
  * free allowance like Antigravity's and Codex's plans which are not marked either. Shown on the empty-agent onboarding
  * view (`public/final-conversation/no-agent.js`).
+ *
+ * `settings`: where the agent's settings list (models, each model's effort values, its modes) is read before any of its
+ * sessions runs (`src/acp-settings.ts`), after the protocol's `session/options`, which any agent advertising it gets:
+ * `list`, the agent's own list command, RPC or session-free method, by its reader's name (`LISTS`); `probe`, a short
+ * `session/new` read and left, only for an agent shown to list no session it opened and left unused, in its ACP
+ * `session/list` and its own CLI's list both. An agent with neither shows the settings its last real session on the
+ * machine reported (DeepSeek Harness, Hermes, Copilot, Junie, Devin, Autohand, siGit, an added agent). Added agents plug
+ * in the same way.
  */
-interface Harness { id: string; name: string; commands: string[]; args: string[]; install: string; connect?: { line: string; then?: string }; freeAllowance?: true; freeModels?: true }
+export interface HarnessSettings { list?: 'opencode' | 'kilo' | 'pi' | 'cursor' | 'kiro'; probe?: true }
+/** `cycle`: the setting the agent's own app cycles with ⇧Tab, which the message box's ⇧Tab cycles too; its mode where absent. */
+interface Harness { id: string; name: string; commands: string[]; args: string[]; install: string; connect?: { line: string; then?: string }; freeAllowance?: true; freeModels?: true; settings?: HarnessSettings; cycle?: 'thought_level' }
 const HARNESSES: Harness[] = [
   { id: 'antigravity', name: 'Antigravity', commands: ['agy'], args: ['acp'], install: 'curl -fsSL https://antigravity.google/cli/install.sh | bash', freeAllowance: true },
   { id: 'opencode', name: 'OpenCode', commands: ['opencode'], args: ['acp'], install: 'curl -fsSL https://opencode.ai/install | bash', freeAllowance: true, freeModels: true,
-    connect: { line: 'opencode auth login' } }, // https://opencode.ai/docs/cli/providers/
+    connect: { line: 'opencode auth login' }, // https://opencode.ai/docs/cli/providers/
+    settings: { list: 'opencode' } }, // `opencode models --verbose`, `opencode agent list`
   { id: 'dsh', name: 'DeepSeek Harness', commands: ['dsh'], args: ['--profile', 'acp'], install: 'npm install -g @deepseek-ai/dsh',
     connect: { line: 'dsh web' } }, // https://github.com/deepseek-ai/dsh
   { id: 'github-copilot-cli', name: 'GitHub Copilot CLI', commands: ['copilot'], args: ['--acp'], install: 'curl -fsSL https://gh.io/copilot-install | bash', freeAllowance: true },
-  { id: 'cursor', name: 'Cursor', commands: ['cursor-agent', 'agent'], args: ['acp'], install: 'curl https://cursor.com/install -fsS | bash', freeAllowance: true },
+  { id: 'cursor', name: 'Cursor', commands: ['cursor-agent', 'agent'], args: ['acp'], install: 'curl https://cursor.com/install -fsS | bash', freeAllowance: true,
+    // Its ACP extension `cursor/list_available_models`, answered before any session (Orca `cursor-model-catalog.ts`).
+    settings: { list: 'cursor' } },
   { id: 'pi-acp', name: 'Pi', commands: ['pi-acp'], args: [], install: 'npm install -g @earendil-works/pi-coding-agent pi-acp',
     // pi-acp's README ("Launch pi in a terminal for interactive login/setup"), and Pi's ("run /login inside Pi to connect a
     // subscription or API key"): https://github.com/svkozak/pi-acp, https://github.com/badlogic/pi-mono
-    connect: { line: 'pi-acp --terminal-login', then: '/login' } },
+    connect: { line: 'pi-acp --terminal-login', then: '/login' },
+    // `pi --mode rpc --no-session`; a session pi-acp opens writes no session file and `session/list` stays empty (audit 2026-12-09).
+    settings: { list: 'pi', probe: true },
+    // Pi's own ⇧Tab cycles its thinking level (`app.thinking.cycle`, pi-coding-agent 1.8.0 `core/keybindings.ts`).
+    cycle: 'thought_level' },
   { id: 'hermes', name: 'Hermes Agent', commands: ['hermes'], args: ['acp'], install: 'curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash',
+    // No list command of its own (`hermes model` asks), and no probe: a session it opens and leaves unused is in its own
+    // `hermes sessions list` (0.19.0, seen 2026-12-09), though not in its ACP `session/list`. Its last session's settings show.
     connect: { line: 'hermes model' } }, // https://hermes-agent.nousresearch.com/docs/integrations/providers
-  { id: 'kiro', name: 'Kiro CLI', commands: ['kiro-cli'], args: ['acp', '--agent-engine=v3'], install: 'curl -fsSL https://cli.kiro.dev/install | bash', freeAllowance: true },
+  { id: 'kiro', name: 'Kiro CLI', commands: ['kiro-cli'], args: ['acp', '--agent-engine=v3'], install: 'curl -fsSL https://cli.kiro.dev/install | bash', freeAllowance: true,
+    // `kiro-cli chat --list-models --format json` (https://kiro.dev/docs/reference/cli-commands/; Orca `kiro-model-listing.ts`).
+    settings: { list: 'kiro' } },
   { id: 'junie', name: 'Junie', commands: ['junie'], args: ['--acp=true'], install: 'curl -fsSL https://junie.jetbrains.com/install.sh | bash', freeAllowance: true },
   { id: 'kilo', name: 'Kilo', commands: ['kilo'], args: ['acp'], install: 'curl -fsSL https://kilo.ai/cli/install | bash', freeAllowance: true, freeModels: true,
-    connect: { line: 'kilo auth login' } }, // https://kilo.ai/docs/code-with-ai/platforms/cli-reference ("kilo auth login [url] log in to a provider")
+    connect: { line: 'kilo auth login' }, // https://kilo.ai/docs/code-with-ai/platforms/cli-reference ("kilo auth login [url] log in to a provider")
+    settings: { list: 'kilo' } }, // `kilo models --verbose`, `kilo agent list` (an OpenCode fork's same commands)
   { id: 'devin', name: 'Devin', commands: ['devin'], args: ['acp'], install: 'curl -fsSL https://cli.devin.ai/install.sh | bash', freeAllowance: true },
   { id: 'autohand', name: 'Autohand Code', commands: ['autohand'], args: ['--acp'], install: 'curl -fsSL https://autohand.ai/install.sh | bash', freeAllowance: true,
     connect: { line: 'autohand --setup' } }, // https://github.com/autohandai/code-cli/blob/main/docs/guides/ACP.md
   { id: 'sigit', name: 'siGit Code', commands: ['sigit'], args: [], install: 'npm install -g @getsigit/sigit', freeAllowance: true },
 ];
+/** Where an offered agent's settings list is read before its sessions run (`Harness.settings`); none for any other. */
+export function harnessSettings(id: string): HarnessSettings | null {
+  return HARNESSES.find(harness => harness.id === id)?.settings ?? null;
+}
 /** Claude Code's and Codex's own installers. */
 const NATIVE_INSTALL: Record<string, string> = {
   claude: 'curl -fsSL https://claude.ai/install.sh | bash',
@@ -118,7 +144,7 @@ function connectLine(line: string, commands: string[], program: string | null): 
 export function agentInfos(custom: CustomAgent[]): AgentInfo[] {
   const natives = AGENTS.map((id): AgentInfo => {
     const command = resolveBinary(id);
-    return { id, name: NATIVE_NAMES[id], kind: 'native', installed: command !== null, command, args: [], custom: false, install: NATIVE_INSTALL[id] ?? null, connect: null, freeAllowance: false, freeModels: false, found: searchBinary(id) };
+    return { id, name: NATIVE_NAMES[id], kind: 'native', installed: command !== null, command, args: [], custom: false, install: NATIVE_INSTALL[id] ?? null, connect: null, freeAllowance: false, freeModels: false, found: searchBinary(id), cycle: 'mode' };
   });
   const offered = HARNESSES.map((harness): AgentInfo => {
     const found = harness.commands.map(name => findCommand(name)).find(program => program !== null) ?? null;
@@ -126,12 +152,12 @@ export function agentInfos(custom: CustomAgent[]): AgentInfo[] {
     return {
       id: harness.id, name: harness.name, kind: 'acp', installed: command !== null, command, args: [...harness.args], custom: false,
       install: harness.install, connect: harness.connect ? { line: connectLine(harness.connect.line, harness.commands, command), then: harness.connect.then ?? null } : null,
-      freeAllowance: harness.freeAllowance === true, freeModels: harness.freeModels === true, found,
+      freeAllowance: harness.freeAllowance === true, freeModels: harness.freeModels === true, found, cycle: harness.cycle ?? 'mode',
     };
   });
   const own = custom.map((agent): AgentInfo => {
     const command = findCommand(agent.command);
-    return { id: agent.id, name: agent.name, kind: 'acp', installed: command !== null, command, args: [...agent.args], custom: true, install: null, connect: null, freeAllowance: false, freeModels: false, found: null };
+    return { id: agent.id, name: agent.name, kind: 'acp', installed: command !== null, command, args: [...agent.args], custom: true, install: null, connect: null, freeAllowance: false, freeModels: false, found: null, cycle: 'mode' };
   });
   return [...natives, ...offered, ...own];
 }
@@ -139,8 +165,10 @@ export function agentInfos(custom: CustomAgent[]): AgentInfo[] {
 // The first category whose words appear in the error decides; anything else is an execution error.
 const ERROR_CATEGORIES: [string, RegExp][] = [
   // The CLI's own words that its session is gone, archived, or open in another client (following T3 Code and the Codex
-  // TUI's `unarchive_prompt.rs`), read before "not found" names a missing install.
-  ['session-gone', /No conversation found with session ID|no rollout found for thread id|thread not found|Session not found:|Failed to rebuild agent:|session is not resumable:/i],
+  // TUI's `unarchive_prompt.rs`), read before "not found" names a missing install. Poly's own refusal to ask an ACP agent
+  // that offers neither `session/load` nor `session/resume` to open an earlier session (`acp.ts` `runAcp`) is gone too:
+  // reached only for a session recorded before that was noted on it, or a live process `give` ended (`unresumable`).
+  ['session-gone', /No conversation found with session ID|no rollout found for thread id|thread not found|Session not found:|Failed to rebuild agent:|session is not resumable:|cannot resume its earlier session/i],
   ['session-archived', /session [^\n]{0,120}is archived|thread [^\n]{0,120}is archived/i],
   ['session-busy', /already has an active writer/i],
   // An empty pay-per-token balance is a limit too, matching each catalogue maker's documented error messages as well as

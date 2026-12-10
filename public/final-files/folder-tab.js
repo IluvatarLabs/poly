@@ -242,10 +242,16 @@ export function createFolderTab({
   const body = make('div', 'wb-doc-body wb-folder-body');
   const foot = make('div', 'wb-foot');
   const facts = make('span', 'wb-foot-facts');
-  const zoomBtn = button('', 'wb-link wb-zoom-badge', () => setZoom(100));
-  zoomBtn.hidden = true;
-  zoomBtn.title = 'Click to reset zoom (⌃0)';
-  foot.append(facts, zoomBtn);
+  // Its zoom at the foot's end, always, as a document's (`pane.js` `syncZoomBadge`): −, the level (a click resets it), +.
+  const zoomBox = make('div', 'wb-zoom-ctl');
+  zoomBox.setAttribute('role', 'group');
+  zoomBox.setAttribute('aria-label', 'Zoom');
+  const zoomOut = iconButton('minus', 'Zoom out (⌃-)', () => zoom(-1));
+  const zoomBtn = button('100%', 'wb-link wb-zoom-badge', () => setZoom(100));
+  zoomBtn.title = 'Reset zoom (⌃0)';
+  const zoomIn = iconButton('plus', 'Zoom in (⌃=)', () => zoom(1));
+  zoomBox.append(zoomOut, zoomBtn, zoomIn);
+  foot.append(facts, zoomBox);
 
   el.append(topBar, body, foot);
 
@@ -270,11 +276,19 @@ export function createFolderTab({
     renderBody();
   }
 
+  function drawZoom() {
+    zoomBtn.textContent = `${zoomPct}%`;
+    zoomBtn.setAttribute('aria-label', `Reset zoom, now ${zoomPct}%`);
+    zoomOut.disabled = zoomPct <= ZOOM_MIN;
+    zoomIn.disabled = zoomPct >= ZOOM_MAX;
+  }
+  drawZoom();
+
   function applyZoom() {
+    drawZoom();
     if (zoomPct === 100) {
       body.classList.remove('wb-doc-zoomed');
       for (const prop of ['--doc-zoom', '--text-sm', '--text-base']) body.style.removeProperty(prop);
-      zoomBtn.hidden = true;
       return;
     }
     const scale = zoomPct / 100;
@@ -285,8 +299,6 @@ export function createFolderTab({
     body.style.setProperty('--doc-zoom', String(scale));
     body.style.setProperty('--text-sm', `${+(baseSm * scale).toFixed(2)}px`);
     body.style.setProperty('--text-base', `${+(baseText * scale).toFixed(2)}px`);
-    zoomBtn.textContent = `${zoomPct}%`;
-    zoomBtn.hidden = false;
   }
 
   function setZoom(pct) {

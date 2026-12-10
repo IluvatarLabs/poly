@@ -37,7 +37,7 @@
 // `remote-node-runtime-host-download.ts:45-105`; `orcad-remote-node-runtime.ts:148-185`), with `uname -sm` read as Orca
 // reads it (`ssh-remote-platform.ts:9-38`); `curl`, else `wget`, with a 10 s connect timeout and one try, and a folder
 // renamed into place once whole follow Zed (`ssh.rs:1151-1249`, `:1309-1342`). A problem that needs the user (the
-// install, the lock there) waits for Connect, as its words say ("Quit it there, then Connect.").
+// install) waits for Connect; the lock there held by another Poly is tried again by itself.
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
@@ -582,13 +582,12 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
         refusePending(m);
         m.running.clear();
         if (ready) return dropped(m);
+        // Its lock held there by a Poly that is not one whose Mac is gone (that one the engine there ends itself,
+        // `src/lock.ts` `endStaleHolder`): Poly on another computer, or one run on that machine. It is tried again by
+        // itself on the ladder, as after a drop, so this Mac connects once that one lets go, with no step of the person's.
         if (said.includes('Another Poly is using')) {
-          if (m.held) {
-            set(m, 'reconnecting', null, tail(said));
-            retry(m);
-          } else {
-            set(m, 'in-use', null, tail(said));
-          }
+          set(m, m.held ? 'reconnecting' : 'in-use', null, tail(said));
+          retry(m);
           return;
         }
         unreached(m, { code, out: '', err: said, all: said, late: false });

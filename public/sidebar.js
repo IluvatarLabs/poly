@@ -8,8 +8,8 @@
 import { poly, shell } from './core.js';
 import { bind } from './keys.js';
 import {
-  addFolders, addRemoteFolder, agentMark, age, archiveChat, archiveMany, nextRunLabel, baseName, chatMenu, connectionOf, deleteChat, deleteWords, historySummaries, importProjects, keyOf, machineName,
-  copyText, deleteMany, editTags, holdsWork, moveChatProject, notConnected, pinChat, projectMark, projectMenu, saveOrder, TAG_COLORS, tagChips, tagDot, tagDots, tagNames, withOwnTask,
+  addFolders, addProjectMenu, agentMark, age, archiveChat, archiveMany, nextRunLabel, baseName, chatMenu, connectionOf, deleteChat, deleteWords, historySummaries, importProjects, keyOf, machineName,
+  copyText, deleteMany, editTags, holdsWork, machineAddItems, moveChatProject, notConnected, pinChat, projectMark, projectMenu, saveOrder, TAG_COLORS, tagChips, tagDot, tagDots, tagNames, withOwnTask,
 } from './projects.js';
 import { phoneIcon } from './composer.js';
 import { mount as mountHistory } from './history.js';
@@ -825,7 +825,7 @@ export function chatRow(chat, { project = false, line: withLine = rowWorktree, i
       if (side) { if (selection.size) { selection.clear(); render(); } openSide(chat); return; }
       if (event.shiftKey || event.metaKey || event.ctrlKey) { event.preventDefault(); selectChat(chat.id, event.shiftKey, event.currentTarget); return; }
       if (selection.size) { selection.clear(); render(); }
-      selectionAnchor = chat.id; poly.openChat(chat.id, { reveal: false });
+      selectionAnchor = chat.id; poly.openChat(chat.id, { reveal: false, focus: true });
     },
     oncontextmenu: event => { event.preventDefault(); if (side) sideMenu({ x: event.clientX, y: event.clientY }, chat); else sidebarChatMenu(event, chat.id); },
   }, chatMark(chat),
@@ -871,7 +871,7 @@ function projectTools(project) {
     // Quick hover action to mark all unread chats in this project as read (also available in the project menu).
     counted.some(chat => unread.has(chat.id)) ? toolButton('check', 'Mark all as read', () => markProjectRead(project.id)) : null,
     // Omit + while disconnected so the host name keeps room under the pointer (the status line below offers Connect/Retry).
-    notConnected(project) ? null : toolButton('plus', `New chat in ${project.name}`, () => poly.newChat(project.id, { reveal: false }), { disabled: project.available === false }),
+    notConnected(project) ? null : toolButton('plus', `New chat in ${project.name}`, () => poly.newChat(project.id, { reveal: false, focus: true }), { disabled: project.available === false }),
     toolButton('more', 'More', event => projectMenu(event.currentTarget, project.id), { aria: `${project.name} options` }));
 }
 function projectRow(project) {
@@ -954,7 +954,7 @@ async function newChatIn(project, folder) {
   try {
     const summary = await poly.post('/api/chats/new-in', { project: project.id, folder: folder.key });
     shell.applySummary(summary);
-    await poly.openChat(summary.id, { reveal: false });
+    await poly.openChat(summary.id, { reveal: false, focus: true });
   } catch (error) { shell.fail(error); }
 }
 const openTreeKey = () => {
@@ -1009,7 +1009,7 @@ function selectTree(row) {
   const { project, folder } = treeAt(row) || {};
   if (!folder) return;
   const latest = [...folder.chats].sort(newest('updatedAt'))[0];
-  if (latest) poly.openChat(latest.id, { reveal: false });
+  if (latest) poly.openChat(latest.id, { reveal: false, focus: true });
   else if (project.available !== false && !notConnected(project)) newChatIn(project, folder);
 }
 function projectGroup(project) {
@@ -1195,7 +1195,7 @@ function machineRow(id, projects) {
   const act = actLabel(status);
   const local = !id;
   const add = local ? () => poly.commands.run('project.add') : () => poly.commands.run(`connection.add-folder:${id}`);
-  const menu = event => (local ? poly.ui.menu(event, [{ label: 'Add project…', run: add }, { label: 'Import projects…', run: () => importProjects() }]) : machineMenu(event, id));
+  const menu = event => (local ? poly.ui.menu(event, [...machineAddItems(null), '-', { label: 'Import Projects…', run: () => importProjects() }]) : machineMenu(event, id));
   const mark = local ? el('span', { class: 'connection-mark', dataset: { tone: 'local' } }, icon('server')) : connectionMark(id);
   return el('div', {
     class: `side-row machine-row${state?.why ? ' has-line' : ''}`, role: 'treeitem', tabIndex: -1, 'aria-expanded': String(!folded),
@@ -1209,8 +1209,9 @@ function machineRow(id, projects) {
     act && act !== 'Disconnect' ? el('button', { type: 'button', class: 'machine-act', onclick: event => { event.stopPropagation(); runAct(id); } }, act) : null,
     el('span', { class: 'row-end' }, folded ? foldedOf(projects.flatMap(project => project.chats || [])) : null),
     el('span', { class: 'row-tools' },
-      // + where a folder can be added now (this Mac, a Connected machine); the menu keeps Add folder… with why it waits.
-      local || status?.state === 'connected' ? toolButton('plus', local ? 'Add project' : `Add folder on ${name}`, add) : null,
+      // + opens a folder where one can be added now (this Mac, a Connected machine), in one click; the menu keeps Open
+      // Folder… with why it waits.
+      local || status?.state === 'connected' ? toolButton('plus', local ? 'Open Folder…' : `Open Folder on ${name}…`, add) : null,
       // Settings gear opens Settings › Connections focused on this host, alongside the ⋯ menu.
       local ? null : toolButton('settings', `Edit ${name} connection`, () => poly.settings.open('connections', `connection:${id}`)),
       toolButton('more', 'More', event => menu(event.currentTarget), { aria: `${name} options` }))),
@@ -1292,6 +1293,18 @@ function render() {
   if (list.scrollTop !== savedScroll) list.scrollTop = savedScroll;
   resumeFlips();
   startTicking();
+}
+// The keys to one row, the one the list's Tab then reaches (`roving`).
+function takeRow(row) {
+  for (const other of list.querySelectorAll('[data-nav]')) other.tabIndex = -1;
+  row.tabIndex = 0;
+  row.focus({ preventScroll: true });
+}
+// The row now drawn for one drawn before (a chat's, a project's, a tree's), or null.
+function rowLike(old) {
+  const data = old?.dataset;
+  const key = data && (data.chat !== undefined ? ['chat', data.chat] : data.project !== undefined ? ['project', data.project] : data.tree !== undefined ? ['tree', data.tree] : null);
+  return key ? list.querySelector(`[data-nav][data-${key[0]}="${CSS.escape(key[1])}"]`) : null;
 }
 // WAI-ARIA roving tabindex: one tree row accepts Tab, arrow keys move between rows.
 function roving(focused = null) {
@@ -2128,7 +2141,7 @@ function newChat() {
   const project = poly.state.project || shell.ordered(poly.state.projects).find(item => item.available !== false && !notConnected(item));
   if (!project) return poly.commands.run('chat.standalone');
   if (project.available === false || notConnected(project)) return poly.commands.run('chat.standalone');
-  return poly.newChat(project.id, { reveal: true }).catch(shell.fail);
+  return poly.newChat(project.id, { reveal: true, focus: true }).catch(shell.fail);
 }
 
 // ---- Sidebar view switcher, sorting, and filtering -------------------------------------------------------------------
@@ -2526,22 +2539,12 @@ function drawTags() {
   fitTagBar();
 }
 // Honest Active Filter strip: renders removable pills for every active filter (skipping real tags already visibly shown
-// in the tag strip right above, while always surfacing hidden/overflow tags, Untagged, query, states, agents, and scope).
+// in the tag strip right above, while always surfacing hidden/overflow tags, Untagged, states, agents, and scope); the
+// text is shown, and cleared, in the filter field above it.
 function drawActiveFilters() {
   if (!activeFilters) return;
   if (!filtering()) { activeFilters.hidden = true; activeFilters.replaceChildren(); return; }
   const pills = [];
-  if (query) {
-    pills.push(el('span', { class: 'active-pill active-pill-split' },
-      el('button', {
-        type: 'button', class: 'active-pill-main', title: 'Edit text filter',
-        onclick: () => { openFilter(); filterField?.select(); },
-      }, el('span', { class: 'active-pill-words' }, `“${query}”`)),
-      el('button', {
-        type: 'button', class: 'active-pill-x', title: 'Clear text filter', 'aria-label': 'Clear text filter',
-        onclick: () => { if (filterField) filterField.value = ''; setQuery(''); },
-      }, icon('close'))));
-  }
   if (isActivityOn()) {
     pills.push(el('button', {
       type: 'button', class: 'active-pill', title: 'Remove Active only filter',
@@ -2598,12 +2601,15 @@ let filterPopBody = null;
 let filterPopFoot = null;
 let filterField = null;
 let filterFieldClear = null;
+let filterBox = null;
+// Where the focus was before the filter field took it, given back by Esc on an empty field.
+let fieldReturnFocus = null;
 let filterButton = null;
 let activityButton = null;
 let filterReturnFocus = null;
 function placeFilterPop() {
   if (!filterPop?.matches(':popover-open')) return;
-  const headBox = heading.getBoundingClientRect();
+  const headBox = (filterBox || heading).getBoundingClientRect();
   const sideBox = heading.closest('#sidebar')?.getBoundingClientRect() || headBox;
   const edge = 8;
   const width = Math.min(Math.max(Math.round(sideBox.width - 16), 248), Math.min(312, window.innerWidth - edge * 2));
@@ -2619,9 +2625,7 @@ function drawFilterPop() {
   if (!filterPop) return;
   if (filterFieldClear) filterFieldClear.hidden = !filterField.value;
   if (!filterPop.matches(':popover-open')) return;
-  const activeKey = filterPop.contains(document.activeElement) && document.activeElement !== filterField
-    ? document.activeElement?.dataset?.filterKey || null
-    : null;
+  const activeKey = filterPop.contains(document.activeElement) ? document.activeElement?.dataset?.filterKey || null : null;
   const sections = [];
   // 1. State (Needs you, Running, Unread — with live counts)
   const sCounts = stateCounts();
@@ -2707,7 +2711,7 @@ function drawFilterPop() {
   if (activeKey) {
     const refocus = filterPop.querySelector(`[data-filter-key="${CSS.escape(activeKey)}"]`);
     if (refocus && !refocus.disabled) refocus.focus({ preventScroll: true });
-    else filterField?.focus({ preventScroll: true });
+    else filterPop.querySelector('button:enabled')?.focus({ preventScroll: true });
   }
 }
 function drawActivity(refreshPop = true) {
@@ -2739,19 +2743,27 @@ function drawFilter() {
   drawActiveFilters();
   drawFilterPop();
 }
-function openFilter(text = null) {
+// Filter's State, Agent, Tags and Scope, under the field (the funnel; the field itself is always shown).
+function openFilter() {
   if (!filterPop) return;
   if (!filterPop.matches(':popover-open')) {
     filterReturnFocus = document.activeElement instanceof Element ? document.activeElement : filterButton;
     filterPop.showPopover();
   }
+  drawFilterPop();
+  filterPop.querySelector('button:enabled')?.focus({ preventScroll: true });
+}
+// The filter field takes the keys (⌥⌘F, the macOS "Go to the search field"), or a character typed on a row the keyboard
+// reached, which starts the text afresh (type-select).
+function focusFilter(text = null) {
+  if (!filterField) return;
   if (text !== null) {
     filterField.value = text;
     setQuery(text);
   }
-  drawFilterPop();
   filterField.focus({ preventScroll: true });
-  if (text !== null) filterField.setSelectionRange(filterField.value.length, filterField.value.length);
+  if (text === null) filterField.select();
+  else filterField.setSelectionRange(filterField.value.length, filterField.value.length);
 }
 function closeFilter(restoreFocus = true) {
   if (filterPop?.matches(':popover-open')) filterPop.hidePopover();
@@ -2765,32 +2777,13 @@ function setQuery(text) {
   render();
 }
 
-// ---- Add project menu ------------------------------------------------------------------------------------------------
-// Unified + menu: Add local project, connected remote folders, New folder from scratch (when registered), and Import projects.
-const connectedMachines = () => (poly.state.connections || []).filter(connection => connection.state === 'connected');
-function addProjectMenu(anchor) {
-  const machines = connectedMachines();
-  const hasScratch = poly.commands.list().some(item => item.id === 'project.new-folder');
-  return poly.ui.menu(anchor, [
-    { label: 'Add local project…', key: keyOf('project.add'), run: () => poly.commands.run('project.add') },
-    ...machines.map(connection => ({ mark: connectionMark(connection.id), label: `Add folder on ${connection.name}…`, run: () => addRemoteFolder(connection.id) })),
-    ...(hasScratch ? [{ label: 'New folder from scratch…', run: () => poly.commands.run('project.new-folder') }] : []),
-    '-',
-    { label: 'Import projects…', run: () => importProjects() },
-  ]);
-}
-
-function addProjectFrom(anchor) {
-  if (!connectedMachines().length) return poly.commands.run('project.add');
-  return addProjectMenu(anchor);
-}
-
 // ---- Lower section divider -------------------------------------------------------------------------------------------
 // Horizontal sash separating the chat list from the lower "This chat" card: grows up to 40% of sidebar height by
 // default or to the dragged max-height while keeping at least 120 px for the list above.
 const LOWER_MIN = 60;
 function lowerDivider(part, body) {
-  const handle = el('div', { class: 'divider divider-y lower-divider', role: 'separator', tabIndex: 0, 'aria-orientation': 'horizontal', 'aria-label': 'Resize the lower part' });
+  // Out of the Tab order, as every divider is (`core.js` `sash`).
+  const handle = el('div', { class: 'divider divider-y lower-divider', role: 'separator', tabIndex: -1, 'aria-orientation': 'horizontal', 'aria-label': 'Resize the lower part' });
   handle.style.setProperty('top', '-4px');
   const saved = () => poly.store.get('lower', null) || {};
   const keepHeight = height => poly.store.set('lower', { ...saved(), height });
@@ -2911,38 +2904,57 @@ export function mount() {
     },
   }, icon('filter'));
   const importButton = el('button', { type: 'button', class: 'icon-btn', title: 'Import projects…', 'aria-label': 'Import projects…', onclick: () => importProjects() }, icon('import'));
-  addButton = keyedButton('plus', 'Add project', 'project.add', event => addProjectFrom(event.currentTarget), {
+  // + opens the add menu (`projects.js` `addProjectItems`), its click and its right-click alike; ⌘O, the Open Folder…
+  // of this Mac, is shown on that item, not on +.
+  addButton = el('button', {
+    type: 'button', class: 'icon-btn', title: 'Add project', 'aria-label': 'Add project', 'aria-haspopup': 'menu',
+    onclick: event => addProjectMenu(event.currentTarget),
     oncontextmenu: event => { event.preventDefault(); addProjectMenu(event.currentTarget); },
-  });
+  }, icon('plus'));
   heading = el('div', { class: 'projects-heading' }, sortButton,
     el('div', { class: 'heading-tools' }, activityButton, filterButton, importButton, addButton));
   tagBar = el('div', { class: 'tag-bar', role: 'group', 'aria-label': 'Tags', hidden: true });
   activeFilters = el('div', { class: 'active-filters', role: 'group', 'aria-label': 'Active filters', hidden: true });
+  // The filter field, always shown above the list it narrows (T3 Code's sidebar "Search" field; Orca's and Codex's
+  // sidebars show their search too): ⌥⌘F, the macOS "Go to the search field", puts the caret in it; Return opens the
+  // first chat left, ↓ moves into the list, Esc clears it, then gives the focus back.
   filterField = el('input', {
-    class: 'filter-pop-input', type: 'search', placeholder: 'Filter chats…', 'aria-label': 'Filter chats', autocomplete: 'off',
+    class: 'filter-input', type: 'search', placeholder: 'Filter chats', 'aria-label': 'Filter chats', autocomplete: 'off',
     oninput: () => setQuery(filterField.value),
+    onfocus: event => { if (!filterBox.contains(event.relatedTarget)) fieldReturnFocus = event.relatedTarget; },
     onkeydown: event => {
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
-        if (filterField.value) { filterField.value = ''; setQuery(''); }
-        else closeFilter(true);
+        if (filterField.value) { filterField.value = ''; setQuery(''); return; }
+        // A row drawn again while the list was filtered is found again by what it stands for.
+        const back = fieldReturnFocus?.isConnected ? fieldReturnFocus : rowLike(fieldReturnFocus);
+        if (back?.matches('[data-nav]')) takeRow(back);
+        else if (back) back.focus({ preventScroll: true });
+        else filterField.blur();
       } else if (event.key === 'Enter') {
         event.preventDefault();
         closeFilter(false);
         list.querySelector('.chat-row')?.click();
+      } else if (event.key === 'ArrowDown' && !event.altKey && !event.metaKey && !event.ctrlKey && !event.shiftKey) {
+        const first = list.querySelector('[data-nav]');
+        if (!first) return;
+        event.preventDefault();
+        takeRow(first);
       }
     },
   });
   filterField.spellcheck = false;
   filterFieldClear = el('button', {
-    type: 'button', class: 'icon-btn', title: 'Clear search', 'aria-label': 'Clear search', hidden: true,
+    type: 'button', class: 'icon-btn', title: 'Clear filter', 'aria-label': 'Clear filter', hidden: true,
     onclick: () => { filterField.value = ''; setQuery(''); filterField.focus({ preventScroll: true }); },
   }, icon('close'));
+  // A label, so a click on its magnifier puts the caret in the field too.
+  filterBox = el('label', { class: 'filter-box', title: 'Filter chats' }, icon('search'), filterField, filterFieldClear);
+  keyed.set(filterBox, { label: 'Filter chats', id: 'sidebar.filter', kbd: null });
   filterPopBody = el('div', { class: 'filter-pop-body' });
   filterPopFoot = el('div', { class: 'filter-pop-foot' });
   filterPop = el('div', { class: 'filter-pop', popover: 'auto', role: 'dialog', 'aria-label': 'Filter chats' },
-    el('div', { class: 'filter-pop-search' }, icon('search'), filterField, filterFieldClear),
     filterPopBody,
     filterPopFoot);
   filterPop.addEventListener('toggle', event => {
@@ -2955,7 +2967,6 @@ export function mount() {
     if (event.key !== 'Escape' || event.defaultPrevented) return;
     event.preventDefault();
     event.stopPropagation();
-    if (document.activeElement === filterField && filterField.value) { filterField.value = ''; setQuery(''); return; }
     closeFilter(true);
   });
   window.addEventListener('resize', placeFilterPop);
@@ -2963,7 +2974,7 @@ export function mount() {
     if (fitTagBar()) drawActiveFilters();
   });
   tagObserver.observe(tagBar);
-  listHead = el('div', { class: 'list-head' }, viewSwitch, heading, tagBar, activeFilters);
+  listHead = el('div', { class: 'list-head' }, viewSwitch, heading, filterBox, tagBar, activeFilters);
   list = el('div', { class: 'project-list', role: 'tree', 'aria-label': 'Chats', 'aria-multiselectable': 'true' });
   const historyHost = el('div', { class: 'history', hidden: true });
   const body = el('div', { class: 'side-body' }, listHead, list, historyHost);
@@ -2999,10 +3010,9 @@ export function mount() {
     mark: chatMark,
     state: stateNode,
     show() { giveWay(true); },
-    hide({ focus = false } = {}) {
+    hide() {
       giveWay(false);
       render();
-      if (focus) historyRow.focus({ preventScroll: true });
     },
   });
   commands.register('view.history-leave', { run: () => { if (historyShown) history.leave(); return true; } });
@@ -3045,7 +3055,7 @@ export function mount() {
       if (!project) return;
       const wasOpen = isOpen(project);
       setOpen(project.id, !wasOpen);
-      if (!wasOpen && event.target.closest('.project-label')) poly.openProject(project.id, { reveal: false });
+      if (!wasOpen && event.target.closest('.project-label')) poly.openProject(project.id, { reveal: false, focus: true });
     }
   });
   list.addEventListener('contextmenu', event => {
@@ -3059,6 +3069,15 @@ export function mount() {
     event.preventDefault();
     projectMenu(event, row.dataset.project);
   });
+  // Whether the focus came into the list by a key that moves it (arrows, Tab, ↓ from the filter field) or otherwise, kept
+  // here: `:focus-visible` cannot tell, since a clicked row matches it too, in Chromium and in WebKit. A focus given back to
+  // a row as a menu or dialog closes (on Return, Esc or a click) is not the keyboard's moving it, so it starts no filter.
+  const MOVES = new Set(['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown', 'Tab']);
+  let byKey = false;
+  let rowByKey = false;
+  document.addEventListener('pointerdown', () => { byKey = false; }, true);
+  document.addEventListener('keydown', event => { byKey = MOVES.has(event.key); }, true);
+  list.addEventListener('focusin', () => { rowByKey = byKey; });
   list.addEventListener('keydown', event => {
     const row = event.target;
     if (!row.matches?.('[data-nav]') || modifiedArrow(event)) return;
@@ -3091,8 +3110,10 @@ export function mount() {
         || row.closest('.pinned-project-group')?.querySelector('.pinned-project-label')
         || row.closest('.pinned-group')?.querySelector('.pinned-heading'))?.focus();
     } else if (event.key === ' ' && movable(row)) pickUp(row);
-    // Typing a printable character on a focused tree row opens the Filter popover with that character.
-    else if (event.key.length === 1 && /\S/.test(event.key) && !event.metaKey && !event.ctrlKey && !event.altKey) openFilter(event.key);
+    // A printable character typed on a row the keyboard reached starts the filter with it (type-select). A row a click
+    // left the focus on takes none, as a clicked header in T3 Code or Codex takes none (`rowByKey`); the key is kept from
+    // WebKit too, which would write it into the message box where the page's selection was left.
+    else if (event.key.length === 1 && /\S/.test(event.key) && !event.metaKey && !event.ctrlKey && !event.altKey) { if (rowByKey) focusFilter(event.key); }
     else return;
     event.preventDefault();
   });
@@ -3253,7 +3274,7 @@ export function mount() {
   commands.register('view.history', { title: 'History', run: () => { poly.history.open(); return true; } });
   // Project menu action to mark all chats in a project as read.
   commands.register('project.mark-read', { run: id => { if (typeof id !== 'string' || !shell.projectById(id)) return false; markProjectRead(id); return true; } });
-  commands.register('sidebar.filter', { title: 'Filter Chats', run: () => { if (!poly.state.sidebarShown) commands.run('view.sidebar'); if (historyShown) history.leave(); openFilter(); return true; } });
+  commands.register('sidebar.filter', { title: 'Filter Chats', key: '⌥⌘F', run: () => { if (!poly.state.sidebarShown) commands.run('view.sidebar'); if (historyShown) history.leave(); focusFilter(); return true; } });
   commands.register('sidebar.clear-filters', { title: 'Clear Sidebar Filters', run: () => { if (!filtering()) return false; clearFilters(); return true; } });
   // ⌘1–⌘9: jump to the 1st–9th visible chat in the sidebar (or tab, per `number-target` preference).
   for (let number = 1; number <= 9; number += 1) {

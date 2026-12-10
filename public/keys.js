@@ -59,7 +59,7 @@ const showKeys = () => import('./final-frame/hand.js').then(module => module.sho
 // the app's own). Each is `{ key, modifiers }` in the app's format, or null when unbound or unrepresentable;
 // unregistered commands are omitted and keep the app's default. All menu commands, including sidebar navigation and
 // New Standalone Chat, are sent in one message.
-const MENU_COMMANDS = ['settings.open', 'chat.new', 'chat.standalone', 'project.add', 'project.import', 'terminal.new', 'terminal.split', 'view.sidebar',
+const MENU_COMMANDS = ['settings.open', 'chat.new', 'chat.standalone', 'project.add', 'project.new-folder', 'project.import', 'terminal.new', 'terminal.split', 'view.sidebar',
   'view.right', 'view.bottom', 'view.status-bar', 'terminal.toggle', 'view.activity', 'view.history', 'view.review', 'view.files', 'view.checks',
   'tab.prev', 'tab.next', 'palette.open', 'shortcuts.open', 'nav.back', 'nav.forward', 'chat.prev', 'chat.next', 'tab.new', 'tab.reopen', 'tab.close-others',
   'doc.zoom-in', 'doc.zoom-out', 'doc.zoom-reset'];

@@ -115,6 +115,8 @@ export interface CuaHostStatus {
   available: boolean;
   takenOver?: boolean;
   killed?: boolean;
+  /** The process that last acted in this session and its parents, as the helper saw them (`CuaHost.ancestry`); null while idle. */
+  driver: number[] | null;
 }
 
 export interface CuaHostSubscription {
@@ -167,6 +169,7 @@ function normalizeHostStatus(raw: Record<string, unknown> | null): CuaHostStatus
     available: true,
     ...(typeof raw.takenOver === 'boolean' ? { takenOver: raw.takenOver } : {}),
     ...(typeof raw.killed === 'boolean' ? { killed: raw.killed } : {}),
+    driver: Array.isArray(raw.driver) ? raw.driver.filter((pid): pid is number => Number.isSafeInteger(pid) && pid > 1) : null,
   };
 }
 

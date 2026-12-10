@@ -1,51 +1,37 @@
 // Dialogs and the Projects page are loaded only at their first use.
 import { poly, shell } from '../core.js';
-import { connectionLabel, connectionOption } from '../final-sidebar/shared.js';
-import { addFolders, addOne, afterAdding, age, agentName, baseName, cliName, folderWords, machineName, nextTagColor, notConnected, pinProject, plural, projectMark, projectMenu, putProject, removeProject, sameFolder, setChatTitle, summaryOf, TAG_COLORS, tagDot, titleOf } from '../projects.js';
+import { connectionLabel } from '../final-sidebar/shared.js';
+import { addFolders, addOne, addProjectMenu, afterAdding, age, agentName, baseName, cliName, folderWords, machineName, nextTagColor, notConnected, pinProject, plural, projectMark, projectMenu, putProject, removeProject, sameFolder, setChatTitle, summaryOf, TAG_COLORS, tagDot, titleOf } from '../projects.js';
 const { el, icon, menu, toast } = poly.ui;
 const enc = encodeURIComponent;
 
-// In the native app, + and ⌘O open the macOS folder picker directly; remote folders use the folder browser dialog, and
-// the browser backup (which has no native picker) shows a path/create dialog with "Start from scratch".
-export async function addProject(path = null, { scratch = false } = {}) {
-  if (typeof path === 'string' && path) return addFolders([path]);
-  if (!scratch && poly.app.native && typeof poly.app.pickFolder === 'function') {
+// Open Folder…: on this Mac in the app the system's folder panel, with its New Folder; on another machine, and in the
+// browser backup, Poly's folder browser.
+export async function openFolder(connectionId = null) {
+  if (!connectionId && poly.app.native && typeof poly.app.pickFolder === 'function') {
     const folder = await poly.app.pickFolder();
     return folder ? addFolders([folder]) : undefined;
   }
-  const connected = (poly.state.connections || []).filter(c => c.state === 'connected');
-  const machine = el('select', { class: 'input', 'aria-label': 'Machine' }, el('option', { value: '' }, 'Local'), connected.map(connectionOption));
-  const mode = el('select', { class: 'input', 'aria-label': 'Folder choice' },
-    el('option', { value: 'existing' }, 'Existing folder'), el('option', { value: 'new' }, 'Start from scratch'));
-  if (scratch) mode.value = 'new';
-  const input = el('input', { class: 'input', placeholder: '~/projects/frontend', autocomplete: 'off', 'aria-label': 'Folder' });
-  input.spellcheck = false;
-  const browse = poly.app.native ? el('button', { type: 'button', class: 'btn', onclick: async () => {
-    const folder = await poly.app.pickFolder();
-    if (folder) input.value = folder;
-  } }, 'Choose folder…') : null;
-  machine.addEventListener('change', () => { if (browse) browse.hidden = Boolean(machine.value); });
-  let close = null;
-  const cloneBtn = el('button', { type: 'button', class: 'btn', onclick: () => { close?.(null); cloneRepository().catch(shell.fail); } }, 'Clone repository…');
-  return shell.dialog({
-    // "Create project" dialog: target machine (when remotes are connected) and source folder.
-    title: 'Create project', submit: 'Create project', extra: cloneBtn,
-    onOpen: (_node, finish) => { close = finish; },
-    body: [connected.length ? el('label', { class: 'field' }, el('span', null, 'Machine'), machine) : null,
-      el('div', { class: 'field' }, el('span', null, 'Source folder'), mode, el('div', { class: 'order-item' }, input, browse))].filter(Boolean),
-    onSubmit: async () => {
-      let added;
-      try { added = await addOne(input.value.trim(), null, { createFolder: mode.value === 'new', ...(machine.value ? { connection: machine.value } : {}) }); }
-      catch (error) {
-        // Start from scratch on a folder already there: the engine's words (`createProjectFolder`), and the choice here
-        // that adds it.
-        if (mode.value === 'new' && error.code === 'invalid' && error.message.startsWith('There is already a folder at ')) throw new Error(`${error.message} Choose Existing folder to add it.`);
-        throw error;
-      }
-      await afterAdding([added]);
-      return true;
-    },
-  });
+  return folderBrowser(connectionId, { mode: 'open' });
+}
+
+// New Project…: a new folder with `git init` in it and no commit (Codex's), added and opened in a new chat. On this Mac
+// in the app the system's save panel asks its name and place; elsewhere Poly's folder browser with a Name. Poly never
+// replaces anything: the engine refuses a folder already there, in its own words.
+export async function newProject(connectionId = null) {
+  if (!connectionId && poly.app.canPickSave) {
+    const path = await poly.app.pickSaveFile({ folder: defaultParent(null), title: 'New Project', prompt: 'Create', nameFieldLabel: 'Name:' });
+    if (!path) return undefined;
+    return createProject(path, null).catch(shell.fail);
+  }
+  return folderBrowser(connectionId, { mode: 'new' });
+}
+// The engine's answer carries `warning` where the folder was made but `git init` failed; the project is added anyway.
+async function createProject(path, connectionId) {
+  const project = await poly.post('/api/projects', { path, createFolder: true, gitInit: true, ...(connectionId ? { connection: connectionId } : {}) });
+  await afterAdding([{ project, known: Boolean(shell.projectById(project.id)) }]);
+  if (project.warning) toast(project.warning, { error: true });
+  return project;
 }
 
 function repoNameFromUrl(raw) {
@@ -54,20 +40,20 @@ function repoNameFromUrl(raw) {
   return tail && tail !== '.' && tail !== '..' ? tail : '';
 }
 
-function defaultCloneParent() {
-  const active = poly.state.project && !poly.state.project.standalone && !poly.state.project.connection ? poly.state.project.path : '';
-  const first = active || (poly.state.projects || []).find(p => !p.standalone && !p.connection && p.path)?.path || '';
+// Where a new project, a clone or the folder browser starts on a machine (null: this Mac): the folder holding the
+// active project there, else the first listed there, else `~`.
+function defaultParent(connectionId = null) {
+  const on = project => Boolean(project && !project.standalone && (project.connection || null) === connectionId && project.path);
+  const first = (on(poly.state.project) ? poly.state.project.path : '') || (poly.state.projects || []).find(on)?.path || '';
   if (!first) return '~';
   const clean = first.replace(/\/+$/, '');
   const cut = clean.lastIndexOf('/');
   return cut > 0 ? clean.slice(0, cut) : '~';
 }
 
-// Clone a GitHub repository (`gh repo list` + `gh repo clone`) or any Git URL (`git clone`) into a chosen folder and
-// open it as a project.
-export function cloneRepository() {
-  const connected = (poly.state.connections || []).filter(c => c.state === 'connected');
-  const machine = el('select', { class: 'input', 'aria-label': 'Machine' }, el('option', { value: '' }, 'Local'), connected.map(connectionOption));
+// Clone a GitHub repository (`gh repo list` + `gh repo clone`) or any Git URL (`git clone`) into a chosen folder on the
+// machine it was asked for (null: this Mac) and open it as a project.
+export function cloneRepository(connectionId = null) {
   const source = el('select', { class: 'input', 'aria-label': 'Clone source' },
     el('option', { value: 'github' }, 'GitHub (via gh)'),
     el('option', { value: 'url' }, 'Git URL'));
@@ -80,12 +66,15 @@ export function cloneRepository() {
   urlInput.spellcheck = false;
   const urlWrap = el('label', { class: 'field', hidden: true }, el('span', null, 'Repository URL'), urlInput);
 
-  const parentInput = el('input', { class: 'input', value: defaultCloneParent(), placeholder: '~/projects', autocomplete: 'off', 'aria-label': 'Parent folder' });
+  const parentInput = el('input', { class: 'input', value: defaultParent(connectionId), placeholder: '~/projects', autocomplete: 'off', 'aria-label': 'Parent folder' });
   parentInput.spellcheck = false;
-  const browse = poly.app.native ? el('button', { type: 'button', class: 'btn', onclick: async () => {
-    const folder = await poly.app.pickFolder();
+  // Where to clone: this Mac in the app, the system's folder panel; another machine, or the browser backup, Poly's browser.
+  const native = !connectionId && poly.app.native;
+  const browse = el('button', { type: 'button', class: 'btn', onclick: async () => {
+    const folder = native ? await poly.app.pickFolder()
+      : await folderBrowser(connectionId, { mode: 'choose', start: parentInput.value.trim() || defaultParent(connectionId) });
     if (folder) { parentInput.value = folder; updatePreview(); }
-  } }, 'Choose folder…') : null;
+  } }, native ? 'Choose folder…' : 'Choose…');
   const nameInput = el('input', { class: 'input', placeholder: 'repo-name', autocomplete: 'off', 'aria-label': 'Folder name' });
   nameInput.spellcheck = false;
   const branchInput = el('input', { class: 'input', placeholder: 'Default branch', autocomplete: 'off', 'aria-label': 'Branch (optional)' });
@@ -148,7 +137,7 @@ export function cloneRepository() {
     const mine = ++loadTicket;
     repos = null;
     ghList.replaceChildren(el('p', { class: 'pick-state' }, el('span', { class: 'spinner' }), 'Loading GitHub repositories…'));
-    const query = machine.value ? `?connection=${enc(machine.value)}` : '';
+    const query = connectionId ? `?connection=${enc(connectionId)}` : '';
     poly.get(`/api/git/github-repos${query}`).then(
       list => {
         if (mine !== loadTicket) return;
@@ -181,18 +170,12 @@ export function cloneRepository() {
     if (!isGithub) setAutoName(repoNameFromUrl(urlInput.value));
   };
   source.addEventListener('change', syncSource);
-  machine.addEventListener('change', () => {
-    selectedRepo = '';
-    if (browse) browse.hidden = Boolean(machine.value);
-    if (machine.value && parentInput.value === defaultCloneParent()) { parentInput.value = '~'; updatePreview(); }
-    if (source.value === 'github') loadRepos();
-  });
   updatePreview();
 
   return shell.dialog({
-    title: 'Clone repository', className: 'dialog-wide clone-dialog', submit: 'Clone & open',
+    title: connectionId ? connectionLabel(connectionId, `Clone repository on ${machineName(connectionId)}`) : 'Clone repository',
+    className: 'dialog-wide clone-dialog', submit: 'Clone & open',
     body: [
-      connected.length ? el('label', { class: 'field' }, el('span', null, 'Machine'), machine) : null,
       el('label', { class: 'field' }, el('span', null, 'Source'), source),
       ghWrap,
       urlWrap,
@@ -200,7 +183,7 @@ export function cloneRepository() {
       el('label', { class: 'field' }, el('span', null, 'Folder name'), nameInput),
       el('label', { class: 'field' }, el('span', null, 'Branch (optional)'), branchInput),
       preview,
-    ].filter(Boolean),
+    ],
     onOpen: () => { syncSource(); },
     onSubmit: async () => {
       const dest = destinationPath();
@@ -215,7 +198,7 @@ export function cloneRepository() {
         ...(isGithub ? { repository: repo } : { url }),
         destination: dest,
         ...(branchInput.value.trim() ? { branch: branchInput.value.trim() } : {}),
-        ...(machine.value ? { connection: machine.value } : {}),
+        ...(connectionId ? { connection: connectionId } : {}),
       };
       const project = await poly.post('/api/projects/clone', body);
       await afterAdding([{ project, known: Boolean(shell.projectById(project.id)) }]);
@@ -312,117 +295,303 @@ export function startPrChat(projectId) {
       if (!pr) throw new Error('Select a pull request or enter a PR number or GitHub link.');
       const chat = await poly.post(`/api/projects/${enc(projectId)}/pr-chat`, { pr });
       await shell.readProjects();
-      await poly.openChat(chat.id, { reveal: true });
+      await poly.openChat(chat.id, { reveal: true, focus: true });
       toast(`Opened ${chat.title || 'PR chat'}`);
       return true;
     },
   });
 }
 
-// Folder browser for remote hosts (or local folders in the browser backup): supports typing a path, clicking subfolders,
-// and navigating up to the parent directory. Walks up toward `~` if `startPath` no longer exists.
-function remoteBrowser(connectionId = null, startPath = '~') {
-  const input = el('input', { class: 'input', placeholder: '~/projects/api', autocomplete: 'off', 'aria-label': 'Current folder path' });
-  input.spellcheck = false;
+// ---- Poly's folder browser -------------------------------------------------------------------------------------------
+// A machine's folders, read by its engine (`GET /api/folders`; `~` is that machine's home), for Open Folder… on another
+// machine or in the browser backup (`mode: 'open'`), New Project… there (`'new'`: a Name above the place it goes), and
+// a folder chosen (`'choose'`). As Orca's, Codex's and VS Code's own browsers: Up and Home beside one field that is both
+// the path and the filter, held as the folder shown and ending in `/`; the folders under it.
+// - Typing a partial last name filters by how names begin; a path ending in `/`, or a full path pasted, lists that folder.
+// - ↑/↓ move a highlight (typing sets none); Enter goes into the highlighted folder, or with none acts on the path typed;
+//   ⌘Enter acts on the folder shown; Tab completes the highlighted or only match and goes in (else the names' shared
+//   start); Backspace on an empty last name, or ⌘↑, goes up; Esc cancels. Enter, or a click of the button, while a
+//   folder loads acts once it lands.
+// - A later read or keystroke drops the answer of the one before it.
+// Answers what its mode makes: the project added (open, new) or the folder's path (choose); null when cancelled.
+let browsers = 0;
+const withSlash = path => (path.endsWith('/') ? path : `${path}/`);
+const joinPath = (folder, name) => `${folder.replace(/\/+$/, '')}/${name}`;
+// The folder a typed path lists, as a key: `/a/b/`, `/a/b` and `/a/b//` are one; `~/` is `~`; none for a relative name.
+const folderKey = dir => (dir.startsWith('/') || dir === '~' || dir.startsWith('~/') ? dir.replace(/\/+$/, '') || '/' : '');
+// The path's folder and its last, partial name: `~` alone is home's folder.
+function splitPath(value) {
+  if (value === '~') return { dir: '~/', seg: '' };
+  const cut = value.lastIndexOf('/');
+  return cut < 0 ? { dir: '', seg: value } : { dir: value.slice(0, cut + 1), seg: value.slice(cut + 1) };
+}
+function parentKey(key) {
+  if (!key || key === '/' || key === '~') return null;
+  const cut = key.lastIndexOf('/');
+  return cut === 0 ? '/' : cut > 0 ? key.slice(0, cut) : null;
+}
+export function folderBrowser(connectionId = null, { mode = 'open', start = null, title = null } = {}) {
+  const machine = connectionId ? machineName(connectionId) : '';
+  const listId = `folder-browser-${++browsers}`;
+  const field = el('input', { class: 'input', autocomplete: 'off', placeholder: '~/', 'aria-label': 'Folder', role: 'combobox',
+    'aria-autocomplete': 'list', 'aria-expanded': 'true', 'aria-controls': listId });
+  field.spellcheck = false;
   const up = el('button', { type: 'button', class: 'icon-btn', title: 'Go to parent folder', 'aria-label': 'Go to parent folder', disabled: true }, icon('arrow-up'));
-  const list = el('div', { class: 'dialog-scroll folder-list' });
-  const state = text => el('p', { class: 'pick-state' }, text);
-  const join = (folder, child) => `${folder.replace(/\/+$/, '')}/${child}`;
-  const parentOf = folder => {
-    const clean = String(folder || '').replace(/\/+$/, '');
-    const cut = clean.lastIndexOf('/');
-    return cut <= 0 ? (clean.startsWith('/') ? '/' : '') : clean.slice(0, cut);
-  };
-  // A later read, or a key typed, drops the answer of the one before it.
+  const home = el('button', { type: 'button', class: 'icon-btn', title: 'Go to home folder', 'aria-label': 'Go to home folder' }, icon('home'));
+  const list = el('div', { class: 'dialog-scroll folder-list', id: listId, role: 'listbox', 'aria-label': 'Folders' });
+  const nameField = mode === 'new' ? el('input', { class: 'input', autocomplete: 'off', placeholder: 'my-project', 'aria-label': 'Name' }) : null;
+  if (nameField) nameField.spellcheck = false;
+  const preview = mode === 'new' ? el('p', { class: 'setting-hint' }) : null;
+  let primary = null;
+  let form = null;
+
+  // What is listed: `listing` is the engine's answer for `listedKey` (null where it failed, `failure` saying why);
+  // `wantKey` is the folder the field names now, `loading` while its answer is awaited.
+  let listing = null;
+  let listedKey = '';
+  let wantKey = '';
+  let failure = '';
+  let loading = false;
+  let shown = [];
+  let highlight = -1;
   let ticket = 0;
   let timer = null;
-  let parent = null;
-  function browse(path, follow, fallback = false) {
+  let lastSet = '';
+  let pending = null;
+  const landers = [];
+  let current = false;
+  const setField = value => { field.value = value; lastSet = value; };
+
+  function browse(dir, { follow = false, fallback = false, orElse = null } = {}) {
     const mine = ++ticket;
-    parent = null;
-    up.disabled = true;
-    if (!path) { list.replaceChildren(state('Enter a full folder path to browse')); return; }
-    list.replaceChildren(el('p', { class: 'pick-state' }, el('span', { class: 'spinner' }), 'Loading folder contents…'));
-    const query = connectionId ? `connection=${enc(connectionId)}&path=${enc(path)}` : `path=${enc(path)}`;
-    poly.get(`/api/folders?${query}`).then(listing => {
+    clearTimeout(timer);
+    const key = folderKey(dir);
+    wantKey = key;
+    highlight = -1;
+    if (!key) { loading = false; listing = null; listedKey = key; failure = 'Enter a full folder path to browse.'; draw(); landed(); return; }
+    loading = true;
+    draw();
+    poly.get(`/api/folders?${connectionId ? `connection=${enc(connectionId)}&` : ''}path=${enc(key)}`).then(answer => {
       if (mine !== ticket) return;
-      parent = listing.parent;
-      up.disabled = !parent;
-      if (follow) input.value = listing.path;
-      list.replaceChildren(...(listing.folders.length
-        ? listing.folders.map(folder => el('button', { type: 'button', class: 'pick-row folder-row', title: join(listing.path, folder), onclick: () => browse(join(listing.path, folder), true) },
-          icon('folder'), el('span', { class: 'pick-name' }, folder)))
-        : [state('No folders found in this directory.')]));
+      loading = false;
+      listing = answer;
+      failure = '';
+      if (follow && field.value === lastSet) setField(withSlash(answer.path));
+      listedKey = wantKey = folderKey(splitPath(field.value).dir) || key;
+      draw();
+      landed();
     }, error => {
       if (mine !== ticket) return;
-      if (fallback && path !== '~') {
-        const next = parentOf(path);
-        browse(next && next !== path ? next : '~', true, next && next !== path && next !== '/');
+      // A start that has gone walks up toward `~`; a pasted path that is not a folder lists the folder it is in.
+      if (fallback && key !== '~') {
+        const next = parentKey(key) || '~';
+        setField(withSlash(next));
+        browse(next, { follow: true, fallback: next !== '/' && next !== '~' });
         return;
       }
-      list.replaceChildren(el('p', { class: 'pick-state failed' }, `Unable to load this folder. ${error.message}`));
+      if (orElse !== null) { browse(orElse); return; }
+      loading = false;
+      listing = null;
+      listedKey = key;
+      failure = `Unable to load this folder. ${error.message}`;
+      draw();
+      landed();
     });
   }
-  input.addEventListener('input', () => {
+  // Into a folder of the list, up, or home: the field shows where at once.
+  const into = name => { setField(withSlash(joinPath(listing.path, name))); browse(field.value, { follow: true }); };
+  const upTo = () => (listing && listedKey === wantKey ? listing.parent : parentKey(wantKey));
+  function goUp() {
+    const parent = upTo();
+    if (!parent) return;
+    setField(withSlash(parent));
+    browse(parent, { follow: true });
+  }
+
+  // The folder the field names, `{ path, exists }`, or null while it is still being read (or names no full path).
+  function typed() {
+    const value = field.value.trim();
+    const { dir, seg } = splitPath(value);
+    const key = folderKey(dir);
+    if (!key || loading || key !== listedKey) return null;
+    if (!listing) return { path: value.replace(/\/+$/, '') || '/', exists: false };
+    if (!seg) return { path: listing.path, exists: true };
+    const low = seg.toLowerCase();
+    const name = listing.folders.find(item => item === seg) || listing.folders.find(item => item.toLowerCase() === low);
+    return { path: joinPath(listing.path, name || seg), exists: Boolean(name) };
+  }
+  const shownFolder = () => (listing && !loading && listedKey === wantKey ? { path: listing.path, exists: true } : null);
+
+  function paintHighlight(scroll = true) {
+    list.querySelectorAll('[role="option"]').forEach((row, at) => {
+      const on = at === highlight;
+      row.setAttribute('aria-selected', String(on));
+      if (on && scroll) row.scrollIntoView({ block: 'nearest' });
+    });
+    if (highlight >= 0) field.setAttribute('aria-activedescendant', `${listId}-${highlight}`);
+    else field.removeAttribute('aria-activedescendant');
+  }
+  function draw() {
+    const state = (text, failed = false) => el('p', { class: `pick-state${failed ? ' failed' : ''}` }, text);
+    up.disabled = !upTo();
+    if (loading) list.replaceChildren(el('p', { class: 'pick-state' }, el('span', { class: 'spinner' }), 'Loading folder contents…'));
+    else if (!listing) list.replaceChildren(state(failure, Boolean(failure)));
+    else {
+      const seg = folderKey(splitPath(field.value.trim()).dir) === listedKey ? splitPath(field.value.trim()).seg.toLowerCase() : '';
+      shown = listing.folders.filter(name => name.toLowerCase().startsWith(seg));
+      if (highlight >= shown.length) highlight = -1;
+      list.replaceChildren(...(shown.length
+        ? shown.map((name, at) => el('div', {
+          class: 'pick-row folder-row', id: `${listId}-${at}`, role: 'option', 'aria-selected': 'false', title: joinPath(listing.path, name),
+          onmousedown: event => event.preventDefault(), onclick: () => { into(name); field.focus(); },
+        }, icon('folder'), el('span', { class: 'pick-name' }, name)))
+        : [state(seg ? 'No matching folders.' : 'No folders found in this directory.')]));
+      paintHighlight(false);
+    }
+    sync();
+  }
+  // The mode's button, and New Project's line saying where its folder goes.
+  function sync() {
+    if (!primary) return;
+    const target = typed();
+    if (mode === 'open' && target) primary.textContent = target.exists ? 'Open' : 'Create & Open';
+    if (mode === 'new') {
+      const name = nameField.value.trim();
+      primary.disabled = !name;
+      if (target) preview.textContent = name ? `Creates ${connectionId ? `${machine}:` : ''}${joinPath(target.path, name)}` : '';
+    }
+  }
+  // Acting on the path typed (`current` false) or the folder shown; held while the folder is read, until it lands.
+  function act(onShown) {
+    if (loading) { pending = onShown; return; }
+    if (!form || primary.disabled) return;
+    current = onShown;
+    form.requestSubmit();
+  }
+  function landed() {
+    for (const resume of landers.splice(0)) resume();
+    if (pending === null) return;
+    const onShown = pending;
+    pending = null;
+    act(onShown);
+  }
+
+  field.addEventListener('input', event => {
+    highlight = -1;
+    pending = null;
+    const value = field.value.trim();
+    const { dir } = splitPath(value);
+    const key = folderKey(dir);
+    // A full path pasted lists that folder where it is one, else the folder it is in.
+    if (event.inputType === 'insertFromPaste' && splitPath(value).seg && folderKey(value)) {
+      lastSet = field.value;
+      browse(value, { follow: true, orElse: dir });
+      return;
+    }
+    if (key === wantKey) { draw(); return; }
     ticket += 1;
+    wantKey = key;
+    loading = Boolean(key);
+    draw();
     clearTimeout(timer);
-    timer = setTimeout(() => browse(input.value.trim(), false), 150);
+    timer = setTimeout(() => browse(dir), 150);
   });
-  up.addEventListener('click', () => { if (parent) browse(parent, true); });
-  return { body: [el('div', { class: 'folder-path' }, up, input), list], open: () => browse(startPath || '~', true, true), path: () => input.value.trim() };
+  field.addEventListener('keydown', event => {
+    if (event.isComposing) return;
+    const plain = !event.metaKey && !event.ctrlKey && !event.altKey;
+    if (event.key === 'ArrowUp' && event.metaKey) { event.preventDefault(); goUp(); }
+    else if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && plain && !event.shiftKey) {
+      if (loading || !listing || !shown.length) return;
+      event.preventDefault();
+      const step = event.key === 'ArrowDown' ? 1 : -1;
+      highlight = highlight < 0 ? (step > 0 ? 0 : shown.length - 1) : Math.max(0, Math.min(shown.length - 1, highlight + step));
+      paintHighlight();
+    } else if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault();
+      if (event.metaKey) act(true);
+      else if (highlight >= 0 && !loading) into(shown[highlight]);
+      else act(false);
+    } else if (event.key === 'Tab' && plain && !event.shiftKey && !loading && listing) {
+      const name = highlight >= 0 ? shown[highlight] : shown.length === 1 ? shown[0] : null;
+      if (name) { event.preventDefault(); into(name); return; }
+      const { dir, seg } = splitPath(field.value.trim());
+      const common = shown.reduce((same, item) => { let at = 0; while (at < same.length && same[at].toLowerCase() === item[at]?.toLowerCase()) at += 1; return same.slice(0, at); }, shown[0] || '');
+      if (shown.length > 1 && common.length > seg.length) { event.preventDefault(); field.value = dir + common; draw(); }
+    } else if (event.key === 'Backspace' && plain && field.selectionStart === field.selectionEnd && field.selectionEnd === field.value.length
+      && field.value.endsWith('/') && field.value !== '/') {
+      event.preventDefault();
+      goUp();
+    }
+  });
+  up.addEventListener('click', () => { goUp(); field.focus(); });
+  home.addEventListener('click', () => { setField('~/'); browse('~', { follow: true }); field.focus(); });
+  nameField?.addEventListener('input', sync);
+
+  // Open: a folder there is added; one not there is made, after the question Codex asks (`Create missing folder?`). A
+  // browser closed meanwhile (Cancel, Esc) asks nothing more and makes nothing (`closed`).
+  const closed = () => !form?.isConnected;
+  async function open(path) {
+    const where = connectionId ? { connection: connectionId } : {};
+    let project;
+    try { project = await poly.post('/api/projects', { path, ...where }); }
+    catch (error) {
+      if (error.code !== 'unavailable' || !error.message.startsWith('There is no folder at ')) throw error;
+      if (closed()) return null;
+      const ok = await poly.ui.confirm({ title: 'Create missing folder?', body: connectionId ? `Create ${path} on ${machine} before adding the project?` : `Create ${path} before adding the project?`, confirm: 'Create folder' });
+      if (!ok) throw Object.assign(new Error(), { stay: true });
+      if (closed()) return null;
+      project = await poly.post('/api/projects', { path, ...where, createFolder: true });
+    }
+    await afterAdding([{ project, known: Boolean(shell.projectById(project.id)) }]);
+    return project;
+  }
+
+  const label = text => (connectionId ? connectionLabel(connectionId, `${text} on ${machine}`) : text);
+  const path = el('div', { class: 'folder-path' }, up, home, field);
+  return shell.dialog({
+    title: title || label({ open: 'Open Folder', new: 'New Project', choose: 'Choose folder' }[mode]),
+    className: 'dialog-wide folder-browser',
+    body: mode === 'new'
+      ? [el('label', { class: 'field' }, el('span', null, 'Name'), nameField), el('div', { class: 'field' }, el('span', null, 'Location'), path, list), preview]
+      : [path, list],
+    submit: { open: 'Open', new: 'Create', choose: 'Choose' }[mode],
+    onOpen: node => {
+      form = node.querySelector('form');
+      primary = form.querySelector('.dialog-actions button[type="submit"]');
+      setField(withSlash(start || defaultParent(connectionId)));
+      browse(field.value, { follow: true, fallback: true });
+      (nameField || field).focus();
+      field.setSelectionRange(field.value.length, field.value.length);
+    },
+    onSubmit: async () => {
+      // The button clicked while the folder is read waits for it, as Enter does (`act`); Cancel or Esc meanwhile ends it.
+      if (loading) await new Promise(resume => landers.push(resume));
+      if (closed()) return null;
+      const target = current ? shownFolder() : typed();
+      current = false;
+      if (!target) throw new Error(loading ? 'Wait for the folder to load.' : 'Enter a full folder path.');
+      if (mode === 'choose') {
+        if (!target.exists) throw new Error(`There is no folder at ${target.path}.`);
+        return target.path;
+      }
+      if (mode === 'open') return open(target.path);
+      const name = nameField.value.trim();
+      if (!name) throw new Error('Enter a name for the project.');
+      if (name.includes('/') || name === '.' || name === '..') throw new Error('A project’s name cannot hold “/”.');
+      return createProject(joinPath(target.path, name), connectionId);
+    },
+  });
 }
 
 // Choose folder… for a chat whose folder went missing. Uses the native macOS folder panel on this Mac when available;
-// falls back to the folder browser dialog in the browser backup and on remote machines.
+// falls back to Poly's folder browser in the browser backup and on remote machines.
 export async function chooseChatFolder(chatId, currentFolder = '') {
   const connection = poly.state.project?.connection || null;
   if (!connection && poly.app.native && typeof poly.app.pickFolder === 'function') {
     return (await poly.app.pickFolder()) || null;
   }
   const start = currentFolder ? currentFolder.replace(/\/+$/, '').replace(/\/[^/]+$/, '') || '~' : '~';
-  const browser = remoteBrowser(connection, start);
-  let chosen = null;
-  const ok = await shell.dialog({
-    title: connection ? connectionLabel(connection, `Choose folder on ${machineName(connection)}`) : 'Choose folder',
-    className: 'dialog-wide remote-folder',
-    body: browser.body,
-    submit: 'Choose folder',
-    onOpen: browser.open,
-    onSubmit: async () => {
-      const value = browser.path();
-      if (!value) throw new Error('Choose a folder first.');
-      chosen = value;
-      return true;
-    },
-  });
-  return ok ? chosen : null;
-}
-export function addRemoteFolder(connectionId) {
-  const name = machineName(connectionId);
-  const browser = remoteBrowser(connectionId);
-  return shell.dialog({
-    title: connectionLabel(connectionId, `Add a folder on ${name}`), className: 'dialog-wide remote-folder', body: browser.body, submit: 'Add',
-    onOpen: browser.open,
-    onSubmit: async () => {
-      const request = { path: browser.path(), connection: connectionId };
-      let project;
-      try { project = await poly.post('/api/projects', request); }
-      catch (error) {
-        if (error.code !== 'unavailable' || !error.message.startsWith('There is no folder at ')) throw error;
-        if (!await poly.ui.confirm({ title: 'Create missing folder?', body: `Create ${request.path} on ${name} before adding the project?`, confirm: 'Create folder' })) return false;
-        project = await poly.post('/api/projects', { ...request, createFolder: true });
-      }
-      await afterAdding([{ project, known: Boolean(shell.projectById(project.id)) }]);
-      return true;
-    },
-  });
-}
-
-// Pick an additional folder on a remote host using the remote folder browser.
-function pickRemoteFolder(connectionId) {
-  const browser = remoteBrowser(connectionId);
-  return shell.dialog({ title: connectionLabel(connectionId, `Add a folder on ${machineName(connectionId)}`), className: 'dialog-wide remote-folder', body: browser.body, submit: 'Add',
-    onOpen: browser.open, onSubmit: () => browser.path() || null });
+  return (await folderBrowser(connection, { mode: 'choose', start })) || null;
 }
 export function importProjects() {
   const chosen = new Map();
@@ -633,8 +802,6 @@ export function editProject(projectId) {
   emojiField.addEventListener('input', drawMarker);
   drawMarker();
   const rows = el('div', { class: 'edit-folders' });
-  const pathField = el('input', { class: 'input', placeholder: '~/projects/frontend', autocomplete: 'off', 'aria-label': 'Folder', hidden: true });
-  pathField.spellcheck = false;
   function draw() {
     rows.replaceChildren(...folders.map(folder => {
       const shown = remote ? folderWords(project, folder.path) : folder.path;
@@ -654,22 +821,15 @@ export function editProject(projectId) {
     folders.push({ path, name: baseName(path), available: true, primary: false });
     draw();
   };
-  // Remote projects support additional folders too (passed to CLIs as additional directories), browsed via the remote host
-  // when connected.
+  // Remote projects support additional folders too (passed to CLIs as additional directories), browsed on that machine
+  // when connected: this Mac in the app, the system's folder panel; another machine or the browser backup, Poly's browser.
   const addButton = el('button', {
     type: 'button', class: 'btn', disabled: away, title: away ? `${machine} is not connected` : null,
     onclick: async () => {
-      if (remote) { addFolder(await pickRemoteFolder(project.connection)); return; }
-      if (poly.app.native) { addFolder(await poly.app.pickFolder()); return; }
-      pathField.hidden = false;
-      pathField.focus();
+      if (!remote && poly.app.native) { addFolder(await poly.app.pickFolder()); return; }
+      addFolder(await folderBrowser(project.connection || null, { mode: 'choose', title: connectionLabel(project.connection, remote ? `Add a folder on ${machine}` : 'Add a folder') }));
     },
   }, icon('plus'), 'Add folder');
-  // In a browser, the path is typed: Return adds it, Esc puts the field away and goes no further.
-  pathField.addEventListener('keydown', event => {
-    if (event.key === 'Enter') { event.preventDefault(); addFolder(pathField.value.trim()); pathField.value = ''; pathField.hidden = true; addButton.focus(); }
-    else if (event.key === 'Escape') { event.preventDefault(); pathField.value = ''; pathField.hidden = true; addButton.focus(); }
-  });
   draw();
   let close = null;
   const removeButton = el('button', { type: 'button', class: 'btn btn-danger', onclick: () => { close?.(null); removeProject(projectId).catch(shell.fail); } }, 'Remove project…');
@@ -683,7 +843,7 @@ export function editProject(projectId) {
         el('span', null, 'Emoji'),
         el('div', { class: 'order-item project-emoji-row' }, emojiField, clearEmoji),
         emojiPicks),
-      el('div', { class: 'edit-label' }, 'Source folders'), rows, pathField, el('div', null, addButton),
+      el('div', { class: 'edit-label' }, 'Source folders'), rows, el('div', null, addButton),
     ],
     extra: removeButton, submit: 'Save',
     onOpen: (node, finish) => { close = finish; },
@@ -1117,25 +1277,24 @@ export async function openProjects() {
   if (poly.tabs.has('projects-index') && !poly.tabs.list().some(tab => tab.id === 'projects-index')) await poly.tabs.close('projects-index', { forget: true });
   return poly.tabs.open({ id: 'projects-index', kind: 'output', title: 'Projects', reopen: openProjects,
     mount(host) {
-      // Projects index table: search and New project bar above a live list (synced via `index` events) with project name,
-      // last updated timestamp, Pin, New chat, and the standard project context menu.
+      // Projects index table: search and Add project (the add menu) above a live list (synced via `index` events) with
+      // project name, last updated timestamp, Pin, New chat, and the standard project context menu.
       const search = el('input', { class: 'input', type: 'search', placeholder: 'Search projects', 'aria-label': 'Search projects' });
       const list = el('div', { class: 'dialog-scroll' });
       host.append(el('section', { class: 'wb-fill item-tab' }, el('h2', null, 'Projects'),
         el('div', { class: 'pick-row' }, search,
-          el('button', { type: 'button', class: 'btn', onclick: () => cloneRepository().catch(shell.fail) }, 'Clone repository…'),
-          el('button', { type: 'button', class: 'btn', onclick: () => addProject().catch(shell.fail) }, 'New project')),
+          el('button', { type: 'button', class: 'btn', 'aria-haspopup': 'menu', onclick: event => addProjectMenu(event.currentTarget) }, 'Add project')),
         el('div', { class: 'pick-row' }, el('span', { class: 'spacer' }, 'Name'), el('span', null, 'Updated')), list));
       const act = run => () => Promise.resolve(run()).catch(shell.fail);
       function draw() {
         const query = search.value.trim().toLocaleLowerCase();
         const projects = shell.ordered(poly.state.projects).filter(p => !p.standalone && `${p.name} ${p.path}`.toLocaleLowerCase().includes(query));
         list.replaceChildren(...(projects.length ? projects.map(project => el('div', { class: 'pick-row' },
-          el('button', { type: 'button', class: 'side-row spacer', title: folderWords(project, project.path), onclick: act(() => poly.openProject(project.id, { reveal: true })) },
+          el('button', { type: 'button', class: 'side-row spacer', title: folderWords(project, project.path), onclick: act(() => poly.openProject(project.id, { reveal: true, focus: true })) },
             projectMark(project), el('span', { class: 'side-label' }, project.name)),
           el('time', { datetime: project.updatedAt || '', title: project.updatedAt || 'No recorded update' }, project.updatedAt ? poly.ui.time(project.updatedAt) : '—'),
           el('button', { type: 'button', class: 'icon-btn', title: project.pinned ? 'Unpin' : 'Pin', 'aria-label': `${project.pinned ? 'Unpin' : 'Pin'} ${project.name}`, onclick: act(() => pinProject(project.id)) }, icon('pin')),
-          el('button', { type: 'button', class: 'icon-btn', title: `New chat in ${project.name}`, 'aria-label': `New chat in ${project.name}`, disabled: !project.available || notConnected(project), onclick: act(() => poly.newChat(project.id, { reveal: true })) }, icon('plus')),
+          el('button', { type: 'button', class: 'icon-btn', title: `New chat in ${project.name}`, 'aria-label': `New chat in ${project.name}`, disabled: !project.available || notConnected(project), onclick: act(() => poly.newChat(project.id, { reveal: true, focus: true })) }, icon('plus')),
           el('button', { type: 'button', class: 'icon-btn', title: 'More', 'aria-label': `${project.name} options`, 'aria-haspopup': 'menu', onclick: event => projectMenu(event.currentTarget, project.id) }, icon('more'))))
           : [el('p', { class: 'pick-state' }, query ? 'No matching projects.' : 'No projects.')]));
       }

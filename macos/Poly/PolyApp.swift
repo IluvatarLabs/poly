@@ -42,7 +42,8 @@ private struct PolyCommands: Commands {
         CommandGroup(replacing: .newItem) {
             item("New Chat", "chat.new")
             item("New Standalone Chat", "chat.standalone")
-            item("Add Project…", "project.add")
+            item("Open Folder…", "project.add")
+            item("New Project…", "project.new-folder")
             item("Import Projects…", "project.import")
             Divider()
             item("New Terminal", "terminal.new")
@@ -140,6 +141,7 @@ final class MenuKeys {
         "chat.new": KeyboardShortcut("n"),
         "chat.standalone": KeyboardShortcut("o", modifiers: [.command, .option]),
         "project.add": KeyboardShortcut("o"),
+        "project.new-folder": nil,
         "project.import": nil,
         "terminal.new": KeyboardShortcut("`", modifiers: [.control, .shift]),
         "terminal.split": nil,

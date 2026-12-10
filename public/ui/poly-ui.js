@@ -66,7 +66,7 @@ function D(e, t, n, r, i) {
 		}
 		for (b = d.length; a--;) f[a] && (f[a] == b ? b-- : C[a].__u |= 4);
 	}
-	if (_) for (a = 0; a < g; a++) !(s = n[a]) || 2 & s.__u || (s.__e == r && (r = x(s)), ne(s, s));
+	if (_) for (a = 0; a < g; a++) !(s = n[a]) || 2 & s.__u || (s.__e == r && (r = x(s)), L(s, s));
 	return r;
 }
 function O(e, t, n, r) {
@@ -122,14 +122,14 @@ function M(t) {
 	};
 }
 function N(t, n, r, i, a, o, s, c, l, d) {
-	var p, h, v, S, C, w, T, D, O, k, A, j, M, N, F, I, L, R, z = n.type;
+	var p, h, v, S, C, w, T, D, O, k, A, j, M, N, F, I, R, z, B = n.type;
 	if (n.constructor !== u) return null;
 	128 & r.__u && (l = 32 & r.__u, p = r.__c.__z) && (n.__u |= l, h = o = [], p.nodeType == 8 ? c = P(p, o) : o.push(p), c = o[0] || c), (p = e.__b) && p(n);
-	e: if (typeof z == "function") {
+	e: if (typeof B == "function") {
 		v = s.length;
 		try {
-			if (D = n.props, O = (p = z.prototype) && p.render, k = (p = z.contextType) && i[p.__c], A = p ? k ? k.props.value : p.__ : i, (S = r.__c) ? (n.__c = S, 2 & S.__g && (S.__g |= 1)) : (O ? n.__c = S = new z(D, A) : (n.__c = S = new b(D, A), S.constructor = z, S.render = re), k && k.sub(S), S.state || (S.state = {}), S.__n = i, S.__g |= 8, S.__h = [], S.__k = []), O && (S.__s || (S.__s = S.state), z.getDerivedStateFromProps && (S.__s == S.state && (S.__s = g({}, S.__s)), g(S.__s, z.getDerivedStateFromProps(D, S.__s)))), C = S.props, w = S.state, S.__v = n, r.__c) {
-				if (D !== C && O && !z.getDerivedStateFromProps && S.componentWillReceiveProps && S.componentWillReceiveProps(D, A), n.__v == r.__v && !(8 & S.__g) || !(4 & S.__g) && S.shouldComponentUpdate && !1 === S.shouldComponentUpdate(D, S.__s, A)) {
+			if (D = n.props, O = (p = B.prototype) && p.render, k = (p = B.contextType) && i[p.__c], A = p ? k ? k.props.value : p.__ : i, (S = r.__c) ? (n.__c = S, 2 & S.__g && (S.__g |= 1)) : (O ? n.__c = S = new B(D, A) : (n.__c = S = new b(D, A), S.constructor = B, S.render = ne), k && k.sub(S), S.state || (S.state = {}), S.__n = i, S.__g |= 8, S.__h = [], S.__k = []), O && (S.__s || (S.__s = S.state), B.getDerivedStateFromProps && (S.__s == S.state && (S.__s = g({}, S.__s)), g(S.__s, B.getDerivedStateFromProps(D, S.__s)))), C = S.props, w = S.state, S.__v = n, r.__c) {
+				if (D !== C && O && !B.getDerivedStateFromProps && S.componentWillReceiveProps && S.componentWillReceiveProps(D, A), n.__v == r.__v && !(8 & S.__g) || !(4 & S.__g) && S.shouldComponentUpdate && !1 === S.shouldComponentUpdate(D, S.__s, A)) {
 					n.__v != r.__v && (S.props = D, S.state = S.__s, S.__g &= -9), n.__e = r.__e, n.__k = r.__k, n.__k.some(function(e) {
 						e && (e.__ = n);
 					}), f.push.apply(S.__h, S.__k), S.__k = [], S.__h.length && s.push(S), c = x(r);
@@ -138,25 +138,25 @@ function N(t, n, r, i, a, o, s, c, l, d) {
 				S.componentWillUpdate && S.componentWillUpdate(D, S.__s, A), O && S.componentDidUpdate && S.__h.push(function() {
 					S.componentDidUpdate(C, w, T);
 				});
-			} else O && !z.getDerivedStateFromProps && S.componentWillMount && S.componentWillMount(), O && S.componentDidMount && S.__h.push(S.componentDidMount);
+			} else O && !B.getDerivedStateFromProps && S.componentWillMount && S.componentWillMount(), O && S.componentDidMount && S.__h.push(S.componentDidMount);
 			S.context = A, S.props = D, S.__P = t, S.__g &= -5, j = e.__r, M = O ? 25 : 0;
 			do
 				S.__g &= -9, j && j(n), p = S.render(S.props, S.state = S.__s, S.context);
 			while (8 & S.__g && ++M < 25);
 			O && (f.push.apply(S.__h, S.__k), S.__k = []), S.state = S.__s, S.getChildContext && (i = g({}, i, S.getChildContext())), O && r.__c && S.getSnapshotBeforeUpdate && (T = S.getSnapshotBeforeUpdate(C, w)), N = p && p.type === y && p.key == null ? p.props.children : p, D.__P && (p = c, a = (t = D.__P).namespaceURI, l = o = null, r.props && r.props.__P != t && (r.__k.some(function(e) {
-				e && ne(e, e);
+				e && L(e, e);
 			}), r.__k = null), c = r.__k ? x(r, 0) : null), c = E(t, m(N) ? N : [N], n, r, i, a, o, s, c, l, d), D.__P && (n.__e = null, c = p), n.__u &= -161, h && h.some(_), S.__h.length && s.push(S), 1 & S.__g && (S.__g &= -4);
 		} catch (t) {
 			if (s.length = v, n.__v = null, l || o) {
 				if (t && t.then) {
 					if (n.__u |= 128 | l, o) {
-						for (~(L = o.indexOf(c || void 0)) || (L = o.length); (R = o[L - 1]) && R.nodeType == 8;) L--;
-						for (; L < o.length; L++) if (R = o[L]) {
-							if (o[L] = null, F) {
-								if (R == I) break;
+						for (~(R = o.indexOf(c || void 0)) || (R = o.length); (z = o[R - 1]) && z.nodeType == 8;) R--;
+						for (; R < o.length; R++) if (z = o[R]) {
+							if (o[R] = null, F) {
+								if (z == I) break;
 							} else {
-								if (R.nodeType != 8) break;
-								R.data.startsWith("$s") && (I = P(F = R));
+								if (z.nodeType != 8) break;
+								z.data.startsWith("$s") && (I = P(F = z));
 							}
 						}
 					}
@@ -223,7 +223,7 @@ function I(t, n, r, i) {
 		e.__e(t, r);
 	}
 }
-function ne(t, n, r) {
+function L(t, n, r) {
 	var i, a, o, s;
 	if (e.unmount && e.unmount(t), !(i = t.ref) || i.current && i.current != t.__e || I(i, null, n, t), i = t.__c) {
 		if (i.componentWillUnmount) try {
@@ -233,13 +233,13 @@ function ne(t, n, r) {
 		}
 		i.__P = i.__n = null;
 	}
-	if (i = t.__k) for (s = 0; s < i.length; s++) i[s] && ne(i[s], n, typeof t.type != "function" || r && !t.props.__P);
+	if (i = t.__k) for (s = 0; s < i.length; s++) i[s] && L(i[s], n, typeof t.type != "function" || r && !t.props.__P);
 	!r && (i = t.__c) && (i = i.__z) && (a = P(i, o = [])) && (i == t.__e && o.some(_), _(a), _(i)), r || _(t.__e), t.__e = t.__c = t.__ = null;
 }
-function re(e, t, n) {
+function ne(e, t, n) {
 	return this.constructor(e, n);
 }
-function L(t, n) {
+function R(t, n) {
 	var r, i, a, o;
 	e.__ && e.__(t, n), n.nodeType == 9 && (n = n.documentElement), i = (r = t && 32 & t.__u) ? null : n.__k, n.__k = v(y, { children: [t] }), a = [], o = [], N(n, n.__k, i || d, d, n.namespaceURI, i ? null : n.firstChild ? h.call(n.childNodes) : null, a, i ? i.__e : n.firstChild, r, o), F(a, n.__k, o), n.__k.props.children = null;
 }
@@ -262,10 +262,10 @@ e = { __e: function(e, t, n, r) {
 	return e.__v.__b - t.__v.__b;
 }, o = Symbol(), s = /(PointerCapture)$|Capture$/i, c = 0, l = {};
 // node_modules/preact/hooks/dist/hooks.mjs
-var R, z, B, ie, V = Object.is, H = 0, ae = [], U = [], W = e, oe = W.__b, se = W.__r, ce = W.diffed, le = W.__c, ue = W.unmount, de = W.__;
+var z, B, V, re, ie = Object.is, H = 0, ae = [], U = [], W = e, oe = W.__b, se = W.__r, ce = W.diffed, le = W.__c, ue = W.unmount, de = W.__;
 function G(e, t) {
-	W.__h && W.__h(z, e, H || t), H = 0;
-	var n = z.__H || (z.__H = {
+	W.__h && W.__h(B, e, H || t), H = 0;
+	var n = B.__H || (B.__H = {
 		__: [],
 		__h: []
 	});
@@ -275,19 +275,19 @@ function K(e) {
 	return H = 1, fe(be, e);
 }
 function fe(e, t, n) {
-	var r = G(R++, 2);
+	var r = G(z++, 2);
 	if (r.t = e, !r.__c && (r.__ = [n ? n(t) : be(void 0, t), function(e) {
 		var t = (r.__N || r.__)[0], n = r.t(t, e);
-		V(t, n) || (r.__N = [n, r.__[1]], r.__c.setState({}));
-	}], r.__c = z, !z.__f)) {
-		z.__f = !0;
-		var i = z.shouldComponentUpdate;
-		z.shouldComponentUpdate = function(e, t, n) {
+		ie(t, n) || (r.__N = [n, r.__[1]], r.__c.setState({}));
+	}], r.__c = B, !B.__f)) {
+		B.__f = !0;
+		var i = B.shouldComponentUpdate;
+		B.shouldComponentUpdate = function(e, t, n) {
 			var r = this.__H;
 			if (!r) return !0;
 			var a = !1, o = this.props != e;
 			if (r.__.some(function(e) {
-				e.__N && (a = !0, V(e.__[0], e.__N[0]) || (o = !0));
+				e.__N && (a = !0, ie(e.__[0], e.__N[0]) || (o = !0));
 			}), i) {
 				var s = i.call(this, e, t, n);
 				return a ? s || o : s;
@@ -298,8 +298,8 @@ function fe(e, t, n) {
 	return r.__;
 }
 function q(e, t) {
-	var n = G(R++, 3);
-	!W.__s && ye(n.__H, t) && (n.__P = !0, n.__ = e, n.u = t, z.__H.__h.push(n));
+	var n = G(z++, 3);
+	!W.__s && ye(n.__H, t) && (n.__P = !0, n.__ = e, n.u = t, B.__H.__h.push(n));
 }
 function pe(e) {
 	return H = 5, me(function() {
@@ -307,7 +307,7 @@ function pe(e) {
 	}, []);
 }
 function me(e, t) {
-	var n = G(R++, 7);
+	var n = G(z++, 7);
 	return ye(n.__H, t) && (n.__ = e(), n.__H = t), n.__;
 }
 function J(e, t) {
@@ -334,21 +334,21 @@ function he() {
 	} while (U.length);
 }
 W.__b = function(e) {
-	z = null, oe && oe(e);
+	B = null, oe && oe(e);
 }, W.__ = function(e, t) {
 	e && t.__k && t.__k.__m && (e.__m = t.__k.__m), de && de(e, t);
 }, W.__r = function(e) {
-	se && se(e), R = 0;
-	var t = (z = e.__c).__H;
-	t && (B == z ? z.__h = [] : (t.__h.some(Y), t.__h.some(X), R = 0), t.__h = [], t.__.some(function(e) {
+	se && se(e), z = 0;
+	var t = (B = e.__c).__H;
+	t && (V == B ? B.__h = [] : (t.__h.some(Y), t.__h.some(X), z = 0), t.__h = [], t.__.some(function(e) {
 		e.__N && (e.__ = e.__N), e.u = e.__N = void 0;
-	})), B = z;
+	})), V = B;
 }, W.diffed = function(e) {
 	ce && ce(e);
 	var t = e.__c;
 	t && t.__H && (t.__H.__h.length && ve(ae.push(t)), t.__H.__.some(function(e) {
 		e.u && (e.__H = e.u);
-	})), B = z = null;
+	})), V = B = null;
 }, W.__c = function(e, t) {
 	t.some(function(e) {
 		try {
@@ -386,19 +386,19 @@ function _e(e) {
 	ge && (t = requestAnimationFrame(n));
 }
 function ve(e) {
-	e != 1 && ie == W.requestAnimationFrame || ((ie = W.requestAnimationFrame) || _e)(he);
+	e != 1 && re == W.requestAnimationFrame || ((re = W.requestAnimationFrame) || _e)(he);
 }
 function Y(e) {
-	var t = z, n = e.__c;
-	typeof n == "function" && (e.__c = void 0, n()), z = t;
+	var t = B, n = e.__c;
+	typeof n == "function" && (e.__c = void 0, n()), B = t;
 }
 function X(e) {
-	var t = z;
-	e.__c = e.__(), z = t;
+	var t = B;
+	e.__c = e.__(), B = t;
 }
 function ye(e, t) {
 	return !e || e.length != t.length || t.some(function(t, n) {
-		return !V(t, e[n]);
+		return !ie(t, e[n]);
 	});
 }
 function be(e, t) {
@@ -580,7 +580,39 @@ function ke({ api: e, host: t }) {
 		_,
 		n.active
 	]);
-	let v = Te(n), b = !n.active && (n.killed === !0 || n.paused), x = n.active ? v ? "takeover" : n.paused ? "paused" : "active" : b ? "stopped" : "idle", S = x === "active" ? "Active" : x === "takeover" ? "Human takeover" : x === "paused" ? "Paused" : x === "stopped" ? "Stopped" : "Idle", C = n.target || i?.target || null, w = n.lastAction || i?.action || null, T = De(i), E = u && n.permissions.accessibility === !1, D = u && n.permissions.screenRecording === !1, O = E || D, k = u && (n.available === !1 || n.permissions.accessibility === null && n.permissions.screenRecording === null), A = !!(n.pauseReason && (n.paused || n.killed || we.test(n.pauseReason))), j = !!(n.pauseReason && /\b(kill|denied|blocked|stop)\b/i.test(n.pauseReason));
+	let v = Te(n), b = !n.active && (n.killed === !0 || n.paused), x = n.active ? v ? "takeover" : n.paused ? "paused" : "active" : b ? "stopped" : "idle", S = x === "active" ? "Active" : x === "takeover" ? "Human takeover" : x === "paused" ? "Paused" : x === "stopped" ? "Stopped" : "Idle", C = n.target || i?.target || null, w = n.lastAction || i?.action || null, T = De(i), E = u && n.permissions.accessibility === !1, D = u && n.permissions.screenRecording === !1, O = E || D, k = (e, t, r) => {
+		let i = n.permissions[e];
+		return typeof i == "boolean" ? /* @__PURE__ */ Z("div", {
+			class: "poly-cua-perm-card",
+			children: [/* @__PURE__ */ Z("div", {
+				class: "poly-cua-perm-info",
+				children: [/* @__PURE__ */ Z("span", {
+					class: "poly-cua-perm-name",
+					children: t
+				}), /* @__PURE__ */ Z("span", {
+					class: "poly-cua-perm-status",
+					"data-granted": String(i),
+					children: i ? "Granted" : `Turn on ${r}`
+				})]
+			}), !i && /* @__PURE__ */ Z("button", {
+				type: "button",
+				class: "btn btn-primary",
+				disabled: o !== null,
+				onClick: () => void _({
+					action: "open-permissions",
+					kind: e
+				}),
+				children: [/* @__PURE__ */ Z(Q, {
+					path: $.external,
+					size: 14
+				}), /* @__PURE__ */ Z("span", { children: [
+					"Open ",
+					t,
+					" Settings"
+				] })]
+			})]
+		}) : null;
+	}, A = u && (n.available === !1 || n.permissions.accessibility === null && n.permissions.screenRecording === null), j = !!(n.pauseReason && (n.paused || n.killed || we.test(n.pauseReason))), M = !!(n.pauseReason && /\b(kill|denied|blocked|stop)\b/i.test(n.pauseReason));
 	return /* @__PURE__ */ Z("section", {
 		class: "poly-cua",
 		"aria-label": "Live CUA Viewer",
@@ -689,9 +721,9 @@ function ke({ api: e, host: t }) {
 					] })
 				})]
 			}),
-			A && n.pauseReason && /* @__PURE__ */ Z("div", {
+			j && n.pauseReason && /* @__PURE__ */ Z("div", {
 				class: "poly-cua-banner",
-				"data-tone": j ? "danger" : "warn",
+				"data-tone": M ? "danger" : "warn",
 				role: "alert",
 				children: /* @__PURE__ */ Z("div", {
 					class: "poly-cua-banner-text",
@@ -746,63 +778,9 @@ function ke({ api: e, host: t }) {
 							class: "poly-cua-empty-title",
 							children: "macOS permissions required"
 						}),
-						/* @__PURE__ */ Z("p", {
-							class: "poly-cua-empty-desc",
-							children: "Allow PolyCUA in Privacy & Security, once."
-						}),
 						/* @__PURE__ */ Z("div", {
 							class: "poly-cua-perms",
-							children: [/* @__PURE__ */ Z("div", {
-								class: "poly-cua-perm-card",
-								children: [/* @__PURE__ */ Z("div", {
-									class: "poly-cua-perm-info",
-									children: [/* @__PURE__ */ Z("span", {
-										class: "poly-cua-perm-name",
-										children: "Accessibility"
-									}), /* @__PURE__ */ Z("span", {
-										class: "poly-cua-perm-status",
-										"data-granted": String(n.permissions.accessibility),
-										children: n.permissions.accessibility ? "Granted" : "Permission required"
-									})]
-								}), !n.permissions.accessibility && /* @__PURE__ */ Z("button", {
-									type: "button",
-									class: "btn btn-primary",
-									disabled: o !== null,
-									onClick: () => void _({
-										action: "open-permissions",
-										kind: "accessibility"
-									}),
-									children: [/* @__PURE__ */ Z(Q, {
-										path: $.external,
-										size: 14
-									}), /* @__PURE__ */ Z("span", { children: "Open Accessibility Settings" })]
-								})]
-							}), /* @__PURE__ */ Z("div", {
-								class: "poly-cua-perm-card",
-								children: [/* @__PURE__ */ Z("div", {
-									class: "poly-cua-perm-info",
-									children: [/* @__PURE__ */ Z("span", {
-										class: "poly-cua-perm-name",
-										children: "Screen Recording"
-									}), /* @__PURE__ */ Z("span", {
-										class: "poly-cua-perm-status",
-										"data-granted": String(n.permissions.screenRecording),
-										children: n.permissions.screenRecording ? "Granted" : "Permission required"
-									})]
-								}), !n.permissions.screenRecording && /* @__PURE__ */ Z("button", {
-									type: "button",
-									class: "btn btn-primary",
-									disabled: o !== null,
-									onClick: () => void _({
-										action: "open-permissions",
-										kind: "screenRecording"
-									}),
-									children: [/* @__PURE__ */ Z(Q, {
-										path: $.external,
-										size: 14
-									}), /* @__PURE__ */ Z("span", { children: "Open Screen Recording Settings" })]
-								})]
-							})]
+							children: [k("accessibility", "Accessibility", "PolyCUA"), k("screenRecording", "Screen Recording", "Poly")]
 						}),
 						/* @__PURE__ */ Z("button", {
 							type: "button",
@@ -828,7 +806,7 @@ function ke({ api: e, host: t }) {
 							class: "poly-cua-empty-title",
 							children: n.active ? "Waiting for live preview…" : "No active CUA session"
 						}),
-						!n.active && k && /* @__PURE__ */ Z("p", {
+						!n.active && A && /* @__PURE__ */ Z("p", {
 							class: "poly-cua-empty-desc",
 							children: "Turn on computer use in Settings › General."
 						}),
@@ -855,11 +833,11 @@ function ke({ api: e, host: t }) {
 }
 // src/index.tsx
 function Ae(e, t) {
-	return L(/* @__PURE__ */ Z(ke, {
+	return R(/* @__PURE__ */ Z(ke, {
 		api: t,
 		host: e
 	}), e), () => {
-		L(null, e);
+		R(null, e);
 	};
 }
 export { ke as CuaViewer, Ae as mountCuaViewer };

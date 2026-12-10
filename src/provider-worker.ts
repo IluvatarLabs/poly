@@ -215,7 +215,7 @@ async function runProcess(config: WorkerConfig): Promise<void> {
     tasks: list => send({ type: 'tasks', list }),
     controls: handlers => { controls = handlers; },
     mode: mode => send({ type: 'mode', mode }),
-    selectors: list => send({ type: 'selectors', list }),
+    selectors: (list, opened) => send({ type: 'selectors', list, ...(opened ? { opened: true as const } : {}) }),
     usage: reading => send({ type: 'usage', reading }),
     title: text => send({ type: 'title', text }),
     scheduled: count => send({ type: 'scheduled', count }),
