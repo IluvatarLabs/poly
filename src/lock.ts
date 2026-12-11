@@ -16,8 +16,10 @@ import { DatabaseSync } from 'node:sqlite';
 /** SQLite's "database is locked" (`SQLITE_BUSY`): the low byte of the extended result code Node sets as `errcode`. */
 const BUSY = 5;
 const HOLDER = 'engine.json';
-/** How long taking the lock waits for another process taking it at the same moment (`lockDataFolder`). */
+/** How long taking the lock retries on contention before refusing (`lockDataFolder`). */
 const WAIT = 1000;
+/** Shared buffer for synchronous jittered sleep between retries without spinning the CPU. */
+const PAUSE = new Int32Array(new SharedArrayBuffer(4));
 
 /** The lock is held by another process; its words are the refusal's. */
 export class FolderInUse extends Error {
@@ -59,7 +61,7 @@ function readHolder(folder: string): (Holder & { heard: number }) | null {
 function free(folder: string): boolean {
   const lock = new DatabaseSync(path.join(folder, 'engine.lock'));
   try {
-    lock.exec('PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT');
+    lock.exec('PRAGMA busy_timeout=0; PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT');
     return true;
   } catch {
     return false;
@@ -69,21 +71,31 @@ function free(folder: string): boolean {
 }
 
 /**
- * Takes the data folder's lock, or throws `FolderInUse` when another process holds it after a wait of `WAIT` ms: SQLite's
- * busy timeout, as its users set one, so two engines starting at once never both miss it (each takes a shared lock on the
- * way to the exclusive one, and without a timeout each refuses the other at once). Returns the release. The
- * connection is the lock, and Node closes a connection that is garbage-collected (`src/node_sqlite.cc`: `MakeWeak()`,
- * and `sqlite3_close_v2` in the destructor), so the holder keeps the release for as long as it uses the folder.
+ * Takes the data folder's lock, or throws `FolderInUse` when another process holds it after retrying up to `WAIT` ms.
+ * On `SQLITE_BUSY`, the connection is closed immediately so any `SHARED` lock taken during `BEGIN EXCLUSIVE` is released
+ * before sleeping a short random jitter and retrying; SQLite's `busy_timeout` alone can livelock when two processes both
+ * hold `SHARED` and wait for each other to drop it. Returns the release. The connection is the lock, and Node closes a
+ * connection that is garbage-collected (`src/node_sqlite.cc`: `MakeWeak()`, and `sqlite3_close_v2` in the destructor),
+ * so the holder keeps the release for as long as it uses the folder.
  */
 export function lockDataFolder(folder: string, { remote = null }: { remote?: string | null } = {}): () => void {
-  const lock = new DatabaseSync(path.join(folder, 'engine.lock'));
-  try {
-    // In exclusive locking mode SQLite keeps the lock a transaction takes until the connection closes.
-    lock.exec(`PRAGMA busy_timeout=${WAIT}; PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT`);
-  } catch (error) {
-    lock.close();
-    if ((Number((error as { errcode?: unknown }).errcode) & 0xff) === BUSY) throw new FolderInUse(folder);
-    throw error;
+  const lockPath = path.join(folder, 'engine.lock');
+  const deadline = Date.now() + WAIT;
+  let lock: DatabaseSync | null = null;
+  for (;;) {
+    const attempt = new DatabaseSync(lockPath);
+    try {
+      // In exclusive locking mode SQLite keeps the lock a transaction takes until the connection closes.
+      attempt.exec('PRAGMA busy_timeout=0; PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT');
+      lock = attempt;
+      break;
+    } catch (error) {
+      attempt.close();
+      if ((Number((error as { errcode?: unknown }).errcode) & 0xff) !== BUSY) throw error;
+      const left = deadline - Date.now();
+      if (left <= 0) throw new FolderInUse(folder);
+      Atomics.wait(PAUSE, 0, 0, Math.min(left, 10 + Math.floor(Math.random() * 40)));
+    }
   }
   try {
     writeHolder(folder, { pid: process.pid, parent: process.ppid, remote, started: new Date().toISOString() });
@@ -92,7 +104,7 @@ export function lockDataFolder(folder: string, { remote = null }: { remote?: str
   }
   return () => {
     if (readHolder(folder)?.pid === process.pid) fs.rmSync(path.join(folder, HOLDER), { force: true });
-    lock.close();
+    lock!.close();
   };
 }
 

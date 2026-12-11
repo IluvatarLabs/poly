@@ -550,6 +550,12 @@ export type RecordBody =
        * `!` command, one the CLI began), and in older logs, whose Claude turns rewind their code by Git as other agents' do.
        */
       checkpoint?: string;
+      /**
+       * Codex's "Yes, clear context and implement" on a plan card: started a fresh Codex thread with no Poly switch note
+       * (passing the approved plan via `thread/prepareApprovedPlan`). Later resumed turns on that thread start delta
+       * checks from here, never re-sending pre-clear history (`log-derive.ts` `lackedBy`).
+       */
+      clearContext?: true;
     } & Selection)
   /** The brief sent with this turn, exactly as sent. Written only when `turn.brief` is not `none`. */
   | { type: 'brief'; turn: string; text: string }
@@ -1361,6 +1367,8 @@ export interface SendInput extends Partial<Selection> {
   images?: string[];
   /** The original file name of each image in `images`, in order; written as the message's `imageNames`. */
   imageNames?: string[];
+  /** Codex plan card ("Yes, clear context and implement"): starts a fresh Codex thread with `plan: false`, no Poly switch note, and `thread/prepareApprovedPlan`. */
+  clearContext?: boolean;
 }
 
 /** The user's answer to a request: allow or deny for an approval; one list of answers per question, or null to skip. */

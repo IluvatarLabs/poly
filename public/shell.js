@@ -132,7 +132,7 @@ function fit() {
   // sidebar showing and hiding without end.
   const least = shell.tabs.least({ lead: false, unfolded: true });
   const leastGiven = shell.tabs.least({ lead: true, unfolded: true });
-  drawer = !poly.app.native && innerWidth < 240 + shell.tabs.least({ lead: false });
+  drawer = !poly.app.native && innerWidth < 240 + least;
   frame.classList.toggle('sidebar-drawer', drawer);
   if (!drawer) drawerOpen = false;
   // The middle's least with the sidebar given way, hidden or a drawer: the left group then stands over the top-left pane.

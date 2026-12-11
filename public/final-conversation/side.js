@@ -1206,7 +1206,7 @@ async function keepImages(view, chatId, items) {
 // (not queued items); once cancelled, no further work runs and the send resolves as cancelled.
 const GONE = Symbol('gone');
 const cancelled = () => Object.assign(new Error('Cancelled.'), { code: 'cancelled' });
-async function sendTo(view, id, words, items, upload, queue, flight = null) {
+async function sendTo(view, id, words, items, upload, queue, flight = null, extra = null) {
   const sends = Boolean(flight) && !queue;
   const or = work => (sends ? Promise.race([work, flight.gone]) : work);
   if (sends) { flight.cancellable = true; flight.changed(); }
@@ -1217,7 +1217,7 @@ async function sendTo(view, id, words, items, upload, queue, flight = null) {
   const body = { text, ...(images.length ? { images, imageNames: pictures.map(item => item.name) } : {}) };
   if (queue) { await view.poly.post(view.chatPath(id, 'follow-ups'), body); return null; }
   if (sends) flight.posted = id;
-  const answer = await or(view.poly.post(view.chatPath(id, 'send'), { ...body, requestId: flight?.requestId || crypto.randomUUID() }));
+  const answer = await or(view.poly.post(view.chatPath(id, 'send'), { ...body, ...(extra || {}), requestId: flight?.requestId || crypto.randomUUID() }));
   if (answer === GONE) throw cancelled();
   // Taken: its "Sending…" is drawn on as the message the engine now holds, by its id where given to the running turn,
   // until that message is drawn as waiting or written (`sessionLog`); one that starts no turn and joins none is let go.
@@ -1237,7 +1237,11 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
   const state = over(poly.state, { chatId: id, records, chat: null });
   const sideView = over(view, {
     poly: over(poly, { state }), chat: () => chat,
-    composer: { send: value => send(value.text).catch(error => composer.say(error.message)), setPlan: plan => poly.post(view.chatPath(id, 'select'), { plan }), focus: () => composer?.focus() },
+    composer: {
+      send: value => send(value.text, [], null, false, null, { ...(value.plan !== undefined ? { plan: value.plan } : {}), ...(value.clearContext ? { clearContext: true } : {}) }).catch(error => composer.say(error.message)),
+      setPlan: plan => poly.post(view.chatPath(id, 'select'), { plan }),
+      focus: () => composer?.focus(),
+    },
   });
   const steps = createSteps(sideView);
   if (!sideView.editDiff) sideView.editDiff = steps.editDiff;
@@ -1535,7 +1539,7 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
     catch (error) { composer.say(error.message); }
   }
   // Upload any attached images to the side chat first (`createIntake`'s `upload`), preserving their original filenames.
-  async function send(text, items = [], upload = null, queue = false, flight = null) {
+  async function send(text, items = [], upload = null, queue = false, flight = null, extra = null) {
     const words = String(text ?? '');
     if (pending || (!words.trim() && !items.length)) return;
     // `/side` in a side chat is refused, as the app refuses it (`composer.sideSlashCommand.unavailableInSideChat`).
@@ -1551,7 +1555,7 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
     pending = true;
     drawSessionHead();
     try {
-      const answer = await sendTo(view, id, words, items, upload, queue, flight);
+      const answer = await sendTo(view, id, words, items, upload, queue, flight, extra);
       asked = true;
       conversation.toEnd();
       await refresh();

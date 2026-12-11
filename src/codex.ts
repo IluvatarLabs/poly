@@ -1411,6 +1411,17 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
     // as long as it takes. Refused (a thread of Codex's legacy history, say), the process ends and the turn fails in
     // Codex's words. A side chat's fork was made at the kept turn already (`sideFork`).
     if (config.sessionId && config.rewind && !config.side) await client.request('thread/revert', { threadId: thread, beforeTurnId: config.rewind.drop });
+    // Prepare an approved plan on a fresh thread ("Yes, clear context and implement"), as Codex's own TUI does
+    // (`thread/prepareApprovedPlan`): injects the plan into the fresh thread's context and returns the initial prompt.
+    // Done before emitting `thread.started` so a failure or unsupported method leaves the chat's prior session intact.
+    let preparedPrompt: string | null = null;
+    if (config.approvedPlan) {
+      const prepared = await client.request<{ prompt?: string }>('thread/prepareApprovedPlan', {
+        threadId: thread,
+        markdown: config.approvedPlan,
+      });
+      if (typeof prepared?.prompt === 'string' && prepared.prompt.trim()) preparedPrompt = prepared.prompt;
+    }
     const applySelection = async (next: TurnInput, goal = false) => {
       const back = toGiveBack(next, holds);
       const byName: string | Error | null = own && back.effort ? await Promise.resolve(own.reasoningEffort ?? defaultEffort(next.model ?? own.model)).catch((error: Error) => error) : null;
@@ -1617,14 +1628,17 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
       // A `!` command, run as Codex's own screen runs one (`thread/shellCommand`), in place of a normal turn.
       const shell = !reviewing && typeof next.shell === 'string' ? next.shell.trim() : null;
       const compacting: boolean = !reviewing && shell === null && isCompact(next);
+      const firstPrompt = preparedPrompt;
+      preparedPrompt = null;
       const mode = await applySelection(next, Boolean(next.nativeGoal));
       if (mode instanceof Error) {
         next = await Promise.race([turnEnded(mode), dead]);
         continue;
       }
+      const prompt = firstPrompt ?? next.prompt;
       // The turn's images go first, as local images, then its text, then a skill it names, as Codex's TUI sends them
       // (`v2/turn.rs:488`; `inputOf`).
-      const input = compacting || reviewing || shell !== null ? [] : await inputOf(next.prompt, next.images);
+      const input = compacting || reviewing || shell !== null ? [] : await inputOf(prompt, next.images);
       // The switch's note apart from a message that opens with a command, as a user item of the thread before it
       // (Codex's own `thread/inject_items`, as T3 Code's `injectHistory` gives a thread its history), so that the command
       // (a skill, `/compact`) is read as one.

@@ -1539,12 +1539,16 @@ export function resetInWords(text: string, now: number): string | null {
     }
     return ms > 0 && ms <= 45 * 86_400_000 ? new Date(now + ms).toISOString() : null;
   }
-  // The zone: `Z`, `UTC` or `GMT` alone, or an offset (`+08:00`, `+0800`, `UTC+8`, `GMT-05:00`), never UTC with its
-  // offset dropped.
-  const at = /\breset at (\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2})?) ?(?:(Z|UTC|GMT)(?! ?[+-]\d)\b|(?:(?:UTC|GMT) ?)?([+-])(\d{1,2})(?::?(\d{2}))?(?!\d))/i.exec(text);
+  // The zone: `Z`, `UTC` or `GMT` alone, a bare offset with both hours and minutes (`+08:00`, `+0800`, `-05:00`), or a
+  // 1- or 2-digit offset immediately prefixed with `UTC`/`GMT` (`UTC+8`, `GMT-5`, `UTC+08:00`); never bare numbers
+  // (`-10 credits`), truncated offsets (`+08:5`), or `UTC` with its offset dropped.
+  const at = /\breset at (\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2})?) ?(?:(Z|UTC|GMT)(?! ?[+-]\d)\b|(?:UTC|GMT)([+-])(\d{1,2})(?::?(\d{2}))?(?!:|\d)|([+-])(\d{2}):?(\d{2})(?!:|\d))/i.exec(text);
   if (!at) return null;
-  if (!at[3] && (Number(at[5]) > 14 || Number(at[6] ?? 0) > 59)) return null;
-  const zone = at[3] ? 'Z' : `${at[4]}${at[5].padStart(2, '0')}:${at[6] ?? '00'}`;
+  const sign = at[4] ?? at[7];
+  const hours = at[5] ?? at[8];
+  const minutes = at[6] ?? at[9];
+  if (!at[3] && (Number(hours) > 14 || Number(minutes ?? 0) > 59)) return null;
+  const zone = at[3] ? 'Z' : `${sign}${hours.padStart(2, '0')}:${minutes ?? '00'}`;
   const time = Date.parse(`${at[1]}T${at[2].length === 5 ? `${at[2]}:00` : at[2]}${zone}`);
   return Number.isFinite(time) ? new Date(time).toISOString() : null;
 }

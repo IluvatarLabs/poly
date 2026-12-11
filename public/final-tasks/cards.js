@@ -560,14 +560,12 @@ export function cardBuilders(view, { planActions, hooksRead, dismissOffer }) {
   // ---- Codex's "Implement this plan?" card ---------------------------------------------------------------------------
   // Codex's own prompt when a Plan-mode turn ends with its proposed plan (`message.plan`), shown until the user's next
   // message or turn (codex-rs 0.174.0 `tui/src/chatwidget/plan_implementation.rs`): "1. Yes, implement this plan" (Switch
-  // to Default and start coding), "2. Yes, clear context and implement" (a fresh thread with this plan), "3. No, stay in
-  // Plan mode" (Continue planning with the model), the first chosen; Esc goes back, as No. Yes is Codex's own act: it
-  // sends "Implement the plan." in Default mode, `plan: false` (the engine keeps the rest of the chat's selection in
-  // `engine.ts` `pick`, and `composer.js` `adopt` updates the Plan toggle). No closes the prompt (`cards.js`
-  // `dismissOffer`), as Codex closes it. Not offered: 2, which Codex carries out in a fresh thread
-  // (`thread/prepareApprovedPlan`), which a chat would enter with Poly's switch note; its digit answers nothing, so
-  // that each digit does here what it does in Codex. Its other keys go to the message box, where staying in Plan mode
-  // is writing the next message.
+  // to Default and start coding), "2. Yes, clear context and implement" (Fresh thread with this plan), "3. No, stay in
+  // Plan mode" (Continue planning with the model), the first chosen; Esc goes back, as No. Option 1 sends "Implement the
+  // plan." in Default mode (`plan: false`) on the current thread; option 2 sends "Implement the plan." with
+  // `clearContext: true` and `plan: false` so the engine starts a fresh Codex thread without a switch note and prepares
+  // the approved plan via `thread/prepareApprovedPlan`; option 3 closes the prompt (`cards.js` `dismissOffer`) and
+  // focuses the composer. Other typed/pasted keys pass through to the message box.
   const IMPLEMENT = 'Implement the plan.';
   function autoReviewCard(request) {
     const card = make('article', 'card');
@@ -600,19 +598,39 @@ export function cardBuilders(view, { planActions, hooksRead, dismissOffer }) {
     const card = make('article', 'card plan-card');
     card.tabIndex = -1;
     card.append(head(request, make('h3', 'card-title', 'Implement this plan?')));
-    // The composer's own Plan control is turned off first (its `setPlan`), so that it shows the mode the turn runs in.
-    const yes = button('btn btn-primary card-allow', '', async () => {
+    const planText = String(request.plan || '').trim();
+    const setBusy = busy => {
+      yes.disabled = busy;
+      clear.disabled = busy || !planText;
+      no.disabled = busy;
+    };
+    // Turn off the composer's Plan control first (`setPlan(false)`) so the UI and request agree, then dispatch through
+    // `view.composer.send` (carrying `clearContext: true` for option 2).
+    const start = async (text, clearContext = false) => {
       const chatId = poly.state.chatId;
-      const requestId = crypto.randomUUID();
-      const go = async () => {
-        yes.disabled = no.disabled = true;
-        try { await poly.post(view.chatPath(chatId, 'send'), { text: IMPLEMENT, plan: false, requestId }); }
-        catch (error) { yes.disabled = no.disabled = false; view.fail(error, go); }
-      };
-      yes.disabled = no.disabled = true;
-      await view.composer.setPlan(false);
-      go();
+      setBusy(true);
+      try {
+        await view.composer.setPlan(false);
+        if (poly.state.chatId !== chatId || !card.isConnected) return;
+        await view.composer.send({ text, plan: false, ...(clearContext ? { clearContext: true } : {}) });
+      } catch (error) {
+        view.fail(error);
+      } finally {
+        if (card.isConnected) setBusy(false);
+      }
+    };
+    const clear = button('card-choice', '', () => {
+      if (!planText) return;
+      void start(IMPLEMENT, true);
     });
+    clear.append(make('span', 'card-choice-words', 'Yes, clear context and implement'), keyHint('2'));
+    clear.disabled = !planText;
+    clear.title = planText ? 'Fresh thread with this plan' : 'No approved plan available';
+    clear.setAttribute('aria-keyshortcuts', '2');
+    const choices = make('div', 'card-choices');
+    choices.append(clear);
+    card.append(choices);
+    const yes = button('btn btn-primary card-allow', '', () => { void start(IMPLEMENT, false); });
     yes.append(make('span', '', 'Yes, implement this plan'), keyHint('⏎'), keyHint('1'));
     yes.title = 'Switch to Default and start coding';
     yes.setAttribute('aria-keyshortcuts', 'Enter 1');
@@ -620,7 +638,7 @@ export function cardBuilders(view, { planActions, hooksRead, dismissOffer }) {
     no.append(make('span', '', 'No, stay in Plan mode'), keyHint('Esc'), keyHint('3'));
     no.title = 'Continue planning with the model';
     no.setAttribute('aria-keyshortcuts', 'Escape 3');
-    tabbable([no, yes]);
+    tabbable([clear, no, yes]);
     const actions = make('div', 'card-actions');
     actions.append(make('span', 'spacer'), no, yes);
     card.append(actions);
@@ -635,6 +653,7 @@ export function cardBuilders(view, { planActions, hooksRead, dismissOffer }) {
       if (plain && /^[1-9]$/.test(event.key)) {
         event.preventDefault();
         if (event.key === '1') yes.click();
+        else if (event.key === '2' && !clear.disabled) clear.click();
         else if (event.key === '3') no.click();
         return;
       }

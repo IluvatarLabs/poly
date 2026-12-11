@@ -118,7 +118,7 @@ export function createCards(view) {
     if (after.some(record => record.type === 'turn' || (record.type === 'message' && record.role === 'user'))) return null;
     if (!after.some(record => record.type === 'turn-end' && record.turn === message.turn && record.status === 'completed')) return null;
     const id = `implement-${message.id}`;
-    return dismissed.has(id) ? null : { id, kind: 'implement', agent: message.agent, sub: null };
+    return dismissed.has(id) ? null : { id, kind: 'implement', agent: message.agent, sub: null, plan: typeof message.text === 'string' ? message.text : '' };
   }
   let opening = false;
   function route() { opening = true; }

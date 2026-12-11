@@ -85,10 +85,15 @@ export interface WorkerConfig {
    * checkpoint at that message (the `turn` record's `checkpoint`).
    */
   checkpoint?: string;
+  /**
+   * Codex's approved plan markdown for a fresh thread started via "Yes, clear context and implement"
+   * (`thread/prepareApprovedPlan`, `src/codex.ts`).
+   */
+  approvedPlan?: string;
 }
 
 /** A turn's prompt and what it runs with: the first turn's are the `start` config's, each further one's come with `turn`. */
-export type TurnInput = Pick<WorkerConfig, 'prompt' | 'mode' | 'approvalPolicy' | 'model' | 'effort' | 'images' | 'options' | 'folders' | 'speed' | 'plan' | 'review' | 'nativeGoal' | 'note' | 'shell' | 'peer' | 'checkpoint'>;
+export type TurnInput = Pick<WorkerConfig, 'prompt' | 'mode' | 'approvalPolicy' | 'model' | 'effort' | 'images' | 'options' | 'folders' | 'speed' | 'plan' | 'review' | 'nativeGoal' | 'note' | 'shell' | 'peer' | 'checkpoint' | 'approvedPlan'>;
 /**
  * A turn whose message another Poly chat sent (`send_to_chat`, the Poly chats MCP server), for Claude Code alone: the
  * message is stamped as Claude Code's own kind for a message another session sent (`sdk.d.ts`, `SDKMessageOrigin`,

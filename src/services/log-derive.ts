@@ -287,6 +287,7 @@ export function derive(records: LogRecord[], withdraw: string | null = null): De
   const decided = new Map<Agent, string>();
   for (const agent of AGENTS) stateOf(d, agent);
   const byId = new Map<string, TurnInfo>();
+  const pendingClear = new Map<Agent, string>();
   const goneTurns = new Map<string, { rec: Of<'turn'>; anchor: string | null; refused?: boolean }>();
   const choose = (record: Of<'selection'> | Of<'turn'>) => {
     const { agent, model, effort, access, approval, options, speed, plan } = record;
@@ -356,10 +357,24 @@ export function derive(records: LogRecord[], withdraw: string | null = null): De
         d.turns.push(info);
         byId.set(record.turn, info);
         d.lastTurn[agent] = record;
-        if (record.session === 'new') leave(agent);
+        // A clear-context turn only leaves the prior session once its prepared fresh thread actually starts (`session`);
+        // if `thread/prepareApprovedPlan` fails before `thread.started`, the prior session stays intact.
+        if (record.session === 'new') {
+          if (record.clearContext) pendingClear.set(agent, record.turn);
+          else {
+            pendingClear.delete(agent);
+            leave(agent);
+          }
+        } else {
+          pendingClear.delete(agent);
+        }
         break;
       }
       case 'session': {
+        if (pendingClear.get(record.agent) === record.turn) {
+          pendingClear.delete(record.agent);
+          leave(record.agent);
+        }
         stateOf(d, record.agent).session = record.id;
         if (record.own) d.own[record.agent] = record.own;
         if (record.unresumable) d.unresumable.add(record.id);
@@ -383,6 +398,10 @@ export function derive(records: LogRecord[], withdraw: string | null = null): De
         const info = byId.get(record.turn);
         if (!info) break;
         info.end = record;
+        if (pendingClear.get(info.rec.agent) === record.turn) {
+          pendingClear.delete(info.rec.agent);
+          break;
+        }
         const state = stateOf(d, info.rec.agent);
         if (record.status === 'completed') d.plan = null;
         const gave = { mode: info.rec.access, approvalPolicy: info.rec.approval, model: info.rec.model, effort: info.rec.effort };
@@ -552,12 +571,13 @@ export function lackedBy(records: LogRecord[], record: OwnRecord, fork = false):
     if (turn.agent === 'codex' && ran.length >= ownItems.filter(item => item.type === 'message' && item.shell).length && ran.length && ran.every(step => shells.has(step.id))) ranHeld.add(turn.turn);
     if (turn.agent === 'claude' && opener?.shell && sent(`<bash-input>${opener.text.slice(1).trim()}</bash-input>`)) ranHeld.add(turn.turn);
     const input = spans || sent(note?.text, 'start')
-      || (opener?.shell ? ranHeld.has(turn.turn) : opener?.text.trim() ? sent(opener.text) : sent('', 'whole', opener?.images?.length ?? 0)) || sent(turn.words);
+      || (opener?.shell ? ranHeld.has(turn.turn) : opener?.text.trim() ? sent(opener.text) : sent('', 'whole', opener?.images?.length ?? 0))
+      || (turn.clearContext ? sent('Implement the plan.') : false) || sent(turn.words);
     const reply = ownItems.filter((item): item is Of<'message'> => item.type === 'message' && item.role === 'assistant').map(item => replied(item.text)).some(Boolean);
     if (!input && !reply) continue;
     held.add(turn.turn);
     if (opener) openers.add(opener.seq);
-    if (note) before = turn.seq;
+    if (note || turn.clearContext) before = turn.seq;
   }
   if (!Number.isNaN(compacted)) for (const item of records) if (Date.parse(item.at) <= compacted) before = Math.max(before, item.seq + 1);
   const lacked = new Set<number>();

@@ -166,7 +166,7 @@ const STATUS: Record<ErrorCode, number> = {
 };
 // The fields each route forwards; nothing else in a body reaches the engine.
 // Selection fields `speed` and `plan` are accepted on send, edit, and select.
-const SEND_FIELDS = ['text', 'continue', 'requestId', 'agent', 'model', 'effort', 'access', 'approval', 'options', 'speed', 'plan', 'images', 'imageNames'];
+const SEND_FIELDS = ['text', 'continue', 'requestId', 'agent', 'model', 'effort', 'access', 'approval', 'options', 'speed', 'plan', 'images', 'imageNames', 'clearContext'];
 // `POST /api/settings`: fields editable in Settings; `connections` is managed via `/api/connections`, and
 // `worktreeRootDefault` is read-only.
 const SETTINGS_FIELDS = ['order', 'atLimit', 'keepAwake', 'agents', 'start', 'programs', 'hidden', 'hiddenModels', 'tags', 'autoDeleteWorktrees', 'worktreesToKeep', 'agentDefaults', 'worktreeRoot', 'upstreamRefresh', 'deleteAgentHistory', 'provider', 'sitrep', 'claudeChrome'];

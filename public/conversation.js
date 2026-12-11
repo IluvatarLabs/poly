@@ -1617,7 +1617,7 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
     const turnOf = (id, agent) => {
       let turn = turns.get(id);
       if (!turn) {
-        turn = { id, agent: agent || null, model: null, effort: null, cause: null, review: null, at: null, prompt: null, items: [], end: null, reported: false, files: new Map(), switched: null };
+        turn = { id, agent: agent || null, model: null, effort: null, cause: null, review: null, clearContext: false, at: null, prompt: null, items: [], end: null, reported: false, files: new Map(), switched: null };
         turns.set(id, turn);
         order.push(turn);
       }
@@ -1634,7 +1634,7 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
       if (record.type === 'turn') {
         // Suppress the loose automatic-switch notice written before a limit-switch turn; the switch divider displays it.
         if (record.cause === 'limit' && order.at(-1)?.loose?.role === 'notice') order.pop();
-        const turn = Object.assign(turnOf(record.turn, record.agent), { agent: record.agent, model: record.model, effort: record.effort, cause: record.cause, review: record.review || null, at: record.at, why: record.why, ranOn: record.ranOn });
+        const turn = Object.assign(turnOf(record.turn, record.agent), { agent: record.agent, model: record.model, effort: record.effort, cause: record.cause, review: record.review || null, clearContext: Boolean(record.clearContext), at: record.at, why: record.why, ranOn: record.ranOn });
         // Imported turns render the session's prior messages directly.
         if (record.cause === 'import' && turn.prompt) { turn.items.unshift(turn.prompt); turn.prompt = null; }
         // A Continue triggered by API-key failover (`src/engine.ts` `keyRefused`) renders cleanly beneath its failover
@@ -2439,7 +2439,15 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
       }
       // Retrying a Continue re-runs Continue; otherwise re-send the exact original text and images so the engine detects
       // a retry of a pre-acceptance refusal (`session-archived`, `session-busy`) and withdraws the duplicate turn.
-      if (turn.prompt && turn.cause !== 'continue') return composer.send({ text: turn.prompt.text, images: turn.prompt.images, imageNames: turn.prompt.imageNames });
+      const redoClear = turn.clearContext && !turn.items.some(item => item.type === 'step' || (item.type === 'message' && item.role === 'assistant'));
+      if (turn.prompt && turn.cause !== 'continue') {
+        return composer.send({
+          text: turn.prompt.text,
+          images: turn.prompt.images,
+          imageNames: turn.prompt.imageNames,
+          ...(redoClear ? { plan: false, clearContext: true } : {}),
+        });
+      }
       return composer.send({ continuing: true });
     };
     // While paused on a failed setup script (`waitingFor`), attach Continue anyway and Edit environment to the final

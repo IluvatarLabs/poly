@@ -3,6 +3,17 @@
 All notable changes to Poly are documented in this file.
 Poly follows [Semantic Versioning](https://semver.org/).
 
+## [0.3.6] - 2026-12-10
+
+### Added
+- **Codex "Yes, clear context and implement" on plan cards.** Codex's plan approval card now offers all three numbered choices — `1. Yes, implement this plan`, `2. Yes, clear context and implement` (starting a fresh Codex thread with the approved plan via `thread/prepareApprovedPlan` and no switch note), and `3. No, stay in Plan mode`.
+
+### Fixed
+- **Withdrawn messages never leak through `<full-record>`.** Edited-away turns, their metadata (`turnPatch`, `turnFiles`, agent titles, first-message preview), and queued follow-up snapshots are stripped from the readable chat record passed to agents.
+- **Simultaneous engine startup lock race.** Two engines starting on the same data folder at the same millisecond no longer both fail on SQLite lock contention; one wins cleanly and the other gets a clean refusal.
+- **Composer chat-switch flash and model menu first click.** Switching chats no longer flashes new-chat defaults for a frame (or sends with stale defaults during load), and opening the model menu as a new chat opens in another project no longer closes it on the first click.
+- **Limit reset-time offset parsing and browser narrow split.** Bare numbers like `"-1 credits"` or `"-10 credits"` after a timestamp are no longer misread as timezone offsets; in the browser backup at `700–960 px`, two side-by-side chats now land in one consistent layout regardless of resize direction.
+
 ## [0.3.5] - 2026-12-10
 
 ### Added

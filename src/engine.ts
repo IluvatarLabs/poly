@@ -3096,7 +3096,8 @@ class PolyEngine implements Engine {
   private noteText(entry: ChatEntry, d: Derived, records: LogRecord[], selection: Selection, kind: BriefKind, lacked: ReadonlySet<number> | undefined, read: Workspace, message: string, continuing: boolean, edits = true, unread?: Choice['unread']): string {
     const parent = this.parentLog(entry, records);
     // The note names the chat's record as its agents read it, written now (`writeRecord`).
-    for (const chat of parent ? [entry, parent] : [entry]) this.writeRecord(chat);
+    this.writeRecord(entry, d.withdrawn);
+    if (parent) this.writeRecord(parent);
     const input = {
       records, continuing, agent: selection.agent, names: (agent: Agent) => this.name(agent), workspace: read, attachments: this.attachments(entry),
       logPath: this.recordFile(entry), ...(parent ? { parent: { logPath: this.recordFile(parent), attachments: this.attachments(parent), upTo: lastEarlier(records) } } : {}), message, notes: d.notes,
@@ -3119,20 +3120,51 @@ class PolyEngine implements Engine {
   }
 
   /** Writes the chat's record as its agents read it (`recordFile`): when a note names it, and as a turn is withdrawn or given back. */
-  private writeRecord(entry: ChatEntry): void {
+  private writeRecord(entry: ChatEntry, withdrawnSet?: ReadonlySet<string>): void {
     const file = this.recordFile(entry);
     const temporary = `${file}.${process.pid}.tmp`;
     try {
       expandLog(entry.file);
       const records = this.load(entry);
-      const withdrawn = withdrawnOf(records);
-      const left = new Set(records.filter(record => hidden(record, withdrawn)).map(record => record.seq));
+      const withdrawn = withdrawnSet ? new Set(withdrawnSet) : withdrawnOf(records);
+      const hasFollowUps = records.some(record => record.type === 'meta' && record.followUps !== undefined);
       fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-      if (!left.size) fs.copyFileSync(entry.file, temporary);
+      if (!withdrawn.size && !hasFollowUps) fs.copyFileSync(entry.file, temporary);
       else {
-        // A record's number is its line's (`readLog`).
-        const lines = fs.readFileSync(entry.file, 'utf8').split('\n');
-        fs.writeFileSync(temporary, lines.flatMap((line, index) => (line && !left.has(index + 1) ? [`${line}\n`] : [])).join(''), { mode: 0o600 });
+        // Drop withdrawn turns, their rewind/restore markers, UI queue snapshots (`meta.followUps`), and any `meta`
+        // fields carrying withdrawn text (`turnPatch`, `turnFiles`, agent `title` from a withdrawn turn, or stale
+        // `first` from a withdrawn first message), keeping every standing record's line and `seq` intact.
+        const from = (entry.meta.sideParent && !ofSession(entry)) || entry.meta.promotedFrom ? records.findIndex(record => record.type === 'selection') : 0;
+        const firstStanding = records.find((record, index): record is Of<'message'> => index >= from && from >= 0 && record.type === 'message' && record.role === 'user' && !hidden(record, withdrawn));
+        const activeFirst = firstStanding ? titleOf(firstStanding.from?.text ?? firstStanding.text) : null;
+        const lines = fs.readFileSync(entry.file, 'utf8').split('\n').filter(Boolean);
+        const kept: string[] = [];
+        for (let index = 0; index < lines.length; index++) {
+          const line = lines[index];
+          const record = records[index];
+          if (!record) { kept.push(`${line}\n`); continue; }
+          if (hidden(record, withdrawn)) continue;
+          if ((record.type === 'rewind' || record.type === 'restore') && withdrawn.has(record.turn)) continue;
+          if (record.type === 'meta') {
+            const dropPatch = record.turnPatch !== undefined && withdrawn.has(record.turnPatch.turn);
+            const dropFiles = record.turnFiles !== undefined && withdrawn.has(record.turnFiles.turn);
+            const dropTitle = record.title?.by === 'agent' && typeof record.title.turn === 'string' && withdrawn.has(record.title.turn);
+            const dropFirst = withdrawn.size > 0 && record.first !== undefined && record.first !== activeFirst;
+            const dropFollowUps = record.followUps !== undefined;
+            if (dropPatch || dropFiles || dropTitle || dropFirst || dropFollowUps) {
+              const parsed = JSON.parse(line) as Record<string, unknown>;
+              if (dropPatch) delete parsed.turnPatch;
+              if (dropFiles) delete parsed.turnFiles;
+              if (dropTitle) delete parsed.title;
+              if (dropFirst) delete parsed.first;
+              if (dropFollowUps) delete parsed.followUps;
+              kept.push(`${JSON.stringify(parsed)}\n`);
+              continue;
+            }
+          }
+          kept.push(`${line}\n`);
+        }
+        fs.writeFileSync(temporary, kept.join(''), { mode: 0o600 });
       }
       fs.renameSync(temporary, file);
     } catch (error) {
@@ -3380,6 +3412,9 @@ class PolyEngine implements Engine {
     const withdrawn = () => new PolyError('cancelled', 'Cancelled before it reached the agent.');
     if (input.continue !== undefined && input.continue !== true) throw invalid('continue is true or left out.');
     const continuing = input.continue === true;
+    if (input.clearContext !== undefined && typeof input.clearContext !== 'boolean') throw invalid('clearContext is true or false.');
+    const clearContext = input.clearContext === true;
+    if (clearContext && (continuing || how.rewind !== undefined)) throw invalid('Clear context applies only to a new message.');
     if (input.text !== undefined && input.text !== null && typeof input.text !== 'string') throw invalid('A message is text.');
     // A Continue's `text` is its words (the user's own prompt), sent on the same agent.
     const words = continuing && typeof input.text === 'string' && input.text.trim() ? input.text : undefined;
@@ -3397,7 +3432,7 @@ class PolyEngine implements Engine {
     }
     // A message is text, images, or both; a send that is not a Continue needs one of them. A message of
     // images alone is recorded with empty text.
-    const text = continuing ? null : input.text ?? '';
+    const text = continuing ? null : input.text?.trim() || images.length ? input.text ?? '' : clearContext ? 'Implement the plan.' : '';
     if (!continuing && !text?.trim() && !images.length) throw invalid('Write a message, or add an image.');
     // A sub-agent's own session takes its first message once the sub-agent has ended.
     if (this.entry(chatId).meta.subagent) await this.bringSubagent(this.entry(chatId));
@@ -3422,7 +3457,8 @@ class PolyEngine implements Engine {
         continue;
       }
       for (const image of images) this.imageFile(entry, image);
-      const selection = this.resolve(entry, input);
+      const selection = this.resolve(entry, clearContext ? { ...input, plan: false } : input);
+      if (clearContext && selection.agent !== 'codex') throw invalid('Clear context is only available for Codex.');
       const target = entry.run?.agent ?? selection.agent;
       let shell: string | null;
       if (continuing) shell = null;
@@ -3466,7 +3502,8 @@ class PolyEngine implements Engine {
         const earlier = derive(this.load(entry)).turns.find(info => info.rec.requestId === requestId);
         if (earlier) {
           const same = (continuing ? earlier.rec.cause === 'continue'
-            : earlier.rec.cause === 'send' && earlier.text === text && JSON.stringify(earlier.images ?? []) === JSON.stringify(images))
+            : earlier.rec.cause === 'send' && earlier.text === text && JSON.stringify(earlier.images ?? []) === JSON.stringify(images)
+              && Boolean(earlier.rec.clearContext) === clearContext)
             && SELECTION_FIELDS.every(field => input[field] === undefined || chosen(input, field) === chosen(earlier.rec, field));
           if (!same) throw new PolyError('reused-id', 'This request id was used for another message.');
           how.taken?.();
@@ -3475,6 +3512,7 @@ class PolyEngine implements Engine {
       }
       const run = entry.run;
       if (run && how.wait) throw new PolyError('running', `${this.name(run.agent)} is working.`);
+      if (run && clearContext) throw new PolyError('running', 'Wait for the turn to finish before clearing context.');
       if (run && how.rewind !== undefined) throw new PolyError('running', 'Stop the turn before you edit your message.');
       // Another chat's message waits for the turn's end, as a queued message does: it is not added to a running turn.
       if (run && how.from) throw new PolyError('running', `${this.name(run.agent)} is working: the message waits for its turn to end.`);
@@ -3516,14 +3554,16 @@ class PolyEngine implements Engine {
       const whole = this.conversation(entry);
       const d = derive(whole, how.rewind ?? null);
       const reach = this.reach(entry, selection);
-      const found = sessionFor(d, selection, reach);
-      if (found.brief === 'delta' && found.sessionId && own?.session !== found.sessionId) {
-        own = { session: found.sessionId, record: await this.sessionRecord(entry, selection.agent, found.sessionId) };
-        continue;
-      }
-      if (workspace === null && decide(d, shown(whole, d.withdrawn), selection, own?.record, reach).brief !== 'none') {
-        workspace = await readWorkspace(this.cwd(entry));
-        continue;
+      if (!clearContext) {
+        const found = sessionFor(d, selection, reach);
+        if (found.brief === 'delta' && found.sessionId && own?.session !== found.sessionId) {
+          own = { session: found.sessionId, record: await this.sessionRecord(entry, selection.agent, found.sessionId) };
+          continue;
+        }
+        if (workspace === null && decide(d, shown(whole, d.withdrawn), selection, own?.record, reach).brief !== 'none') {
+          workspace = await readWorkspace(this.cwd(entry));
+          continue;
+        }
       }
       const said = continuing ? words ?? await this.continueWords(selection.agent) : undefined;
       if (mark?.withdrawn) throw withdrawn();
@@ -3533,6 +3573,7 @@ class PolyEngine implements Engine {
         ...(how.from && !continuing ? { from: how.from } : {}),
         ...(shell !== null ? { shell } : {}),
         ...(goalTurn ? { nativeGoal: goalArg === 'resume' ? {} : { objective: goalArg as string } } : {}),
+        ...(clearContext ? { clearContext: true } : {}),
       }, workspace, own?.record);
       // The chain this turn's messages to other chats carry on (`MailboxService`, `CHAIN_LIMIT`): another chat's message's
       // place in its chain; none for the person's own, a queued one of theirs, a schedule's, or a Continue.
@@ -3736,7 +3777,7 @@ class PolyEngine implements Engine {
    */
   private begin(
     entry: ChatEntry, selection: Selection,
-    how: { cause: TurnCause; text: string | null; requestId: string | null; images?: string[]; imageNames?: string[]; rewind?: string; review?: ReviewInput['target']; words?: string; shell?: string; nativeGoal?: { objective?: string }; from?: FollowUp['from'] },
+    how: { cause: TurnCause; text: string | null; requestId: string | null; images?: string[]; imageNames?: string[]; rewind?: string; review?: ReviewInput['target']; words?: string; shell?: string; nativeGoal?: { objective?: string }; from?: FollowUp['from']; clearContext?: boolean },
     workspace: Workspace | null,
     own?: OwnRead,
   ): string {
@@ -3780,11 +3821,17 @@ class PolyEngine implements Engine {
     const noteD = upTo ? derive(upTo, how.rewind ?? null) : d;
     const noteRecords = upTo ? shown(upTo, noteD.withdrawn) : records;
     const forkD: Derived = forkBefore ? { ...noteD, rewind: { ...noteD.rewind, [selection.agent]: forkBefore } } : noteD;
-    const decided: Choice = how.review ? { ...sessionFor(forkD, selection, reach), brief: 'none' } : decide(forkD, noteRecords, selection, own, reach);
+    const decided: Choice = how.clearContext
+      ? { session: 'new', why: 'clear-context', brief: 'none', sessionId: null }
+      : how.review ? { ...sessionFor(forkD, selection, reach), brief: 'none' } : decide(forkD, noteRecords, selection, own, reach);
     if (decided.brief === 'delta' && !decided.lacked) throw new Error('Poly began a turn on a resumed session without reading its record.');
     const choice: Choice = cut !== undefined && decided.session === 'resume' && decided.sessionId && !forkBefore
       ? { session: 'new', why: 'no-session', brief: 'full', sessionId: null } : decided;
-    const forked = side && choice.session === 'resume' && Boolean(choice.sessionId);
+    const forked = !how.clearContext && side && choice.session === 'resume' && Boolean(choice.sessionId);
+    const approvedPlan = how.clearContext
+      ? records.findLast((record): record is Of<'message'> => record.type === 'message' && record.role === 'assistant' && record.plan === true && Boolean(record.text.trim()))?.text
+      : undefined;
+    if (how.clearContext && !approvedPlan) throw invalid('There is no approved plan to implement.');
     // The parent's last record the fork and its note take together (`markFork`), where the note gives it more.
     const sideTo = forked && choice.brief === 'delta' ? (noteRecords.findLast(record => (record as { earlier?: number }).earlier !== undefined) as { earlier?: number } | undefined)?.earlier : undefined;
     if (!forked) this.markFork(entry, undefined, cut);
@@ -3848,6 +3895,7 @@ class PolyEngine implements Engine {
       // `derive`), so that what every later turn is given stays as it was. Onto another agent it is the switch, as before.
       ...(how.cause === 'continue' && same ? { words: message } : {}),
       ...(checkpoint ? { checkpoint } : {}),
+      ...(how.clearContext ? { clearContext: true as const } : {}),
     }, choice.session === 'new' ? null : state.totals ?? unknownUsage());
     const notices: string[] = [];
     // A side chat whose main chat is gone (left unreadable at start, or deleted while it stayed): a new session of it cannot
@@ -3876,7 +3924,7 @@ class PolyEngine implements Engine {
         bin, args: info?.args ?? [], workspace: cwd, prompt: prompt(brief), mode: selection.access,
         approvalPolicy: selection.approval, model: onMaker ? onMaker.model : selection.model, effort: selection.effort, logPath: this.recordFile(entry),
         // The agent, the session and where in it, its fork, the other folders and Claude in Chrome (`startFields`).
-        ...this.startFields(entry, d, selection, choice, side, forkBefore), ...(sideTo !== undefined ? { sideTo } : {}),
+        ...this.startFields(entry, d, selection, choice, !how.clearContext && side, forkBefore), ...(sideTo !== undefined ? { sideTo } : {}),
         ...(onMaker?.provider ? { modelProvider: onMaker.provider, modelCatalog: makerList } : {}), ranOn,
         ...(parentLog ? { parentLog: this.recordFile(parentLog) } : {}),
         held: choice.session === 'resume' ? d.held[selection.agent] ?? null : null,
@@ -3891,6 +3939,7 @@ class PolyEngine implements Engine {
         ...(how.review ? { review: how.review } : {}),
         ...(how.shell !== undefined ? { shell: how.shell } : {}),
         ...(checkpoint ? { checkpoint } : {}),
+        ...(approvedPlan ? { approvedPlan } : {}),
         ...(how.nativeGoal ? { nativeGoal: how.nativeGoal } : {}),
         ...(entry.meta.subagent?.type ? { agentType: entry.meta.subagent.type } : {}),
         // Another chat's message to Claude Code goes as its own kind for a message from another session, not the person's.

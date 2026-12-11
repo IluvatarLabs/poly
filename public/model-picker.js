@@ -276,6 +276,9 @@ export function createPicker(view, composer, { heading = null, project: inProjec
   let drawnFor = null;
   // The search last drawn (`draw`), by which a new one starts from the top of its results.
   let drawnQuery = '';
+  // Suppress re-entrant watcher redraws during `show()`, and avoid replacing `trigger`'s children when unchanged.
+  let opening = false;
+  let triggerSig = '';
 
   const popup = make('div', 'picker-popover model-control');
   popup.setAttribute('popover', 'auto');
@@ -1171,8 +1174,8 @@ export function createPicker(view, composer, { heading = null, project: inProjec
       if (same) return;
     }
     if (inProject && !poly.state.project) return;
-    // No agent installed (`view.noAgent`): no menu of agents that are not there, from ⌃⇧M or the status bar either.
-    if (view.noAgent?.()) return;
+    // No agent installed (`view.noAgent`) or chat selection still loading (`unsettled`): do not open a stale menu.
+    if (view.noAgent?.() || composer.unsettled?.()) return;
     purpose = anchor === trigger ? null : { ...options, anchor };
     scope = inProject ? poly.state.project.id : null;
     query = '';
@@ -1187,13 +1190,16 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     title.textContent = purpose?.title || heading || '';
     title.hidden = !title.textContent;
     if (claudeKinds.get(view.connection() || '') === null) claudeKinds.delete(view.connection() || '');
-    popup.showPopover();
-    anchor.setAttribute('aria-expanded', 'true');
-    pointerAt = null;
-    preload(true);
-    // The agent shown, read again where its list is older than `STALE_MS`, so that a provider or model turned on in it
-    // since shows; another agent's as the rail turns to it (`freshen`).
-    if (railAgent) freshen(railAgent);
+    opening = true;
+    try {
+      popup.showPopover();
+      anchor.setAttribute('aria-expanded', 'true');
+      pointerAt = null;
+      preload(true);
+      // The agent shown, read again where its list is older than `STALE_MS`, so that a provider or model turned on in it
+      // since shows; another agent's as the rail turns to it (`freshen`).
+      if (railAgent) freshen(railAgent);
+    } finally { opening = false; }
     draw();
     const current = navigable().findIndex(row => row.getAttribute('aria-selected') === 'true');
     highlight(current >= 0 ? current : 0);
@@ -1239,8 +1245,28 @@ export function createPicker(view, composer, { heading = null, project: inProjec
   // Render the model trigger ("Claude · Haiku 5.5", collapsing model name on narrow widths) and effort control beside it.
   function update() {
     if (inProject) {
-      if (isOpen() && scope !== poly.state.project?.id) close();
-      if (poly.state.project) scope = poly.state.project.id;
+      const nextScope = poly.state.project?.id || null;
+      if (!nextScope) {
+        if (isOpen()) close();
+        scope = null;
+      } else if (scope !== nextScope) {
+        // Explicit navigation already closes a previously open menu (`composer.route()`). If the menu is open while the
+        // project scope updates (e.g. clicking right as a new chat opens in another project), refresh it in place
+        // instead of closing the freshly opened popover.
+        scope = nextScope;
+        if (isOpen()) {
+          if (!agents().some(item => item.id === railAgent)) railAgent = agents()[0]?.id || null;
+          preload(true);
+          draw();
+        }
+      }
+    }
+    if (composer.unsettled?.()) {
+      if (isOpen()) close();
+      trigger.disabled = true;
+      effort.disabled = true;
+      preload();
+      return;
     }
     if (isOpen() && drawnFor !== turnOf()) draw();
     const selection = composer.selection();
@@ -1258,13 +1284,18 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     // words the status bar names it by (`data-words`, `status-bar.js`).
     const pickedRow = inProject && selection.model ? rowFor(agent.id, selection.model) : null;
     const pickedOn = providerOf(agent.id, pickedRow);
-    if (pickedOn) {
-      const alone = make('span', 'picker-model', inFamily(pickedRow, pickedOn, familyOf(pickedRow, pickedOn)));
-      alone.dataset.words = model;
-      trigger.replaceChildren(view.mark(agent.id), alone, svg('chevron-down'));
-    } else {
-      // The middle dot is its own, so that a narrow row that drops the agent's name (`composer.js`, `fit`) drops it too.
-      trigger.replaceChildren(view.mark(agent.id), make('span', 'picker-agent', agent.name), ...(model ? [make('span', 'picker-dot', '·'), make('span', 'picker-model', model)] : []), svg('chevron-down'));
+    const barePicked = pickedOn ? inFamily(pickedRow, pickedOn, familyOf(pickedRow, pickedOn)) : '';
+    const nextTriggerSig = pickedOn ? `p:${agent.id}:${barePicked}:${model}` : `n:${agent.id}:${agent.name}:${model}`;
+    if (nextTriggerSig !== triggerSig) {
+      triggerSig = nextTriggerSig;
+      if (pickedOn) {
+        const alone = make('span', 'picker-model', barePicked);
+        alone.dataset.words = model;
+        trigger.replaceChildren(view.mark(agent.id), alone, svg('chevron-down'));
+      } else {
+        // The middle dot is its own, so that a narrow row that drops the agent's name (`composer.js`, `fit`) drops it too.
+        trigger.replaceChildren(view.mark(agent.id), make('span', 'picker-agent', agent.name), ...(model ? [make('span', 'picker-dot', '·'), make('span', 'picker-model', model)] : []), svg('chevron-down'));
+      }
     }
     // Off too while the new chat shows the panel for a person with no agent (`view.noAgent`, `composer.js`), and marked so,
     // by which the status bar names no agent meanwhile (`status-bar.js` `drawModel`).
@@ -1320,7 +1351,7 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     preload();
   });
   // Any list read anywhere: drawn again here, in place.
-  const watch = () => { if (isOpen()) draw(); update(); };
+  const watch = () => { if (opening) return; if (isOpen()) draw(); update(); };
   watchers.add(watch);
   // The window back to the front: this picker's chosen agent's list, where stale.
   const front = () => {
