@@ -70,14 +70,20 @@ export const providerTitle = (agent: KeyAgent, id: string): string => providerNa
  * M Plan. Pi's `minimax` takes a pay-as-you-go key and an M Plan key alike, so it keeps its own name. The `opencode`
  * provider (models.dev's "OpenCode", which OpenCode's server answers) is "OpenCode Zen", the approved design's name and
  * Pi's own for it, so that it never reads "OpenCode · OpenCode" (OpenCode's page at opencode.ai/docs/zen, read
- * 2026-12-10, titles it "Console models").
+ * 2026-12-10, titles it "Console models"). models.dev's `xiaomi` ("Xiaomi", `api.xiaomimimo.com`) is the Xiaomi MiMo
+ * Platform's pay-as-you-go API by Xiaomi's own name: MiMo Code's provider guide (github.com/XiaomiMiMo/MiMo-Code
+ * `.bundle/mimocode-docs/reference/providers.md` at 044040f9) signs in to "Xiaomi MiMo Platform" and keeps its
+ * pay-as-you-go keys under `xiaomi`, its Token Plan keys under `xiaomi-token-plan-*`, which keep models.dev's names
+ * ("Xiaomi Token Plan (China)").
  */
 const MINIMAX_PLAN = 'MiniMax M Plan';
 const ZEN = 'OpenCode Zen';
+const XIAOMI = 'Xiaomi MiMo Platform';
 const NAMES: Record<string, Record<string, string>> = {
-  opencode: { zai: 'Z.AI pay-as-you-go', 'minimax-coding-plan': MINIMAX_PLAN, opencode: ZEN },
-  kilo: { zai: 'Z.AI pay-as-you-go', 'minimax-coding-plan': MINIMAX_PLAN, opencode: ZEN },
+  opencode: { zai: 'Z.AI pay-as-you-go', 'minimax-coding-plan': MINIMAX_PLAN, opencode: ZEN, xiaomi: XIAOMI },
+  kilo: { zai: 'Z.AI pay-as-you-go', 'minimax-coding-plan': MINIMAX_PLAN, opencode: ZEN, xiaomi: XIAOMI },
   'pi-acp': { zai: 'Z.AI Coding Plan', 'kimi-coding': 'Kimi For Coding', opencode: ZEN },
+  'mimo-code': { zai: 'Z.AI pay-as-you-go', 'minimax-coding-plan': MINIMAX_PLAN, opencode: ZEN, xiaomi: XIAOMI },
 };
 export const providerName = (agent: string, id: string, own: string): string => NAMES[agent]?.[id] ?? own;
 

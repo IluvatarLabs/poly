@@ -11,6 +11,12 @@ export interface ScheduleInput {
   notifications: 'all' | 'failed' | 'important' | 'none';
   /** An ACP agent's other picks, its mode and effort among them (`Selection.options`), which each run sends with. */
   options?: Record<string, string>;
+  /**
+   * Full access, on or off, for an ACP agent whose Full access is its launch setting (`AgentInfo.fullLaunch`: OpenCode's,
+   * Kilo's), once the person picks it in the task's mode control as in a chat's; each run sends it as the chat's
+   * `approval`. Absent until then, and for any other agent: each run keeps the chat's own.
+   */
+  approval?: 'full' | 'cli';
 }
 export interface ScheduledTask extends ScheduleInput { id: string; nextRunAt: string | null; createdAt: string }
 /** `important`, for a task with Important updates: whether its run asked to be told of, from the
@@ -79,7 +85,8 @@ function validate(input: ScheduleInput): void {
     || typeof input.paused !== 'boolean' || !['all', 'failed', 'important', 'none'].includes(input.notifications)
     || [input.model, input.effort].some(value => value !== null && (typeof value !== 'string' || value.length > 200))
     || (input.options !== undefined && (!input.options || typeof input.options !== 'object' || Array.isArray(input.options) || Object.keys(input.options).length > 50
-      || !Object.entries(input.options).every(([id, value]) => id.length <= 200 && typeof value === 'string' && value.length <= 1000)))) throw new Error('Invalid scheduled task.');
+      || !Object.entries(input.options).every(([id, value]) => id.length <= 200 && typeof value === 'string' && value.length <= 1000)))
+    || (input.approval !== undefined && input.approval !== 'full' && input.approval !== 'cli')) throw new Error('Invalid scheduled task.');
   const cadence = input.cadence;
   if (!cadence || !['once', 'interval', 'daily', 'weekly'].includes(cadence.kind)) throw new Error('Choose a schedule.');
   if (cadence.kind === 'once' && !Number.isFinite(Date.parse(cadence.at))) throw new Error('Choose a valid date and time.');

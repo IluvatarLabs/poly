@@ -8,6 +8,8 @@ export interface WorkerConfig { nativeGoal?: Omit<ComposeGoalInput, 'action'> }
 export interface AdapterControls { composeGoal?(input: ComposeGoalInput): Promise<unknown> }
 /** Codex's `/memories`: the thread's memory mode, by `thread/memoryMode/set` on the app-server that holds it (`src/engine.ts`, `setCodexMemories`). */
 export interface AdapterControls { memoryMode?(mode: 'enabled' | 'disabled'): Promise<unknown> }
+/** The person's rename of the chat, given to a thread as Codex's own rename gives it: `thread/name/set` on the app-server that holds it (`src/engine.ts`, `nameSessions`). */
+export interface AdapterControls { setName?(threadId: string, name: string): Promise<unknown> }
 export interface WorkerCallbacks {
   goal?(goal: ComposeGoal | null): void;
   autonomousEnded?(failure: Error | null): void;
@@ -72,14 +74,21 @@ export interface WorkerConfig {
    */
   rewind?: { keep: string | null; drop: string } | null;
   /**
-   * A `!` command the user typed in a Codex chat (the message after its `!`), run by Codex's own
-   * `thread/shellCommand` in place of a turn with a prompt; `prompt` is then empty.
+   * A `!` command the user typed (the message after its `!`), in place of a turn with a prompt; `prompt` is then empty.
+   * Codex: run by its own `thread/shellCommand`. Claude: run by the worker in the chat's folder, and kept in its session
+   * as Claude Code's shell mode keeps one that asks for no reply, as messages that start no request (`claude.ts`,
+   * `shellTurn`).
    */
   shell?: string;
+  /**
+   * Claude's: the uuid the turn's prompt is given under (`SDKUserMessage.uuid`), which names Claude Code's file
+   * checkpoint at that message (the `turn` record's `checkpoint`).
+   */
+  checkpoint?: string;
 }
 
 /** A turn's prompt and what it runs with: the first turn's are the `start` config's, each further one's come with `turn`. */
-export type TurnInput = Pick<WorkerConfig, 'prompt' | 'mode' | 'approvalPolicy' | 'model' | 'effort' | 'images' | 'options' | 'folders' | 'speed' | 'plan' | 'review' | 'nativeGoal' | 'note' | 'shell' | 'peer'>;
+export type TurnInput = Pick<WorkerConfig, 'prompt' | 'mode' | 'approvalPolicy' | 'model' | 'effort' | 'images' | 'options' | 'folders' | 'speed' | 'plan' | 'review' | 'nativeGoal' | 'note' | 'shell' | 'peer' | 'checkpoint'>;
 /**
  * A turn whose message another Poly chat sent (`send_to_chat`, the Poly chats MCP server), for Claude Code alone: the
  * message is stamped as Claude Code's own kind for a message another session sent (`sdk.d.ts`, `SDKMessageOrigin`,
@@ -99,6 +108,12 @@ export interface ProviderEvent { tool_use_result?: unknown }
 /** Who sent a `relay.remote-message` that is not the user's (`LogRecord`'s `from`). */
 export interface ProviderEvent { from?: { name: string; text: string } }
 export interface ProviderEvent { displayOnly?: true; hook?: import('./contract.ts').ConversationHook; generated?: { id: string; path?: string; data?: string } }
+/**
+ * `relay.command`: a `!` command the Claude worker runs for the user (`claude.ts`, `shellTurn`), as the turn's command
+ * step: `stage` `started` with `command`, `output` with `delta`, `completed` with `output`, `exitCode` and `outcome`;
+ * `kept` with `anchor`, the uuid of the last message the session was given of it, the turn's place in the session.
+ */
+export interface ProviderEvent { command?: string; output?: string; exitCode?: number | null; outcome?: 'ok' | 'failed' | 'interrupted'; anchor?: string }
 /** An ACP agent whose `initialize` offers neither `session/load` nor `session/resume` (`acp.ts` `runAcp`), on its session's report. */
 export interface ProviderEvent { unresumable?: true }
 /**
@@ -155,6 +170,18 @@ export interface RemoteState { on?: boolean; url?: string | null; state?: string
  */
 export interface WorkerConfig { bare?: 'remote-control'; fork?: string }
 export interface AdapterControls { remoteControl?(on: boolean): Promise<RemoteState> }
+/**
+ * Claude's: its own `rewindFiles` on this process (`sdk.d.ts`, `Query.rewindFiles`), at `checkpoint` in `session`;
+ * `{ other: true }` where this process holds another session. With `dryRun`, what it would change.
+ */
+export interface AdapterControls { rewindFiles?(session: string, checkpoint: string, dryRun: boolean): Promise<ClaudeRewindFiles | { other: true }> }
+/** Claude Code's answer to `rewindFiles` (`sdk.d.ts`, `RewindFilesResult`). */
+export interface ClaudeRewindFiles { canRewind: boolean; error?: string; filesChanged?: string[]; insertions?: number; deletions?: number; skippedLinks?: number }
+/**
+ * Claude's: the session's name, by Claude Code's own `rename_session` (`source: 'host'`, the user's rename in the app that
+ * hosts it), refused where this process holds another session; `{ other: true }` then.
+ */
+export interface AdapterControls { renameSession?(session: string, title: string): Promise<{ other: true } | undefined> }
 export interface WorkerCallbacks {
   remote(state: RemoteState): void;
   /** Waits for the engine's first turn without a turn's end, for a `bare` process. */
@@ -247,7 +274,10 @@ export interface TaskInfo extends SubagentProgress {
 /** What the engine can ask a live adapter for, between turns too. Each throws with the CLI's words. */
 export interface AdapterControls {
   stopTask(id: string): Promise<void>;
-  /** Codex: `clean` on the chat's thread, or on the sub-agent's with `sub`; with `agents`, every sub-agent's turn is interrupted. */
+  /**
+   * Codex: `clean` on the chat's thread, or on the sub-agent's with `sub`; with `agents`, every sub-agent's turn is
+   * interrupted. Claude, with `agents`: `stopTask` for each running sub-agent, as its `Ctrl+X Ctrl+K` stops them.
+   */
   stopAll(options: { sub?: string; agents?: boolean }): Promise<void>;
   taskOutput(id: string): Promise<string>;
   subagent(id: string): Promise<SubagentRecord[]>;
@@ -266,11 +296,12 @@ export interface AdapterControls {
   /**
    * Send now: the user's message given to the running turn (`steer`, by its id) that the agent is asked to take at once.
    * Claude: its interrupt with `send_now` and the message's uuid (`interrupt_send_now_v1`), answering Claude
-   * Code's own `send_now`; any other agent refuses in words.
+   * Code's own `send_now`. Codex: `turn/interrupt`, then the messages still waiting as one, in a new turn of the thread
+   * (`codex.ts` `joinNotes`), as its screen's Esc sends them. Any other agent refuses in words.
    */
   sendNow(id: string): Promise<SendNowOutcome>;
 }
-/** Claude Code's answer to its Send now: the turn stopped for it, it goes in as the turn runs, or no such message waits. */
+/** The CLI's answer to its Send now: the turn stopped for it, it goes in as the turn runs, or no such message waits. */
 export type SendNowOutcome = 'stopped' | 'delivering' | 'nothing_waiting';
 /** `sub`: the sub-agent that asks, if one does. */
 export interface QuestionAsk { id: string; questions: unknown[]; sub?: { id: string; name: string } | null }
@@ -453,9 +484,10 @@ export type ParentMessage =
   /**
    * `mcp-status` answers `McpStatus[]`; `mcp-reconnect` takes the server's name as `arg`; `take-back` takes the
    * waiting messages' `steer` ids as `ids` and answers `string[]`, those the agent dropped; `send-now` takes one
-   * such id as `ids` and answers `SendNowOutcome`.
+   * such id as `ids` and answers `SendNowOutcome`. `rewind-files` takes the checkpoint as `arg` and `{ session, dryRun }`
+   * as `value`; `rename`, the session as `arg` and the name as `value`.
    */
-  | { type: 'control'; id: string; op: 'stop-task' | 'stop-all' | 'task-output' | 'subagent' | 'set-option' | 'mcp-status' | 'mcp-reconnect' | 'take-back' | 'send-now' | 'approve-denied' | 'message-subagent' | 'review-hooks' | 'compose-goal' | 'remote-control' | 'set-mode' | 'set-selection' | 'memory-mode'; arg?: string; value?: string; sub?: string; agents?: boolean; ids?: string[]; images?: string[] }
+  | { type: 'control'; id: string; op: 'stop-task' | 'stop-all' | 'task-output' | 'subagent' | 'set-option' | 'mcp-status' | 'mcp-reconnect' | 'take-back' | 'send-now' | 'approve-denied' | 'message-subagent' | 'review-hooks' | 'compose-goal' | 'remote-control' | 'set-mode' | 'set-selection' | 'memory-mode' | 'set-name' | 'rewind-files' | 'rename'; arg?: string; value?: string; sub?: string; agents?: boolean; ids?: string[]; images?: string[] }
   | { type: 'cancel' }
   | { type: 'close' };
 

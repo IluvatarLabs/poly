@@ -4,7 +4,7 @@
 // and unified caret completion (`@` files/folders/chats/models/skills/plugins/MCP servers, `/` CLI and app commands,
 // `$` Codex skills, `#`/`!` issue and PR references).
 // Below the input sit the toolbar controls (`+`, model/agent picker, effort/speed selector, ACP selectors, permissions
-// menu with Read only and Plan chips, context-window pie gauge, plan-usage ring/popup or session cost, dictation button,
+// menu of the agent's own modes with Codex's Plan chip, context-window pie gauge, plan-usage ring/popup or session cost, dictation button,
 // and Send/Stop) and the footer bar (Local/Worktree selector, branch switcher/creator, Remote Control status).
 // Selections persist via `Selection` (`src/contract.ts`); new chats start from Settings' "New chats start with" and
 // default to Local unless Worktree is explicitly chosen. While a turn runs, Return and Tab steer or queue follow-ups
@@ -17,25 +17,167 @@ import * as usage from './usage.js';
 import { treeDetail } from './projects.js';
 import { agentMakers, makersOf } from './final-settings/provider-catalogue.js';
 
-// Full access mode: maps to Codex `danger-full-access` with approval `never`, or Claude `bypassPermissions`
-// (`src/contract.ts`, `Approval`). In every agent's permissions menu; the first pick on this Mac asks once
-// (`model-picker.js` `confirmFull`), as Codex does, and ⇧Tab reaches it only after that.
-const PERMISSION = { cli: 'CLI settings', ask: 'Ask for approval', auto: 'Approve for me', full: 'Full access' };
-// One-line description under each permissions choice in the target agent's own wording.
-// Non-breaking spaces keep the last two words together to prevent single-word widow lines.
-const PERMISSION_LINE = {
-  codex: { ask: 'Always ask to edit external files and use the\u00a0internet', auto: 'Only ask for actions detected as potentially\u00a0unsafe', full: 'Unrestricted access to the internet and any file on your\u00a0computer' },
-  claude: { ask: 'Asks before most actions that edit files, run commands, or reach the\u00a0network', auto: 'A second model reviews actions instead of\u00a0you', full: 'Disables permission prompts and safety checks so tool calls execute\u00a0immediately' },
-  antigravity: { ask: 'Ask before edits and commands, per your permission\u00a0settings', auto: 'Approve edits and safe commands; ask before irreversible\u00a0actions', full: 'Disables permission prompts and safety checks so tool calls execute\u00a0immediately' },
+// Each agent's own permission modes, in its CLI's words and order. The chat's choice (`Selection.approval`, and `plan`
+// for Claude's and Antigravity's Plan) has one meaning for every agent, each running it as its own CLI's mode
+// (`src/permission-modes.ts`), so a switch carries it as the new agent's closest mode, never a more permissive one.
+// `cli` names the mode the CLI's own settings start in (`default-permissions`' `mode`). Full access (`full`)
+// is in every agent's menu; the first pick on this Mac asks once (`model-picker.js` `confirmFull`), as Codex does, and
+// ⇧Tab reaches it only after that.
+export const AGENT_MODES = {
+  // Claude Code's, in its ⇧Tab order: "`default` (labeled Manual in the mode indicator), `acceptEdits`, and `plan`, then
+  // `bypassPermissions` and `auto` where available" (code.claude.com/docs/en/interactive-mode); each line its
+  // permission-modes page's "What runs without asking".
+  claude: [
+    { value: 'manual', cli: 'default', label: 'Manual', line: 'Reads files without asking; asks before edits and\u00a0commands' },
+    { value: 'edits', cli: 'acceptEdits', label: 'Accept edits', line: 'Reads, file edits and common filesystem commands without\u00a0asking' },
+    { value: 'plan', cli: 'plan', label: 'Plan', line: 'Reads and plans; changes nothing until you approve the\u00a0plan' },
+    { value: 'full', cli: 'bypassPermissions', label: 'Bypass permissions', line: 'Everything without asking, with a few\u00a0exceptions' },
+    { value: 'auto', cli: 'auto', label: 'Auto', line: 'Everything, with background safety\u00a0checks' },
+  ],
+  // Codex's `/permissions`, in its order and words (`tui/src/chatwidget/permissions_menu.rs` at `rust-v0.174.0`); the
+  // person's own profiles follow (`permissionProfile/list`), then its Plan, a collaboration mode beside them.
+  codex: [
+    { value: 'edits', cli: 'ask', label: 'Ask for approval', line: 'Read and edit workspace files and run commands, with approval required for internet access or edits outside the\u00a0workspace' },
+    { value: 'auto', cli: 'auto', label: 'Approve for me', line: 'Only ask for actions detected as potentially\u00a0unsafe' },
+    { value: 'full', cli: 'full', label: 'Full Access', line: 'Use with caution: Codex can edit files outside this workspace and access the internet without\u00a0approval' },
+    { value: 'manual', cli: 'read-only', label: 'Read Only', line: 'Read workspace files, with approval required for edits or internet\u00a0access' },
+  ],
+  // Antigravity's own modes, `default`, `accept-edits`, `auto` and `plan`, each in its own words (its `agy` binary 1.5.28);
+  // Full access is its `--dangerously-skip-permissions`.
+  antigravity: [
+    { value: 'manual', label: 'Default', line: 'Standard\u00a0behavior' },
+    { value: 'edits', label: 'Accept edits', line: 'Auto-approve file edits, prompt for\u00a0commands' },
+    { value: 'auto', label: 'Auto', line: 'Auto-approve edits and safe commands, prompt on irreversible\u00a0actions' },
+    { value: 'plan', label: 'Plan', line: 'Research and plan without making\u00a0changes' },
+    { value: 'full', label: 'Full access', line: 'Auto-approve all tool permission requests without\u00a0prompting' },
+  ],
 };
 const fullAccessConfirmed = store => store.get('full-access-confirmed', false) === true;
 // An ACP agent's own plan or read-only mode picked from its mode menu (`options.mode`, else `options.modes`), given its
 // `AgentInfo.modes`; else null. Where its Full access is a launch setting (`AgentInfo.fullLaunch`), the engine starts it
 // without that setting while one is picked and says so, the choice kept for the next mode (`src/providers.ts`
 // `ownPlanPicked`, whose rule this mirrors, as `AgentInfo` carries no field for it).
-function ownPlanPicked(modes, options) {
+export function ownPlanPicked(modes, options) {
   const picked = options?.mode ?? options?.modes;
   return modes && picked && (picked === modes.plan || picked === modes.read) ? picked : null;
+}
+const CLI_SETTINGS = 'CLI settings';
+// A choice carried into an ACP agent whose modes are its own (`acpCarried`), and Full access where it is that agent's
+// launch setting (`launchFull`), in words of no one CLI's: those Claude Code's and Antigravity's share, and Full access.
+const CHOICE_WORD = { manual: 'Manual', edits: 'Accept edits', auto: 'Auto', full: 'Full access' };
+// A Codex permission profile of the person's own (`Selection.approval` `profile:<id>`), by its id; else null.
+const profileId = approval => (typeof approval === 'string' && approval.startsWith('profile:') ? approval.slice(8) : null);
+// Whether plan mode is the agent's mode (Claude's and Antigravity's Plan), not Codex's collaboration mode beside its permissions.
+const planIsMode = agent => agent !== 'codex';
+/**
+ * The agent's own mode a choice gives it (`AGENT_MODES` row), null for CLI settings: plan mode where it is the agent's
+ * mode; a Codex profile its own row; a Codex profile for another agent as its Manual or Default, as the engine runs it;
+ * Approve for me where Codex does not offer it (`cli.approveForMe` false) as its Ask for approval, as the engine gives
+ * it (`permission-modes.ts` `codexPermissions`).
+ */
+export function modeRow(agent, sel, cli = null) {
+  const rows = AGENT_MODES[agent];
+  if (!rows || !sel) return null;
+  if (sel.plan && planIsMode(agent)) return rows.find(row => row.value === 'plan');
+  const profile = profileId(sel.approval);
+  if (profile) return agent === 'codex' ? { value: sel.approval, label: profile, line: '' } : rows.find(row => row.value === 'manual');
+  const value = agent === 'codex' && sel.approval === 'auto' && cli?.approveForMe === false ? 'edits' : sel.approval;
+  return rows.find(row => row.value === value) || null;
+}
+// The control's word: the mode's, else the CLI's own starting mode in its words, "(CLI)" after it, else "CLI settings".
+export function chosenWord(agent, sel, cli) {
+  const row = modeRow(agent, sel, cli);
+  if (row) return row.label;
+  const own = cli?.mode ? AGENT_MODES[agent]?.find(item => item.cli === cli.mode)?.label : null;
+  return own || cli?.label ? `${own || cli.label} (CLI)` : CLI_SETTINGS;
+}
+// Claude Code's mode its live session reports (`ChatState.agents[agent].mode`) in its words.
+export const reportedWord = mode => AGENT_MODES.claude.find(row => row.cli === mode)?.label || (mode === 'dontAsk' ? 'Don’t ask' : mode);
+/**
+ * The modes an agent offers now, in its order: Full access where offered (`fullShown`: always in the menu, by ⇧Tab once
+ * turned on here, `confirmFull`); Claude's Bypass permissions also where its settings do not turn it off, and its Auto where the model supports it (Claude Code's own test,
+ * `supportsAutoMode`) and its settings do not turn it off; Codex's Approve for me where its `guardian_approval` feature
+ * is on, as its `/permissions` lists it. The chat's own choice is always listed.
+ */
+function offeredModes(agent, sel, { cli, fullShown, autoModel }) {
+  const current = modeRow(agent, sel, cli)?.value;
+  return (AGENT_MODES[agent] || []).filter(row => {
+    if (row.value === current) return true;
+    if (row.value === 'full') return fullShown && !(agent === 'claude' && cli?.bypass === false);
+    if (row.value === 'auto' && agent === 'claude') return autoModel === true && cli?.auto !== false;
+    if (row.value === 'auto' && agent === 'codex') return cli?.approveForMe !== false;
+    return true;
+  });
+}
+/**
+ * The permissions menu for an agent with Poly's own controls (Claude, Codex, Antigravity): CLI settings first, which gives
+ * nothing, then the agent's own modes in its words and order (`offeredModes`), then Codex's own profiles (a disallowed
+ * one shown as Codex shows it) and its Plan. `pick(patch)` saves a choice: a mode clears plan where plan is a mode.
+ */
+// Codex's built-in profile under each of its modes (`permission-modes.ts` `codexPermissions`).
+const CODEX_BUILTIN = { manual: ':read-only', edits: ':workspace', auto: ':workspace', full: ':danger-full-access' };
+export function permissionItems(agent, sel, { cli, agentName, fullShown, autoModel, pick }) {
+  const row = modeRow(agent, sel, cli);
+  const cliLine = cli?.label || cli?.mode ? `Your ${agentName} settings: ${chosenWord(agent, { approval: 'cli' }, cli).replace(/ \(CLI\)$/, '')}` : `Uses your own ${agentName} settings`;
+  const items = [{ label: CLI_SETTINGS, detail: cliLine, checked: !row, run: () => pick({ approval: 'cli', ...(planIsMode(agent) ? { plan: false } : {}) }) }];
+  for (const mode of offeredModes(agent, sel, { cli, fullShown, autoModel })) {
+    // A built-in Codex's requirements do not allow, greyed out as its `/permissions` shows it (`permission_discovery.rs`).
+    const barred = agent === 'codex' && cli?.builtins?.[CODEX_BUILTIN[mode.value]] === false && row?.value !== mode.value;
+    items.push({
+      label: mode.label, detail: mode.line, checked: row?.value === mode.value,
+      ...(barred ? { disabled: true, title: 'Disabled by requirements' } : {}),
+      run: () => pick(mode.value === 'plan' ? { plan: true } : { approval: mode.value, ...(planIsMode(agent) ? { plan: false } : {}) }),
+    });
+  }
+  if (agent === 'codex') {
+    const own = Array.isArray(cli?.profiles) ? cli.profiles : [];
+    const chosen = profileId(sel.approval);
+    // The chat's own profile where Codex no longer lists it: shown as its `/permissions` shows one, current and unavailable;
+    // where Codex's list is not read, current.
+    const unlisted = chosen && !own.some(item => item.id === chosen);
+    const read = Array.isArray(cli?.profiles);
+    const listed = unlisted ? [...own, { id: chosen, description: 'Current permission profile', allowed: !read, gone: read }] : own;
+    for (const profile of listed) {
+      items.push({
+        label: profile.id, detail: profile.description || 'Configured permission profile', checked: chosen === profile.id,
+        disabled: !profile.allowed, title: profile.allowed ? null : profile.gone ? 'Not available on this server' : 'Disabled by requirements',
+        run: () => pick({ approval: `profile:${profile.id}` }),
+      });
+    }
+    items.push('-', { label: 'Plan', checked: Boolean(sel.plan), run: () => pick({ plan: !sel.plan }) });
+  }
+  return items;
+}
+/**
+ * ⇧Tab's next mode, in the agent's own order (`offeredModes`, profiles left out), from the mode in force: the one its live
+ * session reports (`inForce`, Claude Code's), else the chat's choice, else under CLI settings the mode they start in; as
+ * Claude Code's own ⇧Tab cycles from the mode it is in. Codex's ⇧Tab is its Plan, not this. Null where none.
+ */
+export function nextMode(agent, sel, { cli, fullShown, autoModel, inForce }) {
+  const rows = offeredModes(agent, sel, { cli, fullShown, autoModel });
+  if (!rows.length) return null;
+  // Claude Code with no starting mode set starts in its `default` (Manual).
+  const starts = cli?.mode || (agent === 'claude' ? 'default' : null);
+  const now = (inForce && rows.find(row => row.cli === inForce)?.value) || modeRow(agent, sel, cli)?.value || rows.find(row => row.cli && row.cli === starts)?.value;
+  const next = rows[(rows.findIndex(row => row.value === now) + 1) % rows.length];
+  return { row: next, patch: next.value === 'plan' ? { plan: true } : { approval: next.value, plan: false } };
+}
+
+/**
+ * What a CLI's own settings say (`GET /api/agents/:agent/default-permissions`, or Settings' `cli-permissions` after it
+ * writes them): the mode they start in and its words, defaults, and what decides the modes offered (`offeredModes`); a
+ * field an answer leaves out is kept from before (`prev`). Null where it says nothing.
+ */
+export function cliEntry(answer, prev = null) {
+  const kept = name => (answer?.[name] !== undefined ? answer[name] : prev?.[name] ?? null);
+  const efforts = kept('modelEfforts');
+  const entry = {
+    mode: answer?.mode ?? null, label: answer?.label ?? null, defaultModel: kept('defaultModel') || null, defaultEffort: kept('defaultEffort') || null,
+    modelEfforts: efforts && typeof efforts === 'object' && Object.keys(efforts).length ? efforts : null,
+    auto: kept('auto'), bypass: kept('bypass'), approveForMe: kept('approveForMe'), profiles: Array.isArray(kept('profiles')) ? kept('profiles') : null,
+    builtins: kept('builtins') && typeof kept('builtins') === 'object' ? kept('builtins') : null,
+  };
+  return Object.values(entry).some(value => value !== null) ? entry : null;
 }
 
 // Agent task list (Claude TodoWrite/task tools, Codex plan updates, Antigravity `update_steps`, ACP `plan`: `PlanStep`),
@@ -104,9 +246,6 @@ export function createTaskList(view) {
   }
   return { node, draw };
 }
-// Format Claude Code's active runtime mode (`ChatState.agents[agent].mode`), matching Poly's menu label where one
-// exists or Claude Code's own wording ("accept edits", "don't ask") otherwise.
-const MODE_IN_FORCE = { default: PERMISSION.ask, plan: 'Read only', auto: PERMISSION.auto, bypassPermissions: PERMISSION.full, acceptEdits: 'Accept edits', dontAsk: "Don't ask" };
 const IMAGE_FILE = /\.(?:png|jpe?g|gif|webp|bmp|heic|tiff?)$/i;
 export const baseName = path => String(path).replace(/\/+$/, '').split('/').pop();
 // Active send shortcut from Settings › General (`send-shortcut`: Enter, ⌘ Enter on multiline, or ⌘ Enter always),
@@ -205,7 +344,7 @@ export function sendsBy(store, text, command) {
 // the host composer's attachment list, DOM containers, draft saving, target chat/machine, agent, and disabled state.
 const pageToken = new URLSearchParams(location.search).get('token');
 // Progressive responsive collapsing for the composer toolbar (shared by main and side chats) so controls stay on a
-// single row as long as possible without mid-word clipping: first drop secondary chip text (Read only/Plan labels,
+// single row as long as possible without mid-word clipping: first drop secondary chip text (Codex's Plan label,
 // " effort", agent name beside logo), then fold plan usage percentage into the ring, then collapse permissions to its
 // icon, effort to level bars, and ellipsize the model name. Only below ~300 px hide the context ring, then dropdown
 // chevrons, and finally wrap onto two rows as a last resort.
@@ -595,8 +734,9 @@ export function createComposer(view) {
 
   // ---- The selection ------------------------------------------------------------------------------------------------
   // The chat's active selection; empty chats start from Settings' "New chats start with" (or the first ordered agent)
-  // with editing enabled and CLI default permissions. Under Read only, the underlying permissions mode is preserved so it
-  // resumes when Read only is turned off. Older selections without `speed` or `plan` default to CLI speed and plan off.
+  // with CLI default permissions. Under plan mode, the mode chosen before it is kept, and resumes when plan mode is turned
+  // off. Older selections without `speed` or `plan` default to CLI speed and plan off; the engine reads a chat saved
+  // before each agent's own modes as their nearest (`src/permission-modes.ts` `settled`).
   // Per-agent Settings defaults (`agentDefaults`) apply before falling back to `start`.
   const useSettingsDefaults = () => poly.store.get('switch-defaults', 'settings') !== 'cli';
   function settingsDefaultFor(agent) {
@@ -636,8 +776,10 @@ export function createComposer(view) {
       agent,
       model: (saved ? saved.model : fromStart ? start.model : (chat?.agents?.[agent]?.model ?? defaults?.model)) ?? null,
       effort: (saved ? saved.effort : fromStart ? start.effort : (chat?.agents?.[agent]?.effort ?? defaults?.effort)) ?? null,
+      // Read only stays only for an ACP agent whose modes are its own, which runs it as its read-only mode (`acpCarried`);
+      // the engine reads any other agent's older Read only as its own nearest mode (`src/permission-modes.ts` `settled`).
       access: saved?.access === 'read' ? 'read' : 'edit',
-      approval: ['ask', 'auto', 'full'].includes(saved?.approval) ? saved.approval : 'cli',
+      approval: ['manual', 'edits', 'auto', 'full'].includes(saved?.approval) || profileId(saved?.approval) ? saved.approval : 'cli',
       options: saved?.options ? { ...saved.options } : startOptions && Object.keys(startOptions).length ? startOptions : null,
       speed: typeof saved?.speed === 'string' && saved.speed ? saved.speed : null,
       plan: saved?.plan === true,
@@ -710,7 +852,14 @@ export function createComposer(view) {
       const nextEffort = view.chat()?.agents?.[agent]?.effort ?? (applyDefaults ? defaults.effort : null) ?? null;
       const before = view.chat()?.agents?.[agent]?.options;
       const nextOptions = before ? { ...before } : poly.state.chatId && !isGenericAcp(agent) ? null : defaults?.options ? { ...defaults.options } : null;
-      sel = { ...sel, agent, model: nextModel, effort: nextEffort, options: nextOptions, speed: null };
+      const ownPlan = isGenericAcp(sel.agent) && Boolean(ownPlanPicked(infoOf(sel.agent)?.modes, sel.options));
+      const plan = sel.plan || ownPlan;
+      // Claude's or Antigravity's Plan (or an ACP agent's own plan/read-only mode) carried into Codex is Codex's Plan
+      // over Read Only, never the choice under it, which Codex's Plan would leave in force (`src/permission-modes.ts`
+      // `carried`, which the engine applies where it switches); leaving an ACP agent's own plan/read-only mode never
+      // carries Full access into any agent.
+      const approval = ownPlan || (agent === 'codex' && sel.agent !== 'codex' && plan && sel.approval !== 'manual') ? 'manual' : sel.approval;
+      sel = { ...sel, agent, model: nextModel, effort: nextEffort, options: nextOptions, speed: null, plan, approval };
     } else {
       sel.model = nextModel;
       if (sel.effort == null && applyDefaults && defaults?.effort) {
@@ -788,9 +937,10 @@ export function createComposer(view) {
   const permissions = button('composer-chip permissions', '', openPermissions);
   permissions.append(svg('approval'), permissionWord, permissionNow, svg('chevron-down'));
   permissions.setAttribute('aria-haspopup', 'menu');
-  // Read only and Plan live in the permissions menu and appear as removable chips beside it while active (clicking a chip
-  // turns it off; `/plan` remains supported). Plan maps to Codex's collaboration mode `plan`, while Claude's plan mode is
-  // Read only, so Plan is offered for Codex/Antigravity and displayed whenever active.
+  // Codex's Plan, its collaboration mode beside its permissions, lives in the permissions menu and appears as a removable
+  // chip beside it while on (clicking the chip turns it off; `/plan` remains supported). Claude's and Antigravity's Plan
+  // is one of their modes, named in the control itself. An ACP agent whose modes are its own shows a Read only or Plan it
+  // carries the same way (`acpCarried`).
   const onChip = (className, icon, word, label, off) => {
     const chip = button(`composer-chip on-chip ${className}`, '', () => { if (!chip.disabled) off(); });
     chip.append(svg(icon), make('span', 'on-chip-word', word), svg('close'));
@@ -1769,12 +1919,12 @@ export function createComposer(view) {
   // kept by its observer of the scroll area's size.
 
   // ---- Full access warning banner ------------------------------------------------------------------------------------
-  // Shown above the composer while the next message targets Full access (and Read only is off), with the full warning in
-  // its tooltip and a session-scoped dismiss button.
+  // Shown above the composer while the next message targets Full access (and plan mode, where it is the agent's mode, is
+  // off), with the full warning in its tooltip and a session-scoped dismiss button.
   let accessDismissed = false;
   let accessKey = '';
   function drawAccess() {
-    const blockedByMode = sel.access === 'read' || (sel.agent === 'antigravity' && sel.plan === true);
+    const blockedByMode = sel.plan === true && planIsMode(sel.agent);
     // An ACP agent's own mode that runs without asking (`AgentInfo.fullModes`), chosen and not given way to Read only's
     // or Plan's own mode (`acpCarried`): Full access, in its words.
     const own = isGenericAcp(sel.agent) ? acpMode() : null;
@@ -1793,7 +1943,7 @@ export function createComposer(view) {
     const body = `${name} can edit any file and run commands with internet access without your approval. This increases the risk of data loss, exposed information, and unexpected changes.`;
     const how = ownFull ? `${name} uses its own ${own.word(ownPick)} mode. Choose another mode to turn Full access off.`
       : launch ? `${name} starts with its own permission setting allowing every tool. Read only and Plan still take precedence. Turn Full access off in the mode menu.`
-      : 'Codex uses its danger-full-access sandbox with approval set to never. Claude uses bypassPermissions. Antigravity uses --dangerously-skip-permissions. Read only still takes precedence. Choose another permission mode to turn Full access off.';
+      : 'Codex uses its :danger-full-access permission profile with approval set to never. Claude uses bypassPermissions. Antigravity uses --dangerously-skip-permissions. Claude\'s and Antigravity\'s Plan still take precedence. Choose another permission mode to turn Full access off.';
     poly.ui.notice(accessBar, body, { title: 'Full access is on', gone: () => { accessDismissed = true; accessBar.hidden = true; }, actions: [
       { label: 'Don’t show again', run: () => { poly.store.set('full-access-warning-until', Date.now() + 30 * 86400000); accessDismissed = true; update(); } },
       { label: 'Learn more', keep: true, run: () => shell.dialog({ title: 'Full access', body: make('p', 'dialog-body', `${body} ${how}`), submit: 'Done', cancel: null }) },
@@ -2160,12 +2310,13 @@ export function createComposer(view) {
   // Codex's `/memories` (Codex 0.173, `tui/src/chatwidget.rs` `open_memories_popup`, `bottom_pane/memories_settings_view.rs`):
   // with its memories feature off, it asks first to turn it on; then its two settings, each a check box with Codex's line,
   // saved together, and Reset all memories, asked again before it goes. Each choice is made by Codex's own requests
-  // (`src/engine.ts`, `setCodexMemories`), and what Codex's screen writes after it, the chat shows.
-  async function showMemories() {
+  // (`src/engine.ts`, `setCodexMemories`), and what Codex's screen writes after it, the chat shows. `given`: another chat's,
+  // a side chat's where `/memories` is typed in its box (`final-conversation/side.js`, through `poly.composer.memories`).
+  async function showMemories(given = null) {
     try {
       const startKey = chatKeyOf();
-      const made = poly.state.chatId ? null : await poly.ensureChat();
-      const chatId = poly.state.chatId || made;
+      const made = given || poly.state.chatId ? null : await poly.ensureChat();
+      const chatId = given || poly.state.chatId || made;
       if (!chatId) return;
       if (made && (chatKeyOf() === startKey || poly.state.chatId === made)) {
         const kept = sel;
@@ -2305,17 +2456,19 @@ export function createComposer(view) {
   function sends(command) { return sendsBy(poly.store, input.value, command); }
   // While a turn is running and the box holds text, Return performs the configured "Follow-up behavior" (steer or queue)
   // and Tab performs the opposite once. If the active turn cannot accept steering (e.g. an ACP agent or a non-steerable
-  // phase), Return falls back to queuing instead of refusing. In Codex chats, a leading "!" starts an immediate shell
-  // command (unless "!" + digits is a GitLab MR mention, matching `src/engine.ts` `shellOf`), and normal messages wait
-  // while only a user shell command is running.
+  // phase), Return falls back to queuing instead of refusing. In Codex and Claude chats, a leading "!" starts a shell
+  // command (unless "!" + digits is a GitLab MR mention, matching `src/engine.ts` `shellOf`): Codex's at once, Claude's
+  // queued for its running turn's end, never given to that turn as words; normal messages wait while only a user shell
+  // command is running.
   const opensCommand = () => { const text = composedText().trim(); return text.startsWith('!') && !/^!\d+(?:\s|$)/.test(text); };
   const runsNow = () => { const chat = view.chat(); return chat?.status === 'running' && chat.turn?.agent === 'codex' && Boolean(chat.turn.steerable) && opensCommand(); };
+  const commandWaits = () => { const chat = view.chat(); return chat?.status === 'running' && chat.turn?.agent === 'claude' && opensCommand(); };
   const commandTurn = () => { const turn = view.chat()?.turn?.id; return Boolean(turn) && (poly.state.records || []).some(record => record.type === 'message' && record.turn === turn && record.shell && !record.steer); };
-  const returnQueues = () => { const chat = view.chat(); return chat?.status === 'running' && !runsNow() && (followUpMode(poly.store) === 'queue' || !chat.turn?.steerable || commandTurn()); };
-  const shellMode = () => opensCommand() && (runsNow() || (sel?.agent === 'codex' && (view.chat()?.status !== 'running' || returnQueues())));
+  const returnQueues = () => { const chat = view.chat(); return chat?.status === 'running' && !runsNow() && (followUpMode(poly.store) === 'queue' || !chat.turn?.steerable || commandTurn() || commandWaits()); };
+  const shellMode = () => opensCommand() && (runsNow() || ((sel?.agent === 'codex' || sel?.agent === 'claude') && (view.chat()?.status !== 'running' || returnQueues())));
   function canTab() {
     const chat = view.chat();
-    if (chat?.status !== 'running' || off() || missing() || !(input.value.trim() || attachments.length) || runsNow() || commandTurn()) return false;
+    if (chat?.status !== 'running' || off() || missing() || !(input.value.trim() || attachments.length) || runsNow() || commandTurn() || commandWaits()) return false;
     return Boolean(chat.turn?.steerable);
   }
   // The words Tab's choice is named by, in the round button's tooltip and the box's hint for a screen reader.
@@ -2909,7 +3062,8 @@ export function createComposer(view) {
   const keptKey = chatId => `waiting:${chatId}`;
   function keptOf(chatId) { const list = poly.store.get(keptKey(chatId), []); return Array.isArray(list) ? list.filter(entry => typeof entry?.text === 'string' && entry.text && typeof entry.id === 'string' && entry.id) : []; }
   const setKept = (chatId, list) => poly.store.set(keptKey(chatId), list.length ? list : undefined);
-  // True in a Claude chat with pending user messages waiting to be taken (during the running turn or settling window).
+  // True in a Claude chat with pending user messages waiting to be taken (while its turn runs; Claude Code sends any left at
+  // the turn's end itself).
   function waitingHere() {
     const chat = view.chat();
     return (chat?.turn || chat?.last)?.agent === 'claude' && (shell.chatSummary(chat.id)?.queued || []).length > 0;
@@ -3157,8 +3311,9 @@ export function createComposer(view) {
   }
 
   // ---- Permissions menu and ACP selectors ----------------------------------------------------------------------------
-  // Lists approval modes (with descriptions) followed by Read only and, for Codex/Antigravity (or when active), Plan.
-  // Remains usable while a turn runs: the engine applies live mode changes when supported by the CLI, or on the next turn.
+  // The chat's agent's own modes, in its CLI's words and order (`permissionItems`), after CLI settings; Codex's Plan
+  // below them. Remains usable while a turn runs: the engine applies live mode changes when supported by the CLI, or on
+  // the next turn.
   function openPermissions() {
     if (locked() || away()) return;
     // An ACP agent's mode in the permissions control's place (`acpMode`): each mode it offers, the one it runs checked
@@ -3183,39 +3338,34 @@ export function createComposer(view) {
       const barred = sel.approval === 'full' ? launchBarred() : null;
       const back = own.standard && own.standard !== barred ? ` · back on when ${own.word(own.standard)} is picked` : '';
       const full = launchFull()
-        ? [{ label: PERMISSION.full, detail: barred ? `Off in ${own.word(barred)} mode${back}` : 'Every tool runs without asking', checked: launchOn(), disabled: Boolean(barred),
+        ? [{ label: CHOICE_WORD.full, detail: barred ? `Off in ${own.word(barred)} mode${back}` : 'Every tool runs without asking', checked: launchOn(), disabled: Boolean(barred),
           run: async () => { if (!launchOn() && !(await confirmFull(name))) return; setLaunchFull(own, !launchOn()); } }] : [];
       poly.ui.menu(permissions, [...items, ...(full.length ? ['-', ...full] : []), ...(on.length ? ['-', ...on] : [])]);
       return;
     }
-    const lines = PERMISSION_LINE[sel.agent] || {};
-    const cliInfo = cliPermissions(sel.agent);
-    const items = Object.entries(PERMISSION).map(([value, label]) => ({
-      label, checked: sel.approval === value,
-      detail: value === 'cli' ? (cliInfo?.label ? `Your ${view.agentName(sel.agent)} settings: ${cliInfo.label}` : `Uses your own ${view.agentName(sel.agent)} settings`) : lines[value] || '',
-      run: async () => {
-        const agent = sel.agent;
-        if (value === 'full' && sel.approval !== 'full' && !(await confirmFull(view.agentName(agent)))) return;
-        if (sel.agent !== agent) return;
-        sel.approval = value; save();
-      },
-    }));
-    if (sel.agent !== 'antigravity' || sel.access === 'read') items.push('-', { label: 'Read only', checked: sel.access === 'read', run: () => setReadOnly(sel.access !== 'read') });
-    if (sel.agent === 'codex' || sel.agent === 'antigravity' || sel.plan) {
-      if (sel.agent === 'antigravity' && sel.access !== 'read') items.push('-');
-      items.push({ label: 'Plan', checked: Boolean(sel.plan), run: () => setPlan(!sel.plan) });
-    }
-    poly.ui.menu(permissions, items);
+    const agent = sel.agent;
+    poly.ui.menu(permissions, permissionItems(agent, sel, { ...modeFacts(), fullShown: true, agentName: view.agentName(agent), pick: async patch => {
+      // Full access (Claude's Bypass permissions, Codex's Full Access, Antigravity's Full access): its first pick on this
+      // Mac asks once (`confirmFull`), as Codex does.
+      if (patch.approval === 'full' && sel.approval !== 'full' && !(await confirmFull(view.agentName(agent)))) return;
+      if (sel.agent !== agent) return;
+      Object.assign(sel, patch); save();
+    } }));
   }
+  // Read only carried into an ACP agent whose modes are its own (`acpCarried`), turned off from its chip or menu.
   function setReadOnly(on) {
     if (locked() || away()) return;
     sel.access = on ? 'read' : 'edit';
     save();
   }
-  // ⇧Tab cycles permission/collaboration modes matching each CLI: Claude cycles Ask for approval → Read only → Full
-  // access (once turned on here, `confirmFull`) → Approve for me (even mid-turn, starting at Ask for approval from CLI settings); Codex toggles
-  // Plan mode while idle; Antigravity cycles Ask → Auto → Plan (and Full access once turned on here); any other ACP agent its own
-  // modes (Pi its effort).
+  // What decides which of the agent's modes are offered now (`offeredModes`): its CLI's settings as read, whether Full
+  // access was turned on here once (`confirmFull`: ⇧Tab reaches it only after that; the menu always lists it), and, for
+  // Claude, whether the chat's model supports auto mode by Claude Code's own test (`supportsAutoMode`).
+  const modeFacts = () => ({ cli: cliPermissions(sel.agent), fullShown: fullAccessConfirmed(poly.store), autoModel: sel.agent === 'claude' ? picker.autoMode(sel.agent, sel.model) : null });
+  // ⇧Tab cycles each CLI's own modes as its own ⇧Tab does: Claude Code's Manual → Accept edits → Plan → Bypass permissions
+  // (once Full access was turned on here, `confirmFull`) → Auto (where available), from the mode in force, also mid-turn;
+  // Antigravity's Default → Accept edits → Auto → Plan (→ Full access once turned on here); Codex toggles its Plan while
+  // idle, as its collaboration mode cycles; any other ACP agent its own modes (Pi its effort).
   function cycleMode() {
     // An agent whose own app's ⇧Tab cycles its effort (Pi, `AgentInfo.cycle`): its effort, from the level it runs.
     if (view.agents().find(item => item.id === sel.agent)?.cycle === 'thought_level') {
@@ -3243,23 +3393,15 @@ export function createComposer(view) {
       view.announce(sel.plan ? 'Plan mode on' : 'Plan mode off');
       return true;
     }
-    if (sel.agent === 'antigravity') {
-      const steps = ['ask', 'auto', 'plan', ...(fullAccessConfirmed(poly.store) ? ['full'] : [])];
-      const current = sel.access === 'read' || sel.plan ? 'plan' : sel.approval;
-      const next = steps[(steps.indexOf(current) + 1) % steps.length];
-      if (next === 'plan') Object.assign(sel, { access: 'edit', plan: true });
-      else Object.assign(sel, { access: 'edit', plan: false, approval: next });
-      save();
-      view.announce(next === 'plan' ? 'Plan mode' : PERMISSION[next]);
-      return true;
-    }
-    if (sel.agent !== 'claude') return false;
-    const steps = ['ask', 'read', ...(fullAccessConfirmed(poly.store) ? ['full'] : []), 'auto'];
-    const next = steps[(steps.indexOf(sel.access === 'read' ? 'read' : sel.approval) + 1) % steps.length];
-    if (next === 'read') sel.access = 'read';
-    else Object.assign(sel, { access: 'edit', approval: next });
+    // From the mode the session is in where it reports another than the choice (put in it by a plan's approval, or
+    // Remote Control), as Claude Code cycles from its own; where a running turn kept its mode against the choice, from the choice.
+    const live = sel.agent === 'claude' ? view.chat()?.agents?.claude : null;
+    const inForce = live && !live.kept ? live.mode || null : null;
+    const next = nextMode(sel.agent, sel, { ...modeFacts(), inForce });
+    if (!next) return false;
+    Object.assign(sel, next.patch);
     save();
-    view.announce(next === 'read' ? 'Read only' : PERMISSION[next]);
+    view.announce(next.row.label);
     return true;
   }
   // Resolve each CLI's own default permissions (`{ mode, label }` via `GET /api/agents/:agent/default-permissions`),
@@ -3275,16 +3417,7 @@ export function createComposer(view) {
     const conn = event.connection || 'local';
     const baseKey = `${conn}:${event.agent}`;
     const prevLatest = cliLatest.get(baseKey);
-    const merge = prev => {
-      const next = {
-        mode: event.mode ?? null,
-        label: event.label ?? null,
-        defaultModel: event.defaultModel !== undefined ? (event.defaultModel || null) : (prev?.defaultModel ?? null),
-        defaultEffort: event.defaultEffort !== undefined ? (event.defaultEffort || null) : (prev?.defaultEffort ?? null),
-        modelEfforts: event.modelEfforts !== undefined ? event.modelEfforts : (prev?.modelEfforts ?? null),
-      };
-      return next.mode || next.label || next.defaultModel || next.defaultEffort || next.modelEfforts ? next : null;
-    };
+    const merge = prev => cliEntry(event, prev);
     cliLatest.set(baseKey, merge(prevLatest));
     const prefix = `${baseKey}:`;
     for (const key of [...cliModes.keys()]) {
@@ -3304,15 +3437,7 @@ export function createComposer(view) {
         .then(
           answer => {
             cliPending.delete(key);
-            const hasAny = Boolean(answer?.label || answer?.mode || answer?.defaultModel || answer?.defaultEffort || (answer?.modelEfforts && Object.keys(answer.modelEfforts).length));
-            const entry = hasAny ? {
-              mode: answer.mode ?? null,
-              label: answer.label ?? null,
-              defaultModel: answer.defaultModel ?? null,
-              defaultEffort: answer.defaultEffort ?? null,
-              modelEfforts: answer.modelEfforts && typeof answer.modelEfforts === 'object' ? answer.modelEfforts : null,
-            } : null;
-            cliModes.set(key, entry);
+            cliModes.set(key, cliEntry(answer));
             update();
           },
           () => { cliPending.delete(key); },
@@ -3350,7 +3475,9 @@ export function createComposer(view) {
     const modes = infoOf(sel.agent)?.modes || {};
     const read = sel.access === 'read' ? { mode: modes.read || null } : null;
     const plan = sel.plan ? { mode: modes.plan || null } : null;
-    const approval = ['ask', 'auto', 'full'].includes(sel.approval) ? { mode: modes[sel.approval] || null, word: PERMISSION[sel.approval] } : null;
+    // A Codex profile of the person's runs as Manual for any other agent (`src/permission-modes.ts`).
+    const level = profileId(sel.approval) ? 'manual' : sel.approval;
+    const approval = Object.hasOwn(CHOICE_WORD, level) ? { mode: modes[level] || null, word: CHOICE_WORD[level] } : null;
     return { read, plan, approval, over: (read || plan || approval)?.mode || null };
   }
   // A mode chosen in the agent's own list, or by ⇧Tab: a Read only or Plan that runs as one of its modes gives way to it,
@@ -3385,7 +3512,7 @@ export function createComposer(view) {
     const now = own.now && own.now !== expected ? own.word(own.now) : '';
     const launch = launchOn();
     const barred = sel.approval === 'full' && launchBarred();
-    const shown = now || (launch ? `${word} · ${PERMISSION.full}` : word);
+    const shown = now || (launch ? `${word} · ${CHOICE_WORD.full}` : word);
     if (permissionWord.textContent !== shown) permissionWord.textContent = shown;
     const chosen = now ? `· ${word} chosen` : '';
     if (permissionNow.textContent !== chosen) permissionNow.textContent = chosen;
@@ -3396,7 +3523,7 @@ export function createComposer(view) {
     const why = carried?.read ? (carried.read.mode ? ' (Read only)' : ` · Read only isn’t applied: ${name} has no read-only mode`)
       : carried?.plan ? (carried.plan.mode ? ' (Plan)' : ` · Plan isn’t applied: ${name} has no plan mode`)
         : carried?.approval?.mode ? ` (${carried.approval.word})` : '';
-    permissions.title = `${own.selector.name}: ${now ? `${now} · ${word} chosen` : word}${why}${launch ? ` · ${PERMISSION.full}` : barred ? ` · ${PERMISSION.full} off in this mode` : ''} · ⇧Tab`;
+    permissions.title = `${own.selector.name}: ${now ? `${now} · ${word} chosen` : word}${why}${launch ? ` · ${CHOICE_WORD.full}` : barred ? ` · ${CHOICE_WORD.full} off in this mode` : ''} · ⇧Tab`;
   }
   // The Read only and Plan chips of an ACP agent whose mode is its own: the agent's mode each runs as in its tooltip; one
   // it has no mode for in the warning colour, saying so, never hidden (`acpCarried`).
@@ -3635,7 +3762,7 @@ export function createComposer(view) {
   // The row's end too: plan usage's share coming or going beside its ring changes what the controls have.
   if (typeof ResizeObserver === 'function') { const watch = new ResizeObserver(fit); watch.observe(bar); watch.observe(actions); }
 
-  // Adopt the chat's persisted selection (e.g. when switching chats or when plan approval exits Read only) unless a local
+  // Adopt the chat's persisted selection (e.g. when switching chats or when plan approval leaves plan mode) unless a local
   // selection save is in flight. Invoked by `conversation.js` `render` before drawing turns so Continue/fork controls
   // reflect the chat's actual agent rather than the previously viewed chat's.
   function syncSelection() {
@@ -3683,25 +3810,27 @@ export function createComposer(view) {
     const imageless = imagelessName(sel.agent);
     const attachWords = imageless ? `Attach files and folders · ${imageless} doesn’t take images` : 'Attach files and folders';
     if (attach.title !== attachWords) { attach.title = attachWords; attach.setAttribute('aria-label', attachWords); }
-    // Show the user's chosen permissions mode (or resolved CLI default, e.g. "Bypass permissions · CLI settings").
-    // Hidden along with Read only and Plan chips when no agent is installed (`noAgent`).
+    // Show the chosen mode in its CLI's words (or, under CLI settings, the mode they start in: "Bypass permissions (CLI)").
+    // Hidden along with the Read only and Plan chips when no agent is installed (`noAgent`).
     const controls = hasNativeControls(sel.agent) && !noAgent();
     const own = noAgent() ? null : acpMode();
     permissions.hidden = !controls && !own;
     if (own) drawMode(own);
     const cliInfo = sel.approval === 'cli' ? cliPermissions(sel.agent) : null;
-    // Put the resolved CLI mode name first so narrow layouts never truncate it into "CLI settings…".
-    const word = sel.approval === 'cli' && cliInfo?.label ? `${cliInfo.label} (CLI)` : PERMISSION[sel.approval];
+    // What Codex offers decides how Approve for me shows (`modeRow`); read only where that is the choice.
+    const offers = cliInfo || (controls && sel.agent === 'codex' && sel.approval === 'auto' ? cliPermissions(sel.agent) : null);
+    const chosenRow = modeRow(sel.agent, sel, offers);
+    const word = chosenWord(sel.agent, sel, offers);
     // When the live session's active mode differs from the selected mode (e.g. a mid-turn change couldn't apply live, or
     // an approval card switched the session mode), display the live mode first with a warning highlight:
-    // "Ask for approval · Full access chosen" (using "chosen" rather than "next turn" since an approval-granted mode
+    // "Accept edits · Manual chosen" (using "chosen" rather than "next turn" since an approval-granted mode
     // persists across turns until explicitly repicked in `src/engine.ts` `select`).
     const inForce = !controls ? null : view.chat()?.agents?.[sel.agent]?.mode || null;
-    const nowName = inForce ? MODE_IN_FORCE[inForce] || inForce : '';
+    const nowName = inForce ? reportedWord(inForce) : '';
     // If a mid-turn permissions change could not apply to the running turn (`agents[agent].kept`), keep the chosen mode
     // label and append "now {mode}" beside it.
     const kept = !controls ? null : view.chat()?.agents?.[sel.agent]?.kept || null;
-    const keptName = kept ? (kept.access === 'read' ? 'Read only' : kept.plan ? 'Plan' : PERMISSION[kept.approval] || '') : '';
+    const keptName = kept ? modeRow(sel.agent, kept, offers)?.label || (kept.approval === 'cli' ? CLI_SETTINGS : '') : '';
     const shown = keptName ? word : nowName || word;
     if (!own && permissionWord.textContent !== shown) permissionWord.textContent = shown;
     const chosenWords = keptName ? `· now ${keptName}` : nowName ? `· ${word} chosen` : '';
@@ -3709,22 +3838,21 @@ export function createComposer(view) {
     if (!own) permissionNow.hidden = !chosenWords;
     if (!own) permissions.classList.toggle('differs', Boolean(keptName || nowName));
     // Highlight Full access (icon and label) in the warning colour so it stays unmistakable even when narrow layouts
-    // collapse the control to icon-only.
-    const blockedByMode = sel.access === 'read' || (sel.agent === 'antigravity' && sel.plan === true);
-    const effectiveFull = shown === PERMISSION.full || (sel.approval === 'cli' && !keptName && !nowName && isCliFull(cliInfo));
-    if (!own) permissions.classList.toggle('full', effectiveFull && !blockedByMode);
+    // collapse the control to icon-only; plan mode, where it is the agent's mode, is named in the control (`plan`). An ACP
+    // agent's own mode control is drawn by `drawMode`.
+    const shownFull = !keptName && nowName ? inForce === 'bypassPermissions' : chosenRow?.value === 'full' || (!chosenRow && sel.approval === 'cli' && !keptName && !nowName && isCliFull(cliInfo));
+    if (!own) permissions.classList.toggle('full', controls && shownFull);
+    permissions.classList.toggle('plan', !own && controls && !keptName && !nowName && chosenRow?.value === 'plan');
     permissions.disabled = locked() || away();
-    permissions.classList.toggle('unused', !own && blockedByMode);
     // Its key named on hover where it cycles these modes, as T3 Code's tooltip names its own ("Permissions · {key}").
-    const overrideNote = sel.access === 'read' ? ' (Read only is on)' : (sel.agent === 'antigravity' && sel.plan ? ' (Plan mode is on)' : '');
-    if (!own) permissions.title = `Permissions: ${keptName ? `${word} · now ${keptName}` : nowName ? `${nowName} · ${word} chosen` : word}${overrideNote}${sel.agent === 'claude' || sel.agent === 'antigravity' ? ' · ⇧Tab' : ''}`;
-    // Read only and Plan as chips while on, for every agent: an ACP agent's as the mode of its own each runs as, or said
-    // not to apply where it has none (`drawCarried`).
+    if (!own) permissions.title = `Permissions: ${keptName ? `${word} · now ${keptName}` : nowName ? `${nowName} · ${word} chosen` : word}${sel.agent === 'claude' || sel.agent === 'antigravity' ? ' · ⇧Tab' : ''}`;
+    // Codex's Plan as a chip while on; an ACP agent's Read only and Plan as well, as the mode of its own each runs as, or
+    // said not to apply where it has none (`drawCarried`). Claude's and Antigravity's Plan is named in the control itself.
     const carried = noAgent() ? null : acpCarried();
-    readOnly.hidden = !(controls || carried) || sel.access !== 'read';
+    readOnly.hidden = !carried || sel.access !== 'read';
     readOnly.disabled = locked() || away();
     drawCarried(readOnly, carried?.read, { word: 'Read only', none: 'read-only', own, native: 'Read only: turn off' });
-    planMode.hidden = !(controls || carried) || !sel.plan;
+    planMode.hidden = !sel.plan || !(carried || (controls && !planIsMode(sel.agent)));
     planMode.disabled = locked() || away();
     drawCarried(planMode, carried?.plan, { word: 'Plan', none: 'plan', own, native: 'Plan mode: turn off' });
     drawHint();
@@ -3783,6 +3911,8 @@ export function createComposer(view) {
     busy: () => Boolean(currentPending()),
     pending: () => pendingKind(),
     canCancelSend,
+    // Codex's `/memories` picker for a chat by its id (`showMemories`).
+    memories: chatId => showMemories(chatId),
     // Whether this composer holds any draft text or in-memory image attachments for `chatId`.
     holds: chatId => draftKey() === `draft:${chatId}` && (attachments.length > 0 || input.value.trim() !== ''),
   });

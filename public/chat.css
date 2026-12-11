@@ -2,7 +2,8 @@
    opened background items. Builds on `styles.css` for base controls, focus rings, `.btn`, `.icon-btn`, `.card`,
    `.spacer`, `.sr-only`, step-verb colours, and shared agent marks. Rules stay scoped to chat regions at zero added
    specificity (`:where`); `.model-control` also serves model/effort selectors in Settings. Reply code uses
-   `--code-size`. Typography uses 12, 13, 14, 16 and 18 px on a 4 px spacing grid with 28 px controls. Widths stay
+   `--code-size`. Typography uses 12, 13, 14, 16 and 18 px on a 4 px spacing grid with 28 px controls; the conversation's
+   reading text (the messages, the notes among them, a question, what is typed) is `--text-reading` (`styles.css`). Widths stay
    fluid so always-on system scroll bars narrow the column without clipping or wrapping. `.md-preview` reuses the reply
    Markdown styles for Markdown file previews (`renderMarkdown`). */
 
@@ -100,7 +101,9 @@
   & .turn { display: flex; flex-direction: column; gap: 16px; }
   & .arriving { animation: chat-arrive 700ms ease-out both; }
   & .prompt-pin { display: flex; justify-content: flex-end; padding-top: 16px; }
-  & .message { position: relative; min-width: 0; font-size: var(--text-base); line-height: 22px; color: var(--fg); }
+  /* A message's text is the conversation's reading text (`--text-reading`, styles.css): Appearance › Chat font size, else
+     the UI font size's body; its line, 22 px at 14 px, follows it. */
+  & .message { position: relative; min-width: 0; font-size: var(--text-reading); line-height: var(--reading-line); color: var(--fg); }
   /* Today's bubble (`styles.css:252`): its own background, no border, the strong text. The fold clamps the text and not
      the bubble, so its padding shows nothing of a seventh line; "Show more" sits in the bubble under the text. */
   & .message-user { display: flex; flex-direction: column; align-items: flex-end; max-width: 85%; margin-left: auto; color: var(--fg-strong); }
@@ -108,7 +111,7 @@
   /* User message rendered as Markdown; long messages clamp to six lines with a fade until "Show more". */
   & .message-user .message-text { overflow-wrap: break-word; }
   & .message-user .message-text > :last-child { margin-bottom: 0; }
-  & .message-user.long:not(.expanded) .message-text { max-height: 132px; overflow: hidden; -webkit-mask: linear-gradient(#000 calc(100% - 22px), transparent); mask: linear-gradient(#000 calc(100% - 22px), transparent); }
+  & .message-user.long:not(.expanded) .message-text { max-height: calc(var(--reading-line) * 6); overflow: hidden; -webkit-mask: linear-gradient(#000 calc(100% - var(--reading-line)), transparent); mask: linear-gradient(#000 calc(100% - var(--reading-line)), transparent); }
   & .message-user.sending > .message-bubble { opacity: .72; }
   /* A message the agent sent to another chat (`conversation.js` `sentNode`): "To <chat>" over its words in a bubble, as
      the chat it went to draws it under "From <chat> (<agent>)" (`final-conversation/session.css`, `.message-from`), at
@@ -129,7 +132,7 @@
   /* Sticky pinned-message bar over the top of the scroll area: page background to 8 px below the bubble copy, then a
      12 px fade. Its zero-height holder sticks 16 px down at the scroll area's top padding so the bar spans the top cleanly. */
   & .pin-holder { flex: none; }
-  & .pin-bar { position: relative; padding: 8px 24px; background: var(--bg); color: var(--fg-strong); font-size: var(--text-base); line-height: 22px; -webkit-user-select: none; user-select: none; }
+  & .pin-bar { position: relative; padding: 8px 24px; background: var(--bg); color: var(--fg-strong); font-size: var(--text-reading); line-height: var(--reading-line); -webkit-user-select: none; user-select: none; }
   & .pin-bar.shown { visibility: visible; }
   & .pin-bar-column { display: flex; justify-content: flex-end; max-width: var(--chat-width, 768px); margin: 0 auto; }
   & .pin-bar-column > .message-bubble { max-width: 85%; }
@@ -187,6 +190,9 @@
   & .markdown .md-image[role="button"] { cursor: pointer; }
   & .markdown h3 { font-size: var(--text-heading); font-weight: 600; margin: 16px 0 8px; color: var(--fg-strong); }
   & .markdown :is(h4, h5, h6) { font-size: var(--text-lg); font-weight: 600; margin: 12px 0 8px; color: var(--fg-strong); }
+  /* In a message the headings and the table text keep the scale's steps from its reading text: two and four over, one under. */
+  & .message .markdown h3 { font-size: var(--text-reading-heading); }
+  & .message .markdown :is(h4, h5, h6) { font-size: var(--text-reading-lg); }
   & .markdown blockquote { padding-left: 12px; border-left: 2px solid var(--border); color: var(--fg-muted); }
   & .markdown hr { border: 0; border-top: 1px solid var(--border); margin: 16px 0; }
   & .markdown code { font-family: var(--mono); font-size: var(--code-size); background: var(--code-inline-bg); padding: 0 4px; border-radius: var(--radius-xs); }
@@ -207,6 +213,7 @@
   & .code-block code { background: none; padding: 0; color: var(--syntax-text); font-size: var(--code-size); line-height: max(20px, 1.5em); }
   & .md-table { max-width: min(896px, 100%); overflow-x: auto; margin: 8px 0; }
   & .md-table table { border-collapse: collapse; font-size: var(--text-sm); }
+  & .message .md-table table { font-size: var(--text-reading-sm); }
   & .md-table :is(th, td) { border: 1px solid var(--border); padding: 4px 8px; text-align: left; overflow-wrap: normal; word-break: normal; }
   & :is(.tok-keyword, .tok-tag) { color: var(--syntax-keyword); }
   & .tok-string { color: var(--syntax-string); }
@@ -333,8 +340,8 @@
 
   /* ---- Notes, answers, the switch, Continue and the running line ---- */
   /* Chat notices (compaction, handoff, model change, CLI `/goal` output): full body size and contrast, preserving newlines. */
-  & .note { font-size: var(--text-base); line-height: 22px; color: var(--fg); white-space: pre-line; }
-  & .note-error { display: flex; align-items: center; gap: 8px; font-size: var(--text-base); line-height: 22px; color: var(--fg); }
+  & .note { font-size: var(--text-reading); line-height: var(--reading-line); color: var(--fg); white-space: pre-line; }
+  & .note-error { display: flex; align-items: center; gap: 8px; font-size: var(--text-reading); line-height: var(--reading-line); color: var(--fg); }
   /* Error notice icon in danger colour. */
   & .note-error > .icon { color: var(--danger); }
   /* Failed turn error line stacked above its diagnostics box (`final-conversation/later.css`). */
@@ -361,7 +368,7 @@
   & .reply-who { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   & .reply-agent { color: var(--fg); font-weight: 500; }
   /* Last rewind indicator with Redo; rewind preview and timeline (`final-conversation/rewind.js`). */
-  & .rewound-note { display: flex; align-items: center; gap: 8px; font-size: var(--text-base); line-height: 22px; color: var(--fg); }
+  & .rewound-note { display: flex; align-items: center; gap: 8px; font-size: var(--text-reading); line-height: var(--reading-line); color: var(--fg); }
   & .continue { display: flex; }
   & .split { display: inline-flex; }
   & .split > .btn:first-child { border-top-right-radius: 0; border-bottom-right-radius: 0; }
@@ -380,7 +387,7 @@
   & .cards > .card:focus-visible { outline: none; }
   & .cards > .card { display: flex; flex-direction: column; gap: 8px; padding: 16px; border-color: var(--border-strong); background: var(--surface-raised, var(--bg-raised)); color: var(--fg); container-type: inline-size; }
   & .card-head { display: flex; align-items: center; gap: 8px; }
-  & .card-title { margin: 0; font-size: var(--text-base); line-height: 20px; font-weight: 500; color: var(--fg-strong); }
+  & .card-title { margin: 0; font-size: var(--text-reading); line-height: var(--reading-line-close); font-weight: 500; color: var(--fg-strong); }
   & :is(.card-asker, .card-description, .card-path) { margin: 0; font-size: var(--text-sm); color: var(--fg-muted); }
   & .card-path { color: var(--fg); font-family: var(--mono); }
   /* What is to be done, as today's request output (`workbench.css:43`). */
@@ -390,7 +397,7 @@
   & .card-diff { padding: 8px 0; }
   & .card-diff > .diff-row { display: block; padding: 0 12px 0 calc(12px + 2ch); text-indent: -2ch; }
   & .card-full pre { color: var(--fg-muted); }
-  & .card-plan { max-height: 300px; overflow: auto; padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--code-bg); font-size: var(--text-base); }
+  & .card-plan { max-height: 300px; overflow: auto; padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--code-bg); font-size: var(--text-reading); }
   & .card-full > summary { width: fit-content; font-size: var(--text-sm); color: var(--fg-muted); }
   & .card-full > summary:hover { color: var(--fg); }
   /* Fields, as today's (`styles.css:210-212`). */
@@ -406,11 +413,13 @@
   & .card-choice:active:enabled { background: color-mix(in srgb, var(--fg) 15%, transparent); }
   & .card-choice-words { flex: 1; min-width: 0; overflow-wrap: anywhere; }
   & .card-choice code { padding: 0 4px; border-radius: var(--radius-xs); background: var(--code-inline-bg); font-family: var(--mono); font-size: var(--code-size); }
+  /* A plan's choice on a button names a mode in its CLI's bold, here as code in the rows' font (`claudePlanChoices`). */
+  & .card-actions .btn code { font-family: var(--mono); font-size: var(--code-size); }
   & .card-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
   & .key-hint { font-family: var(--font); font-size: var(--text-xs); color: var(--fg-muted); }
   & .question { display: flex; flex-direction: column; gap: 4px; margin: 0; padding: 0; border: 0; }
   /* Question text underneath the card heading. */
-  & .question-text { padding: 0 0 4px; font-size: var(--text-base); line-height: 20px; color: var(--fg); white-space: pre-wrap; overflow-wrap: anywhere; }
+  & .question-text { padding: 0 0 4px; font-size: var(--text-reading); line-height: var(--reading-line-close); color: var(--fg); white-space: pre-wrap; overflow-wrap: anywhere; }
   & .question-hint { margin: 0; font-size: var(--text-sm); color: var(--fg-muted); }
   /* Question tabs and options, as today's (`questions.css:34-50`). */
   & .question-tabs { display: flex; gap: 4px; overflow-x: auto; }
@@ -490,7 +499,7 @@
   /* Composer box geometry: 12 px top padding above text, 12 px text inset (8 px box + 4 px inner) aligned with the first
      control stroke (`.composer-controls`) and footer row below, and 8 px vertical rhythm around the controls row. Grows
      with content up to 40 % of the window height before scrolling (`composer.js`, `resize`). */
-  & .composer-input { min-height: 40px; max-height: 40vh; padding: 0 4px; border: 0; outline: none; resize: none; background: none; color: var(--fg); font-size: var(--text-base); line-height: 20px; }
+  & .composer-input { min-height: 40px; max-height: 40vh; padding: 0 4px; border: 0; outline: none; resize: none; background: none; color: var(--fg); font-size: var(--text-reading); line-height: var(--reading-line-close); }
   & .composer-input::placeholder { color: var(--fg-muted); }
   & .composer-attachments { display: flex; flex-wrap: wrap; gap: 8px; padding: 4px 4px 0; }
   /* Attached image thumbnail tile (64 px). */
@@ -561,7 +570,6 @@
   & .media-level > i { width: 2px; height: 2px; border-radius: 1px; background: currentColor; transition: height 80ms linear; }
   &.model-control:not(.picker-popover) { display: inline-flex; align-items: center; gap: 4px; }
   & .where-word { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  & .composer-chip.unused { opacity: .5; }
   /* As the row is short of room (`composer.js` `fitBar`): words give way, the model's name never (it is cut last). */
   & .composer-bar.drop-chips .on-chip-word, & .composer-bar.drop-effort-suffix .effort-suffix,
   & .composer-bar.drop-agent :is(.picker-agent, .picker-dot), & .composer-bar.drop-effort .effort-word,

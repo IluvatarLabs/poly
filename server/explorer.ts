@@ -23,14 +23,6 @@ import {
   supportsRecursiveWatch,
 } from '../src/platform/index.ts';
 
-// The preview's document carries the workspace's own scripts, stylesheets, pictures, fonts and media as `data:`, and
-// keeps the outside addresses it names (`final-files/html.ts`), as the Codex app's preview does. Its scripts run as the
-// app's do, in a frame cut off from Poly: `sandbox allow-scripts` without `allow-same-origin` gives it an origin of its
-// own, none, so that it reads nothing of the page's (its storage, its frames, its token); and every source is an outside
-// address or the document's own, never `'self'` nor `poly:`, so that in the Mac app it reaches nothing of Poly's; in the
-// backup its address holds no token (`server/main.ts`, `PREVIEW`), and the engine refuses what comes without one.
-const OUTSIDE = 'data: blob: https: http:';
-export const HTML_PREVIEW_HEADERS = { 'Content-Security-Policy': `sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' ${OUTSIDE}; style-src 'unsafe-inline' ${OUTSIDE}; img-src ${OUTSIDE}; font-src ${OUTSIDE}; media-src ${OUTSIDE}; connect-src ${OUTSIDE}; frame-src ${OUTSIDE}; worker-src ${OUTSIDE}; frame-ancestors 'self'; base-uri 'none'; form-action 'none'` };
 // A media file's type, by its first 16 bytes and its extension.
 function mediaType(bytes: Buffer, relative: string): string {
   const head = bytes.subarray(0, 16).toString('latin1');
@@ -90,10 +82,6 @@ function fileMasks(include: string[]): string[] {
   return masks;
 }
 export function fileLocation(folder: ExplorerFolder, relative: string): string { return resolveInside(folder, relative); }
-/** A workspace file's bytes for a preview's own resources, with every refusal a file read has. */
-export async function readResource(folder: ExplorerFolder, relative: string, limit: number): Promise<Buffer> {
-  return (await readRegular(folder, relative, limit, 'This resource is too large for the preview.')).bytes;
-}
 /** Codex's home as the Codex CLI finds it: `$CODEX_HOME` when set and not empty, else `~/.codex` (codex-rs
  *  `utils/home-dir/src/lib.rs`, `find_codex_home`). */
 export const codexHome = (): string => path.resolve(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'));
@@ -742,11 +730,6 @@ export async function readText(folder: ExplorerFolder, relative: string, options
     encoding = found.encoding;
   }
   return { path: relative, bytes, encoding, mtime: info.mtimeMs, size: bytes.length, hash: hashOf(bytes) };
-}
-
-/** A file's bytes as they are, opened as any file opens: an HTML page for its preview, which reads its encoding. */
-export async function readBytes(folder: ExplorerFolder, relative: string, options: OpenOptions = {}): Promise<Buffer> {
-  return (await readRegular(folder, relative, confirmAbove(options), veryLarge)).bytes;
 }
 
 /** An image's or a PDF's bytes, which the page shows as themselves. */

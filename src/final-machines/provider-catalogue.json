@@ -1731,7 +1731,7 @@
           "notes": [
             "model_reasoning_effort, which the page sets as Codex’s default, is left out: it would override the effort chosen in a chat.",
             "The page sets no wire_api, and the table is written without one: Codex takes its default, responses (codex-rs model-provider-info, WireApi).",
-            "The page reads the key with a command (auth: sh -c 'echo $OPENROUTER_API_KEY'), which needs a shell variable; Poly keeps it in experimental_bearer_token, where Codex keeps a key in its own configuration. The page says that without the command Codex won't fetch OpenRouter's model catalog, and Codex does not fetch it for experimental_bearer_token either (codex-rs models-manager, should_refresh_models). The page gives no model list; it points at openrouter.ai/models.",
+            "The page reads the key with a command (auth: sh -c 'echo $OPENROUTER_API_KEY'), which needs a shell variable; Poly keeps it in experimental_bearer_token, where Codex keeps a key in its own configuration. The page says that without the command Codex won't fetch OpenRouter's model catalog. Codex 0.174 asks for it with either (GET base_url/models?client_version, seen 2026-12-10) and takes none: OpenRouter answers a client not named as Codex (Poly's app-server is poly) with its own list, which Codex cannot read, and Codex itself with an 8 MB catalog, over the 1 MiB Codex takes from that request. So Poly makes that request itself (modelCatalogFrom), only where this table is in Codex's configuration and as Codex's model list is read: Codex's own address and client_version, named as Codex's (originator: codex_cli_rs, the one thing OpenRouter tells the catalog apart by), with no key, since OpenRouter gives it to anyone (seen 2026-12-10). The answer, once Codex itself lists it (model/list in a process given it), is this provider's list (models-openrouter.json), which Codex reads from a file at any size; its models are the menu's. The page gives no model list; it points at openrouter.ai/models.",
             "The page's [projects] trust levels are the person's own Codex preferences and left out."
           ],
           "provider": {
@@ -1739,6 +1739,7 @@
             "name": "openrouter",
             "base_url": "https://openrouter.ai/api/v1"
           },
+          "modelCatalogFrom": "https://openrouter.ai/api/v1/models",
           "config": {
             "model": "~openai/gpt-sol-latest"
           }

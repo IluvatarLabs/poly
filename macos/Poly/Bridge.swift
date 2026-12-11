@@ -41,7 +41,7 @@ final class Bridge: NSObject, WKURLSchemeHandler {
     private var lastKey = 0
     /// The window's web view while the window is open, and whether its page has loaded: a command goes only to a page
     /// that has.
-    private weak var view: WKWebView?
+    private(set) weak var view: WKWebView?
     private var loaded = false
     /// Commands that wait for a page to load, since the window may have been closed or Poly may be starting: a
     /// notification's chat, a folder given to the Dock icon.
@@ -354,6 +354,10 @@ final class Bridge: NSObject, WKURLSchemeHandler {
             call = nil
         }
     }
+
+    /// Loads Poly's page again (`AppDelegate.reloadWindow`, once its files are settled), as a crashed page is
+    /// (`WebView.swift` `webViewWebContentProcessDidTerminate`).
+    func reload() { view?.reload() }
 
     /// One step of zoom in (1) or out (-1), 10 % each, or back to actual size (0), for the web view's own page zoom,
     /// kept between launches.

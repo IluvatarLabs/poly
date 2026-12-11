@@ -41,8 +41,8 @@ Loaded in the engine on the first structured file edit; no page fetch.
 
 ## The colour themes (`public/final-settings/themes/`)
 
-Settings › Appearance & Keys offers 87 themes in total: Poly Light and Poly Dark, Poly's own (`public/styles.css`,
-`public/themes.css`, from Codeshi's CSS, above), and the 85 palettes below, a sheet each, `public/final-settings/themes/<id>.css`,
+Settings › Appearance & Keys offers 88 themes in total: Poly Light and Poly Dark, Poly's own (`public/styles.css`,
+`public/themes.css`, from Codeshi's CSS, above), and the 86 palettes below, a sheet each, `public/final-settings/themes/<id>.css`,
 whose first line names its upstream project; the cards' colours are in `public/final-settings/theme-cards.css`.
 Each is listed below with its upstream project, licence, and copyright line. They fall into these groups:
 
@@ -59,6 +59,8 @@ Each is listed below with its upstream project, licence, and copyright line. The
   Dark's and Poly Light's accents; their terminal colours are VS Code's defaults (the row "Dark Plus, Light Plus"
   below), Poly White's as under "Where a sheet's colours are not its origin's".
 - **Codex Dark and Codex Light**, neutral dark and light palettes matching Codex's default dark and light colour scheme.
+- **MiniMax Dark**, Poly's own dark palette on the Colour System of MiniMax's brand book: colour values only, no theme file
+  of anyone's, and none of MiniMax's marks (its logo and its gradient).
 
 | Sheets | Origin | Licence and copyright line | Colours read in |
 |---|---|---|---|
@@ -100,6 +102,7 @@ Each is listed below with its upstream project, licence, and copyright line. The
 | Vitesse Black, Vitesse Dark, Vitesse Light | Vitesse (`antfu/vscode-theme-vitesse`) | MIT; "Copyright (c) 2020 Primer", "Copyright (c) 2021 Anthony Fu" | The same |
 | Poly Black, Poly White | Poly's own (above) | No third party's palette | Poly Dark's and Poly Light's tokens, `public/styles.css` |
 | Codex Dark, Codex Light | Matching the Codex desktop app's default dark and light palettes | Color values only | Poly's theme sheets |
+| MiniMax Dark | Poly's own palette on the Colour System of MiniMax's brand book (`minimax.io/brand-vi`); no theme file of MiniMax's, none of its marks | Color values only; MiniMax's name is MiniMax's | Poly's theme sheets |
 
 ### Where a sheet's colours are not its origin's
 
@@ -134,6 +137,10 @@ draws it. Every colour not named here is its origin's own.
 - **Everforest Dark:** terminal bright black `#697379`; **Everforest Light:** terminal white `#dfd9a8`; both Orca's,
   neither in Everforest's palette files nor found in `sainnhe/everforest` by GitHub's code search.
 - **One Dark:** terminal bright white `#ffffff`, Orca's; Atom's One Dark names no terminal colours.
+- **MiniMax Dark:** the brand book's black `#000000`, coral `#FF6452`, deep red `#9A0010` (darkened, the selection) and the
+  gradient stops `#FF3763`, `#A36AFF`, `#1BA4FF` and `#38CDFF` are the sheet's as flat colours. Every other colour is Poly's:
+  tints of those, the page's `#0a0a0a` and the greys of its text, and, the brand naming none, Poly Dark's greens, teal, warning
+  amber, agent marks and state tints, and VS Code's terminal green and bright black.
 - **Worked from the palette by the generator** (the sheet says "by role (ours)"): Flexoki Dark's terminal black, bright
   black and bright white; Flexoki Light's terminal white and bright white; Kanagawa Lotus's terminal white and bright
   white; Tokyo Night Day's terminal white and bright white.
@@ -396,9 +403,17 @@ brackets, which it writes `"{}"`:
    limitations under the License.
 ```
 
+### The ACP Registry
+
+Poolside's and Cortex Code's logos in `public/marks.js` are the ACP Registry's (`agentclientprotocol/registry`)
+`poolside/icon.svg` and `cortex-code/icon.svg` at `6010417`, Cortex Code's without its ®. The registry is licensed under
+the Apache License 2.0. Its `LICENSE` is the text above but for section 5's "submitted to the Licensor" (above:
+"submitted to Licensor"), with no appendix and no copyright line; it has no `NOTICE`.
+
 ### Orca
 
-The terminal colours of 17 of the themes are read from Orca's `src/shared/terminal-themes/` at `ab304f7`. Its
+The terminal colours of 17 of the themes are read from Orca's `src/shared/terminal-themes/` at `ab304f7`, and most
+agents' logos in `public/marks.js` from Orca at `ab304f7` and `fba8a06`, each named on its entry. Its
 `LICENSE`:
 
 ```

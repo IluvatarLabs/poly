@@ -1,6 +1,7 @@
 // Interactive overlays loaded lazily on first use (`core.js` `hand`): modal dialogs, context menus, tab menus
 // (rename, pin, close all), pane + menus, tab drag helpers, and the ⌘/ shortcut sheet (`keys.js`).
 import { poly, shell, el, icon, keyLabel, place, state, commands, fail, focusBefore, returnFocus, chatOfTab, tabRecords, paneHolding, recordLayout, liveIn, splitTab, maximizePane, restorePanes, frontOf, closableIn, closeMany, chatMenuOf, chatRenameOf, keepTab, contentPins, toggleContentPin, closeByOwner, shownTitle, nameTab, drawItem, bringFront, currentLayout, leavesOf, placeTab, changed, openToSide, newChatToSide, openableChats, toast } from '../core.js';
+import { prefer, splitChoices, splitOpens } from '../settings.js';
 
 // Its look comes first: the module is handed out once its sheet has come (`hand.css`), so nothing it draws shows unstyled.
 await new Promise((resolve, reject) => {
@@ -126,7 +127,9 @@ export function prompt({ title, value = '', placeholder = '' }) {
 // danger?, checked?, keepOpen?, disabled?, title?, run }`, where `detail` is a line under the label; null or '-' draws
 // a separator. Stays open until selection, Esc, or pointerdown outside it, then gives the focus back where it was before
 // the menu opened (`core.js` `returnFocus`: the message box if the person was typing there, not the ⋯ or the row that was
-// clicked), unless its item put the focus somewhere of its own (a field, a dialog). Uses a
+// clicked), unless its item put the focus somewhere of its own (a field, a dialog), or names where it goes after (`focus`,
+// a terminal's own items: the terminal they act on, which a right-click focused first and so cannot be told apart from
+// where the browser gives it back). Uses a
 // manual popover dismissed on pointerdown outside: browser light-dismiss closes on pointerup, which would immediately
 // close a right-click menu opened on pointerdown. Esc closes it and stops propagation so it does not also deny an
 // approval or stop a turn. An item may also be `{ heading }` (non-focusable section label) or `{ label, items }`
@@ -157,6 +160,8 @@ export function menu(anchor, items, { whole = false } = {}) {
   const opener = document.activeElement;
   const rootBody = el('div', { class: 'menu-scroll' });
   node.append(rootBody);
+  // The chosen item's `focus`, given once the menu has closed.
+  let after = null;
   // Each level's buttons, and the submenus open now, outermost first: `{ box, opener, level }`.
   const levels = new Map();
   const open = [];
@@ -217,6 +222,7 @@ export function menu(anchor, items, { whole = false } = {}) {
             item.run?.(item.checked);
             return;
           }
+          after = typeof item.focus === 'function' ? item.focus : null;
           node.hidePopover();
           item.run?.();
         },
@@ -267,7 +273,8 @@ export function menu(anchor, items, { whole = false } = {}) {
     if (event.newState !== 'closed') return;
     if (anchor instanceof Element) anchor.setAttribute('aria-expanded', 'false');
     const at = document.activeElement;
-    if (!at || at === document.body || node.contains(at) || at === opener) returnFocus(home);
+    if (after) after();
+    else if (!at || at === document.body || node.contains(at) || at === opener) returnFocus(home);
     node.remove();
     if (openMenu === node) openMenu = null;
   });
@@ -435,7 +442,9 @@ export function newTabMenu(anchor, paneId) {
   return menu(anchor, items);
 }
 
-// Items to open in a brand-new split pane (`right` or `down`) beside `leaf` when splitting a 1-tab pane.
+// Items to open in a brand-new split pane (`right` or `down`) beside `leaf` when splitting a 1-tab pane. Each that
+// Settings' "Split opens" can name carries its `id` there (`settings.js` `splitChoices`); New side chat also its `go`, a
+// side chat of the chat's own agent as ⌥⌘S opens one, where its item lists the agents.
 export function splitItems(leaf, side = 'right') {
   const leafId = leaf?.id;
   const resolveLeaf = () => leavesOf(currentLayout().root).find(item => item.id === leafId) || null;
@@ -445,15 +454,16 @@ export function splitItems(leaf, side = 'right') {
   };
   const project = state.project;
   const items = [];
-  items.push({ label: 'New chat', run: () => Promise.resolve(newChatToSide(resolveLeaf(), side)).catch(fail) });
+  items.push({ id: 'chat', label: 'New chat', run: () => Promise.resolve(newChatToSide(resolveLeaf(), side)).catch(fail) });
   // Side chat in the new split pane (resolves target lazily on click so maximize/layout changes stay fresh).
   const sideCmd = commands.list().find(item => item.id === 'openSideChat');
   if (sideCmd && shell.sideItem) {
-    const built = shell.sideItem(state.chatId, () => {
+    const where = () => {
       const target = edgeTarget();
       return target ? { pane: target } : null;
-    }).filter(entry => entry.label === 'New side chat');
-    if (built.length) items.push(...built);
+    };
+    const go = () => { const at = where(); if (at) commands.run('openSideChat', { where: at }); };
+    items.push(...shell.sideItem(state.chatId, where).filter(entry => entry.label === 'New side chat').map(entry => ({ ...entry, id: 'side', go })));
   }
   const others = openableChats(12);
   if (others.length) {
@@ -471,7 +481,7 @@ export function splitItems(leaf, side = 'right') {
   }
   if (project) {
     items.push('-');
-    items.push({ label: 'New terminal', key: commands.keyLabel('terminal.new'), run: () => {
+    items.push({ id: 'terminal', label: 'New terminal', key: commands.keyLabel('terminal.new'), run: () => {
       const target = edgeTarget();
       if (target) poly.workbench?.terminal({ pane: target });
     } });
@@ -491,18 +501,18 @@ export function splitItems(leaf, side = 'right') {
       });
     }
     if (poly.browser?.available) {
-      items.push({ label: 'New browser tab', key: commands.keyLabel('tab.new'), run: () => {
+      items.push({ id: 'browser', label: 'New browser tab', key: commands.keyLabel('tab.new'), run: () => {
         const target = edgeTarget();
         if (target) Promise.resolve(poly.browser.open({ pane: target })).catch(fail);
       } });
     }
     if (commands.list().some(item => item.id === 'file.new')) {
-      items.push({ label: 'New file', key: commands.keyLabel('file.new'), run: () => {
+      items.push({ id: 'file', label: 'New file', key: commands.keyLabel('file.new'), run: () => {
         const target = edgeTarget();
         if (target) commands.run('file.new', { pane: target });
       } });
     }
-    items.push({ label: 'Open file…', key: commands.keyLabel('file.find'), run: () => {
+    items.push({ id: 'open', label: 'Open file…', key: commands.keyLabel('file.find'), run: () => {
       const target = edgeTarget();
       if (target) poly.workbench?.quickOpen?.({ pane: target });
     } });
@@ -510,8 +520,41 @@ export function splitItems(leaf, side = 'right') {
   return items;
 }
 
+// The item of `items` that Settings' "Split opens" names, or none: "Show the menu", or one this pane cannot open (a
+// terminal or a file with no project's folder, a side chat this chat cannot have).
+function chosenSplit(items) {
+  const choice = splitOpens();
+  return choice === 'menu' ? null : items.find(item => item && item.id === choice && !item.disabled) || null;
+}
+// Split's click where the pane would ask (a 1-tab pane whose tab splits none of its own), and ⌘\ and ⌥⌘\ there: what
+// "Split opens" names, New terminal unless chosen, else the Split menu under `anchor`.
+export function splitDefault(anchor, leaf, side = 'right') {
+  const chosen = chosenSplit(splitItems(leaf, side));
+  if (chosen) (chosen.go || chosen.run)();
+  else splitMenu(anchor, leaf, side);
+}
+// The Split menu (its right-click at the pointer, its click where it asks): first what its click does there, with its key
+// (a terminal's or a browser tab's own split, the front tab moved to a new pane, or what "Split opens" names), then the
+// rest of what a new pane beside can open, then "Split opens by default ›", the choice of that click, as Orca's
+// right-click sets its Default Markdown View.
 export function splitMenu(anchor, leaf, side = 'right') {
-  return menu(anchor, splitItems(leaf, side));
+  const items = splitItems(leaf, side);
+  const record = tabRecords.get(frontOf(leaf));
+  const key = commands.keyLabel(side === 'down' ? 'tab.split-down' : 'tab.split-right');
+  let first = null;
+  if (record && (record.split || liveIn(leaf).length > 1)) {
+    const own = record.split ? { terminal: 'New terminal', browser: 'New browser tab' }[record.kind] : null;
+    const label = own || (record.split ? (side === 'down' ? 'Split down' : 'Split right') : `Move “${shownTitle(record)}” to a new pane`);
+    first = { id: own ? record.kind : null, label, key, run: () => splitTab(record.id, side) };
+  } else {
+    const chosen = chosenSplit(items);
+    if (chosen) first = { id: chosen.id, label: chosen.label, title: chosen.title, key, run: chosen.go || chosen.run };
+  }
+  // The list's own item for the same act goes, unless it lists more (New side chat's agents).
+  const rest = first?.id ? items.filter(item => item?.id !== first.id || Array.isArray(item.items)) : items;
+  const opens = splitOpens();
+  const defaults = splitChoices().flatMap(([id, label]) => [...(id === 'menu' ? ['-'] : []), { label, checked: id === opens, run: () => prefer('split-opens', id) }]);
+  return menu(anchor, [...(first ? [first, '-'] : []), ...rest, '-', { label: 'Split opens by default', items: defaults }]);
 }
 
 function pinTab(record, pinned) {

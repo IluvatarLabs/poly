@@ -1,0 +1,93 @@
+/* MiniMax Dark: Poly's own dark palette on the Colour System of MiniMax's brand book (minimax.io/brand-vi): the brand's
+   black #000000 sinks the sidebar, the code and the panel, and its coral #FF6452 is the accent; the pink-red, purple and
+   blue of its gradient stops (#FF3763, #A36AFF, #1BA4FF, #38CDFF) and tints of them and of its orange (#FF7038) are the
+   syntax, step and terminal colours, each a flat colour (no gradient: the brand book keeps it for the logo alone), and
+   its deep red #9A0010, darkened, the selection. The page's #0a0a0a and the greys of its text are Poly's, a step off the
+   brand's black. Where the brand names no colour the value is Poly Dark's (`styles.css`): the greens and teal, the
+   warning amber, the agent marks and the state tints; the terminal's green and bright black are VS Code's.
+   Fetched by `theme.js` when this palette is in force; `:root:root` wins over `styles.css` regardless of load order. */
+:root:root[data-palette="minimax-dark"] {
+  color-scheme: dark;
+  --bg: #0a0a0a;
+  --sidebar: #000000;
+  --panel-bg: #000000;
+  --overlay-bg: #161616;
+  --surface-raised: #161616;
+  --surface-input: #1a1a1a;
+  --surface-strong: #2a2a2a;
+  --bubble-bg: #1c1c1c;
+  --code-bg: #000000;
+  --code-inline-bg: #ffffff12;
+  --hover: #ffffff0f;
+  --list-active: #1c1c1c;
+  --chip-bg: #ffffff12;
+  --border: #ffffff17;
+  --border-strong: #ffffff2a;
+  --input-border: #ffffff2a;
+  --text: #e8e8e8;
+  --text-strong: #ffffff;
+  --muted: #a8aab2;
+  --faint: var(--muted);
+  --accent: #ff6452;
+  --accent-strong: #f25a48;
+  --on-accent: #0a0a0a;
+  --focus: #ff8a75;
+  --link: #ff917e;
+  --selection: #4b050d;
+  --search-match: #ff64524d;
+  --search-match-current: #ff6452;
+  --search-match-current-text: #0a0a0a;
+  --codex: #4ec9b0;
+  --codex-bg: #4ec9b01f;
+  --claude: #e3a47a;
+  --claude-bg: #e3a47a1f;
+  --gemini: #8ab4f8;
+  --gemini-bg: #8ab4f81f;
+  --success: #73c991;
+  --success-bg: #73c9911a;
+  --warning: #e2c08d;
+  --warning-bg: #e2c08d14;
+  --warning-border: #e2c08d4d;
+  --danger: #ff3763;
+  --danger-bg: #ff37631a;
+  --danger-border: #ff376359;
+  --syntax-text: #e8e8e8;
+  --syntax-keyword: #a36aff;
+  --syntax-string: #ff8a5c;
+  --syntax-comment: #8e8e93;
+  --syntax-number: #ff7da8;
+  --syntax-function: #38cdff;
+  --syntax-property: #ffc9a3;
+  --step-read: #38cdff;
+  --step-run: #a36aff;
+  --step-edit: #ffb35c;
+  --step-add: #89d185;
+  --step-delete: #ff6b8b;
+  --step-web: #4ec9b0;
+  --step-agent: #ff8a70;
+  --backdrop: #000000b3;
+  --shadow-sm: 0 1px 2px #00000080;
+  --shadow-lg: 0 16px 48px #000000cc, 0 0 0 1px #ffffff0f;
+  --term-black: #000000;
+  --term-red: #ff3763;
+  --term-green: #0dbc79;
+  --term-yellow: #ffb35c;
+  --term-blue: #1ba4ff;
+  --term-magenta: #a36aff;
+  --term-cyan: #38cdff;
+  --term-white: #eeeeee;
+  --term-bright-black: #666666;
+  --term-bright-red: #ff6b8b;
+  --term-bright-green: #23d18b;
+  --term-bright-yellow: #ffcc7a;
+  --term-bright-blue: #5cb8ff;
+  --term-bright-magenta: #c29bff;
+  --term-bright-cyan: #7adcff;
+  --term-bright-white: #ffffff;
+}
+/* Increase contrast (Settings › Appearance, or the system's; `theme.js` sets `data-contrast`): the lines at 1.5:1 and 2:1. */
+:root:root[data-palette="minimax-dark"][data-contrast="more"] {
+  --border: #ffffff30;
+  --border-strong: #ffffff48;
+  --input-border: #ffffff48;
+}

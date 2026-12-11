@@ -432,12 +432,6 @@ export async function finishRemoval(container: string, projectPath: string | nul
   try { fs.rmdirSync(container); } catch { /* Not empty: a worktree restored there since. */ }
 }
 
-/** Whether `refs/poly/snapshots/<id>` names a commit in the repository of `folder`; null where Git could not read it. */
-export async function hasSnapshot(folder: string, id: string): Promise<boolean | null> {
-  const read = await gitIn(folder)(['rev-parse', '--verify', '--quiet', `refs/poly/snapshots/${id}^{commit}`]);
-  return read.status === 0 ? true : read.status === 1 ? false : null;
-}
-
 /**
  * Normalizes a path whose leaf (or tail) does not exist on disk by resolving its longest existing ancestor with
  * `realpathSync.native` (so macOS `/tmp/...` matches Git's `/private/tmp/...` in `git worktree list` and Codex's SHA-1
@@ -765,34 +759,6 @@ export async function restoreRecoveredWorktree(recovery: WorktreeRecovery, folde
   if (!isDirectory(folder)) fs.mkdirSync(folder, { recursive: true });
 }
 
-/** Restores a worktree at `top` from `refs/poly/snapshots/<id>`. */
-export async function restoreCheckout(projectPath: string, id: string, top: string, folder: string): Promise<void> {
-  const container = path.dirname(top);
-  const existed = fs.existsSync(top);
-  fs.mkdirSync(container, { recursive: true, mode: 0o700 });
-  if (!existed) await forget(container, args => ownGit(projectPath, args, LONG));
-  const ref = `refs/poly/snapshots/${id}`;
-  const shape = await ownGit(projectPath, ['log', '-1', '--format=%P%n%s', ref], LONG);
-  const [parents = '', subject = ''] = shape.status === 0 ? shape.stdout.toString('utf8').split('\n') : [];
-  const stashed = subject.startsWith(SNAPSHOT) && parents.trim().split(/\s+/).length >= 2;
-  const undo = async () => {
-    // Git takes away what a failed add made; what a Git that was ended outright left, or the add an apply failed on, is
-    // taken away here: it holds nothing but the snapshot's own files, which the ref keeps.
-    if (!existed && fs.existsSync(top)) {
-      fs.rmSync(top, { recursive: true, force: true });
-      await forget(container, args => ownGit(projectPath, args, LONG));
-    }
-    try { fs.rmdirSync(container); } catch { /* Not empty. */ }
-  };
-  const made = await ownGit(projectPath, ['worktree', 'add', '--detach', top, stashed ? `${ref}^1` : ref], LONG);
-  if (made.status !== 0) { await undo(); throw refusal(made); }
-  if (stashed) {
-    const applied = await ownGit(top, ['stash', 'apply', '--index', ref], LONG);
-    if (applied.status !== 0) { await undo(); throw refusal(applied); }
-  }
-  fs.mkdirSync(folder, { recursive: true });
-}
-
 /**
  * Where a folder's own `.git` keeps its Git files: the `.git` folder, or the folder a `.git` file names (a linked
  * worktree's, a submodule's); null where the folder holds no `.git` of its own. One small file read, no process.
@@ -866,13 +832,6 @@ export function treeOf(folder: string): TreeOf | null {
     }
     if (path.dirname(at) === at) return null;
   }
-}
-
-/** Returns the working tree root, main checkout path, and whether it is the primary checkout for `folder`, or null
- *  outside any repository. Uses file reads only (no Git process), since it is called for every chat summary. */
-export function workingTreeOf(folder: string): { root: string; main: string; primary: boolean } | null {
-  const tree = treeOf(folder);
-  return tree ? { root: tree.top, main: tree.main, primary: !tree.linked } : null;
 }
 
 /**

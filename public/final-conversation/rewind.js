@@ -50,6 +50,8 @@ async function confirm(view, chatId, point, choice) {
     body.push(make('p', 'dialog-body', `${plural(turns, 'message')} and ${turns === 1 ? 'its reply leave' : 'their replies leave'} the conversation, and “${point.text}” goes back in the message box.`));
   }
   if (choice.code) {
+    // Claude Code's own refusal for a session's files, in its words; the rest goes back without them.
+    for (const words of Array.isArray(preview?.refused) ? preview.refused : []) body.push(make('p', 'dialog-body', `Claude Code won’t restore its files from before this message: ${words}`));
     if (!files.length) body.push(make('p', 'dialog-body', 'No files changed since this message.'));
     else {
       const list = make('ul', 'rewind-files');

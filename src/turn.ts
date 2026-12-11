@@ -389,6 +389,8 @@ export interface OpenSub {
   tool: string | null;
   /** It was in a list of the agent's background work: when it leaves that list, it has ended. */
   listed: boolean;
+  /** Claude: in-flight file-edit tool calls of this sub-agent, keyed by tool_use_id, until their result decides success. */
+  pendingFiles?: Map<string, { tool: string; files: FileChange[] }>;
 }
 
 /** A sub-agent's state, as the CLI names it, as its step's status: done, failed, or anything else that ends it. */
@@ -544,6 +546,11 @@ export class Turn {
    * (for `resumeSessionAt`), or Codex's turn id (for `thread/revert`). Null if none was reported.
    */
   private anchor: string | null = null;
+  /**
+   * Codex's first turn id in this turn, where Send now made it run on in a second one (`codex.ts` `joinNotes`): what
+   * `thread/revert` drops from, so that withdrawing this turn takes both from the thread; `anchor` is then the last.
+   */
+  private first: string | null = null;
   /** Claude's currently streaming thinking block: its step id and start timestamp. */
   private thinking: { id: string; since: number } | null = null;
   /** An ACP agent's thought being written (`agent_thought_chunk`): its step id, start and whole text so far. */
@@ -570,6 +577,16 @@ export class Turn {
     const { id = randomUUID(), ...rest } = extra;
     this.o.append({ type: 'message', id, turn: this.o.id, role, agent: this.o.agent, text, ...rest });
     if (role === 'assistant') this.replied = true;
+  }
+
+  /**
+   * The engine stops this turn at its CLI's first retry of a request its provider refused for the key (Claude Code's
+   * `api_retry` with HTTP 401, `src/engine.ts` `keyRetry`), so that the provider's next key takes over at once: it ends
+   * failed for its key, with that status, not stopped by the user. The CLI's retry carries no words of the provider's.
+   */
+  keyCut(status: number): void {
+    this.http = status;
+    this.reportError(`The provider refused the key (HTTP ${status}).`, 'other', { code: 'authentication_failed' });
   }
 
   private reportError(text: string, classified: string, detail: { code?: string; details?: string } = {}): void {
@@ -787,6 +804,35 @@ export class Turn {
         this.moved();
         return;
       }
+      // Send now, in Codex: it ended its turn for the waiting messages, which go on in a turn of its own within this one
+      // (`codex.ts` `joinNotes`). As the end of a stopped turn leaves them (`end`): the reply so far stays, cut, and the
+      // steps it left open were interrupted, as Codex's screen leaves them (`finalize_turn`).
+      case 'relay.cut':
+        if (this.live.text?.text) this.message('assistant', this.live.text.text, { id: this.live.text.id, partial: true });
+        this.live.text = null;
+        for (const [id, step] of [...this.open]) {
+          if (step.kind === 'reasoning' && !step.output.trim()) this.open.delete(id);
+          else this.finish(id, { output: step.output, status: 'interrupted' });
+        }
+        this.moved('working');
+        return;
+      // A `!` command the person typed in a Claude chat, run by the worker (`claude.ts`, `shellTurn`), drawn as the turn's
+      // command step, the person's (`user`), as Codex's own `thread/shellCommand` item is (`codexStep`).
+      case 'relay.command': {
+        const id = String(event.id ?? '');
+        if (!id) return;
+        if (event.stage === 'started') this.start({ id, kind: 'command', title: 'command_execution', input: { command: String(event.command ?? ''), user: true }, files: [], since: Date.now() });
+        else if (event.stage === 'output') this.delta(id, String(event.delta ?? ''));
+        // The turn's place in Claude's session: its last message there, which a withdrawal of the next turn resumes at
+        // (`resumeSessionAt`), as an assistant message's uuid is for a turn with a reply.
+        else if (event.stage === 'kept') { if (typeof event.anchor === 'string' && event.anchor) this.anchor = event.anchor; }
+        else {
+          this.finish(id, { output: String(event.output ?? ''), status: event.outcome ?? 'ok', exitCode: event.exitCode ?? null });
+          // Stopped, the command is what Stop cut: Claude Code's results for the messages given after it are no success.
+          if (event.outcome === 'interrupted') this.cut = true;
+        }
+        return;
+      }
       // Stopped from another device: end the turn as interrupted rather than failed.
       case 'relay.stopped-elsewhere':
         this.stopped = true;
@@ -816,8 +862,11 @@ export class Turn {
     const sub = typeof event.sub === 'string' && event.sub ? event.sub : undefined;
     if (!sub) {
       if (event.type === 'thread.started' && event.thread_id) this.sessionIs(event.thread_id, event.own);
-      // Capture the turn id reported by Codex when the turn starts.
-      if (event.type === 'turn.started' && typeof event.id === 'string' && event.id) this.anchor = event.id;
+      // Capture the turn id reported by Codex when the turn starts (the first and the last, `first`).
+      if (event.type === 'turn.started' && typeof event.id === 'string' && event.id) {
+        this.first ??= event.id;
+        this.anchor = event.id;
+      }
       if (event.type === 'turn.completed') this.terminal = true;
       // Codex `TurnError`: preserve its error kind and `additionalDetails`.
       if (event.type === 'turn.failed') {
@@ -1034,6 +1083,21 @@ export class Turn {
       if (text && !this.open.has(id)) this.start({ id, kind: 'reasoning', title: 'thinking', input: null, files: [], since });
       this.delta(id, text);
     }
+    if (event.type === 'assistant' && !main) {
+      const sub = this.claudeSub(event);
+      if (sub) {
+        for (const block of blocks.filter(item => item.type === 'tool_use' && item.id)) {
+          const name = String(block.name);
+          const input = (block.input && typeof block.input === 'object' ? block.input : {}) as Input;
+          const files = this.claudeFiles(name, input);
+          if (files.length) {
+            sub.pendingFiles ??= new Map();
+            sub.pendingFiles.set(String(block.id), { tool: name, files });
+          }
+        }
+      }
+      return;
+    }
     if (event.type === 'assistant' && main) {
       // Record the last main-thread assistant message uuid as the turn anchor.
       if (own && typeof event.uuid === 'string' && event.uuid) this.anchor = event.uuid;
@@ -1069,6 +1133,32 @@ export class Turn {
         this.start({ id: String(block.id), kind: claudeKind(name), title: name, input: toolInput(name, block.input), files: this.claudeFiles(name, input) });
       }
       this.moved();
+      return;
+    }
+    if (event.type === 'user' && !main) {
+      const sub = this.claudeSub(event);
+      if (sub?.pendingFiles?.size) {
+        for (const block of blocks.filter(item => item.type === 'tool_result' && item.tool_use_id)) {
+          const id = String(block.tool_use_id);
+          const pending = sub.pendingFiles.get(id);
+          if (!pending) continue;
+          sub.pendingFiles.delete(id);
+          if (block.is_error || this.declined.has(id)) continue;
+          const output = resultText(block.content);
+          const files = pending.tool === 'Write'
+            ? pending.files.map(file => ({ ...file, kind: /\bcreated\b/i.test(output) ? 'add' as const : 'update' as const }))
+            : pending.files;
+          for (const file of files) {
+            const existing = sub.step.files.find(item => item.path === file.path);
+            if (!existing) sub.step.files.push({ ...file });
+            else {
+              if (file.kind === 'add') existing.kind = 'add';
+              if (typeof file.added === 'number') existing.added = (existing.added ?? 0) + file.added;
+              if (typeof file.removed === 'number') existing.removed = (existing.removed ?? 0) + file.removed;
+            }
+          }
+        }
+      }
       return;
     }
     if (event.type === 'user' && main) {
@@ -1113,6 +1203,15 @@ export class Turn {
       if (denied.length) this.message('notice', `Claude was not allowed to use ${denied.join(', ')}, so ${denied.length === 1 ? 'that call' : 'those calls'} did not run.`);
     }
     this.moved();
+  }
+
+  /** Finds the open Claude sub-agent that owns a sub-agent event (`agent_id`, `sub`, or `parent_tool_use_id`). */
+  private claudeSub(event: ProviderEvent): OpenSub | undefined {
+    if (typeof event.agent_id === 'string' && this.o.subs.has(event.agent_id)) return this.o.subs.get(event.agent_id);
+    if (typeof event.sub === 'string' && this.o.subs.has(event.sub)) return this.o.subs.get(event.sub);
+    const parent = typeof event.parent_tool_use_id === 'string' ? event.parent_tool_use_id : '';
+    if (!parent) return undefined;
+    return this.o.subs.get(parent) ?? [...this.o.subs.values()].find(item => item.tool === parent);
   }
 
   private claudeFiles(name: string, input: Input): FileChange[] {
@@ -1415,7 +1514,7 @@ export class Turn {
     this.o.append({
       type: 'turn-end', turn: this.o.id, status, error, usage: this.live.usage, totals: this.totals, context: this.live.context,
       cache: this.o.agent === 'claude' ? this.cache : null, effectiveModel: this.effectiveModel, effectiveEffort: this.effectiveEffort,
-      spend: this.spend, ...(this.anchor ? { anchor: this.anchor } : {}),
+      spend: this.spend, ...(this.anchor ? { anchor: this.anchor } : {}), ...(this.first && this.first !== this.anchor ? { first: this.first } : {}),
     });
     return { status, error, http: status === 'failed' ? this.http : null };
   }

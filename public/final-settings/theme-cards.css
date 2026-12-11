@@ -40,6 +40,7 @@
 .theme-card[data-palette="material-theme-ocean"] { --card-bg: #0F111A; --card-sidebar: #0F111A; --card-accent: #717cb4; }
 .theme-card[data-palette="material-theme-palenight"] { --card-bg: #292D3E; --card-sidebar: #292D3E; --card-accent: #8a94c1; }
 .theme-card[data-palette="min-dark"] { --card-bg: #1f1f1f; --card-sidebar: #1A1A1A; --card-accent: #b392f0; }
+.theme-card[data-palette="minimax-dark"] { --card-bg: #0a0a0a; --card-sidebar: #000000; --card-accent: #ff6452; }
 .theme-card[data-palette="min-light"] { --card-bg: #ffffff; --card-sidebar: #f6f6f6; --card-accent: #757575; }
 .theme-card[data-palette="monokai"] { --card-bg: #272822; --card-sidebar: #1e1f1c; --card-accent: #86B42B; }
 .theme-card[data-palette="night-owl"] { --card-bg: #011627; --card-sidebar: #011627; --card-accent: #906eca; }

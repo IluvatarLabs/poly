@@ -19,11 +19,13 @@ interface OptionBase { id: string; label: string; page: string; read: string; ke
 export interface ClaudeOption extends OptionBase { keyIn: 'ANTHROPIC_AUTH_TOKEN' | 'ANTHROPIC_API_KEY'; env: Record<string, string> }
 /** Codex: its `model_providers.<id>` table as the page writes it (`wire_api` only where the page sets one: Codex's own
  *  default, `responses`, holds where it does not, codex-rs `model-provider-info` `WireApi`), the top-level keys the page
- *  sets as Codex's defaults (none written; `model` alone read: the maker's first model), and the model catalogue it gives. */
+ *  sets as Codex's defaults (none written; `model` alone read: the maker's first model), and the model catalogue it gives,
+ *  or, for a gateway that gives Codex one of its own (OpenRouter), where Codex asks for it (`modelCatalogFrom`, `fetchedLists`). */
 export interface CodexOption extends OptionBase {
   provider: { id: string; name: string; base_url: string; wire_api?: string } & Record<string, string | boolean>;
   config: Record<string, string | number>;
   modelCatalog?: { models: CatalogueModel[] };
+  modelCatalogFrom?: string;
 }
 /** A model as Codex's catalogue format gives it (`codex-rs` `ModelInfo`), the fields read here. */
 interface CatalogueModel { slug: string; display_name?: string; description?: string; default_reasoning_level?: string; supported_reasoning_levels?: { effort: string; description?: string }[] }
@@ -207,6 +209,17 @@ export function codexModel(id: string | null): { model: string | null; provider:
 }
 /** The maker's model list for one provider id: a file of Poly's own in Codex's home, which no configuration names. */
 export const makerListFile = (id: string): string => path.join(codexHome(), `models-${id}.json`);
+/** Each table in Codex's configuration of a gateway whose catalogue for Codex Poly reads (`modelCatalogFrom`, OpenRouter's),
+ *  by its provider id, with the gateway's name and the address Codex asks it at. */
+export function fetchedLists(config: Record<string, unknown>): { id: string; name: string; url: string }[] {
+  const tables = (config.model_providers && typeof config.model_providers === 'object' ? config.model_providers : {}) as Record<string, Record<string, unknown> | null>;
+  return Object.entries(tables).flatMap(([id, table]) => {
+    const found = matchAddress('codex', table?.base_url);
+    return found?.option.modelCatalogFrom && found.option.provider.id === id ? [{ id, name: found.maker.name, url: found.option.modelCatalogFrom }] : [];
+  });
+}
+/** Whether provider `id`'s list is a gateway's catalogue Poly reads (`modelCatalogFrom`), not a page's. */
+export const listFetched = (id: string): boolean => makers().some(maker => maker.codex?.some(option => option.provider.id === id && Boolean(option.modelCatalogFrom)));
 /** What that file holds for an option: the page's models, as Codex's `model_catalog_json` reads them; null where the page
  *  gives none. */
 export const makerListText = (option: CodexOption): string | null =>
@@ -216,9 +229,12 @@ export const makerListText = (option: CodexOption): string | null =>
  * (so an Edit from one plan to another lists the new plan's), under the maker's name, as OpenCode's model list groups a
  * provider's models under its name (`providers/models/select-dialog.tsx`, `groups`): the page's model first, then the
  * rest of its list; the menu's own row shape (`v2/model.rs` `Model`), its id `<model>@<provider id>` (`codexModel`). A
- * table at a maker's address under an id of the person's own is theirs, chosen by the provider select, and lists none.
+ * gateway's (`fetched`, by provider id: Codex's own rows for the catalogue Poly read, `providers.ts` `readFetchedList`)
+ * stand for its page's list, each with its maker (`family`, the vendor its id begins with: "openai" of
+ * "~openai/gpt-sol-latest"; none for the gateway's own), by which the menu folds them. A table at a maker's address under
+ * an id of the person's own is theirs, chosen by the provider select, and lists none.
  */
-export function makerModels(config: Record<string, unknown>): Record<string, unknown>[] {
+export function makerModels(config: Record<string, unknown>, fetched: ReadonlyMap<string, Record<string, unknown>[]> = new Map()): Record<string, unknown>[] {
   const tables = (config.model_providers && typeof config.model_providers === 'object' ? config.model_providers : {}) as Record<string, Record<string, unknown> | null>;
   const rows: Record<string, unknown>[] = [];
   for (const maker of ordered()) {
@@ -226,8 +242,22 @@ export function makerModels(config: Record<string, unknown>): Record<string, unk
       const found = matchAddress('codex', table?.base_url);
       if (found?.maker.id !== maker.id || found.option.provider.id !== id) continue;
       const option = found.option;
-      const listed = option.modelCatalog?.models ?? [];
       const first = String(option.config.model ?? '');
+      const read = fetched.get(id);
+      if (read) {
+        const listed = [...read.filter(row => row.model === first), ...read.filter(row => row.model !== first)];
+        if (first && !listed.some(row => row.model === first)) listed.unshift({ model: first, displayName: first });
+        for (const given of listed) {
+          // Codex marks one model of the catalogue its default (`isDefault`); Codex's own default is the one its own list marks.
+          const row: Record<string, unknown> = { ...given };
+          delete row.isDefault;
+          const slug = String(row.model);
+          const vendor = slug.includes('/') ? slug.slice(0, slug.indexOf('/')).replace(/^~/, '') : '';
+          rows.push({ ...row, id: `${slug}@${id}`, model: slug, provider: id, providerName: maker.name, ...(vendor && vendor !== id ? { family: vendor } : {}) });
+        }
+        continue;
+      }
+      const listed = option.modelCatalog?.models ?? [];
       const models: CatalogueModel[] = [...listed.filter(model => model.slug === first), ...listed.filter(model => model.slug !== first)];
       if (first && !models.length) models.push({ slug: first });
       for (const model of models) {

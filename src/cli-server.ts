@@ -6,6 +6,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { childProcesses } from './platform/index.ts';
@@ -66,17 +67,43 @@ export async function withServer<T>(kind: ServerKind, bin: string, env: NodeJS.P
       child.on('close', code => { clearTimeout(timer); reject(new Error(said.trim() || `${named} ended with ${code}.`)); });
     });
     const authorization = `Basic ${Buffer.from(`${kind.user}:${password}`).toString('base64')}`;
+    // Localhost HTTP via `node:http` (not global `fetch`), avoiding undici's WASM parser and its ~15 MB native RSS cost.
+    const request = (url: string, method: 'GET' | 'POST' | 'DELETE', headers: Record<string, string | number>, payload: Buffer | null) =>
+      new Promise<{ status: number; text: string }>((resolve, reject) => {
+        let done = false;
+        const fail = (error: Error) => { if (!done) { done = true; reject(error); } };
+        const req = http.request(url, { method, headers, signal: AbortSignal.timeout(20_000), agent: false }, res => {
+          const chunks: Buffer[] = [];
+          res.on('data', (chunk: Buffer) => chunks.push(chunk));
+          res.on('error', fail);
+          res.on('end', () => {
+            if (done) return;
+            done = true;
+            resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString('utf8') });
+          });
+          res.on('close', () => {
+            if (!done) fail(new Error('The server closed the connection before answering.'));
+          });
+        });
+        req.on('error', fail);
+        if (payload) req.write(payload);
+        req.end();
+      });
     // A refusal says its status and the server's own `message` where it gives one; nothing else of an answer is said.
     const get = async (route: string, method: 'GET' | 'POST' | 'DELETE' = 'GET', body?: unknown): Promise<unknown> => {
-      const answer = await fetch(`${address}${route}${route.includes('?') ? '&' : '?'}${kind.directory(folder)}`, {
-        method, headers: { authorization, accept: 'application/json', ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(20_000),
-      });
-      if (!answer.ok) {
-        const said = await answer.json().then(value => (value as { message?: unknown } | null)?.message, () => null);
+      const payload = body === undefined ? null : Buffer.from(JSON.stringify(body), 'utf8');
+      const answer = await request(
+        `${address}${route}${route.includes('?') ? '&' : '?'}${kind.directory(folder)}`,
+        method,
+        { authorization, accept: 'application/json', ...(payload ? { 'content-type': 'application/json', 'content-length': payload.length } : {}) },
+        payload,
+      );
+      const parse = () => { try { return JSON.parse(answer.text); } catch { return null; } };
+      if (answer.status < 200 || answer.status >= 300) {
+        const said = (parse() as { message?: unknown } | null)?.message;
         throw new Error(typeof said === 'string' && said.trim() ? said.trim() : `${named} answered ${route.split('?')[0]} with ${answer.status}.`);
       }
-      return answer.status === 204 ? null : answer.json().catch(() => null);
+      return answer.status === 204 ? null : parse();
     };
     return await read(get);
   } finally {

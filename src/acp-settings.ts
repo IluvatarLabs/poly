@@ -116,8 +116,7 @@ function menuModels(agent: string, memory: RememberedSettings | undefined): AcpM
   const key = `${memory?.at ?? ''}\0${memory?.selectors.length ?? 0}`;
   const kept = menus.get(agent);
   if (kept && kept.key === key && kept.read === read) return kept.models;
-  const list = harnessSettings(agent)?.list;
-  const split = list === 'opencode' || list === 'kilo' ? ' / ' : list === 'pi' ? '/' : null;
+  const split = splitOf(agent);
   const models = (settingsAnswer(read, memory, 0)?.models ?? []).map(row => apart(row, split, agent));
   menus.set(agent, { key, read, models });
   return models;
@@ -761,9 +760,15 @@ export function forgetAcpSettings(agent?: string): void {
   for (const program of noOptions) if (!agent || program.startsWith(`${agent}\0`)) noOptions.delete(program);
 }
 
+/** What an offered agent's model labels put between provider and model (`HarnessSettings.split`), else null. */
+function splitOf(agent: string): string | null {
+  const own = harnessSettings(agent);
+  return own?.split ?? (own?.list === 'opencode' || own?.list === 'kilo' ? ' / ' : own?.list === 'pi' ? '/' : null);
+}
 /**
  * A model of the agent's own session report, which names its provider in its label (OpenCode's and Kilo's
- * `<provider name> / <model name>`, `acp/config-option.ts`; pi-acp's `<provider>/<model name>`), with that provider apart.
+ * `<provider name> / <model name>`, `acp/config-option.ts`; pi-acp's and MiMo Code's `<provider>/<model name>`), with that
+ * provider apart, under its one name (`providerName`).
  */
 function apart(row: AcpModel, split: string | null, agent: string): AcpModel {
   const slash = row.value.indexOf('/');
@@ -809,8 +814,7 @@ export async function acpModels(info: AgentInfo, memory: RememberedSettings | un
   const pending = settled === later;
   const got = pending ? reading?.last ?? null : settled as Read | null;
   const answer = settingsAnswer(got?.value ?? null, memory, got?.at ?? 0);
-  const list = info.custom ? undefined : harnessSettings(info.id)?.list;
-  const split = list === 'opencode' || list === 'kilo' ? ' / ' : list === 'pi' ? '/' : null;
+  const split = info.custom ? null : splitOf(info.id);
   const models = (answer?.models ?? []).map(row => apart(row, split, info.id))
     .map(row => (row.provider ? { ...row, providerName: row.provider.name, ...(row.provider.plan ? { plan: true as const } : {}) } : row));
   const providers = [...new Map([...(answer?.providers ?? []), ...models.flatMap(row => (row.provider ? [row.provider] : []))].map(item => [item.id, item])).values()];

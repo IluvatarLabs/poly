@@ -740,8 +740,9 @@ export interface HistoryListReply extends ListPage {
 const KIND_WORDS: Record<SessionKind, string> = { terminal: 'Terminal', script: 'Script', exec: 'Exec', app: 'Codex app', ide: 'IDE', subagent: 'Sub-agent', other: 'Other' };
 const CLAUDE_BATCH = 64;
 const CLAUDE_READING = 32;
-// How long a reading stays current: a `stat` pass at most every 2 s; an ACP agent's own listing every 30 s; a linked
-// worktree's name (its branch) every 30 s, as long as the listing before the index was kept (`ReaderPool.READ_CACHE_MS`).
+// How long a reading stays current: a `stat` pass at most every 2 s (with it, of the folders not there when placed); an
+// ACP agent's own listing every 30 s; a linked worktree's name (its branch) every 30 s, as long as the listing before the
+// index was kept (`ReaderPool.READ_CACHE_MS`).
 const STAT_GAP = 2_000;
 const ACP_GAP = 30_000;
 const TREE_GAP = 30_000;
@@ -768,10 +769,12 @@ async function placesOf(folders: Iterable<string | null | undefined>): Promise<v
 }
 
 /** A session folder's real path, its place in its main checkout where it is a linked worktree (`there`, as
- *  `worktree.ts` `holderFinder` finds its project), and its worktree; each folder read once a run. */
-const placeCache = new Map<string, { real: string | null; there: string | null; worktree: IndexedSession['worktree'] }>();
-function placeOf(folder: string | null): { real: string | null; there: string | null; worktree: IndexedSession['worktree'] } {
-  if (folder === null) return { real: null, there: null, worktree: null };
+ *  `worktree.ts` `holderFinder` finds its project), and its worktree; whether it was not there (`away`), so none of
+ *  these could be read; each folder read once a run (`syncTrees` reads one again). */
+type Place = { real: string | null; there: string | null; worktree: IndexedSession['worktree']; away: boolean };
+const placeCache = new Map<string, Place>();
+function placeOf(folder: string | null): Place {
+  if (folder === null) return { real: null, there: null, worktree: null, away: false };
   let place = placeCache.get(folder);
   if (!place) {
     let real: string | null = null;
@@ -782,6 +785,7 @@ function placeOf(folder: string | null): { real: string | null; there: string | 
       real: real !== folder ? real : null,
       there: tree?.linked ? (inside && !inside.startsWith('..') ? path.join(tree.main, inside) : tree.main) : null,
       worktree: tree?.linked ? { main: tree.main, name: treeName({ top: tree.top, branch: readHead(tree.top)?.branch ?? null }) } : null,
+      away: real === null,
     };
     placeCache.set(folder, place);
   }
@@ -791,11 +795,11 @@ function placeOf(folder: string | null): { real: string | null; there: string | 
 /** A session as the index keeps it: with its folder's places, and the words History's search finds it by (its title, ID,
  *  agent, branch, model, worktree, folder, log and kind, as `history.js` `searched` reads a row). */
 function indexRow(session: IndexedSession, name: string): IndexRow {
-  const { real, there, worktree } = placeOf(session.folder);
+  const { real, there, worktree, away } = placeOf(session.folder);
   const kind = session.kind === 'app' && session.agent === 'antigravity' ? 'Antigravity app' : KIND_WORDS[session.kind] ?? '';
   const words = [session.title, session.id, session.agent, name, session.agent === 'antigravity' ? 'agy' : '', session.branch, session.model,
     worktree?.name, session.folder ?? 'Folder unknown', session.log, kind].filter(Boolean).join(' ').toLowerCase();
-  return { ...session, worktree, real, there, words };
+  return { ...session, worktree, real, there, away, words };
 }
 
 /** What a Claude transcript gave when last read (`files.info`). */
@@ -963,12 +967,13 @@ async function codexStamps(): Promise<Map<string, { id: string; stamp: string; s
   return found;
 }
 
-function codexRow(thread: CodexThread, archived: boolean, size: number | null): IndexRow | null {
+/** A thread's row; its log and size those of its rollout found here (`rollout`), else the path Codex gives and none. */
+function codexRow(thread: CodexThread, archived: boolean, rollout: { file: string; size: number } | null): IndexRow | null {
   if (!placed(thread.cwd)) return null;
   return indexRow({
     agent: 'codex', id: thread.id, title: thread.name || thread.preview || '', folder: thread.cwd, branch: thread.gitInfo?.branch || null,
     createdAt: iso((thread.createdAt ?? NaN) * 1000), updatedAt: iso((thread.updatedAt ?? 0) * 1000) ?? new Date(0).toISOString(),
-    size, messages: null, kind: codexKind(thread), archived, parent: thread.parentThreadId || null, log: thread.path || null,
+    size: rollout?.size ?? null, messages: null, kind: codexKind(thread), archived, parent: thread.parentThreadId || null, log: rollout?.file ?? (thread.path || null),
     model: thread.model || null, worktree: null,
   }, 'Codex');
 }
@@ -990,10 +995,13 @@ async function syncCodex(index: SessionIndex, fresh: boolean, heavy: () => void)
   const removed = [...known].filter(([file]) => !seen.has(file)).map(([file, { id }]) => ({ file, id }));
   if (!whole && !changed.length && !removed.length) return;
   // A path Codex gives is matched to a rollout here by its name alone (each holds its time and thread ID): Codex may spell
-  // its home otherwise (through a link). A compressed rollout it gives as its `.jsonl`, which no file here is: no size, as
-  // a `stat` of that path gave none before the index.
-  const byName = new Map([...seen].map(([file, stamp]) => [path.basename(file), stamp]));
-  const sizeOf = (file: string | null | undefined) => (file ? byName.get(path.basename(file))?.size ?? null : null);
+  // its home otherwise (through a link). A compressed rollout it gives as its plain `.jsonl` (`plain_rollout_path`), whose
+  // `.jsonl.zst` is the file here; a plain one beside it is the one Codex reads (`should_skip_compressed_sibling`).
+  const byName = new Map([...seen].map(([file, stamp]) => [path.basename(file), { file, size: stamp.size }]));
+  const rolloutOf = (given: string | null | undefined) => {
+    const name = given ? path.basename(given) : '';
+    return (name && (byName.get(name) ?? (name.endsWith('.jsonl') ? byName.get(`${name}.zst`) : undefined))) || null;
+  };
   const sameRollout = (a: string | null, b: string) => a !== null && path.basename(a) === path.basename(b);
   const rows = index.ids('codex');
   const gone = new Set(removed.map(({ id }) => id));
@@ -1012,7 +1020,7 @@ async function syncCodex(index: SessionIndex, fresh: boolean, heavy: () => void)
     await placesOf(threads.map(({ thread }) => thread.cwd));
     index.tx(() => {
       for (const { thread, archived } of threads) {
-        const row = codexRow(thread, archived, sizeOf(thread.path));
+        const row = codexRow(thread, archived, rolloutOf(thread.path));
         if (row) index.put(row); else index.remove('codex', thread.id);
       }
     });
@@ -1115,7 +1123,7 @@ const indexAt = (file: string): SessionIndex => {
   return index;
 };
 const readings = new Map<string, { running: Promise<void> | null; heavy: boolean; at: number; error: Failure | null }>();
-const treeReadings = new Map<string, { running: Promise<void> | null; at: number }>();
+const treeReadings = new Map<string, { running: Promise<void> | null; at: number; treesAt: number }>();
 
 /**
  * A damaged index (`session-index.ts` `damaged`: corrupt, or not a database) closed and its files deleted, to be built again
@@ -1146,35 +1154,52 @@ async function withIndex<T>(db: string, work: (index: SessionIndex) => T | Promi
 }
 
 /**
- * The rows of sessions in linked worktrees made again where a worktree's name (its branch, `treeName`) is no longer the one
- * they were indexed with, so History's Worktree column and its search follow a branch switched there; at most every
- * `TREE_GAP`, or on Refresh. A folder no longer there keeps its rows as they are (where the session ran).
+ * The places of sessions' folders read again from the rows alone, no session file read: at most every `STAT_GAP`, the rows
+ * of a folder that was not there when they were placed (`away`), once it is there again, so a session indexed while its
+ * worktree was gone (removed, its disk not mounted) comes back into its project's scope with its worktree (a `stat` of
+ * each such folder: 2,201 folders 13 ms); at most every `TREE_GAP`, the rows of sessions in linked worktrees where a
+ * worktree's name (its branch, `treeName`) is no longer the one they were indexed with, so History's Worktree column and
+ * its search follow a branch switched there; both on Refresh. A folder no longer there keeps its rows as they are (where
+ * the session ran).
  */
 function syncTrees(index: SessionIndex, agents: HistoryAgentAsk[], fresh: boolean): Promise<void> {
   let reading = treeReadings.get(index.file);
-  if (!reading) { reading = { running: null, at: 0 }; treeReadings.set(index.file, reading); }
+  if (!reading) { reading = { running: null, at: 0, treesAt: 0 }; treeReadings.set(index.file, reading); }
   if (reading.running) return reading.running;
-  if (!fresh && Date.now() - reading.at < TREE_GAP) return Promise.resolve();
+  if (!fresh && Date.now() - reading.at < STAT_GAP) return Promise.resolve();
+  const trees = fresh || Date.now() - reading.treesAt >= TREE_GAP;
   const own = reading;
   const names = new Map(agents.map(agent => [agent.id, agent.name]));
   own.running = (async () => {
+    // The folders not there when placed, a `stat` each, 64 at once: only those there again are read further.
+    const back = new Set<string>();
+    const away = index.awayFolders();
+    for (let at = 0; at < away.length; at += 64) {
+      const batch = away.slice(at, at + 64);
+      const there = await Promise.all(batch.map(isDirectory));
+      batch.forEach((folder, k) => { if (there[k]) { placeCache.delete(folder); back.add(folder); } });
+    }
+    await placesOf(back);
+    // One whose place still cannot be read (its real path) stays as it is, not written again each pass.
+    for (const folder of back) if (placeOf(folder).away) back.delete(folder);
     const changed = new Set<string>();
     let read = 0;
-    for (const { folder, main, name } of index.linkedFolders()) {
+    for (const { folder, main, name } of trees ? index.linkedFolders() : []) {
       if (changed.has(folder) || !await isDirectory(folder)) continue;
       placeCache.delete(folder);
       const now = placeOf(folder).worktree;
       if (now?.main !== main || now?.name !== name) changed.add(folder);
       if (++read % 8 === 0) await new Promise(resolve => setImmediate(resolve));
     }
-    if (!changed.size) return;
+    if (!changed.size && !back.size) return;
+    const again = ({ real: _real, there: _there, away: _away, words: _words, ...session }: IndexRow) => index.put(indexRow(session, names.get(session.agent) ?? session.agent));
     index.tx(() => {
-      for (const folder of changed) {
-        for (const { real: _real, there: _there, words: _words, ...session } of index.rowsIn(folder)) index.put(indexRow(session, names.get(session.agent) ?? session.agent));
-      }
+      for (const folder of changed) for (const row of index.rowsIn(folder)) again(row);
+      for (const folder of back) if (!changed.has(folder)) for (const row of index.awayIn(folder)) again(row);
     });
   })().catch(error => { if (damaged(error)) rebuild(index, error); }).finally(() => {
     own.at = Date.now();
+    if (trees) own.treesAt = own.at;
     own.running = null;
   });
   return own.running;
@@ -1313,6 +1338,41 @@ async function historyRow(db: string, agent: string, id: string): Promise<IndexR
 }
 
 /**
+ * A Claude session's name, as `claude --resume` lists it, by the SDK's own `renameSession` (a `custom-title` entry appended
+ * to its transcript, `sdk.d.ts:3377-3382`), looked for under the chat's folder first, then in every project folder.
+ */
+async function renameClaudeSession(id: string, title: string, folder: string): Promise<void> {
+  const sdk = await import('@anthropic-ai/claude-agent-sdk');
+  try { await sdk.renameSession(id, title, path.isAbsolute(folder) ? { dir: folder } : {}); }
+  catch (error) { if (!path.isAbsolute(folder)) throw error; await sdk.renameSession(id, title); }
+}
+
+/**
+ * Claude Code's own file rewind (`Query.rewindFiles`, what its `/rewind` restores code by) where no process of the chat
+ * holds the session: Claude Code started on it with no prompt, which resumes it as it stands and finds the file checkpoints
+ * its earlier processes kept (run 2026-12-10 on 2.1.340: `claude-native-035-2026-12-10/probes`). It reaches no model and
+ * runs none of the person's hooks or MCP servers, as Poly's reading of Claude's commands starts it (`providers.ts`); it ends
+ * with the answer.
+ */
+async function claudeRewindFiles(bin: string, folder: string, session: string, checkpoint: string, dryRun: boolean): Promise<import('@anthropic-ai/claude-agent-sdk').RewindFilesResult> {
+  const { query } = await import('@anthropic-ai/claude-agent-sdk');
+  const controller = new AbortController();
+  const silent = (async function* () {
+    await new Promise(resolve => controller.signal.addEventListener('abort', resolve, { once: true }));
+  })() as AsyncIterable<never>;
+  const stream = query({ prompt: silent, options: {
+    cwd: folder, pathToClaudeCodeExecutable: bin, resume: session, enableFileCheckpointing: true,
+    settingSources: ['user', 'project', 'local'], settings: { disableAllHooks: true }, mcpServers: {}, strictMcpConfig: true, abortController: controller,
+  } });
+  try {
+    return await stream.rewindFiles(checkpoint, { dryRun });
+  } finally {
+    controller.abort();
+    stream.close();
+  }
+}
+
+/**
  * Permanently deletes a session through its own CLI at the user's request (none of these CLIs use the Trash):
  * Claude's `deleteSession` (removing its transcript and sub-agent folder, checking its folder's project first and falling
  * back to all projects); Codex's `thread/delete` (removing its rollout and spawned sub-agents); Antigravity's
@@ -1391,7 +1451,7 @@ function providerList(config: Record<string, unknown>, builtins = false): Native
  * Edit writes the same table, another plan of the same provider id included; a plan that is a provider of its own is
  * added. A chat runs on it by choosing one of its models (`provider-catalogue.ts` `codexModel`).
  */
-function makerEdits(action: NonNullable<NativeConfigAction['provider']>, data: ConfigRead, layer: NativeConfigLayer): { edits: { keyPath: string; value: unknown }[]; key: string | null; id: string; list: string | null } {
+function makerEdits(action: NonNullable<NativeConfigAction['provider']>, data: ConfigRead, layer: NativeConfigLayer): { edits: { keyPath: string; value: unknown }[]; key: string | null; id: string; list: string | null; fetched: boolean } {
   if (layer.kind !== 'user') throw new Error('A provider is added in Codex’s user configuration.');
   const raw = data.layers?.find(item => JSON.stringify(item.name) === layer.id)?.config ?? {};
   const tables = (raw.model_providers && typeof raw.model_providers === 'object' ? raw.model_providers : {}) as Record<string, Record<string, unknown>>;
@@ -1415,7 +1475,7 @@ function makerEdits(action: NonNullable<NativeConfigAction['provider']>, data: C
   const edits: { keyPath: string; value: unknown }[] = [];
   for (const [name, given] of Object.entries(option.provider)) if (name !== 'id') edits.push({ keyPath: `${at}.${name}`, value: typeof given === 'string' ? filled(given, fields) : given });
   if (key) edits.push({ keyPath: `${at}.experimental_bearer_token`, value: key });
-  return { edits, key, id, list: makerListText(option) };
+  return { edits, key, id, list: makerListText(option), fetched: Boolean(option.modelCatalogFrom) };
 }
 /**
  * Another of a maker's kept keys (`final-machines/keys.ts`) put where its Save put the one in use: its table's
@@ -1567,8 +1627,9 @@ async function nativeConfig(cwd: string, action?: NativeConfigAction, bin?: stri
     let saved: Saved;
     if (named) {
       // The maker's model list, a file of Poly's own (`makerListFile`), by Codex's own `fs/writeFile`, in place before the
-      // table that a chat would start on it with; gone where the plan gives none. If the configuration's write then fails,
-      // a list this save made goes again. A key never comes back in an error, whatever the CLI's own refusal quotes.
+      // table that a chat would start on it with; gone where the plan gives none, but for a gateway's own catalogue, which
+      // the model list reads (`fetched`, `providers.ts` `readFetchedList`). If the configuration's write then fails, a list
+      // this save made goes again. A key never comes back in an error, whatever the CLI's own refusal quotes.
       const target = makerListFile(named.id);
       const there = fs.existsSync(target);
       try {
@@ -1577,7 +1638,7 @@ async function nativeConfig(cwd: string, action?: NativeConfigAction, bin?: stri
           if (named.list && !there) await client.request('fs/remove', { path: target, recursive: false, force: true }).catch(() => {});
           throw error;
         }
-        if (!named.list && there) await client.request('fs/remove', { path: target, recursive: false, force: true });
+        if (!named.list && !named.fetched && there) await client.request('fs/remove', { path: target, recursive: false, force: true });
       } catch (error) { throw withoutKey(error, named.key); }
     } else saved = await write();
     const after = await read();
@@ -1936,6 +1997,9 @@ const CALLS = {
   // Deletes a session, or archives/unarchives a Codex thread, through its own CLI.
   deleteSession: deleteCliSession,
   archiveSession: archiveCliSession,
+  // A Claude session's name (`engine.ts` `nameSessions`), and Claude Code's own file rewind with no live process of the chat.
+  renameSession: renameClaudeSession,
+  claudeRewindFiles,
   // Codex plugins listed by `@` for a chat's folder.
   plugins: codexPlugins,
   // Reads or grants Codex folder trust on the user's click.

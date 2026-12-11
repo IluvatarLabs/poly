@@ -3,6 +3,32 @@
 All notable changes to Poly are documented in this file.
 Poly follows [Semantic Versioning](https://semver.org/).
 
+## [0.3.5] - 2026-12-10
+
+### Added
+- **MiniMax Dark**, under Dark theme in Settings › Appearance & Keys: a black palette on MiniMax's brand colours, its coral as the accent and the pink-red, purple and blue of its gradient stops, flat, as the syntax and terminal colours.
+- **Chat font size**, under Appearance & Keys › Fonts: the conversation's text on its own (your messages, the replies, the notes among them and what you type), apart from the rest of the window. Until you set it, it is the UI font size's, as before.
+- **18 more agents**: Kimi Code, Qwen Code, MiniMax Code, Qoder CLI, Qoder CLI CN, CodeBuddy Code, MiMo Code, Mistral Vibe, goose, Factory Droid, Auggie, Cline, Muse Code, Command Code, Poolside, OMP, GitLab Duo and Cortex Code, each run over the Agent Client Protocol as its own CLI runs it, with its own installer, sign-in, logo and colour in Settings › Agents and the model menu.
+- **Right-click menus, Split default, and Reload Window.** Clicking Split opens a terminal by default (configurable in Settings › General › Split opens), while right-clicking Split opens the full split menu; toolbar menu buttons (`+`, `⋯`, `More tabs`, `Actions`, `Sort & Display`) open on right-click too; WebKit's context menu appears only in text fields, on pre-selected text, and on images (no stray "Look Up" on buttons or unselected text); terminals get a right-click menu whose Paste keeps focus in the terminal; `Reload Window` joins ⌘K and the Mac View menu, asking before discarding unsaved edits.
+- **Claude `!` shell commands and Stop all sub-agents.** Leading `!` commands in Claude chats run directly in your shell (bash/zsh, falling back from fish) and feed their output to the next turn without hanging on background jobs; the Agents panel's Stop all sub-agents stops running Claude sub-agents via Claude Code's own `stopTask`.
+- **OpenRouter model catalog for Codex.** Where OpenRouter is configured for Codex, Poly fetches OpenRouter's public model catalog as Codex does and lists it under Codex's model menu.
+
+### Changed
+- **Hermes Agent 1.0's own edit modes.** Manual, Accept edits/Auto and Full access pick Hermes 1.0's Default, Accept Edits and Don't Ask (its new `edit_approval_policy` option) as they did 0.19's modes.
+- **The archived Kimi CLI is named.** Where `kimi` is the archived Kimi CLI (1.x) rather than Kimi Code, Settings › Agents says so and offers Kimi Code's installer.
+- **DeepSeek Harness says it needs Node.js 24.9 or later** when it ends without answering, and in its Install window.
+- **MiMo Code's local server.** Like an OpenCode too old for a password, MiMo Code lets any program on the computer read its stored provider keys while a chat runs, as no version of it yet takes a password; Settings › Agents says so once it has run.
+- **Qoder CLI installed with npm signs in with `qodercli login`**, where its own sign-in named Node.js alone.
+- **Every font size moves in half-pixel steps** (UI, Chat, Code and Terminal): 13.5 px and 15.5 px can be chosen.
+- **Native CLI permission modes and plan approval cards.** Each agent's permission menu uses its own CLI's modes, labels, and ⇧Tab order (Claude: Manual, Accept edits, Plan, Bypass permissions, Auto; Codex: its own permission profiles honouring `config.toml` network access and writable folders), carrying the closest non-escalating mode across switches (including leaving OpenCode/Kilo Plan/Ask safely). Plan approval cards offer each CLI's own choices with number keys.
+- **Native Stop, session grants, Codex Send now, and CLI titles.** Stop sends only the CLI's own interrupt without killing the process (offering **Force quit agent** only if a turn hasn't stopped after 10 s); idle shutdown preserves chats holding "for this session" permissions; Codex turn requests no longer time out after 20 s; Send now works in Codex chats (and Claude Code drains its own queued messages at turn end); titles and renames sync to Poly-created Claude and Codex sessions; `/memories` opens the picker in Codex side chats.
+- **Claude code rewind uses Claude Code's own file checkpoints** and restores only files changed by the withdrawn turns, preserving hand edits, other chats' edits, and Redo backups (blocking while another chat runs in the same checkout, and tracking sub-agent file edits).
+
+### Fixed
+- **Idle engine memory (~13 MB lower).** Replaced Node's global `fetch()` in OpenCode/Kilo local server and SITREP calls with `node:http`/`node:https`, avoiding `undici`'s WebAssembly parser allocation (+16 MB RSS regression from 0.3.4).
+- **Sidebar, top-row, History, and reload polish.** Esc on the sidebar selection bar returns keyboard focus; sidebar filtering reveals its first match and restores scroll on clear; the first chat reorder after launch glides; full-view top-row buttons no longer overlap; the browser backup's right panel stays open at narrow widths; History re-places sessions when a missing worktree folder returns and shows Size and Reveal Log for compressed Codex `.jsonl.zst` rollouts; reloading mid-probe no longer leaves WebKit "access control checks" page errors.
+- **Claude bad-key failover and scheduled Full access.** When Claude Code hits a bad provider key, Poly stops retrying after 3 s and switches cleanly to the next configured key (respecting Stop mid-retry); scheduled runs keep Full access when configured.
+
 ## [0.3.4] - 2026-12-10
 
 ### Added

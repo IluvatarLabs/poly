@@ -10,7 +10,8 @@ import {
   type OwnSettings, type PlanStep, type Selection, type SessionMode,
 } from '../contract.ts';
 import { claudeProvider, claudeProviderKey, claudeTurnProvider } from '../final-machines/permissions.ts';
-import { codexModel, makerListFile } from '../final-machines/provider-catalogue.ts';
+import { codexModel, listFetched, makerListFile } from '../final-machines/provider-catalogue.ts';
+import { givenClaudeMode, isApproval, settled } from '../permission-modes.ts';
 import { parse as parseToml } from 'smol-toml';
 import { codexHome } from '../../server/explorer.ts';
 import { harnessAcp, ownPlanPicked } from '../providers.ts';
@@ -42,9 +43,7 @@ export const chosen = (selection: Partial<Selection>, field: (typeof SELECTION_F
 export const sameSelection = (a: Selection, b: Selection): boolean =>
   SELECTION_FIELDS.every(field => chosen(a, field) === chosen(b, field)) && sameOptions(a.options, b.options);
 
-export const givenMode = (selection: Selection): string | null =>
-  (selection.access === 'read' || selection.plan === true ? 'plan'
-    : selection.approval === 'ask' ? 'default' : selection.approval === 'auto' ? 'auto' : selection.approval === 'full' ? 'bypassPermissions' : null);
+export const givenMode = (selection: Selection): string | null => givenClaudeMode(selection);
 
 export function lastOf(end: { status: string; category: string | null } | null): ChatSummary['last'] {
   if (!end) return null;
@@ -53,8 +52,14 @@ export function lastOf(end: { status: string; category: string | null } | null):
   return end.category === 'limit' ? 'limit' : 'failed';
 }
 
+/**
+ * The command of a message to Codex or Claude that opens with `!`, which each runs as a shell command (Codex's screen,
+ * `strip_prefix('!')`; Claude Code's shell mode, the input after its `!`), but not "!" and digits alone as its first word,
+ * Poly's mention of a GitLab merge request (`public/final-compose/mention.js`). Null for any other message and agent.
+ * `public/composer.js` `opensCommand` reads it alike.
+ */
 export const shellOf = (agent: Agent, text: string | null): string | null =>
-  (agent === 'codex' && text?.startsWith('!') && !/^!\d+(?:\s|$)/.test(text) ? text.slice(1) : null);
+  ((agent === 'codex' || agent === 'claude') && text?.startsWith('!') && !/^!\d+(?:\s|$)/.test(text) ? text.slice(1) : null);
 
 // A Codex process on a maker's provider reads that provider's table (its address and key) and its model list once, at its
 // start: one whose table or list changed since (edited or removed) is started again at its chat's next turn, so the turn
@@ -78,8 +83,10 @@ const codexProviderStamps = (id: string): [string, string] => {
     table = hash(own);
     keyless = hash(own && typeof own === 'object' ? { ...own, experimental_bearer_token: undefined } : own);
   } catch { /* An unreadable file: the same stamp while it stays so. */ }
+  // A gateway's catalogue Poly reads (OpenRouter's, `listFetched`) changes as the gateway changes it, not as the person
+  // does: a process keeps the one it started with, as Codex keeps a catalogue it read, and the next process takes the new.
   let list = '';
-  try { const { mtimeMs, size } = fs.statSync(makerListFile(id)); list = `${mtimeMs}:${size}`; } catch { /* No list. */ }
+  if (!listFetched(id)) try { const { mtimeMs, size } = fs.statSync(makerListFile(id)); list = `${mtimeMs}:${size}`; } catch { /* No list. */ }
   const saves = codexSaves.get(id) ?? 0;
   return [`${table}:${list}:${saves}`, `${keyless}:${list}:${saves}`];
 };
@@ -283,7 +290,7 @@ export function derive(records: LogRecord[], withdraw: string | null = null): De
   const goneTurns = new Map<string, { rec: Of<'turn'>; anchor: string | null; refused?: boolean }>();
   const choose = (record: Of<'selection'> | Of<'turn'>) => {
     const { agent, model, effort, access, approval, options, speed, plan } = record;
-    d.selection = { agent, model, effort, access, approval, ...(options ? { options } : {}), ...(speed ? { speed } : {}), ...(plan === true ? { plan } : {}) };
+    d.selection = settled({ agent, model, effort, access, approval, ...(options ? { options } : {}), ...(speed ? { speed } : {}), ...(plan === true ? { plan } : {}) });
     Object.assign(stateOf(d, agent), { model, effort });
     d.options[agent] = options;
   };
@@ -322,7 +329,8 @@ export function derive(records: LogRecord[], withdraw: string | null = null): De
       } else if (record.type === 'turn-end') {
         const was = goneTurns.get(record.turn);
         if (was) {
-          was.anchor = record.anchor ?? null;
+          // What a withdrawn turn is dropped from: its first Codex turn where it ran in two (Send now, `first`).
+          was.anchor = record.first ?? record.anchor ?? null;
           was.refused = record.status === 'failed' && (record.error?.category === 'session-archived' || record.error?.category === 'session-busy');
         }
       }
@@ -538,8 +546,11 @@ export function lackedBy(records: LogRecord[], record: OwnRecord, fork = false):
     const spans = sides.some(Boolean);
     const note = ownItems.find((item): item is Of<'brief'> => item.type === 'brief');
     const opener = ownItems.find((item): item is Of<'message'> => item.type === 'message' && item.role === 'user' && !item.steer);
+    // What a `!` message (by its record, `shell`) gave the session: Codex's items of the commands the person ran in the
+    // turn, each of them; Claude Code's own message of the command (`claude.ts`, `shellTurn`).
     const ran = ownItems.filter((item): item is Of<'step'> => item.type === 'step' && (item.input as { user?: unknown } | null)?.user === true);
-    if (ran.length >= ownItems.filter(item => item.type === 'message' && item.shell).length && ran.length && ran.every(step => shells.has(step.id))) ranHeld.add(turn.turn);
+    if (turn.agent === 'codex' && ran.length >= ownItems.filter(item => item.type === 'message' && item.shell).length && ran.length && ran.every(step => shells.has(step.id))) ranHeld.add(turn.turn);
+    if (turn.agent === 'claude' && opener?.shell && sent(`<bash-input>${opener.text.slice(1).trim()}</bash-input>`)) ranHeld.add(turn.turn);
     const input = spans || sent(note?.text, 'start')
       || (opener?.shell ? ranHeld.has(turn.turn) : opener?.text.trim() ? sent(opener.text) : sent('', 'whole', opener?.images?.length ?? 0)) || sent(turn.words);
     const reply = ownItems.filter((item): item is Of<'message'> => item.type === 'message' && item.role === 'assistant').map(item => replied(item.text)).some(Boolean);
@@ -650,7 +661,7 @@ export function checkSelection(selection: Selection, known: (agent: Agent) => bo
   }
   if (selection.effort !== null && !EFFORTS.includes(selection.effort as string)) throw invalid('Choose a supported effort, or null for the CLI\'s own default.');
   if (selection.access !== 'read' && selection.access !== 'edit') throw invalid('Choose read or edit access.');
-  if (!['cli', 'ask', 'auto', 'full'].includes(selection.approval)) throw invalid('Choose cli, ask, auto or full approval.');
+  if (!isApproval(selection.approval)) throw invalid('Choose cli, manual, edits, auto or full approval, or profile:<id> for a Codex permission profile.');
   const options = selection.options;
   if (options !== undefined && (!options || typeof options !== 'object' || Array.isArray(options) || Object.keys(options).length > 50
     || !Object.entries(options).every(([id, value]) => id.length <= 200 && typeof value === 'string' && value.length <= 1000))) {

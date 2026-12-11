@@ -260,7 +260,7 @@ export class HistoryService {
     });
     // Each folder's project found once for the page (`ProjectService.holderResolver`).
     const holderFor = this.host.holderResolver();
-    const shape = ({ real: _real, there: _there, words: _words, ...session }: IndexRow): HistorySession => {
+    const shape = ({ real: _real, there: _there, away: _away, words: _words, ...session }: IndexRow): HistorySession => {
       const look = session.folder === null ? undefined : reply.looks[session.folder] as { real?: string | null; main?: string | null } | undefined;
       const holder = session.folder === null ? undefined : holderFor(session.folder, look?.real ?? null) ?? (look?.main ? holderFor(look.main) : undefined);
       const chat = held.get(session.id) ?? null;

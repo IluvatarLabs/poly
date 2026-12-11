@@ -117,12 +117,46 @@ export async function editSchedule(task = null, chat = null) {
   const firstOptions = task ? task.options : chat?.selection?.agent === selection.agent ? chat.selection.options : null;
   const seeded = firstOptions && Object.keys(firstOptions).length ? firstOptions : defaultsFor(selection.agent);
   if (isGenericAcp(selection.agent) && seeded) selection.options = { ...seeded };
-  const control = poly.models.control(model, { value: selection, acpOptions: true, modes: true, onChange: value => {
+  // Full access where it is the agent's launch setting (OpenCode's, Kilo's: `AgentInfo.fullLaunch`), in the mode control's
+  // menu as in a chat's. A task holds it once the person picks it here (`picked`); until then, as for a task saved before
+  // tasks held it, each run keeps the chat's own (`engine.ts` `pick`), and the control shows that: the chat the task is
+  // made from, or the chat its runs go to, read now (`readChatFull`); a new chat each run starts without. Nothing the
+  // person did not choose is saved, so an edit of anything else leaves the chat's own setting as it was.
+  const launchFull = id => isGenericAcp(id) && (poly.state.agents || []).find(item => item.id === id)?.fullLaunch === true;
+  let picked = task?.approval ?? null;
+  let chatFull = !task && chat?.selection?.approval === 'full';
+  const withFull = value => {
+    const { approval: _approval, ...rest } = value;
+    const on = picked !== null ? picked === 'full' : chatFull;
+    return launchFull(value.agent) && on ? { ...rest, approval: 'full' } : rest;
+  };
+  selection = withFull(selection);
+  const control = poly.models.control(model, { value: selection, acpOptions: true, modes: true, full: true, onChange: value => {
+    if (value.agent === selection.agent && (value.approval === 'full') !== (selection.approval === 'full')) {
+      picked = value.approval === 'full' ? 'full' : 'cli';
+    }
     // Another agent starts on its Settings picks where "When switching agents" says Settings defaults, as in a chat.
     const fresh = value.agent !== selection.agent && poly.store.get('switch-defaults', 'settings') !== 'cli' ? defaultsFor(value.agent) : null;
-    selection = fresh ? { ...value, options: { ...fresh } } : value;
-    if (fresh) control.set(selection);
+    const next = fresh ? { ...value, options: { ...fresh } } : value;
+    selection = withFull(next);
+    if (fresh || (selection.approval ?? null) !== (next.approval ?? null)) control.set(selection);
   } });
+  const readChatFull = id => {
+    if (picked !== null) return;
+    const shown = () => {
+      const next = withFull(selection);
+      if ((next.approval ?? null) === (selection.approval ?? null)) return;
+      selection = next;
+      control.set(selection);
+    };
+    if (!id) { chatFull = false; shown(); return; }
+    if (chat && id === chat.id && !task) { chatFull = chat.selection?.approval === 'full'; shown(); return; }
+    poly.get(`/api/chats/${enc(id)}?limit=1`).then(answer => {
+      if (values.target !== id || picked !== null) return;
+      chatFull = answer?.chat?.selection?.approval === 'full';
+      shown();
+    }, error => poly.ui.toast(`Couldn't read that chat's Full access. ${error.message}`));
+  };
   const chip = (iconName, label) => el('button', { type: 'button', class: 'schedule-chip', 'aria-haspopup': 'menu' }, iconName ? icon(iconName) : null,
     el('span', { class: 'schedule-chip-label' }, label), icon('chevron-down'));
   const projectChip = chip('folder', '');
@@ -155,7 +189,7 @@ export async function editSchedule(task = null, chat = null) {
       if (mine !== ticket) return;
       chats = [...list.map(item => [item.id, ownLabel(item.title)]), ...(archived ? [[own, ownLabel(archived.title, true)]] : [])];
       if (own && !chats.some(([id]) => id === own)) chats.push([own, ownFirst()]);
-      if (values.target && !chats.some(([id]) => id === values.target)) values.target = '';
+      if (values.target && !chats.some(([id]) => id === values.target)) { values.target = ''; readChatFull(''); }
       chatsFailed = '';
     } catch (error) {
       if (mine !== ticket) return;
@@ -169,10 +203,10 @@ export async function editSchedule(task = null, chat = null) {
       const own = values.project === home ? ownChat : null;
       chats = own ? [[own, ownFirst()]] : [];
       values.target = own || '';
-      paint(); void readChats();
+      paint(); void readChats(); readChatFull(values.target);
     } }))));
-  targetChip.addEventListener('click', () => poly.ui.menu(targetChip, [{ label: 'New chat each run', checked: !values.target, run: () => { values.target = ''; paint(); } },
-    ...(chats.length ? ['-'] : []), ...chats.map(([id, label]) => ({ label, checked: id === values.target, run: () => { values.target = id; paint(); } }))]));
+  targetChip.addEventListener('click', () => poly.ui.menu(targetChip, [{ label: 'New chat each run', checked: !values.target, run: () => { values.target = ''; paint(); readChatFull(''); } },
+    ...(chats.length ? ['-'] : []), ...chats.map(([id, label]) => ({ label, checked: id === values.target, run: () => { values.target = id; paint(); readChatFull(id); } }))]));
   whereChip.addEventListener('click', () => poly.ui.menu(whereChip, [{ label: 'Local', checked: !values.worktree, run: () => { values.worktree = false; paint(); } },
     { label: 'New worktree', checked: values.worktree, run: () => { values.worktree = true; paint(); } }]));
   // Notification options: All runs, Failed runs only, Important updates, and None. Important updates opts in to the
@@ -237,6 +271,7 @@ export async function editSchedule(task = null, chat = null) {
   }
   paint();
   void readChats();
+  readChatFull(values.target);
   const chips = el('div', { class: 'schedule-chips' }, whereChip, projectChip, targetChip, whenChip, model, more, pop);
   try {
     await shell.dialog({ title: task ? 'Edit scheduled task' : 'New scheduled task', className: 'schedule-editor', submit: task ? 'Save' : 'Create',
@@ -246,8 +281,10 @@ export async function editSchedule(task = null, chat = null) {
       onSubmit: async () => {
         if (!name.value.trim()) { name.focus(); throw new Error('Name the task.'); }
         if (!prompt.value.trim()) { prompt.focus(); throw new Error('Write what the agent should do.'); }
+        const { approval: _approval, ...picks } = selection;
         const input = { name: name.value.trim(), prompt: prompt.value, project: values.project, chatId: values.target || null, worktree: values.worktree,
-          ...selection, cadence: cadenceValue(), paused: task?.paused ?? false, notifications: values.notifications };
+          ...picks, ...(launchFull(picks.agent) && picked !== null ? { approval: picked } : {}),
+          cadence: cadenceValue(), paused: task?.paused ?? false, notifications: values.notifications };
         await poly.post(task ? `/api/schedules/${enc(task.id)}/update` : '/api/schedules', input);
         await refreshSchedules();
         return true;

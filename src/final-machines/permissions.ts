@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { CodexClient } from '../codex.ts';
 import { PolyError } from '../contract.ts';
+import { codexApproveForMe } from '../permission-modes.ts';
 import { claudeHome, codexHome } from '../../server/explorer.ts';
 import { askedFields, chosen, codexModel, filled, gatewayGroup, keyGroup, matchAddress, type ClaudeOption } from './provider-catalogue.ts';
 
@@ -61,6 +62,16 @@ export interface StartingPermissions {
   defaultModel?: string | null;
   defaultEffort?: string | null;
   modelEfforts?: Record<string, string>;
+  /** Claude Code: false where a settings file turns its auto mode off (`disableAutoMode`, top level or under `permissions`). */
+  auto?: boolean;
+  /** Claude Code: false where a settings file turns bypass permissions off (`permissions.disableBypassPermissionsMode`). */
+  bypass?: boolean;
+  /** Codex: whether its "Approve for me" is offered, its `guardian_approval` feature on (`experimentalFeature/list`); null not read. */
+  approveForMe?: boolean | null;
+  /** Codex: the person's own permission profiles (`permissionProfile/list`, its built-ins left out), in its order; null not read. */
+  profiles?: { id: string; description: string | null; allowed: boolean }[] | null;
+  /** Codex: whether its requirements allow each built-in profile (`:read-only`, `:workspace`, `:danger-full-access`); null not read. */
+  builtins?: Record<string, boolean> | null;
 }
 
 const MANAGED = '/Library/Application Support/ClaudeCode/managed-settings.json';
@@ -121,6 +132,10 @@ export function claudeStarting(cwd: string | null): StartingPermissions {
       if (e) modelEfforts[modelId] = e;
     }
   }
+  // What Claude Code's own ⇧Tab may reach (code.claude.com/docs/en/permission-modes): auto mode and bypass permissions
+  // unless a settings file turns them off. Any layer's "disable" counts, so that neither is offered where it may be off.
+  const off = (pick: (settings: Record<string, unknown>) => unknown) => parsed.some(({ settings }) => settings && pick(settings) === 'disable');
+  const permissionsOf = (settings: Record<string, unknown>) => (settings.permissions && typeof settings.permissions === 'object' ? settings.permissions as Record<string, unknown> : {});
   return {
     agent: 'claude',
     mode,
@@ -129,6 +144,8 @@ export function claudeStarting(cwd: string | null): StartingPermissions {
     defaultModel,
     defaultEffort,
     ...(Object.keys(modelEfforts).length ? { modelEfforts } : {}),
+    auto: !off(settings => settings.disableAutoMode) && !off(settings => permissionsOf(settings).disableAutoMode),
+    bypass: !off(settings => permissionsOf(settings).disableBypassPermissionsMode),
   };
 }
 
@@ -167,23 +184,66 @@ export async function codexStarting(client: CodexClient, cwd: string | null): Pr
   const config = read.config ?? {};
   const defaultModel = text(config.model);
   const defaultEffort = normalizeEffort(config.model_reasoning_effort);
+  const offered = { approveForMe: await codexApproveForMe(client), ...await codexProfiles(client, cwd) };
+  // A profile named by `default_permissions`, in the words Codex's `/permissions` gives it (`permissions_menu.rs`).
+  const profile = text(config.default_permissions);
+  if (profile) {
+    const auto = config.approvals_reviewer === 'auto_review';
+    const [mode, label] = profile === ':read-only' ? ['read-only', 'Read Only'] : profile === ':danger-full-access' ? ['full', 'Full Access']
+      : profile === ':workspace' ? (auto ? ['auto', 'Approve for me'] : ['ask', 'Ask for approval']) : ['custom', profile];
+    return { agent: 'codex', mode, label, file: read.origins?.default_permissions?.name?.file ?? null, defaultModel, defaultEffort, ...offered };
+  }
   const values = { approval_policy: config.approval_policy, sandbox_mode: config.sandbox_mode, approvals_reviewer: config.approvals_reviewer ?? 'user' };
   if (values.approval_policy === undefined && values.sandbox_mode === undefined) {
-    return { agent: 'codex', mode: null, label: null, file: null, defaultModel, defaultEffort };
+    return { agent: 'codex', mode: null, label: null, file: null, defaultModel, defaultEffort, ...offered };
   }
   const found = Object.entries(CODEX_CHOICES).find(([, choice]) => choice.approval_policy === values.approval_policy
     && choice.sandbox_mode === values.sandbox_mode && choice.approvals_reviewer === values.approvals_reviewer);
   const file = read.origins?.approval_policy?.name?.file ?? read.origins?.sandbox_mode?.name?.file ?? null;
-  return { agent: 'codex', mode: found ? found[0] : 'custom', label: found ? found[1].label : 'Custom (config.toml)', file, defaultModel, defaultEffort };
+  return { agent: 'codex', mode: found ? found[0] : 'custom', label: found ? found[1].label : 'Custom (config.toml)', file, defaultModel, defaultEffort, ...offered };
+}
+
+/**
+ * Codex's permission profiles as its `/permissions` lists them (`permissionProfile/list`, by pages of 100 as its discovery
+ * asks, `tui/src/permission_discovery.rs`): the person's own (its ids that do not begin with `:`), after its built-ins, each
+ * with its description and whether its requirements allow it; and whether they allow each built-in (`builtins`), which
+ * its menu greys out where not ("Disabled by requirements"). Null where Codex cannot list them.
+ */
+async function codexProfiles(client: CodexClient, cwd: string | null): Promise<Pick<StartingPermissions, 'profiles' | 'builtins'>> {
+  try {
+    const profiles: { id: string; description: string | null; allowed: boolean }[] = [];
+    const builtins: Record<string, boolean> = {};
+    let cursor: string | null = null;
+    for (let page = 0; page < 10; page += 1) {
+      const answer: { data?: { id?: unknown; description?: unknown; allowed?: unknown }[]; nextCursor?: string | null } = await client.request('permissionProfile/list', {
+        limit: 100, ...(cursor ? { cursor } : {}), ...(cwd ? { cwd } : {}),
+      });
+      for (const item of answer.data ?? []) {
+        if (typeof item.id !== 'string' || !item.id) continue;
+        if (item.id.startsWith(':')) builtins[item.id] = item.allowed !== false;
+        else profiles.push({ id: item.id, description: typeof item.description === 'string' && item.description.trim() ? item.description.trim() : null, allowed: item.allowed !== false });
+      }
+      cursor = answer.nextCursor ?? null;
+      if (!cursor) break;
+    }
+    return { profiles, builtins };
+  } catch {
+    return { profiles: null, builtins: null };
+  }
 }
 
 /** Codex's starting permissions written into the user's `config.toml` by its own `config/batchWrite`, the three keys
- *  together (each taken out with `null`, Codex's own default). */
+ *  together (each taken out with `null`, Codex's own default), clearing `default_permissions` if set so it does not shadow them. */
 export async function writeCodexStarting(client: CodexClient, choice: string | null): Promise<StartingPermissions> {
   if (choice !== null && !Object.hasOwn(CODEX_CHOICES, choice)) throw new PolyError('invalid', 'Choose one of Codex’s permission settings.');
   const set = choice === null ? null : CODEX_CHOICES[choice];
+  const current = await client.request<ConfigRead>('config/read', { includeLayers: false }).catch(() => null);
+  const clearProfile = current?.config?.default_permissions !== undefined && current.config.default_permissions !== null;
   await client.request('config/batchWrite', {
-    edits: (['approval_policy', 'sandbox_mode', 'approvals_reviewer'] as const).map(key => ({ keyPath: key, value: set ? set[key] : null, mergeStrategy: 'replace' })),
+    edits: [
+      ...(['approval_policy', 'sandbox_mode', 'approvals_reviewer'] as const).map(key => ({ keyPath: key, value: set ? set[key] : null, mergeStrategy: 'replace' })),
+      ...(clearProfile ? [{ keyPath: 'default_permissions', value: null, mergeStrategy: 'replace' }] : []),
+    ],
     reloadUserConfig: true,
   });
   return codexStarting(client, null);

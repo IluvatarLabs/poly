@@ -1,6 +1,6 @@
 // Files implementation: the right-panel Files tab and middle file tabs, loaded lazily by `files.js` on first use.
 import { createEditor, EDITOR_LANGUAGES, languageFor, lineDiff } from '../editor.js';
-import { within, otherFolders, fileIcon, autoSaveOn, UNTITLED_STORE, untitledKey } from '../files.js';
+import { within, otherFolders, fileIcon, autoSaveOn, UNTITLED_STORE, untitledKey, reloading } from '../files.js';
 import { shell, poly as page } from '../core.js';
 
 const IMAGE = /\.(?:png|jpe?g|gif|webp|bmp|ico|avif)$/i;
@@ -3274,9 +3274,14 @@ export function files(poly, kit, seen) {
   // Edits not yet saved and not about to be (a large file's, or any with Auto save off, or kept from another chat, or an
   // untitled document's text the storage could not keep) hold the page, as a browser asks before a page with unsaved
   // changes goes; an untitled document kept comes back after the reload, as VS Code's web hot exit vetoes no unload for
-  // a backed-up one (`browser/workingCopyBackupTracker.ts` `onFinalBeforeShutdown`).
+  // a backed-up one (`browser/workingCopyBackupTracker.ts` `onFinalBeforeShutdown`). Reload Window has asked already
+  // (`files.js` `reloading`).
+  const willPromptUnload = () => !reloading() && Boolean(
+    open.some(doc => doc.dirty && !doc.untitled && (doc.big || !autoSaveOn(poly))) || unsaved.size || untitledUnkept().length,
+  );
+  shell.addUnloadVeto(willPromptUnload);
   window.addEventListener('beforeunload', event => {
-    if (open.some(doc => doc.dirty && !doc.untitled && (doc.big || !autoSaveOn(poly))) || unsaved.size || untitledUnkept().length) event.preventDefault();
+    if (willPromptUnload()) event.preventDefault();
   });
 
   // ---- Folder navigation & built-in Folder Browser tab -----------------------------------------------------------------

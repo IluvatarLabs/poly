@@ -590,6 +590,16 @@ export class ProviderKeys {
   }
 
   /**
+   * Whether `refused` would find a key for a turn refused on `turn` now: another of its provider's keys, not tried in the
+   * chain (`tried`) and not refused as invalid. Reads only; nothing is marked or moved (`src/engine.ts` `keyRetry`).
+   */
+  hasNext(turn: TurnKey, tried: Set<string>): boolean {
+    if (!this.listing()) return false;
+    const list = this.read().groups[turn.group];
+    return Boolean(list?.some(key => key.id === turn.id)) && list!.some(key => key.id !== turn.id && !tried.has(key.id) && triable(key));
+  }
+
+  /**
    * A turn refused for its key (`why`): mark that key out and pick the provider's next key to continue the turn chain:
    * where another chat has already moved the CLI's setting off the refused key, the key it now holds; else the next in the
    * order after it, round to the first; in either case one the chain has not tried (`tried`, the turn, its Continues and

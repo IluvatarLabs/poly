@@ -1,6 +1,6 @@
 // Settings pages, loaded lazily on first use: 8 pages with aliases preserving legacy deep links.
 import { poly, shell } from '../core.js';
-import { THEMES, resolveTheme, button, prefer, mac, macNative } from '../settings.js';
+import { THEMES, resolveTheme, button, prefer, mac, macNative, splitChoices, splitOpens } from '../settings.js';
 import { mediaCapabilities, mediaList, chooseMicrophone } from '../final-media/controls.js';
 import { SOUNDS, test as testNotification, notificationRefusal } from '../notify.js';
 import { agentMark } from '../projects.js';
@@ -172,11 +172,11 @@ function toggle(checked, label, onChange) {
   node.addEventListener('change', () => onChange(node.checked, node));
   return node;
 }
-// Numeric pixel input clamped between `min` and `max`, with a "px" unit suffix.
-function pixels(value, min, max, label, onChange) {
-  const input = el('input', { type: 'number', class: 'input', min: String(min), max: String(max), step: '1', value: String(value), 'aria-label': label });
+// Numeric pixel input clamped between `min` and `max`, in steps of `step` pixels (a font size's are half), with a "px" unit suffix.
+function pixels(value, min, max, label, onChange, step = 1) {
+  const input = el('input', { type: 'number', class: 'input', min: String(min), max: String(max), step: String(step), value: String(value), 'aria-label': label });
   input.addEventListener('change', () => {
-    const next = Math.min(max, Math.max(min, Math.round(Number(input.value) || value)));
+    const next = Math.min(max, Math.max(min, Math.round((Number(input.value) || value) / step) * step));
     input.value = String(next);
     onChange(next);
   });
@@ -500,12 +500,18 @@ function general() {
       return select(SIDE_PLACES, value, next => prefer('side-chat-open', next), 'Open side chats');
     },
   };
+  // What a pane's Split opens on a click, ⌘\ and ⌥⌘\ where the pane would ask (`settings.js` `splitChoices`).
+  const splitOpensRow = {
+    id: 'split-opens', title: 'Split opens', tip: 'What Split opens in a new pane beside a lone tab; right-click Split for the others',
+    keywords: 'split pane button default new terminal chat side browser file open menu right-click',
+    controls: () => select(splitChoices(), splitOpens(), next => prefer('split-opens', next), 'Split opens'),
+  };
   const awake = settings ? {
     id: 'keep-awake', title: 'Keep the Mac awake while an agent works', keywords: 'keep awake sleep caffeinate mac',
     controls: () => toggle(settings.keepAwake, 'Keep the Mac awake while an agent works', checked => saveEngine(rowOf('keep-awake'), { keepAwake: checked })),
   } : null;
   // Chat and window behaviour, then files & storage.
-  return [{ rows: [send, followUp, sidePlacement, plain, output, fullViewRow(), awake].filter(Boolean), note: settings ? null : unreadable('general') },
+  return [{ rows: [send, followUp, sidePlacement, splitOpensRow, plain, output, fullViewRow(), awake].filter(Boolean), note: settings ? null : unreadable('general') },
     { rows: [opener, fileViewers, autoSave, projectlessFolderRow(), storageRow()] }];
 }
 
@@ -1269,9 +1275,9 @@ function agents() {
       id: `agent:${agent.id}`, title: 'Program', label: agent.name,
       hint: () => (!agent.installed || !agent.command ? 'Not found on this host' : version
         ? el('span', { class: 'settings-agent-line' }, cutPath(agent.command), el('span', { class: 'settings-runs-on' }, ` · ${version}`)) : cutPath(agent.command)),
-      warning: oldServerWords(agent),
+      warning: oldServerWords(agent) || archivedWords(agent),
       keywords: `agent program executable path binary install ${agent.id} ${agent.name} ${agent.command || ''} ${version}`,
-      controls: () => [!agent.installed ? installButton(agent) : null, button('Change…', () => changeProgram(agent))],
+      controls: () => [!agent.installed || agent.archived ? installButton(agent) : null, button('Change…', () => changeProgram(agent))],
     };
     const listed = agent.installed ? models.get(agent.id) : null;
     const unticked = new Set(settings.hiddenModels?.[agent.id] || []);
@@ -1280,7 +1286,10 @@ function agents() {
     const ownOffView = ownOff.get(`${settingsHost}:${agent.id}`);
     const listedIds = new Set((listed?.list || []).map(idOf));
     const offCount = (listed?.list?.length || 0) - shownCount + (ownOffView?.disabled || []).filter(id => !listedIds.has(id)).length;
-    const menu = {
+    // Models: only where Manage models… opens its sheet (`manageModels`: a list names a model, or OpenCode's own switch),
+    // or a read failed, said; while it is read, as it was. An agent that reports no model yet has none (its sign-in, above).
+    const manageable = !agent.installed || !listed || listed.loading || listed.pending || listed.list?.length || listed.error || OWN_SWITCH.has(agent.id);
+    const menu = !manageable ? null : {
       id: `menu:${agent.id}`, title: 'Models',
       hint: listed?.list?.length ? `${shownCount} on · ${offCount} off` : listed?.error ? el('span', { title: listed.detail || listed.error }, listed.error) : '',
       keywords: `agent model models menu picker hidden shown on off manage edit turn off ${agent.name}`,
@@ -1312,13 +1321,13 @@ function agents() {
         return host;
       },
     } : null;
-    const signIn = signInRow(agent);
     const provider = agent.kind === 'native' && agent.installed ? providerRow(agent) : null;
     const defined = agent.id === 'codex' && agent.installed ? codexProviderRows() : [];
     const subagentDefault = (agent.id === 'claude' || agent.id === 'codex') && agent.installed ? subagentDefaultsRow(agent) : null;
     const config = !settingsHost ? configRow(agent) : null;
     const keyRow = providersRow(agent);
     const connect = keyRow ? null : connectRow(agent);
+    const signIn = keyRow || connect ? null : signInRow(agent);
     // Another ACP agent's section (OpenCode's, Kilo's, Pi's): its version beside its name, then what a person sets most,
     // its default model, where it starts, its providers and its models; Claude Code's, Codex's and Antigravity's say what
     // they run on beside their names, their rows as before.
@@ -1349,12 +1358,20 @@ function agents() {
     ...groups, ...offered, { rows: [add] }];
 }
 
-// An OpenCode or Kilo whose last process said a version too old for Poly to give its local server a password
-// (`AgentInfo.oldServer`, `src/agent-server.ts`): while a chat runs, any program on the computer can read the provider
-// keys stored with it, which updating ends. Nothing is said until a process of the agent has said its version.
+// An OpenCode or Kilo whose last process said a version too old for Poly to give its local server a password, or a MiMo
+// Code, which no version yet lets have one (`AgentInfo.oldServer`, `src/agent-server.ts`): while a chat runs, any program
+// on the computer can read the provider keys stored with it. Nothing is said until a process of the agent has said its version.
 function oldServerWords(agent) {
   const old = agent.oldServer;
-  return old ? `${old.name} ${old.version} lets any program on this computer read its stored provider keys while a chat runs. Update to ${old.minimum} or later to protect them.` : '';
+  if (!old) return '';
+  const fix = old.minimum ? `Update to ${old.minimum} or later to protect them.` : 'No version of it protects them yet.';
+  return `${old.name} ${old.version} lets any program on this computer read its stored provider keys while a chat runs. ${fix}`;
+}
+// The agent's command is an archived program's, as its last `initialize`'s version says (`AgentInfo.archived`: the Kimi
+// CLI's 1.x `kimi` where Kimi Code's is 2.x), which its maker no longer supports: its own installer replaces it.
+function archivedWords(agent) {
+  const old = agent.archived;
+  return old ? `This is ${old.name} ${old.version}, which its maker has archived and no longer supports. Install ${agent.name} to replace it.` : '';
 }
 
 // Run an agent's official installer (`AgentInfo.install`) in a visible terminal tab (`poly.workbench.terminal`) after
@@ -1362,7 +1379,23 @@ function oldServerWords(agent) {
 const installing = new Set();
 function installButton(agent) {
   if (!agent.install || settingsHost) return null;
-  if (installing.has(agent.id)) return button('Check again', () => shell.readAgents().then(() => draw('agents')).catch(shell.fail));
+  if (installing.has(agent.id)) {
+    const check = button('Check again', async () => {
+      check.disabled = true;
+      try {
+        await poly.post('/api/agents/refresh', { agent: agent.id }).catch(() => {});
+        await shell.readAgents();
+        const fresh = hostAgentsList('').find(item => item.id === agent.id);
+        if (fresh?.installed && !fresh.archived) installing.delete(agent.id);
+        draw('agents');
+      } catch (error) {
+        shell.fail(error);
+      } finally {
+        check.disabled = false;
+      }
+    });
+    return check;
+  }
   const here = poly.state.project && !poly.state.project.connection;
   return button('Install', () => installAgent(agent), { disabled: !here, title: here ? `Runs ${agent.install}` : 'Open a project on this Mac first' });
 }
@@ -1370,7 +1403,8 @@ function installButton(agent) {
  *  new chat's Install for a person with no agent installed (`poly.settings.install`, `final-conversation/no-agent.js`). */
 export async function installAgent(agent) {
   const ok = await shell.dialog({ title: `Install ${agent.name}?`, submit: 'Install', className: 'settings-dialog',
-    body: [el('pre', { class: 'settings-command' }, el('code', null, agent.install)), el('p', { class: 'setting-hint' }, 'Runs in a terminal tab, where you can follow it.')] });
+    body: [el('pre', { class: 'settings-command' }, el('code', null, agent.install)),
+      el('p', { class: 'setting-hint' }, `Runs in a terminal tab, where you can follow it.${agent.needs ? ` ${agent.name} needs ${agent.needs}.` : ''}`)] });
   if (!ok) return false;
   installing.add(agent.id);
   draw('agents');
@@ -1382,18 +1416,25 @@ export async function installAgent(agent) {
 // the command and runs it in a terminal tab (local from Settings, or on the chat's remote machine via `setUpProvider`).
 // Lists documented providers (`agentMakers`) with links to their key pages so the user can paste a key directly into
 // the agent's prompt; Poly writes no config and stores no key for these agents.
+// The command a multi-provider agent's Set up… runs: its reported ACP terminal sign-in (e.g. OMP's `omp acp
+// --acp-terminal-auth`) where distinct from `connect.line`, else `connect`.
+function connectCommand(agent) {
+  const own = agent.signIn?.command && !sameLine(agent.connect.line, agent.signIn.command) ? agent.signIn : null;
+  return own ? { line: own.command, then: own.then || null } : agent.connect;
+}
 function connectRow(agent) {
   if (!agent.connect || !agent.installed || agent.custom || settingsHost) return null;
   const here = poly.state.project && !poly.state.project.connection;
+  const { line } = connectCommand(agent);
   return {
     id: `connect:${agent.id}`, title: 'Provider',
-    keywords: `provider connect key api login ${agent.name} ${agent.connect.line} ${agentMakers(agent.id).map(maker => maker.name).join(' ')}`,
-    controls: () => [refreshButton(agent), button('Set up…', () => connectAgent(agent), { disabled: !here, title: here ? `Runs ${agent.connect.line}` : 'Open a project on this Mac first' })],
+    keywords: `provider connect key api login ${agent.name} ${line} ${agentMakers(agent.id).map(maker => maker.name).join(' ')}`,
+    controls: () => [refreshButton(agent), button('Set up…', () => connectAgent(agent), { disabled: !here, title: here ? `Runs ${line}` : 'Open a project on this Mac first' })],
   };
 }
 async function connectAgent(agent, host = '') {
   await readCatalogue().catch(() => {});
-  const { line, then } = agent.connect;
+  const { line, then } = connectCommand(agent);
   const makers = agentMakers(agent.id);
   const key = makers.length ? `paste your key when ${then ? 'it' : agent.name} asks for it.` : '';
   const hint = then ? ['Runs in a terminal window, where you type ', el('code', null, then), ` in ${agent.name}${key ? ` and ${key}` : '.'}`]
@@ -1434,19 +1475,60 @@ export async function signInAgent(id, connection = null) {
   if (await signInDialog(agent, signIn)) await runSignIn(agent, signIn.command);
 }
 const signInDialog = (agent, signIn) => shell.dialog({ title: `Sign in to ${agent.name}`, submit: 'Run', className: 'settings-dialog',
-  body: [el('pre', { class: 'settings-command' }, el('code', null, signIn.command)), el('p', { class: 'setting-hint' }, 'Runs in a terminal window, where you can follow it.')] });
+  body: [el('pre', { class: 'settings-command' }, el('code', null, signIn.command)), el('p', { class: 'setting-hint' },
+    ...(signIn.then ? ['Runs in a terminal window, where you type ', el('code', null, signIn.then), ` in ${agent.name}.`] : ['Runs in a terminal window, where you can follow it.']))] });
+// Unquotes POSIX shell words (single/double quotes and backslash escapes) so paths with spaces compare cleanly.
+function shellWords(line) {
+  const out = [];
+  const text = String(line || '').trim();
+  for (let i = 0; i < text.length;) {
+    while (i < text.length && /\s/.test(text[i])) i += 1;
+    if (i >= text.length) break;
+    let word = '';
+    while (i < text.length && !/\s/.test(text[i])) {
+      const ch = text[i];
+      if (ch === "'") {
+        i += 1;
+        while (i < text.length && text[i] !== "'") word += text[i++];
+        if (text[i] === "'") i += 1;
+      } else if (ch === '"') {
+        i += 1;
+        while (i < text.length && text[i] !== '"') {
+          if (text[i] === '\\' && i + 1 < text.length) i += 1;
+          word += text[i++];
+        }
+        if (text[i] === '"') i += 1;
+      } else if (ch === '\\' && i + 1 < text.length) {
+        i += 1;
+        word += text[i++];
+      } else {
+        word += text[i++];
+      }
+    }
+    out.push(word);
+  }
+  return out;
+}
+// One line twice: the same unquoted words, the program's path aside (Kimi Code's `terminal-auth` names `/…/bin/kimi login`
+// for its `kimi login`).
+const sameLine = (a, b) => {
+  const norm = line => shellWords(line).map((word, at) => (at ? word : word.split('/').pop()));
+  const x = norm(a);
+  const y = norm(b);
+  return x.length === y.length && x.every((word, at) => word === y[at]);
+};
 function signInRow(agent) {
   const signIn = signInOf(agent);
   if (!signIn?.command || !agent.installed || settingsHost) return null;
-  if (agent.connect && !agent.custom && agent.connect.line === signIn.command) return null;
+  if (agent.connect && !agent.custom && sameLine(agent.connect.line, signIn.command)) return null;
   const here = poly.state.project && !poly.state.project.connection;
   const label = BUTTON_WORDS.test(String(signIn.label || '').trim()) ? `${signIn.label.trim()}…` : 'Sign in…';
   return {
     id: `sign-in:${agent.id}`, title: 'Account',
     keywords: `account sign in signin log in login auth authenticate ${agent.name} ${signIn.command} ${signIn.label || ''}`,
-    controls: () => button(label, async () => {
+    controls: () => [refreshButton(agent), button(label, async () => {
       if (await signInDialog(agent, signIn)) await runSignIn(agent, signIn.command);
-    }, { disabled: !here, title: here ? `Runs ${signIn.command}` : 'Open a project on this Mac first' }),
+    }, { disabled: !here, title: here ? `Runs ${signIn.command}` : 'Open a project on this Mac first' })],
   };
 }
 
@@ -1535,6 +1617,7 @@ export async function manageModels(agent, connection = null, sheet = true) {
   const host = connection || '';
   if (host !== settingsHost && (!host || connectedHosts().some(item => item.id === host))) await chooseHost(host);
   open('agents', `menu:${agent}`);
+  if (!rowOf(`menu:${agent}`)) open('agents', `agent:${agent}`);
   const info = hostAgentsList().find(item => item.id === agent);
   if (!sheet || host !== settingsHost || !info?.installed) return;
   if (!models.get(agent).list?.length) await Promise.resolve(poly.models.read?.(agent, whereOf(agent))).catch(() => {});
@@ -2056,14 +2139,14 @@ async function editModels(agent) {
   const own = OWN_SWITCH.has(agent.id) ? await readOwnOff(agent, host) : null;
   const switched = own && !own.error ? own : null;
   const listed = new Set(list.map(idOf));
-  // Each model's provider: its list's (`provider`, `providerName`), an ACP agent's `<provider>/<model>`, else the agent.
+  // Each model's provider: its list's (`provider`, `providerName`), or, for an OpenCode model turned off (`!row`), its `<provider>/<model>`, else the agent.
   const providerNames = new Map();
   const providerOf = (row, id) => {
     const given = row?.provider;
     const pid = given && typeof given === 'object' ? given.id : typeof given === 'string' ? given : null;
     const pname = (given && typeof given === 'object' ? given.name : null) || row?.providerName || null;
     if (pid || pname) { if (pid && pname) providerNames.set(pid, pname); return pid || pname; }
-    const cut = id.indexOf('/');
+    const cut = !row ? id.indexOf('/') : -1;
     return ownSettings(agent) && cut > 0 ? id.slice(0, cut) : '';
   };
   // A model OpenCode turned off: by the name and provider the engine read for it while it was listed (`names`), else its id.
@@ -2299,7 +2382,7 @@ function appearance() {
     controls: () => pixels(Number(poly.store.get('code-font-size', 13)) || 13, 12, 20, 'Code font size', value => {
       document.dispatchEvent(new CustomEvent('poly-theme', { detail: { codeFontSize: value } }));
       shell.emit('prefs', { key: 'code-font-size' });
-    }),
+    }, 0.5),
   };
   const chatWidth = {
     id: 'chat-width', title: 'Chat content width', tip: 'Can also be overridden per chat from the chat menu',
@@ -2341,7 +2424,7 @@ function prMergeMethod() {
 function terminal() {
   const size = {
     id: 'terminal-font-size', title: 'Font size', keywords: 'terminal font size px shell',
-    controls: () => pixels(Number(poly.store.get('terminal-font-size', 13)) || 13, 10, 24, 'Terminal font size', value => prefer('terminal-font-size', value)),
+    controls: () => pixels(Number(poly.store.get('terminal-font-size', 13)) || 13, 10, 24, 'Terminal font size', value => prefer('terminal-font-size', value), 0.5),
   };
   const meta = {
     id: 'terminal-option-meta', title: 'Option as Meta', keywords: 'terminal option alt meta key shell word',
@@ -2943,7 +3026,8 @@ function appearanceRows() {
       shell.emit('prefs', { key: 'code-font' }); draw('appearance'); tell('Appearance reset');
     }),
   }, { id: 'ui-font-size', title: 'UI font size', section: 'fonts', keywords: 'appearance font size text',
-    controls: () => pixels(Math.max(12, Number(poly.store.get('ui-font-size', 14)) || 14), 12, 24, 'UI font size', value => appearancePreference('ui-font-size', value)),
+    // Drawn again after a change: the chat font size shows the UI font size's while none is set.
+    controls: () => pixels(Math.max(12, Number(poly.store.get('ui-font-size', 14)) || 14), 12, 24, 'UI font size', value => { appearancePreference('ui-font-size', value); draw('appearance'); }, 0.5),
   }, ...['ui', 'content'].map(kind => {
     const title = kind === 'ui' ? 'UI font' : 'Content font';
     return {
@@ -2954,13 +3038,20 @@ function appearanceRows() {
         return input;
       },
     };
-  })];
+  }), {
+    id: 'chat-font-size', title: 'Chat font size', section: 'fonts', keywords: 'appearance font size chat message text conversation reply reading',
+    // The conversation's reading text (`theme.js` `--text-reading`). Until the person sets it, it is the UI font size's, which the control shows.
+    hint: poly.store.get('chat-font-size') === null ? 'Same as UI font size' : '',
+    controls: () => pixels(chatSize(), 12, 24, 'Chat font size', value => { appearancePreference('chat-font-size', value); draw('appearance'); }, 0.5),
+  }];
 }
+// The chat font size shown: the person's, else the UI font size's, which the conversation's text takes until they choose one.
+const chatSize = () => Math.max(12, Number(poly.store.get('chat-font-size')) || Number(poly.store.get('ui-font-size', 14)) || 14);
 function appearancePreference(key, value) {
   prefer(key, value);
   document.dispatchEvent(new CustomEvent('poly-theme', { detail: {} }));
 }
-const SHARED_FONTS = ['ui-font', 'content-font', 'code-font', 'code-font-size', 'ui-font-size'];
+const SHARED_FONTS = ['ui-font', 'content-font', 'chat-font-size', 'code-font', 'code-font-size', 'ui-font-size'];
 function checkColors(colors) {
   if (!colors || typeof colors !== 'object' || Array.isArray(colors)) throw new Error('Invalid theme colors');
   for (const [key, value] of Object.entries(colors)) {

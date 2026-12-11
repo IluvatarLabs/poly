@@ -765,11 +765,6 @@ async function diffOf(folder: GitFolder, filePath: string, against: 'head' | 'st
   return { ...base, diff: diff.slice(0, limit), truncated: result.overflow || diff.length > limit, ...(images ? { images } : {}) };
 }
 
-/** The unified diff of one currently changed file against HEAD. Only a path Git reports as changed is accepted. */
-export function workspaceGitDiff(folder: GitFolder, filePath: string, { limit = 400 * 1024 } = {}) {
-  return diffOf(folder, filePath, 'head', limit);
-}
-
 /** One changed file's unstaged changes (the working tree against the index), or with `staged` its staged ones (the
  *  index against HEAD). An untracked file is all unstaged. */
 export function gitDiff(folder: GitFolder, filePath: string, { staged = false, limit = 400 * 1024 } = {}) {

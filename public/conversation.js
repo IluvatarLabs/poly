@@ -52,11 +52,12 @@ export const copySelection = text => ({
   label: 'Copy', key: '⌘C',
   run: () => navigator.clipboard.writeText(text).catch(() => page.ui.toast('Copy failed', { error: true })),
 });
-// Whether a chat's waiting messages offer Send now (`waitingNode`) while its turn runs (`POST …/send-now`): supported
-// for Claude via Claude Code's send-now request; skipped for Antigravity (keeps steers across cancels) and Codex.
 // Agents whose providers' keys are their own, kept in Settings' key window (`agent-keys.md`): a refused key is that key's.
 const KEYED = new Set(['opencode', 'kilo', 'pi-acp']);
-const SENDS_NOW = new Set(['claude']);
+// Whether a chat's waiting messages offer Send now (`waitingNode`) while its turn runs (`POST …/send-now`): Claude by
+// Claude Code's send-now request, Codex as its screen's Esc sends waiting messages (interrupt, then send them); skipped
+// for Antigravity (keeps steers across cancels).
+const SENDS_NOW = new Set(['claude', 'codex']);
 export const sendsNow = (chat, live = chat?.status === 'running' ? chat.turn : null) => chat?.status === 'running' && SENDS_NOW.has(live?.agent);
 // Whether a chat's summary (`ChatSummary`) says it holds a conversation: not `empty`, and for a chat in its own worktree
 // (never `empty`) a turn that ran or runs.
@@ -655,12 +656,12 @@ function createText(view, base = '', place = null) {
     return null;
   }
   function linkMenu(event, raw, { folder = false } = {}) {
+    if (event.defaultPrevented) return;
     const clean = String(raw || '').trim();
     const target = parseTarget(clean);
     const fail = error => view.fail(error);
     if (target?.kind === 'web') {
       event.preventDefault();
-      event.stopPropagation();
       poly.ui.menu(event, [
         ...(poly.browser?.available ? [{ label: 'Open in browser tab', run: () => Promise.resolve(poly.browser.open({ url: target.url })).catch(fail) }] : []),
         { label: 'Open in default browser', run: () => Promise.resolve(poly.open('browser', { url: target.url })).catch(fail) },
@@ -675,7 +676,6 @@ function createText(view, base = '', place = null) {
       const at = { clientX: event.clientX, clientY: event.clientY };
       const menuFn = view.folderMenu || poly.workbench?.folderMenu;
       event.preventDefault();
-      event.stopPropagation();
       if (menuFn) {
         Promise.resolve(menuFn(resolved)).then(items => { if (items?.length) poly.ui.menu(at, items); }, fail);
       } else {
@@ -694,7 +694,6 @@ function createText(view, base = '', place = null) {
     const answer = menuOf(file.path, file.line ? { line: file.line } : {});
     if (!answer) return;
     event.preventDefault();
-    event.stopPropagation();
     Promise.resolve(answer).then(items => { if (items) poly.ui.menu(at, items); }, fail);
   }
   function clickable(node, action) {
@@ -1156,6 +1155,8 @@ function shineOver(host) {
 const PHASE_WORDS = { reasoning: 'Thinking', responding: 'Writing', tool: 'Running tools', compacting: 'Organizing context' };
 // Shared with side chats (`final-conversation/side.js`) for their status lines.
 export function phaseIn(live, agentName) {
+  // Stop sent (`LiveTurn.stopping`): "Stopping", counted from the Stop, until the CLI ends the turn.
+  if (live.stopping) return { text: 'Stopping', since: live.stopping.since, wait: true };
   const pending = live.requests || [];
   if (pending.length) {
     const since = pending.map(item => item.at).filter(Boolean).sort()[0] || live.lastEventAt || live.startedAt;
@@ -1605,6 +1606,8 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
   // ---- Group log records into turns ---------------------------------------------------------------------------------
   // Persist user-toggled fold/step/plan/diagnostics disclosure state by id for the lifetime of the page across chat switches.
   const opened = new Map();
+  // Turns whose Force quit the person asked for, by id, until the turn ends (`forceQuit`).
+  const quitting = new Set();
   const expandedPrompts = new Set();
   let nodes = new Map();
   let blocks = new Map();
@@ -2320,8 +2323,11 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
   async function signInTo(agent, way) {
     const line = make('pre', 'settings-command');
     line.append(make('code', '', way.command));
-    const ok = await shell.dialog({ title: way.label || `Sign in to ${view.agentName(agent)}`, submit: 'Run', className: 'settings-dialog',
-      body: [line, make('p', 'setting-hint', 'Runs in a terminal tab.')] });
+    const hint = make('p', 'setting-hint');
+    if (way.then) hint.append('Runs in a terminal tab, where you type ', make('code', '', way.then), ` in ${view.agentName(agent)}.`);
+    else hint.textContent = 'Runs in a terminal tab.';
+    const ok = await shell.dialog({ title: way.label && way.label !== 'Sign in' ? way.label : `Sign in to ${view.agentName(agent)}`, submit: 'Run', className: 'settings-dialog',
+      body: [line, hint] });
     if (ok) await poly.workbench.terminal({ command: way.command });
   }
   // Settings' key window at an agent's provider (`poly.settings.editKey`), else Settings' Providers page.
@@ -2417,6 +2423,14 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
     const fork = async () => {
       try { const made = await poly.post(view.chatPath(chat.id, 'fork-conflict'), {}); await poly.openChat(made.id); }
       catch (error) { view.fail(error); }
+    };
+    // Force quit agent: where Stop has not ended the turn `STUCK_MS` later (`LiveTurn.stopping.stuck`), its process ended at
+    // the person's word (`forceQuit`), as T3 Code offers Force stop to an agent "not responding to Stop".
+    const forceQuit = async () => {
+      quitting.add(live.id);
+      render();
+      try { await poly.post(view.chatPath(chat.id, 'force-quit'), { turn: live.id }); }
+      catch (error) { quitting.delete(live.id); render(); view.fail(error); }
     };
     // Retrying a failed native review re-invokes `POST /api/chats/:id/review` rather than a regular send.
     const retry = () => {
@@ -2524,6 +2538,14 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
       if (running) parts.push(...liveTail(live), ...drawItems(trailing, null, null, []));
       if (completed && turn.files.size) parts.push(filesNode(turn, isLast));
     }
+    if (running && live.stopping?.stuck) {
+      const name = view.agentName(live.agent);
+      const asked = quitting.has(live.id);
+      parts.push(noteNode({ role: 'error', text: `${name} isn't responding to Stop.` }, [{
+        label: asked ? 'Force quitting…' : 'Force quit agent', disabled: asked, run: forceQuit,
+        title: `Ends ${name}'s process, and the commands and sub-agents it has running`,
+      }]));
+    }
     if (!completed) {
       if (conflict) parts.push(noteNode({ role: 'error', text: 'This conversation is open in another client (the Codex app, the Codex CLI or an editor), and Codex lets one write to it at a time. Quit that client, then send your message again.' }, session ? [] : [...(idle && !limit ? [{ label: 'Retry', run: retry }] : []), ...(turn.agent === 'codex' ? [{ label: 'Fork chat', run: fork }] : [])]));
       else if (archivedThread) parts.push(noteNode({ role: 'error', text: 'This conversation is archived in Codex.' }, !session && isLast && idle ? [{ label: 'Unarchive and resume', run: unarchive }] : []));
@@ -2581,8 +2603,8 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
     return node;
   }
   // Pending mid-turn message (`ChatSummary.queued`): renders muted under "Waiting" until taken. In Claude chats, hover
-  // actions offer Take back (same as ↑ in the composer) and, when supported (`sendsNow`), Send now (interrupting the
-  // running step to process this message next). Details live in hover tooltips; Send now disables once clicked until the
+  // actions offer Take back (same as ↑ in the composer); in Claude and Codex chats (`sendsNow`), Send now (interrupting
+  // the running step to process this message next). Details live in hover tooltips; Send now disables once clicked until the
   // message record arrives or the request declines.
   function waitingNode(item, takeBack, sendNow) {
     const node = messageNode({ id: item.id, role: 'user', text: item.text, steer: true, at: null });
@@ -3130,10 +3152,10 @@ export function mount(poly) {
   const composer = createComposer(view);
   view.composer = composer;
   log.addEventListener('contextmenu', event => {
-    const selection = window.getSelection();
-    const reply = event.target.closest('.message-reply');
-    if (!reply || !selection?.rangeCount || selection.isCollapsed || !reply.contains(selection.anchorNode) || !reply.contains(selection.focusNode)) return;
-    const text = selection.toString();
+    if (event.defaultPrevented) return;
+    const reply = event.target instanceof Element ? event.target.closest('.message-reply') : null;
+    if (!reply) return;
+    const text = shell.rightClickSelection(event, reply);
     if (!text.trim()) return;
     event.preventDefault();
     poly.ui.menu(event, [copySelection(text), '-', { label: 'Add to chat', run: () => composer.insert(text, true) },
@@ -4249,7 +4271,7 @@ export function mount(poly) {
     },
   });
   poly.commands.register('model.pick', { title: 'Select Model', key: '⌃⇧M', run: () => (here() ? composer.picker.open() : false) });
-  poly.composer = { insert: text => composer.insert(text), fill: text => composer.fill(text), comment: note => composer.comment(note), focus: () => composer.focus(), take: moving => composer.take(moving), holds: chatId => composer.holds(chatId), picker: composer.picker };
+  poly.composer = { insert: text => composer.insert(text), fill: text => composer.fill(text), comment: note => composer.comment(note), focus: () => composer.focus(), take: moving => composer.take(moving), holds: chatId => composer.holds(chatId), picker: composer.picker, memories: chatId => composer.memories(chatId) };
 
   // Export shared page controls (model/effort pickers used in Settings, and `poly.usage` from the composer).
   Object.assign(poly.models, { control: createModelControl(view) });

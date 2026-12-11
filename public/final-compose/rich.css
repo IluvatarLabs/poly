@@ -13,19 +13,19 @@ li.ProseMirror-selectednode { outline: none; }
 li.ProseMirror-selectednode:after { content: ""; position: absolute; left: -32px; right: -2px; top: -2px; bottom: -2px; border: 2px solid var(--focus); pointer-events: none; }
 img.ProseMirror-separator { display: inline !important; border: none !important; margin: 0 !important; }
 
-/* The box: the textarea's own metrics (`chat.css`, `.composer-input`), its text the conversation's Markdown. */
+/* The box: the textarea's own metrics (`chat.css`, `.composer-input`), its text the conversation's reading text and Markdown. */
 .composer-rich {
   min-height: 40px; max-height: var(--composer-max, 40vh); overflow-y: auto; padding: 0 var(--space-1, 4px);
-  outline: none; color: var(--fg); font-size: var(--text-base); line-height: 20px;
+  outline: none; color: var(--fg); font-size: var(--text-reading); line-height: var(--reading-line-close);
 }
 .composer-rich > :first-child { margin-top: 0; }
 .composer-rich > :last-child { margin-bottom: 0; }
 .composer-rich p { margin: 0; }
 .composer-rich[data-empty]::before { content: attr(data-placeholder); position: absolute; color: var(--fg-muted); pointer-events: none; }
 .composer-rich :is(h1, h2, h3) { margin: var(--space-1, 4px) 0; font-weight: var(--weight-bold); line-height: 1.3; color: var(--fg-strong); }
-.composer-rich h1 { font-size: var(--text-heading, 18px); }
-.composer-rich h2 { font-size: var(--text-lg); }
-.composer-rich h3 { font-size: var(--text-base); }
+.composer-rich h1 { font-size: var(--text-reading-heading); }
+.composer-rich h2 { font-size: var(--text-reading-lg); }
+.composer-rich h3 { font-size: var(--text-reading); }
 .composer-rich :is(ul, ol) { margin: 0; padding-left: var(--space-6, 24px); }
 .composer-rich blockquote { margin: 0; padding-left: var(--space-3, 12px); border-left: 2px solid var(--border-strong); color: var(--fg); }
 .composer-rich a { color: var(--link); text-decoration: underline; text-underline-offset: 2px; }

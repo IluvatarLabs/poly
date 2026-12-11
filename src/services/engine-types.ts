@@ -123,6 +123,10 @@ export interface Run {
   sendNext?: string;
   /** The provider's key it runs on, by id, where Poly keeps that provider's keys: its process's (`Proc.key`). */
   key?: TurnKey;
+  /** Stopped explicitly via `stopRun` (including during `keyRetry`'s cancel window), so `keyRefused` will not rotate or continue. */
+  userStopped?: boolean;
+  /** From Stop until the turn ends: marks the Stop unanswered once `STUCK_MS` pass, when Force quit is offered (`engine.ts` `cancel`). */
+  stuck?: NodeJS.Timeout;
 }
 
 export interface Setup {
@@ -175,6 +179,12 @@ export interface Proc {
    *  another the provider keeps, without a Save in Codex's dialog (`codexSaved`), is a key rotation, which never ends work the
    *  process holds (`give`). */
   keyless: string;
+  /**
+   * The person took a choice for this session in it: a "for this session" grant on a card, or the session mode a plan
+   * card set. Each CLI keeps it in this process alone, so a new process would not have it: its idle end waits (`idle`),
+   * and any other end says it went (`give`).
+   */
+  granted?: true;
 }
 
 export type OwnRecord = {

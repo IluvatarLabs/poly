@@ -140,10 +140,14 @@ function fit() {
   const side = sidebarHidden || full || drawer ? 0 : sidebarFull();
   // A pane opened beside the chat closes the panel where the middle has no room for both, the sidebar as it stands or
   // given way; only a pane opened in the chat on screen, not another chat's panes coming on screen. Full view's one
-  // pane is not a change of the panes: coming back from it opens none.
+  // pane is not a change of the panes: coming back from it opens none. Told by the panes' own least, without the room
+  // of the window's controls over them: that room changes as the panel opens or shuts (frame.css: the corner's toggle
+  // leaves the row, the grid's group takes its right padding, measured as the panel shows, core.js `watchBar`), and
+  // read as a pane opened, it shut the panel just opened wherever the panel cannot keep its least beside the panes.
   const chat = poly.state.chatId || null;
-  const grew = !full && chat === leastBefore.chat && least > leastBefore.least;
-  if (!full) leastBefore = { chat, least };
+  const panes = shell.tabs.least({ unfolded: true, controls: false });
+  const grew = !full && chat === leastBefore.chat && panes > leastBefore.least;
+  if (!full) leastBefore = { chat, least: panes };
   // The panel's least: `PANEL_LEAST`, or the person's own narrower width.
   const want = sizes.right ?? START.right;
   const keep = Math.min(want, PANEL_LEAST);
@@ -262,8 +266,10 @@ function makeHeader(node) {
   // Project Run button (first saved action) plus an Actions ⌄ menu when a project defines multiple actions.
   const actionButton = el('button', { type: 'button', class: 'icon-btn', hidden: true }, icon('run'));
   // Show each action's shell command in its tooltip rather than a second line.
+  // Its click and its right-click alike.
+  const actionsMenu = anchor => poly.ui.menu(anchor, (shown().project?.actions || []).map(action => ({ label: action.name, title: action.command, run: () => runAction(action) })));
   const actionList = el('button', { type: 'button', class: 'icon-btn bar-actions', hidden: true, title: 'Project actions', 'aria-label': 'Project actions', 'aria-haspopup': 'menu',
-    onclick: event => poly.ui.menu(event.currentTarget, (shown().project?.actions || []).map(action => ({ label: action.name, title: action.command, run: () => runAction(action) }))) }, icon('chevron-down'));
+    onclick: event => actionsMenu(event.currentTarget), oncontextmenu: event => { event.preventDefault(); actionsMenu(event.currentTarget); } }, icon('chevron-down'));
   // Per-chat-tab button to resume the chat's CLI session in a Poly terminal (distinct from the terminal pane toggle >_).
   const cliButtons = new Set();
   const drawCli = ({ button, chatOf }) => {
@@ -322,7 +328,7 @@ function makeHeader(node) {
     const tipWords = ariaWords;
     rightToggle.setAttribute('aria-label', ariaWords);
     rightToggle.title = badged ? tipWords : titleOf(tipWords, poly.commands.keyLabel('view.right'));
-    hide(terminalToggle, !poly.store.get('bottom-panel-control', true) || !own.project);
+    hide(terminalToggle, !own.project);
     terminalToggle.setAttribute('aria-pressed', String(poly.tabs.kindInView('terminal')));
     for (const item of cliButtons) drawCli(item);
     const project = own.project;
@@ -342,7 +348,8 @@ function makeHeader(node) {
   headers.push(header);
   return header;
 }
-// Holding Option switches a pane's Split button from Split right to Split down.
+// Holding Option switches a pane's Split button from Split right to Split down; its tooltip still says where its menu is
+// (`core.js` `SPLIT_HINT`).
 function holdAlt(held) {
   if (frame.classList.contains('alt-held') === held) return;
   frame.classList.toggle('alt-held', held);
@@ -350,7 +357,7 @@ function holdAlt(held) {
     const label = held ? 'Split down' : 'Split right';
     const key = poly.commands.keyLabel(held ? 'tab.split-down' : 'tab.split-right');
     button.setAttribute('aria-label', label);
-    button.title = titleOf(label, key);
+    button.title = `${titleOf(label, key)} · Right-click for more`;
   }
 }
 window.addEventListener('keydown', event => { if (event.key === 'Alt') holdAlt(true); });

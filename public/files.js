@@ -6,6 +6,8 @@
 // tab for each open file (single click opens a preview tab). Text files open for editing and warn if changed on disk
 // while holding unsaved edits (Compare, Reload, or Save anyway); images and PDFs render natively (images zoom on
 // pinch). Any file can open, inside the project or outside; each chat keeps its own file tabs.
+import { shell } from './core.js';
+
 const trim = value => String(value || '').replace(/\\/g, '/').replace(/\/+$/, '');
 // A path inside `root`, relative to it, or null, by `kit.relative`'s rule (`workbench.js`): no empty part, no `.` or `..`.
 export function within(root, value) {
@@ -67,6 +69,36 @@ const countEverywhere = poly => ({
   files: [...savers].flatMap(saver => saver.list()),
   autoSave: autoSaveOn(poly),
 });
+// Reload Window (`workbench.js` `window.reload`; View › Reload Window): Poly's page loaded again, never an edit lost. In
+// the app the app settles the files first exactly as its Quit does, then loads the page (`PolyApp.swift` `reloadWindow`).
+// In the browser backup the page settles them by the same rule (`UnsavedQuestion.swift` `decide`), by its own count:
+// with Auto save off and files with edits, Save, Don't Save or Cancel; else saved as before; any still not on disk named,
+// Cancel first. Then the page goes, its guard on edits (`final-files/pane.js` `beforeunload`) not asking again.
+let leaving = false;
+let settling = false;
+export const reloading = () => leaving;
+async function reloadPage(poly) {
+  if (settling || leaving) return;
+  settling = true;
+  try {
+    const mac = window.webkit?.messageHandlers?.mac;
+    if (mac) { await mac.postMessage({ action: 'reloadWindow' }); return; }
+    const { files: named, autoSave } = countEverywhere(poly);
+    let lost = [];
+    if (named.length && !autoSave) {
+      const choice = await shell.askToSave(named.map(file => file.name || file.path || 'Untitled'));
+      if (!choice) return;
+      if (choice === 'save') ({ unsaved: lost } = await saveEverywhere({ force: true }));
+    } else ({ unsaved: lost } = await saveEverywhere());
+    const words = lost.slice(0, 10).map(file => [file.name || file.path, file.why].filter(Boolean).join(': ')).join('; ');
+    const body = `${lost.length === 1 ? 'This file could not be saved. Reloading loses its edits' : `These ${lost.length} files could not be saved. Reloading loses their edits`}: ${words}.`;
+    if (lost.length && !(await poly.ui.confirm({ title: 'Reload the window?', body, confirm: 'Reload', danger: true }))) return;
+    leaving = true;
+    location.reload();
+  } finally {
+    settling = false;
+  }
+}
 // Auto save: off by default, matching standard IDE conventions (VS Code `files.autoSave`, Orca `editorAutoSave`).
 // When enabled, a file saves one second after the last edit. Shared across every chat's Files via Settings › General,
 // the file menu, and ⌘K's Toggle Auto Save.
@@ -109,6 +141,8 @@ export function files(poly, kit) {
     saveAll: saveEverywhere,
     // `{ count, files, autoSave }`: how many of them there are now, which, and whether Auto save is on (`files.unsaved`).
     unsaved: () => countEverywhere(poly),
+    // The page loaded again, its files settled first (`reloadPage`).
+    reload: () => reloadPage(poly).catch(say),
     // Auto save set (`on`), or turned over: Settings › General, the file's menu, ⌘K's Toggle Auto Save.
     setAutoSave: on => setAutoSave(poly, typeof on === 'boolean' ? on : !autoSaveOn(poly)),
     // This chat's file tabs whose close would ask about their edits, by name, and that question answered for them all

@@ -19,7 +19,8 @@ import { childProcesses } from './platform/index.ts';
 import type { AgentCommand, AgentSelector, ApprovalChoice, EndedSubagent, FileChange, ServerAuth, StepKind, SubagentRecord } from './contract.ts';
 import { PolyError } from './contract.ts';
 import type { SessionRecord } from './session-records.ts';
-import { harnessAcp, offered, ownPlanPicked, type HarnessAcp } from './providers.ts';
+import { antigravityFull, antigravityMode, levelOf, profileOf } from './permission-modes.ts';
+import { harnessAcp, harnessModes, harnessNeeds, offered, ownPlanPicked, type HarnessAcp } from './providers.ts';
 import { POLY_VERSION } from './version.ts';
 import type { ApprovalAnswer, ApprovalAsk, EventItem, TaskInfo, TurnInput, WorkerCallbacks, WorkerConfig } from './worker-types.ts';
 
@@ -140,13 +141,12 @@ const envOf = (value: unknown): Record<string, string> => Object.fromEntries(Obj
 export function factsOf(init: Initialized): AcpFacts {
   const caps = sessionCaps(init);
   const methods = Array.isArray(init.authMethods) ? init.authMethods : [];
-  // The command Zed's `terminal-auth` names first, whole; else a `terminal` method's arguments after the agent's own program
-  // (Qwen gives its `type` and `args` in `_meta`).
+  // The command Zed's `terminal-auth` names first, whole; else a `terminal` method's arguments after the agent's own program.
   const own = methods.map(method => ({ method, auth: method?._meta?.['terminal-auth'] as { command?: unknown; args?: unknown; env?: unknown; label?: unknown } | undefined }))
     .find(item => text(item.auth?.command));
-  const terminal = methods.find(method => (method?.type ?? method?._meta?.type) === 'terminal' && Array.isArray(method?.args ?? method?._meta?.args));
+  const terminal = methods.find(method => method?.type === 'terminal' && Array.isArray(method?.args));
   const signIn = own ? { command: text(own.auth!.command)!, args: words(own.auth!.args), env: envOf(own.auth!.env), label: text(own.auth!.label) ?? text(own.method.name) ?? 'Sign in' }
-    : terminal ? { args: words(terminal.args ?? terminal._meta?.args), env: envOf(terminal.env), label: text(terminal.name) ?? 'Sign in' } : null;
+    : terminal ? { args: words(terminal.args), env: envOf(terminal.env), label: text(terminal.name) ?? 'Sign in' } : null;
   const meta = init._meta ?? {};
   return {
     version: text(init.agentInfo?.version) ?? text(meta.agentVersion),
@@ -193,14 +193,16 @@ const AGY_TURN_FAILURE_NOTICE = /^\s*(?:\u26a0 (?:UNAUTHENTICATED \(code 401\)|a
 
 /**
  * Poly's permission choice as the agent's own mode id, by its table (`HarnessAcp.modes`): Read only wins, then plan, then
- * the approval asked for; null where the agent has no mode for it (or none was chosen, the CLI's own settings), and its
- * mode is then its own (`picked`), as the chat says once (`src/engine.ts` `modeMissing`).
+ * the approval asked for (legacy `ask` and Codex profiles read as `manual`); null where the agent has no mode for it (or
+ * none was chosen, the CLI's own settings), and its mode is then its own (`picked`), as the chat says once (`src/engine.ts` `modeMissing`).
  */
 export function modeFor(modes: HarnessAcp['modes'] | undefined, input: Pick<TurnInput, 'mode' | 'approvalPolicy' | 'plan'>): string | null {
   if (!modes) return null;
   if (input.mode === 'read') return modes.read ?? null;
   if (input.plan === true) return modes.plan ?? null;
-  if (input.approvalPolicy === 'ask' || input.approvalPolicy === 'auto' || input.approvalPolicy === 'full') return modes[input.approvalPolicy] ?? null;
+  const raw = levelOf('antigravity', input.approvalPolicy);
+  const level = profileOf(raw) ? 'manual' : raw;
+  if (level === 'manual' || level === 'edits' || level === 'auto' || level === 'full') return modes[level] ?? null;
   return null;
 }
 
@@ -216,7 +218,7 @@ export function modeFor(modes: HarnessAcp['modes'] | undefined, input: Pick<Turn
  * changelog (1.5.9) says "`agy acp` now loads your settings and authentication options instead of falling back to defaults".
  */
 function wantsFull(input: Pick<TurnInput, 'mode' | 'approvalPolicy' | 'plan'> & { options?: TurnInput['options'] }, agent?: string): boolean {
-  return input.mode !== 'read' && input.plan !== true && input.approvalPolicy === 'full' && !(agent && ownPlanPicked(agent, input.options));
+  return antigravityFull(input) && !(agent && ownPlanPicked(agent, input.options));
 }
 
 // ---- Antigravity CLI native sub-agent registry & transcripts ----------------------------------------------------------
@@ -837,7 +839,7 @@ class AcpClient extends EventEmitter {
    * session request, and is asked again: its answer is the one returned. An `initialize` that fails is not tried again.
    */
   async initialize(timeout: number): Promise<Initialized> {
-    const init = await this.request<Initialized>('initialize', ACP_INIT_PARAMS, timeout);
+    const init = await this.request<Initialized>('initialize', ACP_INIT_PARAMS, timeout).catch((error: unknown) => { throw this.unmet(error); });
     const { report, again } = afterInitialize(init?.agentInfo, this.start);
     this.server = report;
     if (!again) {
@@ -851,6 +853,17 @@ class AcpClient extends EventEmitter {
     this.server = afterInitialize(second?.agentInfo, again).report;
     heard(this.agent, second);
     return second;
+  }
+
+  /**
+   * An `initialize` whose process ended silently with no words of the agent's (`silent: true`): what its own package says
+   * it needs (`harnessNeeds`), added in plain words, for an agent that ends so where that is unmet (DeepSeek Harness on a
+   * Node.js older than 24.9 ends at once, saying nothing). Spawn failures (`ENOENT`/`EACCES`) and any other error stay as is.
+   */
+  private unmet(error: unknown): unknown {
+    const needs = harnessNeeds(this.agent);
+    if (!needs || this.words() || !(error instanceof Error) || !(error as { silent?: unknown }).silent) return error;
+    return Object.assign(new Error(`${error.message} ${needs}`), { code: (error as { code?: unknown }).code, silent: true });
   }
 
   /** The agent's own words: what it wrote that is not a protocol message, and output it left without a line feed. */
@@ -1275,14 +1288,30 @@ function permissionAsk(id: number | string, params: Record<string, unknown>, cal
     .map(option => option._meta?.['agy.security.warning'] as { title?: unknown; message?: unknown } | undefined)
     .map(item => (typeof item?.message === 'string' && item.message.trim()) || (typeof item?.title === 'string' && item.title.trim()) || '')
     .find(Boolean);
+  // A switch of the session's mode (the protocol's tool kind `switch_mode`, `tool-calls.mdx`), as an agent asks to leave
+  // plan mode with its plan: the plan's card, with the plan the request carries, its text content else its input's
+  // `plan` (as the ACP adapter for Claude Code sends both), and the agent's own choices in its order.
+  const switching = call.kind === 'switch_mode';
   return {
     ...params, toolCall: call,
-    id: String(id), kind: String(call.name ?? call.kind ?? 'tool'),
+    id: String(id), kind: switching ? 'switch_mode' : String(call.name ?? call.kind ?? 'tool'),
+    ...(switching ? { plan: switchPlan(call) } : {}),
     title: typeof call.title === 'string' ? call.title : null,
     description: warning ? warning.slice(0, 512) : null,
     choices: options.map(option => ({ id: option.optionId, kind: CHOICE_KINDS[option.kind], label: String(option.name ?? option.optionId) })),
     defaultDeny: false, note: false, sub,
   };
+}
+
+// The plan a mode switch carries: its text content blocks (`content.mdx`), else its input's `plan`, else none.
+function switchPlan(call: Record<string, unknown>): string {
+  const texts = (Array.isArray(call.content) ? call.content : [])
+    .map(item => (item as { type?: unknown; content?: { type?: unknown; text?: unknown } } | null))
+    .filter(item => item?.type === 'content' && item.content?.type === 'text' && typeof item.content.text === 'string')
+    .map(item => String(item!.content!.text));
+  if (texts.length) return texts.join('\n\n');
+  const input = call.rawInput as { plan?: unknown } | null | undefined;
+  return typeof input?.plan === 'string' ? input.plan : '';
 }
 
 function outcomeOf(answer: ApprovalAnswer, options: PermissionOption[], stopped: boolean): Record<string, unknown> {
@@ -1371,7 +1400,10 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     const pick = input.options?.[selector.id] || undefined;
     if (selector.category === 'model') return input.model || (isAntigravity ? undefined : pick);
     if (isAntigravity && selector.category === 'thought_level') return input.effort || undefined;
-    if (selector.category === 'mode') return modeFor(own.modes, input) ?? (isAntigravity ? undefined : pick);
+    // Its table for the ids this session offers, an earlier version's where its ids differ (Hermes 0.19's legacy modes).
+    if (selector.category === 'mode') {
+      return (isAntigravity ? antigravityMode(input) : modeFor(harnessModes(config.provider, selector.options.map(option => option.value)), input)) ?? (isAntigravity ? undefined : pick);
+    }
     if (selector.category === 'thought_level') return pick ?? (input.effort || undefined);
     return pick;
   };

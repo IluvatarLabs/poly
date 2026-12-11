@@ -10,12 +10,14 @@
    after the traffic lights while the sidebar is hidden; Run, Actions and the terminal toggle at the grid's top right;
    the right panel's toggle alone at the window's top-right corner. The rows
    under them leave them room (the widths core.js measures, `--bar-lead`, `--bar-end`, `--bar-corner`), so they never
-   move as panes split, close or drag. A group with nothing in it takes no room. */
+   move as panes split, close or drag. A group with nothing in it takes no room. The panel is shut for them while it is
+   hidden or full view hides it (styles.css `workspace-full`, an open panel left open): the grid then reaches the
+   window's edge, and its group stands before the corner's toggle, never over it (core.js `leastAt` counts the same). */
 .bar-lead, .bar-end, .bar-corner { position: absolute; top: 0; z-index: 4; display: flex; align-items: center; gap: var(--space-1); height: var(--top); }
 .bar-lead { left: 0; padding: 0 0 0 var(--space-2); }
 .shell.native .bar-lead { left: calc(var(--lights) - var(--space-2)); }
 .bar-end { right: 0; padding: 0 var(--space-2) 0 var(--space-3); }
-.main:has(> #panel-right[hidden]) > .center > .bar-end { right: var(--bar-corner, 0px); padding-right: 0; }
+.main:has(> #panel-right[hidden]) > .center > .bar-end, .shell.workspace-full > .main > .center > .bar-end { right: var(--bar-corner, 0px); padding-right: 0; }
 /* The panel's toggle at the window's own top-right corner, open panel or not, never moving: fixed, as the frame has no
    ancestor of it that would take a fixed box for its own (no transform, filter or containment), so that it can stand in
    the page after Run, Actions and the terminal toggle, in their order for Tab (shell.js `makeHeader`). */
@@ -32,7 +34,7 @@
 .shell.native.sidebar-hidden .pane-row-first, .shell.native.workspace-full .pane-row-first { padding-left: calc(var(--lights) - var(--space-2) + var(--bar-lead, 0px)); }
 .shell:not(.sidebar-hidden):not(.workspace-full) .pane-row-first { padding-left: 0; }
 .pane-row.pane-row-last { padding-right: var(--bar-end, 0px); }
-.main:has(> #panel-right[hidden]) .pane-row.pane-row-last { padding-right: calc(var(--bar-end, 0px) + var(--bar-corner, 0px)); }
+.main:has(> #panel-right[hidden]) .pane-row.pane-row-last, .shell.workspace-full .pane-row.pane-row-last { padding-right: calc(var(--bar-end, 0px) + var(--bar-corner, 0px)); }
 #panel-right > .panel-head { padding-right: calc(var(--bar-corner, 0px) + var(--space-1)); }
 .shell.bar-home #header { padding-left: calc(var(--space-3) + var(--bar-lead, 0px)); padding-right: calc(var(--bar-end, 0px) + var(--bar-corner, 0px)); }
 .shell.native.sidebar-hidden.bar-home #header { padding-left: calc(var(--lights) + var(--bar-lead, 0px)); }

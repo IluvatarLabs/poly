@@ -32,7 +32,7 @@ export interface AgentInfo {
   cycle: 'mode' | 'thought_level';
   /**
    * Where the last process of this agent the engine started said it is an OpenCode or Kilo too old to give its local
-   * server a password (`src/agent-server.ts`): that report; else absent.
+   * server a password, or a MiMo Code (none yet takes one, `src/agent-server.ts`): that report; else absent.
    */
   oldServer?: ServerAuth;
   /**
@@ -41,7 +41,7 @@ export interface AgentInfo {
    * (`agent-options.json`). Antigravity's is the one `src/acp.ts` applies (`modeFor`). Absent for Claude, Codex and an
    * agent with none.
    */
-  modes?: { read?: string; plan?: string; ask?: string; auto?: string; full?: string };
+  modes?: { read?: string; plan?: string; manual?: string; edits?: string; auto?: string; full?: string };
   /** The agent's mode ids that run without asking (Hermes `dont_ask`): the page treats picking one as Full access. */
   fullModes?: string[];
   /** The agent's own terminal resume command, `{session}` where the session id goes, from its own docs or source. */
@@ -52,12 +52,20 @@ export interface AgentInfo {
   prompt?: { image?: boolean; embeddedContext?: boolean };
   /**
    * The agent's own sign-in command, one shell line for a terminal tab: from its last `initialize`'s `authMethods`
-   * (`_meta["terminal-auth"]`, else a `terminal` method's `args`), else its `HARNESSES` connect line; null where none.
-   * Absent for Claude and Codex.
+   * (`_meta["terminal-auth"]`, else a `terminal` method's `args`), else its `HARNESSES` sign-in or connect line (with
+   * `fixed` entries overriding broken `authMethods`), with what to type once that runs (`then`); null where none. Absent
+   * for Claude and Codex.
    */
-  signIn?: { command: string; label: string } | null;
+  signIn?: { command: string; label: string; then?: string } | null;
   /** The `agentInfo.version` of its last `initialize` on this machine (Grok: its `_meta.agentVersion`). */
   version?: string;
+  /**
+   * Where that version is an archived program's that installs the agent's command (the Kimi CLI's 1.x `kimi` for Kimi
+   * Code, `src/providers.ts` `archivedAs`): its name and version; else absent.
+   */
+  archived?: { name: string; version: string };
+  /** What the agent's own package says it needs to run, where its process says nothing of it (DeepSeek Harness's Node.js). */
+  needs?: string;
   /** False where the agent ignores the MCP servers a client gives its session (Pi): Message other chats cannot reach it. */
   clientMcp?: false;
   /**
@@ -69,19 +77,28 @@ export interface AgentInfo {
   fullLaunch?: true;
 }
 /**
- * OpenCode or Kilo, as a process Poly started said it is at `initialize` (`agentInfo`): its name and version, the version
- * from which its own ACP side sends its local server a password, and whether this one does, and so gets one.
+ * OpenCode, Kilo or MiMo Code, as a process Poly started said it is at `initialize` (`agentInfo`): its name and version, the
+ * version from which its own ACP side sends its local server a password (empty where none does yet: MiMo Code), and whether
+ * this one does, and so gets one.
  */
 export interface ServerAuth { name: string; version: string; minimum: string; on: boolean }
 /** An ACP agent added by its command ("Add an agent…"). */
 export interface CustomAgent { id: string; name: string; command: string; args: string[] }
+/** `read`: a chat's Read only as saved before each agent's own modes; read as `permission-modes.ts` `settled` gives it. */
 export type Access = 'read' | 'edit';
 /**
- * `cli`: no permission settings are given, so the CLI runs as the user configured it. `full` (Full access):
- * Codex's `danger-full-access` sandbox with approval `never`, Claude's `bypassPermissions` (its process started with
- * `allowDangerouslySkipPermissions`); Read only (`Access` `read`) still wins over it, as it wins over every approval.
+ * A permission choice, one meaning for every agent, each running it as its own CLI's mode (`permission-modes.ts`), so a
+ * switch carries it as the closest mode and never a more permissive one. `cli`: nothing is given, so the CLI
+ * runs as the user configured it. `manual` asks before edits: Claude Code's `default` (Manual), Codex's Read Only
+ * (`:read-only`, on-request), Antigravity's `default`. `edits` edits the workspace without asking: Claude Code's
+ * `acceptEdits`, Codex's Ask for approval (`:workspace`, on-request), Antigravity's `accept-edits`. `auto` a model
+ * approves: Claude Code's `auto`, Codex's Approve for me (`:workspace` with its `auto_review` reviewer), Antigravity's
+ * `auto`. `full` nothing asks: Claude Code's `bypassPermissions` (its process started with
+ * `allowDangerouslySkipPermissions`), Codex's Full Access (`:danger-full-access`, approval `never`), Antigravity's
+ * `--dangerously-skip-permissions`. `profile:<id>`: one of the person's own Codex permission profiles, which another
+ * agent runs as `manual`. A chat saved before these may read `ask` (`permission-modes.ts` `levelOf`).
  */
-export type Approval = 'cli' | 'ask' | 'auto' | 'full';
+export type Approval = 'cli' | 'manual' | 'edits' | 'auto' | 'full' | `profile:${string}`;
 
 /** What a turn runs with. `model` and `effort` null mean the CLI's own default. */
 export interface Engine {
@@ -126,20 +143,30 @@ export interface EndedSubagent extends SubagentProgress {
 }
 /** A persisted side chat belonging to a chat (on any agent): its own chat id, agent, title, running status, and last activity timestamp. */
 export interface SideChat { id: string; agent: string | null; title: string; status: 'idle' | 'running'; at: string }
+/**
+ * A file a rewind changed (`restore`'s `files`): its absolute path; what it was just before, a file (its `mode`, kept as
+ * `backup`, its name in the rewind's folder), a symbolic link (its `target`) or nothing; and a SHA-256 of what the rewind
+ * left (`link:` and the target for a link), null where it left nothing.
+ */
+export interface RewoundFile { path: string; before: 'file' | 'link' | 'none'; mode?: number; target?: string; backup?: number; after: string | null }
 /** The last rewind of the chat, while it can still be undone (no turn has begun since). */
 export interface Rewound { rewind: string; turn: string; code: boolean; conversation: boolean; at: string }
 /** One point the chat can go back to: a user-initiated turn that has not been withdrawn. */
 export interface Checkpoint {
   turn: string; message: string | null; text: string; at: string; agent: string;
-  /** How many files the turn changed in the chat's folders, from Git (`turnFiles`). */
+  /** How many files the turn changed: in the chat's folders, from Git (`turnFiles`); else the files Claude's edit tools changed. */
   files: number;
-  /** The folders can go back to how they were before this turn (a tree of each changed folder at a turn's start is kept from here on). */
+  /** Code can go back to before this turn: a later turn changed files Claude Code checkpointed, or Git kept a tree of its folder. */
   code: boolean;
   /** The conversation can go back to before this turn: no turn is running, and the turn is not a review or an import. */
   conversation: boolean;
 }
 /** What a rewind would do, returned when requested with `preview`. */
-export interface RewindPreview { files: { path: string; action: 'restore' | 'remove' | 'recreate' }[]; turns: number }
+/**
+ * What a rewind would do: each file it changes, the messages that leave, and, where Claude Code refuses to restore a
+ * session's files (`rewindFiles`'s `canRewind` false), its words for each; the rest goes back without them.
+ */
+export interface RewindPreview { files: { path: string; action: 'restore' | 'remove' | 'recreate' }[]; turns: number; refused?: string[] }
 /** Result of a completed rewind, including the turn's original message for the UI to restore into the composer. */
 export interface RewindAnswer { rewind: string; text: string | null; images: string[]; imageNames: string[] }
 /** At a usage limit, what the chat can do: the exhausted agent and model, when its window resets, and alternative models offered by the same agent. */
@@ -313,7 +340,10 @@ export interface Selection {
   options?: Record<string, string>;
   /** Codex's service tier id as its `model/list` names it (`serviceTiers[].id`), or Claude's `fast` (its `fastMode`); absent or null for the CLI default. */
   speed?: string | null;
-  /** The agent's own plan mode: Codex's `collaborationMode` `plan`, Claude's permission mode `plan` (as Read only gives it); absent means off. */
+  /**
+   * The agent's own plan mode, over the choice in `approval`, which it keeps: Claude Code's permission mode `plan`,
+   * Antigravity's mode `plan`, Codex's `collaborationMode` `plan` (its permissions still `approval`'s); absent means off.
+   */
   plan?: boolean;
 }
 
@@ -407,7 +437,13 @@ export interface Spend {
  * config.toml gives it (`v2/ThreadStartResponse.ts`), as they came; `sandbox` is Codex's own object, kept whole. They
  * are given back to the thread where a turn asks for the CLI's own defaults.
  */
-export interface OwnSettings { model: string; reasoningEffort: string | null; approvalPolicy: unknown; approvalsReviewer: unknown; sandbox: unknown; /** Its `serviceTier`; absent in a record written before it was read. */ serviceTier?: string | null }
+export interface OwnSettings {
+  model: string; reasoningEffort: string | null; approvalPolicy: unknown; approvalsReviewer: unknown; sandbox: unknown;
+  /** Its `serviceTier`; absent in a record written before it was read. */
+  serviceTier?: string | null;
+  /** The permission profile it started in (`activePermissionProfile.id`), given back by id; absent where Codex named none. */
+  profile?: string;
+}
 
 export type RecordBody =
   /** Always record 1. `project` is the folder's absolute path. */
@@ -508,6 +544,12 @@ export type RecordBody =
        * `log-derive.ts` `providerChanged` says.
        */
       ranOn?: string | null;
+      /**
+       * Claude's: the uuid its CLI was given the turn's prompt under, which names Claude Code's own file checkpoint at that
+       * message (`Query.rewindFiles`, rewind's code). Absent for other agents, for a Claude turn with no prompt of Poly's (a
+       * `!` command, one the CLI began), and in older logs, whose Claude turns rewind their code by Git as other agents' do.
+       */
+      checkpoint?: string;
     } & Selection)
   /** The brief sent with this turn, exactly as sent. Written only when `turn.brief` is not `none`. */
   | { type: 'brief'; turn: string; text: string }
@@ -521,7 +563,7 @@ export type RecordBody =
       type: 'message'; id: string; turn: string | null; role: 'user' | 'assistant' | 'error' | 'notice';
       /** A user message sent from another device by Claude Code's Remote Control. */
       origin?: 'remote';
-      /** A user message Codex ran as a `!` command, its text with the `!`. */
+      /** A user message its agent's chat ran as a `!` command (Codex's `thread/shellCommand`, Claude's shell mode), its text with the `!`. */
       shell?: true;
       /**
        * A user message not sent by the user: who sent it, as Claude Code marks it (its `origin`: a plugin's
@@ -636,11 +678,15 @@ export type RecordBody =
       /** The rewind that withdrew it, where a rewind (not an edit) did: one rewind withdraws a turn and every later one, each by its record. */
       by?: string }
   /**
-   * A rewind of the chat to before `turn`: its code (each folder back to its tree at that turn's start) and/or its
-   * conversation (that turn and every later one withdrawn by `rewind` records naming `rewind`). `trees`: each folder's tree
-   * just before the rewind, which its undo puts back.
+   * A rewind of the chat to before `turn`: its code and/or its conversation (that turn and every later one withdrawn by
+   * `rewind` records naming `rewind`). The code: Claude's files by Claude Code's own `rewindFiles` at the turn's
+   * `checkpoint`, every other turn's own files (`turnFiles`) back to their folder's tree at that turn's start
+   * (`rewind-service.ts`). `files`: each file the rewind changed, as it was just before (kept in
+   * `rewinds/<chat id>/<rewind>/<backup>` while Redo can put it back, `files.json` naming each) and as the rewind left it
+   * (`after`, a SHA-256 of its bytes, null where it removed it), so that Redo puts back only what nothing has changed
+   * since. `trees`: an older Poly's rewind, each folder's whole tree just before it; empty now.
    */
-  | { type: 'restore'; rewind: string; turn: string; code: boolean; conversation: boolean; trees: { folder: string; tree: string }[] }
+  | { type: 'restore'; rewind: string; turn: string; code: boolean; conversation: boolean; trees: { folder: string; tree: string }[]; files?: RewoundFile[] }
   /** A rewind undone: its `rewind` records withdraw nothing more, and its folders went back to its `trees`. */
   | { type: 'rewind-undo'; rewind: string }
   /** The user's own notes on the chat, whole; the last one stands. Carried in every switch's note. */
@@ -671,6 +717,11 @@ export type RecordBody =
        * `resumeSessionAt` keeps up to), Codex's turn id (what `thread/revert` drops from, `beforeTurnId`); absent or null where none.
        */
       anchor?: string | null;
+      /**
+       * Codex's first turn id in this turn where it ran in more than one (Send now ends one and goes on in another), which
+       * `thread/revert` drops from; `anchor` is then the last, what a fork keeps up to (`lastTurnId`). Absent otherwise.
+       */
+      first?: string;
     };
 
 /** A record as stored: `seq` counts from 1 in each chat, `at` is UTC in ISO 8601. */
@@ -815,14 +866,18 @@ export interface Engine {
 }
 export interface PendingRequest {
   id: string;
-  /** `plan`: Claude asks to leave plan mode with a plan; `ask.plan` is its text. */
+  /** `plan`: Claude asks to leave plan mode with a plan, or an ACP agent to switch modes (`switch_mode`); `ask.plan` is its text. */
   kind: 'approval' | 'question' | 'plan';
   agent: Agent;
   ask: Record<string, unknown>;
   /** The CLI's own words for the request, where it gives them. */
   title: string | null;
   description: string | null;
-  /** What the CLI offers for this request, in order; an approval always has one of kind `once` and one of kind `deny`. */
+  /**
+   * What the CLI offers for this request, in order; an approval always has one of kind `once` and one of kind `deny`. A
+   * plan's are its CLI's own, in its order: ways to go ahead (Claude's named by the permission mode each sets) and one
+   * of kind `deny`.
+   */
   choices: ApprovalChoice[];
   /** The CLI marks the request to open on its decline: Return does not approve it. */
   defaultDeny: boolean;
@@ -861,6 +916,11 @@ export interface LiveTurn {
   model: string | null;
   /** The CLI waits to try its request again ("Retry in {seconds}s"); absent or null while it does not. */
   retry?: TurnRetry | null;
+  /**
+   * Stop was sent (`since`), and the CLI has not ended the turn yet; `stuck` once `STUCK_MS` have passed so, when the chat
+   * offers Force quit agent (`forceQuit`). Absent while no Stop was sent.
+   */
+  stopping?: { since: string; stuck: boolean };
 }
 
 export interface TurnSummary {
@@ -1956,7 +2016,13 @@ export interface Engine {
    * `unavailable` for a chat whose worktree is missing, or while it is being removed.
    */
   send(chatId: string, input: SendInput): Promise<{ turn: string; duplicate: boolean; steered: boolean; message?: string }>;
+  /** Stop: the CLI's own interrupt, never a kill; its process stays (`LiveTurn.stopping`). */
   stop(chatId: string): void;
+  /**
+   * Force quit agent: the person's own act once a turn has not ended `STUCK_MS` after Stop (`LiveTurn.stopping.stuck`). Ends
+   * the process of that turn, `turn` by its id, and with it all it holds; refused for a turn not stopped or not running now.
+   */
+  forceQuit(chatId: string, turn: string): void;
   /**
    * Cancel a send still marked "Sending…", by its request id. `withdrawn`: it had not reached the agent, and
    * never will (its send answers `cancelled`); `stopped`: it had started a turn or joined the running one, which is
@@ -1970,10 +2036,11 @@ export interface Engine {
    */
   takeBack(chatId: string): Promise<{ taken: { id: string; text: string }[] }>;
   /**
-   * Send now, a waiting message of a Claude turn (`id`, of `ChatSummary.queued`): Claude Code's own Send now, which cuts
-   * the running tool or request and runs the message next in the same turn. Answers Claude Code's `send_now`: `stopped`,
-   * `delivering`, or `nothing_waiting` for one not waiting. Refused `idle` with no turn running, `running` while it stops,
-   * `unavailable` in a turn that is not Claude's.
+   * Send now, a waiting message of a Claude or Codex turn (`id`, of `ChatSummary.queued`), by the CLI's own Send now, the
+   * message running next in the same turn. Claude: Claude Code's `send_now`, which cuts the running tool or request; answers
+   * `stopped`, `delivering`, or `nothing_waiting` for one not waiting. Codex: its screen's Esc while messages wait, the turn
+   * interrupted and every waiting message sent again as one; answers `stopped` or `nothing_waiting`. Refused `idle` with no
+   * turn running, `running` while it stops, `unavailable` in a turn of another agent.
    */
   sendNow(chatId: string, id: string): Promise<{ outcome: 'stopped' | 'delivering' | 'nothing_waiting' }>;
   /** Continue anyway: the turn held by a setup script that did not end with 0 starts its agent. */
@@ -2006,8 +2073,9 @@ export interface Engine {
   /** Stops one piece of background work. */
   stopTask(chatId: string, taskId: string): Promise<void>;
   /** Codex: ends the commands of the chat's thread, or with `sub` those of that sub-agent's; with `agents`, interrupts
-   *  every sub-agent (its app's "Stop all subagents"). */
-  stopAllTasks(chatId: string, options?: { sub?: string; agents?: boolean }): Promise<void>;
+   *  every sub-agent (its app's "Stop all subagents"). Claude, with `agents`: stops each running sub-agent. `agent`: the
+   *  CLI whose process is asked, where the chat has more than one. */
+  stopAllTasks(chatId: string, options?: { sub?: string; agents?: boolean; agent?: Agent }): Promise<void>;
   /** The latest output of a command or a monitor. */
   taskOutput(chatId: string, taskId: string): Promise<{ text: string }>;
   /** A sub-agent's conversation, as its CLI keeps it (`SubagentRecord`); `session`, the chat id of the session of its own it continues in, null where none. */

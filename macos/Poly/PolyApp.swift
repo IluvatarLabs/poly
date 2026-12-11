@@ -25,9 +25,9 @@ struct PolyApp: App {
 
 /// The menu bar. An item of the page's only sends the page its command (`window.polyCommand`), which does what the
 /// same key does there; the page hears the key first, and the menu acts when the page lets the key pass. Those items
-/// show and answer the keys the page gives them (`MenuKeys`). The app keeps zoom, full screen, Close's window, Show
-/// Logs, About Poly and Quit for itself, and Close and Find keep their keys, which never change. Hide, Hide Others,
-/// Show All, Quit, the rest of Edit and the Window menu are the system's.
+/// show and answer the keys the page gives them (`MenuKeys`). The app keeps zoom, full screen, Close's window, Reload
+/// Window, Show Logs, About Poly and Quit for itself, and Close and Find keep their keys, which never change. Hide, Hide
+/// Others, Show All, Quit, the rest of Edit and the Window menu are the system's.
 private struct PolyCommands: Commands {
     let delegate: AppDelegate
     private var bridge: Bridge { delegate.commandBridge }
@@ -94,6 +94,9 @@ private struct PolyCommands: Commands {
             item("Next Sidebar Item", "chat.next")
             Divider()
             item("Command Menu", "palette.open")
+            // Poly's page loaded again, its files settled first as Quit settles them (`reloadWindow`), where Orca's and
+            // Codex's View menus keep Reload; the app's own, so that it reloads a page that has stopped answering.
+            ReloadItem(delegate: delegate)
             Divider()
             Button("Zoom In") { bridge.zoom(1) }.keyboardShortcut("+")
             Button("Zoom Out") { bridge.zoom(-1) }.keyboardShortcut("-")
@@ -127,6 +130,17 @@ private struct PageItem: View {
     var body: some View {
         Button(title) { delegate.commandBridge.command(command) }.keyboardShortcut(bridge.menuKeys[command])
             .disabled(bridge.menuKeys.off.contains(command))
+    }
+}
+
+/// View › Reload Window: runs the app's own reload (so it still reloads a page that has stopped answering), while
+/// reading `MenuKeys` inside `View.body` so shortcut changes in Settings › Shortcuts take effect live.
+private struct ReloadItem: View {
+    let delegate: AppDelegate
+    private var bridge: Bridge { delegate.commandBridge }
+
+    var body: some View {
+        Button("Reload Window") { delegate.reloadWindow() }.keyboardShortcut(bridge.menuKeys["window.reload"])
     }
 }
 
@@ -169,6 +183,7 @@ final class MenuKeys {
         "doc.zoom-in": KeyboardShortcut("=", modifiers: .control),
         "doc.zoom-out": KeyboardShortcut("-", modifiers: .control),
         "doc.zoom-reset": KeyboardShortcut("0", modifiers: .control),
+        "window.reload": nil,
     ]
     private var keys = MenuKeys.table
     /// The commands whose items are disabled, as the page last said (`off`); none until it says.
@@ -541,6 +556,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
+    }
+
+    // MARK: Reload
+
+    /// A reload waiting on the page's files: another meanwhile does nothing.
+    private var reloading = false
+
+    /// View › Reload Window, and ⌘K's (`window.reload`, `public/files.js`): Poly's page loaded again, its files settled
+    /// first exactly as Quit settles them (`settleFiles`), and those it could not save named with Cancel first, so that a
+    /// reload never loses an edit unasked. The engine, its chats and its terminals run on.
+    func reloadWindow() {
+        guard !reloading, bridge.view != nil else { return }
+        reloading = true
+        Task {
+            defer { reloading = false }
+            guard case .go(let lost, _) = await settleFiles(by: "Reloading") else { return }
+            if let lost {
+                activateApp()
+                let alert = NSAlert()
+                alert.messageText = "Reload the window?"
+                alert.informativeText = lost
+                alert.addButton(withTitle: "Cancel")
+                alert.addButton(withTitle: "Reload")
+                guard alert.runModal() == .alertSecondButtonReturn else { return }
+            }
+            bridge.reload()
+        }
     }
 
     /// "Saving N files…" on the window while `savePage` waits on the page, or nothing.

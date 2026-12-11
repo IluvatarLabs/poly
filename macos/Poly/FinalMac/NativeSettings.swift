@@ -130,6 +130,9 @@ extension AppDelegate {
             return (true, nil)
         case "copyDiagnostics":
             return (await copyDiagnosticsAsync(), nil)
+        case "reloadWindow":
+            reloadWindow()
+            return (true, nil)
         default: return (nil, "Unknown Mac action.")
         }
     }

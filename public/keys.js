@@ -62,7 +62,7 @@ const showKeys = () => import('./final-frame/hand.js').then(module => module.sho
 const MENU_COMMANDS = ['settings.open', 'chat.new', 'chat.standalone', 'project.add', 'project.new-folder', 'project.import', 'terminal.new', 'terminal.split', 'view.sidebar',
   'view.right', 'view.bottom', 'view.status-bar', 'terminal.toggle', 'view.activity', 'view.history', 'view.review', 'view.files', 'view.checks',
   'tab.prev', 'tab.next', 'palette.open', 'shortcuts.open', 'nav.back', 'nav.forward', 'chat.prev', 'chat.next', 'tab.new', 'tab.reopen', 'tab.close-others',
-  'doc.zoom-in', 'doc.zoom-out', 'doc.zoom-reset'];
+  'doc.zoom-in', 'doc.zoom-out', 'doc.zoom-reset', 'window.reload'];
 const CODE_KEYS = { Backquote: '`', BracketLeft: '[', BracketRight: ']', Semicolon: ';', Quote: "'", Comma: ',', Period: '.', Slash: '/', Backslash: '\\', Minus: '-', Equal: '=' };
 const NAMED_KEYS = { Enter: 'return', Tab: 'tab', ' ': 'space', Escape: 'escape', Backspace: 'delete', ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right' };
 function menuKey(spec) {

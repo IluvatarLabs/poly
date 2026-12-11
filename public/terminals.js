@@ -524,16 +524,27 @@ export function terminals(poly, kit) {
     if (url.protocol === 'http:' || url.protocol === 'https:') poly.open('browser', { url: url.href }).catch(error => poly.ui.toast(error.message));
   }
 
-  // Add to message, Copy, and Paste in the shell context menu.
+  // The shell's menu, as VS Code's and Orca's terminals have theirs: Add to message, Copy, Paste, Select All; the tab's own
+  // Split right and Split down (core.js `splitTab`, a new shell in a new pane beside); Clear, xterm's own (the scrollback
+  // and the screen but the prompt's line, VS Code's Clear). Add to message and Copy are there off without a selection.
+  // Paste, Select All and Clear leave the keys in the terminal (`focus`), so that Return runs what was pasted there and ⌘C
+  // copies what was selected, even where the message box had them before the right-click.
   function contextMenu(view, event) {
     event.preventDefault();
     if (!view.term) return;
     const selected = view.term.hasSelection() ? view.term.getSelection() : '';
-    const items = [];
-    if (selected.trim()) items.push({ label: 'Add to message', key: poly.commands.keyLabel('terminal.add-to-message'), run: () => addToMessage(selected) });
-    if (selected) items.push({ label: 'Copy', key: '⌘C', run: () => navigator.clipboard.writeText(selected).catch(error => poly.ui.toast(error.message)) });
-    items.push({ label: 'Paste', key: '⌘V', run: () => navigator.clipboard.readText().then(text => { if (text) view.term.paste(text); view.term.focus(); }, error => poly.ui.toast(error.message)) });
-    poly.ui.menu(event, items);
+    const tab = tabs.find(item => item.shell === view.id);
+    const here = () => view.term?.focus();
+    const split = side => ({ label: side === 'down' ? 'Split down' : 'Split right', key: poly.commands.keyLabel(side === 'down' ? 'tab.split-down' : 'tab.split-right'),
+      disabled: !tab, run: () => poly.tabs.split(tab.id, side) });
+    poly.ui.menu(event, [
+      { label: 'Add to message', key: poly.commands.keyLabel('terminal.add-to-message'), disabled: !selected.trim(), run: () => addToMessage(selected) },
+      { label: 'Copy', key: '⌘C', disabled: !selected, run: () => navigator.clipboard.writeText(selected).catch(error => poly.ui.toast(error.message)) },
+      { label: 'Paste', key: '⌘V', focus: here, run: () => navigator.clipboard.readText().then(text => { if (text) view.term.paste(text); here(); }, error => poly.ui.toast(error.message)) },
+      { label: 'Select All', focus: here, run: () => view.term.selectAll() },
+      '-', split('right'), split('down'),
+      '-', { label: 'Clear', focus: here, run: () => view.term.clear() },
+    ]);
   }
   // Insert the selection as a fenced code block (using a fence longer than any backtick run in it). Nothing reaches an
   // agent until the user sends the message.
@@ -624,11 +635,18 @@ export function terminals(poly, kit) {
   const KINDS = new Set(['permission', 'question', 'auth']);
   const ID = /^[A-Za-z0-9_.+-]{1,32}(?:\/[A-Za-z0-9_.+-]{1,32}){0,7}$/;
   // The logo for the program's `app`: each agent with a mark by its program's name, else the agent installed on the chat's
-  // machine whose id or command's name it is.
+  // machine whose id or command's name it is. Names any other program could claim (`cmd`, `pool`, `duo`, `code-acp`) are
+  // left to that fallback.
   const APP_MARKS = { 'claude-code': 'claude', claude: 'claude', codex: 'codex', agy: 'antigravity', antigravity: 'antigravity',
     opencode: 'opencode', kilo: 'kilo', pi: 'pi-acp', 'pi-acp': 'pi-acp', kiro: 'kiro', 'kiro-cli': 'kiro', cursor: 'cursor', 'cursor-agent': 'cursor',
     copilot: 'github-copilot-cli', 'github-copilot-cli': 'github-copilot-cli', hermes: 'hermes', devin: 'devin', grok: 'grok', autohand: 'autohand',
-    junie: 'junie', sigit: 'sigit', dsh: 'dsh' };
+    junie: 'junie', sigit: 'sigit', dsh: 'dsh', kimi: 'kimi-code', 'kimi-code': 'kimi-code', qwen: 'qwen-code', 'qwen-code': 'qwen-code',
+    mcode: 'minimax-code', 'minimax-code': 'minimax-code', qodercli: 'qoder', qoder: 'qoder', qoderclicn: 'qoder-cn', qodercn: 'qoder-cn',
+    'qoder-cn': 'qoder-cn', codebuddy: 'codebuddy-code', 'codebuddy-code': 'codebuddy-code', mimo: 'mimo-code', 'mimo-code': 'mimo-code',
+    vibe: 'mistral-vibe', 'vibe-acp': 'mistral-vibe', 'mistral-vibe': 'mistral-vibe', goose: 'goose', droid: 'factory-droid',
+    'factory-droid': 'factory-droid', auggie: 'auggie', cline: 'cline', muse: 'muse-code', 'muse-code': 'muse-code',
+    'command-code': 'command-code', commandcode: 'command-code', cmdc: 'command-code', poolside: 'poolside', omp: 'omp',
+    'gitlab-duo': 'gitlab-duo', cortex: 'cortex-code', 'cortex-code': 'cortex-code' };
   const markOf = app => {
     if (!app) return null;
     if (Object.hasOwn(APP_MARKS, app)) return APP_MARKS[app];

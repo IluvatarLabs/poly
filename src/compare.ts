@@ -11,6 +11,7 @@ import {
   type CreateChatOptions, type LogRecord, type RecordBody, type Selection, type SendInput,
 } from './contract.ts';
 import { gitIn, workspaceGit } from './git.ts';
+import { isApproval } from './permission-modes.ts';
 import { worktreeStartOf } from './worktree.ts';
 import {
   EFFORTS, IMAGE_NAME, invalid, isDirectory, type ChatEntry, type Meta, type Of, type SendAnswer,
@@ -69,8 +70,7 @@ const shortPromptTitle = (text: string): string => {
 };
 
 const validAccess = (value: unknown): Access | undefined => (value === 'read' || value === 'edit' ? value : undefined);
-const validApproval = (value: unknown): Approval | undefined =>
-  (value === 'cli' || value === 'ask' || value === 'auto' || value === 'full' ? value : undefined);
+const validApproval = (value: unknown): Approval | undefined => (isApproval(value) ? value : undefined);
 
 async function readHeadCommit(folder: string): Promise<string | null> {
   if (!isDirectory(folder)) return null;

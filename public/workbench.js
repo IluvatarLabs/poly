@@ -109,6 +109,9 @@ export function mount(poly) {
   poly.commands.register('files.save-all', { answers: true, run: arg => tree.saveAll(arg) });
   // Reports how many files would be saved now (`{ count }`) for the app's "Saving N files…" status; saves nothing.
   poly.commands.register('files.unsaved', { answers: true, run: () => tree.unsaved() });
+  // Poly's page loaded again, its files settled first as Quit settles them (`files.js` `reloadPage`): ⌘K's Reload Window
+  // and the Mac app's View › Reload Window, where Orca's and Codex's View menus keep Reload, as VS Code's ⌘K has it.
+  poly.commands.register('window.reload', { title: 'Reload Window', run: () => { tree.reload(); return true; } });
   // Auto save on and off, for every chat's Files (`files.js` `autoSaveOn`); `arg` true or false sets it, else turns it over.
   poly.commands.register('files.auto-save', { title: 'Toggle Auto Save', run: arg => tree.setAutoSave(arg) });
   poly.commands.register('file.find-in-files', { title: 'Find in Files', run: () => tree.findInFiles() });

@@ -49,7 +49,7 @@ const EXPECTED_THEMES = [
   'catppuccin-frappe', 'catppuccin-macchiato', 'dark-plus', 'dracula-soft', 'github-dark', 'github-dark-default',
   'github-dark-dimmed', 'github-dark-high-contrast', 'gruvbox-dark-hard', 'gruvbox-dark-medium', 'gruvbox-dark-soft',
   'horizon', 'houston', 'kanagawa-dragon', 'kanagawa-wave', 'laserwave', 'material-theme', 'material-theme-darker',
-  'material-theme-ocean', 'material-theme-palenight', 'min-dark', 'monokai', 'night-owl', 'one-dark-pro',
+  'material-theme-ocean', 'material-theme-palenight', 'min-dark', 'minimax-dark', 'monokai', 'night-owl', 'one-dark-pro',
   'pierre-dark', 'pierre-dark-protanopia-deuteranopia', 'pierre-dark-soft', 'pierre-dark-tritanopia',
   'pierre-dark-vibrant', 'plastic', 'poimandres', 'red', 'rose-pine-moon', 'slack-dark', 'synthwave-84', 'vesper',
   'vitesse-black', 'vitesse-dark',

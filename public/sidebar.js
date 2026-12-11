@@ -1435,12 +1435,16 @@ const scrolling = () => barHeld || performance.now() - wheeled < 100;
 // out, to the top for a whole list drawn again. Positions are layout's (`offsetTop`), so a drop's settling glide
 // (`startFlip`) is not taken for a move. The layout is read only for a redraw, never for a drawing that leaves the page
 // as it is.
-function steady(change) {
-  const top = list.scrollTop;
-  const seen = top > 0 && !scrolling() ? inView(top) : [];
+// `from`, rows noted earlier (`noteView`): put back where they were then, as a filter ends.
+function steady(change, from = null) {
+  const { top, seen } = from || noteView();
   change();
   const to = top + shiftOf(seen);
   if (Math.abs(list.scrollTop - to) >= 0.5) list.scrollTop = to;
+}
+function noteView() {
+  const top = list.scrollTop;
+  return { top, seen: top > 0 && !scrolling() ? inView(top) : [] };
 }
 // A node's place in the list's content, whatever the offset or a transform: the list is its rows' offset parent, or
 // that of a section holding them (`styles.css`, `sidebar.css`).
@@ -1505,6 +1509,24 @@ function shiftOf(seen) {
   }
   return shares.length ? shares.reduce((most, one) => (one.rows > most.rows ? one : most)).moved : first;
 }
+// A filter the person changes (typed, a pill, Activity, Clear) is their own act, so the list may move for it, as T3
+// Code's sidebar search and VS Code's tree filter move theirs: each change shows the first match, the chat Return opens
+// (T3 Code scrolls its first result into view at each new query, `SidebarSearchResultRow`; VS Code reveals the match it
+// focuses, `abstractTree.ts` `applyPattern`), from the list's top, where only its headings stand above it, when it is
+// not wholly in view. The filter's end puts back the rows in view before it began (`steady`); a chat opened meanwhile
+// stays in view (VS Code keeps its focused match revealed, Orca keeps the active row in view as filters clear,
+// `keepActiveRowInView`). `filterDrawn` is the filter the list was last drawn with ('' for none); `unfiltered`, where
+// it stood before.
+let filterDrawn = '';
+let unfiltered = null;
+const filterNow = () => (filtering() ? JSON.stringify([query, tagMatch, generalOnly, [...filters.tags], [...filters.agents], [...filters.states]]) : '');
+function showFirstMatch() {
+  const first = list.querySelector('.chat-row');
+  if (!first) return;
+  const box = list.getBoundingClientRect();
+  const row = first.getBoundingClientRect();
+  if (row.top < box.top - 0.5 || row.bottom > box.bottom + 0.5) list.scrollTop = 0;
+}
 // The list drawn from the state: each group kept or drawn again (`keepGroup`), then put in order (`steady`).
 function render() {
   drawn.clear();
@@ -1512,6 +1534,14 @@ function render() {
   sectionsNext = new Map();
   placing = [];
   const focused = focusOrigin(document.activeElement);
+  // The keys on the selection's bar, given back to the list's row when the bar goes (`roving`), as VS Code's list keeps
+  // its focus as Esc clears the selection; to the same button of a bar drawn again.
+  const onBar = selectionShown?.contains(document.activeElement) ? document.activeElement : null;
+  const listRow = onBar ? focusOrigin(list.querySelector('[data-nav][tabindex="0"]')) : null;
+  // Not while the list is out of the page (History), where it has no place to note or give back.
+  const filter = filterNow();
+  const refiltered = filter !== filterDrawn && list.clientHeight > 0;
+  if (refiltered && !filterDrawn) unfiltered = { ...noteView(), chatId: poly.state.chatId };
   const shared = sharedInputs();
   const pinned = keepGroup(PINNED, pinnedInputs(shared), pinnedGroup);
   // While a filter is active, hide projects that have no matching chats.
@@ -1528,7 +1558,16 @@ function render() {
   nodes.push(...(filtering() && !pinned && !rest.length ? [noMatch()] : rest));
   const plans = [[list, nodes], ...placing].map(([parent, wanted]) => placement(parent, wanted)).filter(plan => plan.how);
   placing = [];
-  if (plans.length) steady(() => plans.forEach(place));
+  const ended = refiltered && !filter ? unfiltered : null;
+  if (plans.length || ended) steady(() => plans.forEach(place), ended);
+  if (refiltered) {
+    filterDrawn = filter;
+    if (filter) showFirstMatch();
+    else {
+      unfiltered = null;
+      if (ended && poly.state.chatId !== ended.chatId) list.querySelector('.chat-row.selected')?.scrollIntoView({ block: 'nearest' });
+    }
+  }
   // While chats are selected their bar takes the sort row's place, inside that row's own box (as Gmail's, Drive's and
   // Finder's selection toolbars take their toolbar's): nothing in the list moves or is covered as it comes and goes.
   const bar = selectionBar();
@@ -1536,6 +1575,7 @@ function render() {
   if (bar) { if (selectionShown?.isConnected) selectionShown.replaceWith(bar); else heading.append(bar); }
   else selectionShown?.remove();
   selectionShown = bar;
+  if (onBar && bar) (bar.querySelector(`[aria-label="${CSS.escape(onBar.getAttribute('aria-label') || '')}"]`) || bar.querySelector('button'))?.focus({ preventScroll: true });
   kept = keeping;
   keeping = null;
   sections = sectionsNext;
@@ -1556,7 +1596,9 @@ function render() {
       }
     }
   }
-  roving(focused);
+  roving(focused || (onBar && !bar ? listRow : null));
+  // No row to give them to (a filter shows none): the sort row's first control, back in the bar's place.
+  if (onBar && !bar && document.activeElement === document.body) sortButton.focus({ preventScroll: true });
   renderHead();
   drawFilter();
   resumeFlips();
@@ -2100,6 +2142,9 @@ function drop(save) {
 }
 // Subtle FLIP settle glide (140 ms) for reordered sidebar rows/groups; tracks active animations by stable key so an
 // intervening `render()` (e.g. `saveOrder` -> `index`) continues each unit's remaining glide smoothly without snapping.
+// A glide's time runs from its first frame, not from the drop: what the drop draws before any frame (the first reorder's
+// switch to Manual order draws every group again, `toManualOrder`) is no part of it. Counted from the drop, with 90
+// projects of 8 chats open that took 100 ms of the 140 in WebKit, and the first reorder after load landed in one frame.
 const prefersReducedMotion = () => Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
 const activeFlips = new Map();
 const FLIP_MS = 140;
@@ -2123,22 +2168,22 @@ function applyFlip(unit, dy, duration) {
 }
 function startFlip(beforeRects, units) {
   if (prefersReducedMotion()) return;
-  const now = performance.now();
   for (const unit of units) {
     const key = unitKey(unit);
     const prevTop = beforeRects.get(unit);
     if (!key || prevTop === undefined) continue;
     const dy = prevTop - unit.getBoundingClientRect().top;
     if (Math.abs(dy) < 0.5) continue;
-    activeFlips.set(key, { dy, start: now, duration: FLIP_MS });
+    activeFlips.set(key, { dy, start: null, duration: FLIP_MS });
     applyFlip(unit, dy, FLIP_MS);
   }
+  requestAnimationFrame(time => { for (const entry of activeFlips.values()) entry.start ??= time; });
 }
 function resumeFlips() {
   if (!activeFlips.size || prefersReducedMotion()) { activeFlips.clear(); return; }
   const now = performance.now();
   for (const [key, entry] of [...activeFlips]) {
-    const dt = now - entry.start;
+    const dt = entry.start === null ? 0 : now - entry.start;
     if (dt >= entry.duration) { activeFlips.delete(key); continue; }
     const eased = 1 - Math.pow(1 - dt / entry.duration, 3);
     const node = findUnitByKey(key);
@@ -3187,7 +3232,8 @@ export function mount() {
   // Anchored list header above `list`: view switcher, Sort & Display, 4 toolbar actions (Activity, Filter popover, Import, Add),
   // single-row Tag strip, and honest Active Filter strip.
   viewSwitch = el('div', { class: 'view-switch', role: 'radiogroup', 'aria-label': 'Group chats' });
-  sortButton = el('button', { type: 'button', class: 'view-sort', title: 'Sort & Display', 'aria-haspopup': 'menu', onclick: event => sortMenu(event.currentTarget) });
+  sortButton = el('button', { type: 'button', class: 'view-sort', title: 'Sort & Display', 'aria-haspopup': 'menu', onclick: event => sortMenu(event.currentTarget),
+    oncontextmenu: event => { event.preventDefault(); sortMenu(event.currentTarget); } });
   activityButton = el('button', { type: 'button', class: 'icon-btn activity-button', 'aria-pressed': 'false', onclick: () => showActivity() }, icon('activity'));
   let suppressFilterOpen = false;
   filterButton = el('button', {

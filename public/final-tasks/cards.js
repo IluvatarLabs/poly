@@ -2,7 +2,7 @@
 const RECOMMENDED = /\s*\(recommended\)\s*$/i;
 const CHANGES_FILES = ['Edit', 'MultiEdit', 'Write', 'NotebookEdit'];
 
-export function cardBuilders(view, { planActions, hooksRead }) {
+export function cardBuilders(view, { planActions, hooksRead, dismissOffer }) {
   const { poly, make, button } = view;
   function hooksCard(request) {
     const card = make('article', 'card');
@@ -90,7 +90,7 @@ export function cardBuilders(view, { planActions, hooksRead }) {
     return row;
   }
 
-  // ---- Approval or Claude plan card ----------------------------------------------------------------------------------
+  // ---- Approval or plan card ----------------------------------------------------------------------------------------
   function approvalCard(request) {
     const ask = request.ask || {};
     const plan = request.kind === 'plan';
@@ -147,10 +147,12 @@ export function cardBuilders(view, { planActions, hooksRead }) {
     cliLine(description);
     // Request body: plan markdown, shell command, file diff, target path, or raw tool input.
     if (plan) {
-      const text = make('div', 'card-plan markdown');
-      view.markdown(text, String(ask.plan || ''));
-      card.append(text);
-      card.append(planActions(String(ask.plan || ''), request.id));
+      if (String(ask.plan || '').trim()) {
+        const text = make('div', 'card-plan markdown');
+        view.markdown(text, String(ask.plan));
+        card.append(text);
+        card.append(planActions(String(ask.plan), request.id));
+      }
     } else if (command) card.append(make('pre', 'card-command', command));
     else if (diff) {
       const pre = make('pre', 'card-diff');
@@ -195,37 +197,56 @@ export function cardBuilders(view, { planActions, hooksRead }) {
       });
     }
     const choices = request.choices || [];
-    const once = choices.find(choice => choice.kind === 'once');
     // Deny and Esc are the agent's one-time refusal: for an ACP agent, the option its request marks `reject_once`, never
     // `reject_always` (the agent's own kinds come with the request, `ask.options`); Claude Code and Codex offer one refusal.
     const acpKind = id => (Array.isArray(ask.options) ? ask.options.find(option => option?.optionId === id)?.kind : undefined);
     const deny = choices.find(choice => choice.kind === 'deny' && acpKind(choice.id) !== 'reject_always');
-    // Digits answer as the CLI's own prompt numbers its choices (Claude Code's "1. Yes", "2. Yes, and don't ask again
-    // for…", "3. No"; Codex's list alike): 1 Allow once, then each row, and Deny the last, past 9 rows the ones that do
-    // not fit taking none. None on a plan, and none where the CLI marks the request to open on its decline, whose prompt
-    // "takes no digit shortcut" (`sdk.d.ts`, `default_to_no`).
-    const numbered = !plan && !request.defaultDeny;
+    // The filled button (⏎): an approval's Allow once; a plan's first choice that goes ahead, the one its CLI's prompt
+    // opens on (Claude Code's "Yes, auto-accept edits", an ACP agent's first option), each in the CLI's words.
+    const once = plan ? choices.find(choice => choice.kind !== 'deny') : choices.find(choice => choice.kind === 'once');
+    // Digits answer as the CLI's own prompt numbers its choices, none past 9. An approval's (Claude Code's "1. Yes",
+    // "2. Yes, and don't ask again for…", "3. No"; Codex's list alike): 1 Allow once, then each row, and Deny the last,
+    // past 9 rows the ones that do not fit taking none. A plan's, its choices in its order (Claude Code's "1. Yes,
+    // auto-accept edits", "2. Yes, manually approve edits", "3. No, keep planning"). None where the CLI marks the request
+    // to open on its decline, whose prompt "takes no digit shortcut" (`sdk.d.ts`, `default_to_no`).
+    const numbered = !request.defaultDeny;
     const rest = choices.filter(choice => choice !== once && choice !== deny);
-    const denyDigit = Math.min(rest.length + 2, 9);
+    const fits = digit => (numbered && digit >= 1 && digit <= 9 ? digit : 0);
+    const denyDigit = fits(plan ? choices.indexOf(deny) + 1 : Math.min(rest.length + 2, 9));
+    const onceDigit = fits(plan ? choices.indexOf(once) + 1 : 1);
+    const rowDigit = (choice, index) => fits(plan ? choices.indexOf(choice) + 1 : index + 2 < denyDigit ? index + 2 : 0);
     const controls = [];
     const take = (choice, allow) => answer(request.id, { allow, ...(choice ? { choice: choice.id } : {}), ...(!allow && note?.value.trim() ? { note: note.value.trim() } : {}) }, [...controls, ...(note ? [note] : [])]);
+    const digitHint = digit => (digit ? [keyHint(String(digit))] : []);
+    const words = choice => { const span = make('span'); span.append(...codeSpans(choice.label)); return span; };
+    // A Claude plan's "3. No, keep planning" is a field in Claude Code ("Tell Claude what to change"): its digit opens the
+    // field rather than refusing at once, ⏎ there keeps planning with the words (or none), and Esc keeps planning at once
+    // (2.1.318's Select: a digit on an empty input row focuses it; an empty submit is its cancel).
+    const noteDigit = plan && noteButton ? denyDigit : 0;
     const denyButton = button('btn card-deny', '', () => take(deny, false));
-    denyButton.append(make('span', '', plan ? 'Keep planning' : 'Deny'), keyHint('Esc'), ...(numbered ? [keyHint(String(denyDigit))] : []));
+    denyButton.append(plan && deny ? words(deny) : make('span', '', 'Deny'), keyHint('Esc'), ...digitHint(noteDigit ? 0 : denyDigit));
+    if (noteDigit) {
+      noteButton.append(keyHint(String(noteDigit)));
+      noteButton.setAttribute('aria-keyshortcuts', String(noteDigit));
+    }
     controls.push(denyButton);
     const allowButton = button('btn btn-primary card-allow', '', () => take(once, true));
-    allowButton.append(make('span', '', plan ? 'Approve' : 'Allow once'), keyHint('⏎'), ...(numbered ? [keyHint('1')] : []));
+    allowButton.append(plan && once ? words(once) : make('span', '', 'Allow once'), keyHint('⏎'), ...digitHint(onceDigit));
     // Every other choice the agent offers is a row of a list above the buttons, in its order, as the CLIs' prompts and
     // Zed's list them: Claude Code's and Codex's lasting ones, an ACP agent's "always" options to allow and to reject
-    // alike. The agent's words, with what it marks in backticks (a rule, a folder, a command's start) as code, and the
-    // row's digit at its end.
+    // alike, a plan's other ways to go ahead. The agent's words, with what it marks in backticks (a rule, a folder, a
+    // command's start, a mode) as code, and the row's digit at its end.
+    const byDigit = new Map();
     const rows = rest.map((choice, index) => {
       const control = button('card-choice', '', () => take(choice, choice.kind !== 'deny'));
-      const words = make('span', 'card-choice-words');
-      words.append(...codeSpans(choice.label || { once: 'Allow once', session: 'Allow this conversation', always: 'Always allow', deny: 'Deny' }[choice.kind] || ''));
-      control.append(words);
-      if (numbered && index + 2 < denyDigit) {
-        control.append(keyHint(String(index + 2)));
-        control.setAttribute('aria-keyshortcuts', String(index + 2));
+      const label = make('span', 'card-choice-words');
+      label.append(...codeSpans(choice.label || { once: 'Allow once', session: 'Allow this conversation', always: 'Always allow', deny: 'Deny' }[choice.kind] || ''));
+      control.append(label);
+      const digit = rowDigit(choice, index);
+      if (digit) {
+        control.append(keyHint(String(digit)));
+        control.setAttribute('aria-keyshortcuts', String(digit));
+        byDigit.set(digit, control);
       }
       controls.push(control);
       return control;
@@ -241,14 +262,13 @@ export function cardBuilders(view, { planActions, hooksRead }) {
     actions.append(make('span', 'spacer'), ...(note ? [note, noteButton] : []), denyButton, allowButton);
     card.append(actions);
     tabbable(controls);
-    const byDigit = [allowButton, ...rows.slice(0, denyDigit - 2), denyButton];
-    if (numbered) {
-      allowButton.setAttribute('aria-keyshortcuts', 'Enter 1');
-      denyButton.setAttribute('aria-keyshortcuts', `Escape ${denyDigit}`);
-    }
+    if (onceDigit) byDigit.set(onceDigit, allowButton);
+    if (denyDigit) byDigit.set(denyDigit, noteDigit ? noteButton : denyButton);
+    allowButton.setAttribute('aria-keyshortcuts', onceDigit ? `Enter ${onceDigit}` : 'Enter');
+    denyButton.setAttribute('aria-keyshortcuts', denyDigit && !noteDigit ? `Escape ${denyDigit}` : 'Escape');
     card.addEventListener('keydown', event => {
       if (event.shiftKey || event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return;
-      // With the card focused, ⏎ allows once unless the CLI marks the request to default to decline.
+      // With the card focused, ⏎ allows once (a plan: its first choice) unless the CLI marks the request to default to decline.
       if (event.key === 'Enter') {
         if (event.target === note) { event.preventDefault(); denyButton.click(); return; }
         if (event.target.closest('button, summary, input, textarea')) return;
@@ -257,7 +277,7 @@ export function cardBuilders(view, { planActions, hooksRead }) {
         return;
       }
       if (!numbered || !/^[1-9]$/.test(event.key) || event.target.closest('input, textarea')) return;
-      const control = byDigit[Number(event.key) - 1];
+      const control = byDigit.get(Number(event.key));
       if (!control) return;
       event.preventDefault();
       control.click();
@@ -537,11 +557,17 @@ export function cardBuilders(view, { planActions, hooksRead }) {
     return { node: card, skip: () => { cancel.click(); return true; }, focus: () => card.querySelector('input, textarea, select')?.focus() };
   }
 
-  // ---- "Implement this plan?" card -----------------------------------------------------------------------------------
-  // Shown beneath Codex's proposed plan (`message.plan`) when a planning turn finishes, until the user's next message or
-  // turn. Non-blocking, so it takes no focus or Esc. Clicking Yes sends "Implement the plan." with `plan: false` (the
-  // engine preserves the rest of the chat's selection in `engine.ts` `pick`, and `composer.js` `adopt` updates the Plan
-  // toggle). Staying in Plan mode is just writing the next message.
+  // ---- Codex's "Implement this plan?" card ---------------------------------------------------------------------------
+  // Codex's own prompt when a Plan-mode turn ends with its proposed plan (`message.plan`), shown until the user's next
+  // message or turn (codex-rs 0.174.0 `tui/src/chatwidget/plan_implementation.rs`): "1. Yes, implement this plan" (Switch
+  // to Default and start coding), "2. Yes, clear context and implement" (a fresh thread with this plan), "3. No, stay in
+  // Plan mode" (Continue planning with the model), the first chosen; Esc goes back, as No. Yes is Codex's own act: it
+  // sends "Implement the plan." in Default mode, `plan: false` (the engine keeps the rest of the chat's selection in
+  // `engine.ts` `pick`, and `composer.js` `adopt` updates the Plan toggle). No closes the prompt (`cards.js`
+  // `dismissOffer`), as Codex closes it. Not offered: 2, which Codex carries out in a fresh thread
+  // (`thread/prepareApprovedPlan`), which a chat would enter with Poly's switch note; its digit answers nothing, so
+  // that each digit does here what it does in Codex. Its other keys go to the message box, where staying in Plan mode
+  // is writing the next message.
   const IMPLEMENT = 'Implement the plan.';
   function autoReviewCard(request) {
     const card = make('article', 'card');
@@ -571,26 +597,54 @@ export function cardBuilders(view, { planActions, hooksRead }) {
     return { node: card };
   }
   function implementCard(request) {
-    const card = make('article', 'card');
+    const card = make('article', 'card plan-card');
+    card.tabIndex = -1;
     card.append(head(request, make('h3', 'card-title', 'Implement this plan?')));
     // The composer's own Plan control is turned off first (its `setPlan`), so that it shows the mode the turn runs in.
-    const yes = button('btn btn-primary', 'Yes, implement this plan', async () => {
+    const yes = button('btn btn-primary card-allow', '', async () => {
       const chatId = poly.state.chatId;
       const requestId = crypto.randomUUID();
       const go = async () => {
-        yes.disabled = true;
+        yes.disabled = no.disabled = true;
         try { await poly.post(view.chatPath(chatId, 'send'), { text: IMPLEMENT, plan: false, requestId }); }
-        catch (error) { yes.disabled = false; view.fail(error, go); }
+        catch (error) { yes.disabled = no.disabled = false; view.fail(error, go); }
       };
-      yes.disabled = true;
+      yes.disabled = no.disabled = true;
       await view.composer.setPlan(false);
       go();
     });
-    tabbable([yes]);
+    yes.append(make('span', '', 'Yes, implement this plan'), keyHint('⏎'), keyHint('1'));
+    yes.title = 'Switch to Default and start coding';
+    yes.setAttribute('aria-keyshortcuts', 'Enter 1');
+    const no = button('btn card-deny', '', () => dismissOffer(request.id));
+    no.append(make('span', '', 'No, stay in Plan mode'), keyHint('Esc'), keyHint('3'));
+    no.title = 'Continue planning with the model';
+    no.setAttribute('aria-keyshortcuts', 'Escape 3');
+    tabbable([no, yes]);
     const actions = make('div', 'card-actions');
-    actions.append(yes);
+    actions.append(make('span', 'spacer'), no, yes);
     card.append(actions);
-    return { node: card };
+    card.addEventListener('keydown', event => {
+      if (event.target.closest('button') && (event.key === 'Enter' || event.key === ' ')) return;
+      const plain = !(event.shiftKey || event.metaKey || event.ctrlKey || event.altKey || event.isComposing);
+      if (plain && event.key === 'Enter') {
+        event.preventDefault();
+        yes.click();
+        return;
+      }
+      if (plain && /^[1-9]$/.test(event.key)) {
+        event.preventDefault();
+        if (event.key === '1') yes.click();
+        else if (event.key === '3') no.click();
+        return;
+      }
+      // Anything typed or pasted while it has the focus starts the next message, as before it took the focus: a character
+      // (with Shift or Option too), an input method's keys, ⌘V or Ctrl+V.
+      const command = event.metaKey || event.ctrlKey;
+      if ((event.key.length === 1 && !command) || event.isComposing || event.keyCode === 229 || event.key === 'Dead'
+        || (command && !event.altKey && event.key.toLowerCase() === 'v')) view.composer?.focus?.();
+    });
+    return { node: card, focus: () => card.focus(), skip: () => { no.click(); return true; }, digits: true };
   }
 
   // Covers both the active turn's requests and pending sub-agent requests that wait while no main turn is running (`ChatState.pending`).

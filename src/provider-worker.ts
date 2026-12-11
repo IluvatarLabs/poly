@@ -113,6 +113,9 @@ const control = (handlers: AdapterControls, message: Extract<ParentMessage, { ty
     case 'memory-mode':
       if (!handlers.memoryMode) throw new Error('Memories are Codex’s.');
       return handlers.memoryMode(message.value === 'enabled' ? 'enabled' : 'disabled');
+    case 'set-name':
+      if (!handlers.setName) throw new Error('This agent names its session by no request of its process.');
+      return handlers.setName(message.arg ?? '', message.value ?? '');
     case 'stop-task': return handlers.stopTask(message.arg ?? '');
     case 'stop-all': return handlers.stopAll({ ...(message.sub ? { sub: message.sub } : {}), ...(message.agents ? { agents: true } : {}) });
     case 'task-output': return handlers.taskOutput(message.arg ?? '');
@@ -136,6 +139,15 @@ const control = (handlers: AdapterControls, message: Extract<ParentMessage, { ty
     case 'take-back': return handlers.takeBack(Array.isArray(message.ids) ? message.ids.map(String) : []);
     // Send now: the waiting message the agent is asked to take at once, by its id.
     case 'send-now': return handlers.sendNow(Array.isArray(message.ids) ? String(message.ids[0] ?? '') : '');
+    // Claude Code's own file rewind at a checkpoint of a session, and its session's name.
+    case 'rewind-files': {
+      if (!handlers.rewindFiles) throw new Error('Only Claude Code rewinds its own files.');
+      const asked = JSON.parse(message.value ?? '{}') as { session?: unknown; dryRun?: unknown };
+      return handlers.rewindFiles(String(asked.session ?? ''), message.arg ?? '', asked.dryRun === true);
+    }
+    case 'rename':
+      if (!handlers.renameSession) throw new Error('Only Claude Code names its session this way.');
+      return handlers.renameSession(message.arg ?? '', message.value ?? '');
   }
 };
 

@@ -255,8 +255,8 @@ export function mentionParts({ view, textBeforeCaret, selection, poly, mention, 
     mention.items = [...listed.map(item => ({ kind: 'reference', ref: item.kind, number: item.number, name: `${word(item)}${item.number}`, where: item.title, description: item.state })), ...typed];
     mention.active = Math.min(mention.active, Math.max(0, mention.items.length - 1));
     const rows = mention.items.map((entry, index) => entryRow(entry, index));
-    // A leading "!" also starts a shell command in Codex chats, so show available matches and stay quiet if none match.
-    if (merge && !query && mention.start === 0 && selection().agent === 'codex') return rows;
+    // A leading "!" also starts a shell command in Codex and Claude chats, so show available matches and stay quiet if none match.
+    if (merge && !query && mention.start === 0 && (selection().agent === 'codex' || selection().agent === 'claude')) return rows;
     if (!mention.references) rows.push(noteRow('Loading…'));
     else if (!rows.length) rows.push(noteRow(mention.note || (merge ? 'No open merge requests' : 'No open issues or pull requests')));
     return rows;

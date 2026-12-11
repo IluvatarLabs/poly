@@ -82,6 +82,7 @@ export const THEMES = {
     ['material-theme-ocean', 'Material Theme Ocean'],
     ['material-theme-palenight', 'Material Theme Palenight'],
     ['min-dark', 'Min Dark'],
+    ['minimax-dark', 'MiniMax Dark'],
     ['monokai', 'Monokai'],
     ['night-owl', 'Night Owl'],
     ['one-dark-pro', 'One Dark Pro'],
@@ -229,6 +230,16 @@ poly.browser = {
   external: place => (browserNative ? window.webkit.messageHandlers.browser.postMessage({ action: 'external', ...place })
     : place?.url ? poly.open('browser', { url: place.url }) : Promise.reject(new Error('Only a web address opens from here.'))),
 };
+// What a pane's Split opens where the pane would ask (a 1-tab pane whose tab splits none of its own), by its click, ⌘\ and
+// ⌥⌘\: Settings › General › "Split opens" (`split-opens`), New terminal unless chosen, as Orca's split button opens a
+// terminal; "Show the menu" asks, as Split's click did through 0.3.4. Its right-click lists them all, this choice among
+// them (`final-frame/hand.js` `splitDefault`, `splitMenu`). A browser tab only where Poly has one.
+const SPLIT_OPENS = [['terminal', 'New terminal'], ['chat', 'New chat'], ['side', 'New side chat'], ['browser', 'New browser tab'], ['file', 'New file'], ['open', 'Open file…'], ['menu', 'Show the menu']];
+export const splitChoices = () => SPLIT_OPENS.filter(([id]) => id !== 'browser' || browserNative);
+export function splitOpens() {
+  const saved = poly.store.get('split-opens', 'terminal');
+  return splitChoices().some(([id]) => id === saved) ? saved : 'terminal';
+}
 // A chat on screen whose browser tabs were open opens them again where they stood; until one exists, nothing loads.
 function restoreBrowser() {
   const key = poly.state.chatId ? `chat:${poly.state.chatId}` : poly.state.project ? `project:${poly.state.project.id}` : null;

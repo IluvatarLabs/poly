@@ -15,7 +15,7 @@ export function createCards(view) {
   // (2.1.318 `OO=150`, as the 0.3.4 review read it), which it keeps only for a dialog that replaces or follows close on
   // another, changes, or shows as typing stops, and for Esc too; Poly holds every arriving card, never Esc. Esc denies at
   // once, and ⏎ on a Deny that has the focus (`defaultDeny`) still denies; a digit typed into a field, or on a card no
-  // digit answers (a plan, `defaultDeny`: `digits`), goes where it went before.
+  // digit answers (`defaultDeny`: `digits`), goes where it went before.
   const HOLD_MS = 150;
   let held = null;
   node.addEventListener('keydown', event => {
@@ -30,7 +30,15 @@ export function createCards(view) {
   }, true);
   // Lazy-load the card builders (`final-tasks/cards.js`) on the first card a chat needs.
   let builders = null, loading = null, latest = null;
-  const load = () => (loading ||= import('./final-tasks/cards.js').then(module => { builders = module.cardBuilders(view, { planActions, hooksRead }); })
+  // Codex's "Implement this plan?" answered "No, stay in Plan mode" (or Esc), by its card's id: closed, as Codex closes
+  // its prompt, until the page is opened again; the plan's turn and the chat stay as they were.
+  const dismissed = new Set();
+  function dismissOffer(id) {
+    dismissed.add(id);
+    if (latest) update(latest);
+    view.composer?.focus?.();
+  }
+  const load = () => (loading ||= import('./final-tasks/cards.js').then(module => { builders = module.cardBuilders(view, { planActions, hooksRead, dismissOffer }); })
     .catch(error => { loading = null; throw error; }));
   // Review hooks card is drawn only when the chat's Codex reports hooks needing approval (enabled, unmanaged, untrusted,
   // or modified). Queried once via `hooks/list` through the running session (`reviewHooks`) the first time a Codex turn
@@ -109,7 +117,8 @@ export function createCards(view) {
     const after = records.slice(index + 1);
     if (after.some(record => record.type === 'turn' || (record.type === 'message' && record.role === 'user'))) return null;
     if (!after.some(record => record.type === 'turn-end' && record.turn === message.turn && record.status === 'completed')) return null;
-    return { id: `implement-${message.id}`, kind: 'implement', agent: message.agent, sub: null };
+    const id = `implement-${message.id}`;
+    return dismissed.has(id) ? null : { id, kind: 'implement', agent: message.agent, sub: null };
   }
   let opening = false;
   function route() { opening = true; }
@@ -138,9 +147,9 @@ export function createCards(view) {
     }
     const hookCount = chat?.selection?.agent === 'codex' ? hookCounts.get(chat.id) : 0;
     const hooks = hookCount ? { id: `hooks-${chat.id}`, kind: 'hooks', chatId: chat.id, count: hookCount } : null;
-    // What waits for nothing (a reply's questions, the plan's offer) takes no focus. The offer is known by its id, since a
-    // card kept from an earlier drawing holds that drawing's request.
-    const idle = request => request === reply || ['auto-review', 'hooks'].includes(request.kind) || (Boolean(offer) && request.id === offer.id);
+    // What waits for nothing (a reply's questions, an auto-review, hooks) takes no focus. Codex's "Implement this plan?"
+    // takes it as Codex's own prompt takes its keys, so that its digits, ⏎ and Esc answer it.
+    const idle = request => request === reply || ['auto-review', 'hooks'].includes(request.kind);
     const wanted = [...requests, ...[reply, offer, reviews, hooks].filter(Boolean)];
     latest = chat;
     if (!builders && wanted.some(request => !built.has(request.id))) { load().then(() => update(latest)).catch(view.fail); return; }

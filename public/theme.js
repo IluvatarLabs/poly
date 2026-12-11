@@ -28,7 +28,7 @@
       'dark-plus', 'dracula-soft', 'github-dark', 'github-dark-default', 'github-dark-dimmed',
       'github-dark-high-contrast', 'gruvbox-dark-hard', 'gruvbox-dark-medium', 'gruvbox-dark-soft', 'horizon',
       'houston', 'kanagawa-dragon', 'kanagawa-wave', 'laserwave', 'material-theme', 'material-theme-darker',
-      'material-theme-ocean', 'material-theme-palenight', 'min-dark', 'monokai', 'night-owl', 'one-dark-pro',
+      'material-theme-ocean', 'material-theme-palenight', 'min-dark', 'minimax-dark', 'monokai', 'night-owl', 'one-dark-pro',
       'pierre-dark', 'pierre-dark-protanopia-deuteranopia', 'pierre-dark-soft', 'pierre-dark-tritanopia',
       'pierre-dark-vibrant', 'plastic', 'poimandres', 'red', 'rose-pine-moon', 'slack-dark', 'synthwave-84', 'vesper',
       'vitesse-black', 'vitesse-dark',
@@ -38,6 +38,8 @@
   // Default code font (`styles.css`'s `--mono`), after a user-specified font, so that a name not on this Mac falls back.
   const MONO = 'ui-monospace, "SF Mono", Menlo, monospace';
   const root = document.documentElement;
+  // A font size the person chose: whole or half pixels (`pages.js` `pixels`), so that 15.5 is kept and 15.3 is not.
+  const half = value => Number.isFinite(value) && Math.round(value * 2) === value * 2;
   const system = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
   const moreContrast = window.matchMedia ? window.matchMedia('(prefers-contrast: more)') : null;
   const read = key => { try { return localStorage.getItem(key); } catch { return null; } };
@@ -116,7 +118,7 @@
     // A name is quoted as one family; a list the user wrote (a comma or a quote in it) is taken as written.
     if (font) root.style.setProperty('--mono', `${/[,"']/.test(font) ? font : `"${font}"`}, ${MONO}`);
     else root.style.removeProperty('--mono');
-    if (Number.isInteger(size) && size >= 10 && size <= 20) root.style.setProperty('--code-size', `${size}px`);
+    if (half(size) && size >= 10 && size <= 20) root.style.setProperty('--code-size', `${size}px`);
     else root.style.removeProperty('--code-size');
   }
   // Increase contrast: every theme's stronger lines (`[data-contrast="more"]`, styles.css and each theme's sheet). The
@@ -146,15 +148,19 @@
     root.dataset.agentMarks = stored('poly:agent-marks') === 'color' ? 'color' : 'logo';
     root.style.setProperty('-webkit-font-smoothing', 'antialiased');
     // UI font size moves the whole scale (styles.css): captions two under the body, secondary text one under, the
-    // headings one, two and four over; none under 12 px, whatever is chosen.
+    // headings one, two and four over; none under 12 px, whatever is chosen, in whole or half pixels. Chat font size sets
+    // the conversation's reading text alone (`--text-reading`); none chosen, it stays the body's, which the scale sets.
     const size = Number(stored('poly:ui-font-size'));
     for (const [name, offset] of [['xs', -2], ['sm', -1], ['base', 0], ['md', 1], ['lg', 2], ['heading', 4]]) {
-      if (Number.isInteger(size) && size >= 12 && size <= 24) root.style.setProperty(`--text-${name}`, `${Math.max(12, size + offset)}px`);
+      if (half(size) && size >= 12 && size <= 24) root.style.setProperty(`--text-${name}`, `${Math.max(12, size + offset)}px`);
       else root.style.removeProperty(`--text-${name}`);
     }
+    const chat = Number(stored('poly:chat-font-size'));
+    if (half(chat) && chat >= 12 && chat <= 24) root.style.setProperty('--text-reading', `${chat}px`);
+    else root.style.removeProperty('--text-reading');
     // A Markdown file's drawn page: its headings 2, 1.5 and 1.25 times the body, as GitHub's.
     for (const [name, times] of [['h1', 2], ['h2', 1.5], ['h3', 1.25]]) {
-      if (Number.isInteger(size) && size >= 12 && size <= 24) root.style.setProperty(`--text-${name}`, `${size * times}px`);
+      if (half(size) && size >= 12 && size <= 24) root.style.setProperty(`--text-${name}`, `${size * times}px`);
       else root.style.removeProperty(`--text-${name}`);
     }
     // Apply chat content width and message jump rail visibility before first paint.

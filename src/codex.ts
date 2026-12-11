@@ -13,6 +13,7 @@ import {
   isToolApprovalQuestion, permissionsOffers, permissionsRequest, toolApprovalOffers, toolApprovalRequest, toolCallOutcome, toolQuestionOffers,
   toolQuestionRequest, type CommandParams, type ElicitationParams, type Offer, type PermissionsParams,
 } from './questions.ts';
+import { codexApproveForMe, codexPermissions } from './permission-modes.ts';
 import { POLY_VERSION } from './version.ts';
 import type { AgentCommand, ApprovalAsk, RunMetadata, TaskInfo, TurnInput, WorkerCallbacks, WorkerConfig } from './worker-types.ts';
 
@@ -75,6 +76,19 @@ export async function storedGoal(cwd: string, threadId: string, input: ComposeGo
     await client.initialize();
     const { action, ...params } = input;
     return await client.request(`thread/goal/${action}`, { threadId, ...params, ...(action === 'get' ? {} : { origin: 'user' }) });
+  } finally { client.close(); }
+}
+/**
+ * A chat's thread named while no Codex of Poly's holds it, as Codex's own `/rename` names one (`thread/name/set`), by an
+ * app-server started for it alone and ended once it answers, as `storedGoal` (`src/engine.ts`, `nameSessions`).
+ */
+export async function nameThread(cwd: string, threadId: string, name: string): Promise<void> {
+  const bin = resolveBinary('codex');
+  if (!bin) throw new Error('Codex is not installed.');
+  const client = new CodexClient({ bin, cwd, isolated: true });
+  try {
+    await client.initialize();
+    await client.request('thread/name/set', { threadId, name });
   } finally { client.close(); }
 }
 /** The status probes' launch: Codex's hooks and notify program stay off. Never used for a turn. */
@@ -247,7 +261,7 @@ interface RpcMessage {
   error?: { message?: string; data?: unknown };
 }
 
-interface Pending { resolve(value: unknown): void; reject(error: Error): void; timer: NodeJS.Timeout }
+interface Pending { resolve(value: unknown): void; reject(error: Error): void; timer: NodeJS.Timeout | undefined }
 
 /** One app-server process over stdio: newline-delimited JSON-RPC. */
 export class CodexClient extends EventEmitter {
@@ -255,10 +269,18 @@ export class CodexClient extends EventEmitter {
   pending = new Map<number, Pending>();
   counter = 0;
   closed = false;
+  /** How long a request waits for its answer unless it names its own; null for none. */
+  private readonly timeout: number | null;
 
-  /** `settings`: Codex's own `-c key=value` overrides for this process alone (a maker's model list, `runCodex`). */
-  constructor({ bin, cwd = os.homedir(), isolated, settings = [] }: { bin: string; cwd?: string; isolated: boolean; settings?: string[] }) {
+  /**
+   * `settings`: Codex's own `-c key=value` overrides for this process alone (a maker's model list, `runCodex`).
+   * `timeout`: 20 s by default, for an app-server started for one read or act and ended after it, so that one that never
+   * answers is not left running; null for a chat's own (`runCodex`), whose requests wait for Codex as its TUI's do (its
+   * client sets no limit, `tui/src/app_server_session.rs`), and whose app-server's end fails what still waits (`end`).
+   */
+  constructor({ bin, cwd = os.homedir(), isolated, settings = [], timeout = 20_000 }: { bin: string; cwd?: string; isolated: boolean; settings?: string[]; timeout?: number | null }) {
     super();
+    this.timeout = timeout;
     const args = [...(isolated ? ISOLATED_ARGS : []), ...settings.flatMap(setting => ['-c', setting]), 'app-server'];
     this.child = spawn(bin, args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], shell: false, env: withBinaryPath(bin, { ...process.env }) });
     let diagnostic = '';
@@ -320,11 +342,11 @@ export class CodexClient extends EventEmitter {
     if (!this.closed) this.child.stdin.write(`${JSON.stringify(message)}\n`);
   }
 
-  request<T = unknown>(method: string, params: unknown = {}, timeout = 20_000): Promise<T> {
+  request<T = unknown>(method: string, params: unknown = {}, timeout: number | null = this.timeout): Promise<T> {
     if (this.closed) return Promise.reject(new Error('Codex app-server is closed.'));
     const id = ++this.counter;
     return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const timer = timeout === null ? undefined : setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(`Codex protocol timed out: ${method}`));
       }, timeout);
@@ -459,29 +481,22 @@ class CommandEnds {
   live(task: TaskInfo): boolean { return task.kind !== 'command' || !this.ended.has(task.id); }
 }
 /**
- * A thread's permission settings, for `thread/settings/update`. CLI settings gives none, so the thread keeps what it
- * holds; where that is a setting Poly gave, the turn gives the thread its own back (`runCodex`). Read only is the
- * read-only sandbox with no approvals, reviewed by the user. Ask for approval and Approve for me are the same workspace
- * sandbox with no network access, keeping "on-request" so that Codex can ask for what the sandbox blocks (with "never"
- * it could not); they differ only in the reviewer, Codex's own automatic one for Approve for me. Full access is Codex's
- * own "Full Access" preset, approval "never" with no sandbox (`utils/approval-presets/src/lib.rs`,
- * `builtin_approval_presets`, `full-access`): the thread's `danger-full-access` (`v2/shared.rs`, `SandboxMode`), the
- * turn's `dangerFullAccess` (`v2/permissions.rs`, `SandboxPolicy`). Read only wins over it, as over every approval.
+ * A thread's permission settings, for `thread/settings/update`: Codex's own permission profile with its approval and
+ * reviewer, as its `/permissions` sends them (`permission-modes.ts` `codexPermissions`), so `:workspace` is the person's own
+ * `[sandbox_workspace_write]` and the project's other folders its runtime workspace roots (`runtimeWorkspaceRoots`, at the
+ * thread's opening); Approve for me, where Codex does not take it (`approveForMe`), its Ask for approval. CLI settings gives
+ * none, so the thread keeps what it holds; where that is a setting Poly gave, the turn gives the thread its own back
+ * (`runCodex`, `ownBack`). Every request Codex then makes reaches the person.
  */
-function permissions(turn: Pick<TurnInput, 'mode' | 'approvalPolicy' | 'folders'>, workspace: string) {
-  if (turn.mode === 'edit' && turn.approvalPolicy === 'cli') return {};
-  if (turn.mode === 'edit' && turn.approvalPolicy === 'full') {
-    const never = { approvalPolicy: 'never', approvalsReviewer: 'user' };
-    return { ...never, sandboxPolicy: { type: 'dangerFullAccess' } };
-  }
-  const readOnly = turn.mode === 'read';
-  // Include the project's additional folders as writable roots, matching Codex's `--add-dir` (`additional_writable_roots`).
-  const roots = readOnly ? [] : [workspace, ...(turn.folders ?? [])];
-  const asks = { approvalPolicy: readOnly ? 'never' : 'on-request', approvalsReviewer: !readOnly && turn.approvalPolicy === 'auto' ? 'auto_review' : 'user' };
-  return {
-    ...asks, sandboxPolicy: readOnly ? { type: 'readOnly', networkAccess: false } : { type: 'workspaceWrite', writableRoots: roots, networkAccess: false },
-  };
-}
+const permissions = (turn: Pick<TurnInput, 'mode' | 'approvalPolicy'>, approveForMe = true): Record<string, string> => codexPermissions(turn, approveForMe);
+
+/**
+ * The thread's own permissions given back: its approval and reviewer, and the profile Codex started it in by id where Codex
+ * named one (`OwnSettings.profile`), else its sandbox as Codex answered it.
+ */
+const ownBack = (own: OwnSettings) => ({
+  approvalPolicy: own.approvalPolicy, approvalsReviewer: own.approvalsReviewer, ...(own.profile ? { permissions: own.profile } : { sandboxPolicy: own.sandbox }),
+});
 
 /** What a thread holds of Poly's choices when it was started with none: edit, CLI settings, no model, no effort. */
 const NOTHING = { mode: 'edit', approvalPolicy: 'cli', model: null, effort: null } as const;
@@ -671,7 +686,9 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
   // A chat on a maker's model: that maker's model list for this process alone, by Codex's own `-c model_catalog_json`, which
   // "replaces the bundled catalog for the current process" (`core/src/config/mod.rs`), so its thread has the models'
   // metadata and every other process keeps Codex's own list.
-  const client = new CodexClient({ bin: config.bin, cwd: config.workspace, isolated: false,
+  // Its requests wait for Codex's answer as its TUI's do, with no limit of Poly's (`CodexClient`, `timeout`); only a count
+  // no turn needs (`report`) and the title thread, which no turn waits for, keep one.
+  const client = new CodexClient({ bin: config.bin, cwd: config.workspace, isolated: false, timeout: null,
     settings: config.modelCatalog ? [`model_catalog_json=${JSON.stringify(config.modelCatalog)}`] : [] });
   // Each MCP server of the chat's thread by its name, with its state as Codex last announced it
   // (`mcpServer/startupStatus/updated`: starting, ready, failed, cancelled; `v2/mcp.rs:357-376`), sent whole at each change.
@@ -705,8 +722,6 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
     stopSent = true;
     client.request('turn/interrupt', { threadId, turnId }).catch(() => {});
   };
-  // The running turn's access, which a turn can change in place.
-  let readOnly = config.mode === 'read';
   // What the thread runs with: as it was opened, then as Codex announces each change a turn makes.
   const running = { effectiveModel: 'unknown', effectiveEffort: null as string | null, transport: 'app-server' };
   // The thread's service tier, and whether it is in plan mode, as Codex last named them: when the thread opens
@@ -721,19 +736,38 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
   let finished = false;
   // The chat's first message, while its title thread is still to be made.
   let titleFor = config.titleFor;
-  // The user's notes sent into the running turn and not yet taken, by the id each was sent with, with the text it
+  // The user's notes sent into the running turn and not yet taken, by the id each was sent with, with the input it
   // carried. Codex takes one when it records it as a `userMessage` item of the turn, at its next tool call
   // (`tui/src/bottom_pane/pending_input_preview.rs:99`), which carries that id as its `clientId` (`v2/item.rs:302-306`).
-  const waiting = new Map<string, string>();
+  const waiting = new Map<string, Record<string, unknown>[]>();
+  // Those of them Codex accepted (`turn/steer` answered), the only ones Send now sends again.
+  const accepted = new Set<string>();
+  const noteText = (input: Record<string, unknown>[]) => String(input.find(part => part.type === 'text')?.text ?? '');
+  // Send now, as Codex's own screen sends its waiting notes at once (Esc: "Messages to be submitted after next tool call
+  // (press Esc to interrupt and send immediately)", `tui/src/bottom_pane/pending_input_preview.rs:101-107`): asked
+  // (`sendingNow`) from its `turn/interrupt` until Codex ends the turn (`tui/src/chatwidget/interaction.rs:386-399`,
+  // `submit_pending_steers_after_interrupt`). Codex drops the notes an interrupted turn had not taken
+  // (`core/src/tasks/mod.rs:1305`, "teardown discards pending input"; `tui/src/chatwidget/input_restore.rs:481-483`),
+  // so its screen sends all of them again, joined into one message, as a new turn (`input_restore.rs:502-545`,
+  // `user_messages.rs:457-489`); here that turn runs within this turn of Poly's (`joinNotes`), and `joined` names them,
+  // by the first's id, which that turn's `userMessage` item carries back, until Codex takes them.
+  let sendingNow = false;
+  let joined: { ids: string[]; text: string } | null = null;
   // The note a `userMessage` item is, as Codex's TUI finds it: by its client id, or where Codex echoes none, the first that
-  // waits if its text is the item's (`tui/src/chatwidget.rs:1372-1386`).
+  // waits if its text is the item's (`tui/src/chatwidget.rs:1372-1386`). Send now's joined notes are one message of
+  // Codex's, and are taken together.
   const tookNote = (item: CodexItem) => {
     const id = typeof item.clientId === 'string' ? item.clientId : null;
-    const first = waiting.entries().next().value as [string, string] | undefined;
-    const note = id !== null ? (waiting.has(id) ? id : null) : first && first[1] === userText(item) ? first[0] : null;
-    if (note === null) return;
-    waiting.delete(note);
-    taken([note]);
+    const all = joined && (id !== null ? id === joined.ids[0] : userText(item) === joined.text) ? joined.ids : null;
+    const first = waiting.entries().next().value as [string, Record<string, unknown>[]] | undefined;
+    const notes = all ?? [id !== null ? (waiting.has(id) ? id : null) : first && noteText(first[1]) === userText(item) ? first[0] : null].filter((note): note is string => note !== null);
+    if (!notes.length) return;
+    if (all) joined = null;
+    for (const note of notes) {
+      waiting.delete(note);
+      accepted.delete(note);
+    }
+    taken(notes);
   };
   // A message's input as Codex's TUI sends one (`tui/src/chatwidget/input_submission.rs:294-365`): its images, its text,
   // then a skill it names. A message that begins "/{skill} " (or is "/{skill}") with a skill Codex lists as enabled for
@@ -751,6 +785,34 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
       ...(skill ? [{ type: 'skill', name: skill.name, path: skill.path }] : []),
     ];
   };
+  // A turn of the thread (`turn/start`), into which notes may then be sent; set once the thread is open (below).
+  let startTurn: (input: Record<string, unknown>[], mode: { mode: string; settings: Record<string, unknown> } | null, clientUserMessageId?: string) => Promise<void>
+    = () => Promise.reject(new Error('Codex has no thread open.'));
+  // Send now, once Codex has ended the turn for it: the notes it dropped, joined into one message as Codex's screen joins
+  // them (`tui/src/chatwidget/user_messages.rs:457-489`: each message's text after a line break, its images with the
+  // others; then the input as any message's, `inputOf`), go as a new turn of the thread, with the first's id, and this turn
+  // of Poly's goes on with it. What Codex left open in the turn it ended was cut (`relay.cut`). Refused, this turn ends
+  // in Codex's words, and the notes go back to the box as any not taken.
+  const joinNotes = (ids: string[]) => {
+    const inputs = ids.map(id => waiting.get(id) ?? []);
+    const text = inputs.map(noteText).filter(Boolean).join('\n');
+    joined = { ids, text };
+    turnId = undefined;
+    event({ type: 'relay.cut' });
+    const input = [
+      ...inputs.flatMap(each => each.filter(part => part.type === 'localImage')),
+      ...(text ? [{ type: 'text', text }] : []),
+      ...inputs.flatMap(each => each.filter(part => part.type === 'skill')),
+    ];
+    startTurn(input, null, ids[0]).catch((error: Error) => {
+      const end = endTurn;
+      endTurn = null;
+      waiting.clear();
+      accepted.clear();
+      joined = null;
+      end?.(error);
+    });
+  };
   // The title threads this process made: their notices go to the title, never to the chat.
   const titleThreads = new Map<string, (method: string, p: CodexParams) => void>();
   // The sub-agents of the chat's agent, by thread id, and the commands Codex last listed for each thread.
@@ -762,6 +824,11 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
   // What the thread holds of what Poly gave: a resumed one what its session last ran with (`held`), one this process
   // starts nothing, until its first turn is accepted; then what each turn Codex accepted gave it.
   let holds: WorkerConfig['held'] = config.sessionId ? config.held : NOTHING;
+  // A choice's permissions for this thread (`permissions`), Approve for me as Codex takes it now: asked of this process
+  // once, the first time a choice is it (`codexApproveForMe`; on where Codex cannot say, as its feature is by default).
+  let approves: Promise<boolean> | undefined;
+  const permissionsNow = async (turn: Pick<TurnInput, 'mode' | 'approvalPolicy'>): Promise<Record<string, string>> =>
+    permissions(turn, turn.approvalPolicy !== 'auto' || await (approves ??= codexApproveForMe(client).then(on => on !== false)));
   // What a new thread on a model runs at where config.toml names no effort: its default, as Codex lists it.
   const defaultEffort = async (name: string): Promise<string> => {
     let cursor: string | null | undefined;
@@ -940,12 +1007,13 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
   // ---- The title thread ----
 
   // Made as Codex's TUI makes one once the chat's first message is taken and the thread has no title
-  // (`tui/src/app/thread_routing.rs:2123-2157`): an ephemeral, read-only thread in the chat's own app-server, with what the
+  // (`tui/src/app/thread_routing.rs:2340-2370` at `rust-v0.174.0`): an ephemeral, read-only thread in the chat's own app-server, with what the
   // TUI turns off and each MCP server Codex names turned off by name, so that it starts none; on Codex's title model
   // where the provider is `openai` and Codex lists it, else the chat's own. The provider is the chat's (`config.modelProvider`,
   // a maker's model's, `engine.ts` `begin`), matching the TUI's title thread; only where Poly names none does it fall
-  // back to Codex's configured provider. The TUI also checks for a ChatGPT account, which Poly does not read. It is the
-  // one model request Poly makes beside the turns, and the one Codex's TUI makes for the same chat. It never fails the
+  // back to Codex's configured provider. The TUI takes its title model only where Codex is signed in with a ChatGPT account
+  // (`tui/src/app/thread_title.rs:104-117`), which Poly does not read. It is the one model request Poly makes beside the
+  // turns, and the one Codex's TUI makes for every thread without a name. It never fails the
   // turn: without it the chat keeps its first message's start.
   const makeTitle = async (message: string): Promise<void> => {
     let temporary: string | null = null;
@@ -993,9 +1061,17 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
         ...(model === TITLE_MODEL ? { effort: 'low' } : {}),
       }, TITLE_TIMEOUT_MS);
       const title = parseTitle(await answered);
-      if (title) callbacks.title(title);
+      if (!title) return;
+      callbacks.title(title);
+      // Saved to the thread this process started, as Codex's TUI saves its automatic title (`tui/src/app_server_session.rs`,
+      // `AutomaticThreadName::save`): only while the thread has no name, so that a rename made meanwhile stands; `codex
+      // resume` then lists the chat by it.
+      if (!config.sessionId && threadId) {
+        const { thread: saved } = await client.request<{ thread: { name?: string | null } }>('thread/read', { threadId, includeTurns: false }, TITLE_TIMEOUT_MS);
+        if (!saved?.name) await client.request('thread/name/set', { threadId, name: title }, TITLE_TIMEOUT_MS);
+      }
     } catch {
-      // As in the TUI, a title that cannot be made is left out.
+      // As in the TUI, a title that cannot be made, or saved, is left out.
     } finally {
       clearTimeout(timer);
       if (temporary) {
@@ -1026,9 +1102,10 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
       sub = { id: asker.id, name: asker.name };
     }
     // Puts what Codex offers to the user and answers with the choice taken, or with a plain approval the one that approves
-    // once; a refusal, or a choice that refuses, is always the refusal Codex lists. Under Read only nothing is approved.
+    // once; a refusal, or a choice that refuses, is always the refusal Codex lists. Codex asks in every permission
+    // profile it asks in (its Read Only too: "approval required for edits or internet access"), and each ask reaches the user.
     const decide = async (request: ApprovalAsk, offers: Offer[]) => {
-      const answered: { allow: boolean; choice?: string } = readOnly ? { allow: false } : await approval({ ...request, choices: offers.map(entry => entry.choice), sub });
+      const answered: { allow: boolean; choice?: string } = await approval({ ...request, choices: offers.map(entry => entry.choice), sub });
       const taken = offers.find(entry => entry.choice.id === answered.choice);
       const approved = answered.allow && taken?.choice.kind !== 'deny' ? taken ?? offers.find(entry => entry.choice.kind === 'once') : undefined;
       reply((approved ?? offers.find(entry => entry.choice.kind === 'deny'))?.reply);
@@ -1049,7 +1126,7 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
           await decide(toolApprovalRequest(id, params), toolApprovalOffers(params));
           return;
         }
-        const form = readOnly ? null : elicitationQuestions(params);
+        const form = elicitationQuestions(params);
         const result = form ? form.respond(await question({ id: String(id), questions: form.questions, sub })) : null;
         if (!result) event({ type: 'relay.notice', text: cannotShow(params) });
         reply(result || elicitationCancelled());
@@ -1236,8 +1313,18 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
       if (method === 'error') event({ type: p.willRetry ? 'turn.retry' : 'turn.failed', error: p.error });
       if (method === 'turn/completed') {
         steerable(null);
+        // Send now: the turn Codex ended for it, no Stop having come; the notes it accepted and did not take go on
+        // (`joinNotes`), and this turn of Poly's with them.
+        const join = endTurn && sendingNow && !stopping && p.turn?.status === 'interrupted' ? [...waiting.keys()].filter(id => accepted.has(id)) : [];
+        sendingNow = false;
+        if (join.length) {
+          joinNotes(join);
+          return;
+        }
         // A note Codex did not put into the turn is given to no agent.
         waiting.clear();
+        accepted.clear();
+        joined = null;
         const end = endTurn;
         endTurn = null;
         if (goalTurns.complete(p, end !== null)) return;
@@ -1283,7 +1370,7 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
     // hydration triggers a deprecation warning on paginated threads (`thread_processor.rs`). Older Codex ignores the
     // field (`v2/thread.rs`, no `deny_unknown_fields`).
     const history = config.sessionId ? { excludeTurns: true } : {};
-    const started = await client.request<{ thread: { id: string; model?: string }; collaborationMode?: { mode?: string } | null } & Partial<OwnSettings>>(
+    const started = await client.request<{ thread: { id: string; model?: string }; collaborationMode?: { mode?: string } | null; activePermissionProfile?: { id?: string } | null } & Partial<OwnSettings>>(
       config.side && config.sessionId ? 'thread/fork' : config.sessionId ? 'thread/resume' : 'thread/start',
       config.side ? { ...roots, ...provider, ...sideFork(config), ...history }
         : { ...roots, ...provider, ...(config.sessionId ? { threadId: config.sessionId, cwd: config.workspace } : {}), ...history },
@@ -1299,6 +1386,8 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
       ? {
         model: started.model, reasoningEffort: started.reasoningEffort ?? null, approvalPolicy: started.approvalPolicy, approvalsReviewer: started.approvalsReviewer,
         sandbox: started.sandbox, serviceTier: started.serviceTier ?? null,
+        // The profile it started in, as Codex names it (`v2/thread.rs`, `ThreadStartResponse.activePermissionProfile`).
+        ...(typeof started.activePermissionProfile?.id === 'string' && started.activePermissionProfile.id ? { profile: started.activePermissionProfile.id } : {}),
       }
       : null;
     const own = config.sessionId ? config.own : read;
@@ -1318,10 +1407,10 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
     // process has just resumed, as Codex's screen reverts one for a prompt edited (`tui/src/app/event_dispatch.rs`,
     // `revert_thread`) and as T3 Code does once the thread is loaded (`CodexAdapterV2.ts`, `rollbackThread`). It changes
     // the thread's history and no file. Codex shuts the thread down and loads it again for it, waiting up to 10 s for the
-    // shutdown alone (`app-server/src/request_processors/thread_processor.rs`, `thread_revert_response`), so it is given a
-    // minute. Refused (a thread of Codex's legacy history, say), the process ends and the turn fails in Codex's words.
-    // A side chat's fork was made at the kept turn already (`sideFork`).
-    if (config.sessionId && config.rewind && !config.side) await client.request('thread/revert', { threadId: thread, beforeTurnId: config.rewind.drop }, 60_000);
+    // shutdown alone (`app-server/src/request_processors/thread_processor.rs`, `thread_revert_response`), and is waited for
+    // as long as it takes. Refused (a thread of Codex's legacy history, say), the process ends and the turn fails in
+    // Codex's words. A side chat's fork was made at the kept turn already (`sideFork`).
+    if (config.sessionId && config.rewind && !config.side) await client.request('thread/revert', { threadId: thread, beforeTurnId: config.rewind.drop });
     const applySelection = async (next: TurnInput, goal = false) => {
       const back = toGiveBack(next, holds);
       const byName: string | Error | null = own && back.effort ? await Promise.resolve(own.reasoningEffort ?? defaultEffort(next.model ?? own.model)).catch((error: Error) => error) : null;
@@ -1339,10 +1428,11 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
         mode: next.plan ? 'plan' : 'default',
         settings: { model: own && back.model ? own.model : next.model || running.effectiveModel, ...(runsAt ? { reasoning_effort: runsAt } : {}) },
       } : null;
+      const chosen = await permissionsNow(next);
       const settings = {
-        ...permissions(next, config.workspace),
+        ...chosen,
         ...(next.model ? { model: next.model } : {}), ...(next.effort ? { effort: next.effort } : {}),
-        ...(own && back.permissions ? { approvalPolicy: own.approvalPolicy, approvalsReviewer: own.approvalsReviewer, sandboxPolicy: own.sandbox } : {}),
+        ...(own && back.permissions ? ownBack(own) : {}),
         ...(own && back.model ? { model: own.model } : {}),
         ...(byName ? { effort: byName } : {}),
         ...(tier === undefined ? {} : { serviceTier: tier }),
@@ -1377,28 +1467,29 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
       composeGoal: input => composeGoal(input),
       // Codex's `/memories`, its thread's memory mode while this process holds the thread (`src/engine.ts`, `setCodexMemories`).
       memoryMode: mode => client.request('thread/memoryMode/set', { threadId: thread, mode }),
+      // The person's rename of the chat, as Codex's own `/rename` saves it (`tui/src/app_server_session.rs`,
+      // `thread_set_name`), on the app-server that holds the thread (`src/engine.ts`, `nameSessions`).
+      setName: (id, name) => client.request('thread/name/set', { threadId: id, name }),
       // A permission choice made while a turn runs, given by Codex's own requests, as its screen's `/permissions` sends
       // them during a task (`tui/src/slash_command.rs`, `available_during_task`; `tui/src/app/thread_settings.rs`,
       // `sync_override_turn_context_settings`): `thread/settings/update` for the thread's later turns, and
       // `turn/settings/update` (`v2/turn.rs`, `TurnSettingsUpdateParams`) to update the active turn's reviewer at once.
-      // Returns true when the running turn adopts the change immediately, or false when approval/sandbox changes wait
+      // Returns true when the running turn adopts the change immediately, or false when profile and approval changes wait
       // for the next turn. Plan mode waits for the next turn, matching Codex's CLI. Own settings are restored only when
       // known (`own`, as in `applySelection`).
       setMode: async part => {
         const next = { ...NOTHING, ...holds, mode: part.mode, approvalPolicy: part.approvalPolicy };
         const back = toGiveBack(next, holds).permissions;
         if (back && !own) throw new Error('Codex is given back its own permissions with the next turn.');
-        const given = (turn: typeof next) => (toGiveBack(turn, holds).permissions && own
-          ? { approvalPolicy: own.approvalPolicy, approvalsReviewer: own.approvalsReviewer, sandboxPolicy: own.sandbox }
-          : permissions({ ...turn, folders: config.folders }, config.workspace)) as { approvalsReviewer?: string } & Record<string, unknown>;
-        const settings = given(next);
-        const was = given({ ...NOTHING, ...holds });
+        const given = async (turn: typeof next) => (toGiveBack(turn, holds).permissions && own
+          ? ownBack(own) : await permissionsNow(turn)) as { approvalsReviewer?: string } & Record<string, unknown>;
+        const settings = await given(next);
+        const was = await given({ ...NOTHING, ...holds });
         if (Object.keys(settings).length) await client.request('thread/settings/update', { threadId: thread, ...settings });
         holds = next;
         const rest = ({ approvalsReviewer: _reviewer, ...other }: Record<string, unknown>) => JSON.stringify(other);
         if (rest(settings) !== rest(was)) return false;
         if (settings.approvalsReviewer !== was.approvalsReviewer && turnId) await client.request('turn/settings/update', { threadId: thread, turnId, approvalsReviewer: settings.approvalsReviewer });
-        readOnly = part.mode === 'read';
         return true;
       },
       stopTask: async id => {
@@ -1444,19 +1535,74 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
       takeBack: async () => {
         throw new Error('Codex takes back no message sent into the turn.');
       },
-      sendNow: async () => {
-        throw new Error('Codex has no Send now in Poly yet: the message goes in at Codex\'s next step, or Stop the turn.');
+      // Send now: Codex's own interrupt of the running turn, as its screen's Esc sends it while notes wait (`sendingNow`);
+      // the notes go on once Codex has ended the turn (`joinNotes`). `stopped`: the turn is being cut for them.
+      sendNow: async id => {
+        // A turn Codex started by itself for its goal takes notes this process does not follow (`composeGoalTurns`).
+        if (!endTurn) throw new Error('Codex is working on its goal by itself: Stop it, then send your message.');
+        if (!waiting.has(id) || joined?.ids.includes(id)) return 'nothing_waiting';
+        if (stopping) throw new Error('Codex is stopping.');
+        if (!turnId) throw new Error('Codex has not started this turn yet.');
+        if (sendingNow) return 'stopped';
+        sendingNow = true;
+        try {
+          await client.request('turn/interrupt', { threadId: thread, turnId });
+        } catch (error) {
+          sendingNow = false;
+          // Taken meanwhile, at Codex's next step, with the turn it was sent into.
+          if (!waiting.has(id)) return 'nothing_waiting';
+          throw error;
+        }
+        return 'stopped';
       },
     });
     // A `!` shell command sent into a running turn; returns false when the message is not one.
     const ranCommand = async (text: string, id: string): Promise<boolean> => {
       if (!text.startsWith('!') || /^!\d+(?:\s|$)/.test(text)) return false;
-      await client.request('thread/shellCommand', { threadId: thread, command: text.slice(1).trim() }, 10_000);
+      await client.request('thread/shellCommand', { threadId: thread, command: text.slice(1).trim() });
       taken([id]);
       return true;
     };
+    // A turn of the thread: the turn's message, or Send now's joined notes, which carry the first's id as Codex's
+    // `clientUserMessageId` (`v2/turn.rs`, `TurnStartParams`), as its TUI's own turns do (`tui/src/app_server_session.rs:
+    // 2103-2131`), so that their `userMessage` item names them (`tookNote`).
+    startTurn = async (input, mode, clientUserMessageId) => {
+      const turn = await client.request<{ turn: { id: string } }>('turn/start', {
+        threadId: thread, cwd: config.workspace,
+        ...(clientUserMessageId ? { clientUserMessageId } : {}),
+        ...(mode ? { collaborationMode: mode } : {}),
+        input,
+      });
+      // The accepted collaboration mode stays until another turn changes it.
+      if (mode) inPlan = mode.mode === 'plan';
+      turnId = turn.turn.id;
+      interrupt();
+      // A note the user adds while Codex works joins this turn; it fails once the turn has finished. It carries the
+      // engine's id as Codex's `clientUserMessageId` (`v2/turn.rs:321-325`), as Codex's TUI sends its own
+      // (`tui/src/app_server_session.rs:1671-1680`), so that its `userMessage` item names it, and is tracked before
+      // the request resolves since Codex may record it before answering.
+      const steeredTurn = turnId;
+      steerable(async (text, id, _joined, images = []) => {
+        // "/compact" alone is not sent into a running turn, as Codex's own screen does not run it during a task
+        // (`tui/src/slash_command.rs:249-256`), and is refused in its words (`tui/src/bottom_pane/chat_composer.rs:3486-3489`).
+        if (isCompact({ prompt: text, images })) throw new Error("'/compact' is disabled while a task is in progress.");
+        // A `!` command typed while Codex works runs at once (`tui/src/chatwidget/input_submission.rs`,
+        // `RunUserShellCommand`): `thread/shellCommand` joins the running turn as its item, and is taken as soon as
+        // the request answers (no `userMessage` item names it).
+        if (await ranCommand(text, id)) return;
+        // Images go as local images before text, as `turn/steer` takes a message's input (`v2/turn.rs`).
+        const given = await inputOf(text, images);
+        waiting.set(id, given);
+        try {
+          await client.request('turn/steer', { threadId: thread, expectedTurnId: steeredTurn, clientUserMessageId: id, input: given });
+          if (waiting.has(id)) accepted.add(id);
+        } catch (error) {
+          waiting.delete(id);
+          throw error;
+        }
+      });
+    };
     for (let next: TurnInput | null = config; next !== null;) {
-      readOnly = next.mode === 'read';
       // Each turn reports the thread it runs on and how, and its own settings where this process started it.
       event({ type: 'thread.started', thread_id: thread, ...(read ? { own: read } : {}) });
       metadata({ ...running, ...(sessionReadyAt ? { sessionReadyAt } : {}) });
@@ -1525,38 +1671,7 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
         turnId = started.turn.id;
         interrupt();
       } else {
-        const turn = await client.request<{ turn: { id: string } }>('turn/start', {
-          threadId: thread, cwd: config.workspace,
-          ...(mode ? { collaborationMode: mode } : {}),
-          input,
-        });
-        // The accepted collaboration mode stays until another turn changes it.
-        if (mode) inPlan = mode.mode === 'plan';
-        turnId = turn.turn.id;
-        interrupt();
-        // A note the user adds while Codex works joins this turn; it fails once the turn has finished. It carries the
-        // engine's id as Codex's `clientUserMessageId` (`v2/turn.rs:321-325`), as Codex's TUI sends its own
-        // (`tui/src/app_server_session.rs:1671-1680`), so that its `userMessage` item names it, and is tracked before
-        // the request resolves since Codex may record it before answering.
-        const steeredTurn = turnId;
-        steerable(async (text, id, _joined, images = []) => {
-          // "/compact" alone is not sent into a running turn, as Codex's own screen does not run it during a task
-          // (`tui/src/slash_command.rs:249-256`), and is refused in its words (`tui/src/bottom_pane/chat_composer.rs:3486-3489`).
-          if (isCompact({ prompt: text, images })) throw new Error("'/compact' is disabled while a task is in progress.");
-          // A `!` command typed while Codex works runs at once (`tui/src/chatwidget/input_submission.rs`,
-          // `RunUserShellCommand`): `thread/shellCommand` joins the running turn as its item, and is taken as soon as
-          // the request answers (no `userMessage` item names it).
-          if (await ranCommand(text, id)) return;
-          // Images go as local images before text, as `turn/steer` takes a message's input (`v2/turn.rs`).
-          const given = await inputOf(text, images);
-          waiting.set(id, String(given.find(part => part.type === 'text')?.text ?? ''));
-          try {
-            await client.request('turn/steer', { threadId: thread, expectedTurnId: steeredTurn, clientUserMessageId: id, input: given }, 10_000);
-          } catch (error) {
-            waiting.delete(id);
-            throw error;
-          }
-        });
+        await startTurn(input, mode);
       }
       let failure: Error | null;
       try {

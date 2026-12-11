@@ -104,16 +104,54 @@ function address(path) {
 // A refusal rejects with the engine's or the CLI's own words (`message`), its `status`, and any other field of its answer
 // (such as a file's `mtime` with a 409). An unreachable engine reports a disconnect; a blank answer falls back to `unsaid`.
 const unsaid = status => `The request could not be completed (${status}).`;
+// Abort in-flight `fetch()` calls when the page is unloading so WebKit does not log bogus "Fetch API cannot load ...
+// due to access control checks." errors during a reload while background provider probes are still running.
+let unloading = new AbortController();
+const unloadVetos = new Set();
+const addUnloadVeto = fn => {
+  if (typeof fn !== 'function') return () => {};
+  unloadVetos.add(fn);
+  return () => unloadVetos.delete(fn);
+};
+function abortInFlight() {
+  const current = unloading;
+  unloading = new AbortController();
+  current.abort();
+}
+// Only abort on `beforeunload` when nothing will prompt the user to stay (a cancelled `beforeunload` in the browser
+// backup must never abort in-flight requests or leave awaiting callers wedged). `pagehide` still covers a confirmed leave.
+window.addEventListener('beforeunload', event => {
+  if (event.defaultPrevented || [...unloadVetos].some(fn => fn())) return;
+  abortInFlight();
+});
+window.addEventListener('pagehide', abortInFlight);
+function combineSignals(first, second) {
+  if (typeof AbortSignal?.any === 'function') return { signal: AbortSignal.any([first, second]), cleanup: () => {} };
+  const controller = new AbortController();
+  const forward = () => controller.abort();
+  if (first.aborted || second.aborted) { controller.abort(); return { signal: controller.signal, cleanup: () => {} }; }
+  first.addEventListener('abort', forward, { once: true });
+  second.addEventListener('abort', forward, { once: true });
+  return {
+    signal: controller.signal,
+    cleanup() { second.removeEventListener('abort', forward); },
+  };
+}
 async function call(path, init = {}) {
   const headers = {};
   if (init.body !== undefined) headers['Content-Type'] = 'application/json';
   if (init.method && init.method !== 'GET') headers['X-Poly'] = '1';
   if (token) headers['X-Poly-Token'] = token;
+  const unloadSignal = unloading.signal;
+  const combined = init.signal ? combineSignals(init.signal, unloadSignal) : { signal: unloadSignal, cleanup: () => {} };
   let response;
-  try { response = await fetch(address(path), { ...init, headers }); }
+  try { response = await fetch(address(path), { ...init, headers, signal: combined.signal }); }
   catch (error) {
+    if (unloadSignal.aborted && !init.signal?.aborted) return new Promise(() => {});
     if (error?.name === 'AbortError') throw Object.assign(new Error('Cancelled.'), { name: 'AbortError', aborted: true, status: 0 });
     throw Object.assign(new Error('Poly is not responding.'), { status: 0 });
+  } finally {
+    combined.cleanup();
   }
   if (response.ok) return response;
   let detail = {};
@@ -584,9 +622,11 @@ function makePanel(name, host) {
   // The tabs that do not fit the panel's width wait under More, by their names, the tab in front always in the row, as
   // Orca's right sidebar puts what does not fit its bar under More (`activity-bar/activity-bar-overflow.ts`,
   // `getTopActivityBarLayout`: "Tabs that still don't fit go under More; the open tab always stays in the bar").
+  // Its click and its right-click alike.
+  const overMenu = () => menu(moreTabs, arranged().filter(tab => tab.button.classList.contains('is-over'))
+    .map(tab => ({ label: tab.badge.hidden || !tab.badge.textContent ? tab.title : `${tab.title} (${tab.badge.textContent})`, run: () => api.open(tab.id) })));
   const moreTabs = el('button', { type: 'button', class: 'icon-btn panel-more', hidden: true, title: 'More tabs', 'aria-label': 'More tabs', 'aria-haspopup': 'menu',
-    onclick: () => menu(moreTabs, arranged().filter(tab => tab.button.classList.contains('is-over'))
-      .map(tab => ({ label: tab.badge.hidden || !tab.badge.textContent ? tab.title : `${tab.title} (${tab.badge.textContent})`, run: () => api.open(tab.id) }))) }, icon('chevron-down'));
+    onclick: overMenu, oncontextmenu: event => { event.preventDefault(); overMenu(); } }, icon('chevron-down'));
   const head = el('div', { class: 'panel-head', 'data-drag': '' }, strip, moreTabs);
   const toolSlot = el('div', { class: 'panel-tools' });
   head.append(toolSlot);
@@ -1023,6 +1063,69 @@ document.addEventListener('mousedown', event => {
   app.startWindowDrag();
 });
 document.addEventListener('dblclick', event => { if (app.native && inDragRegion(event)) app.titleBarDoubleClick(); });
+// A right-click shows Poly's own menu where a part of the page has one (its handler took the event first), WebKit's own
+// where it serves, and nothing elsewhere, as Orca and Codex show nothing on a button (Orca's `editable-context-menu.ts`
+// keeps the system's for editable text and a selection only): a text field's edit menu (a box, the code editor), text
+// the person selected outside a control, and an image's Copy Image. Never WebKit's "Reload" on a button, nor its Look Up
+// of a word no one selected (such as "Look Up Added" on an unselected label): WebKit selects the word under the pointer
+// between the press and this event, so the selection that counts is
+// the one at the press (`atPress`), and where the menu is none, or a control's own, the one WebKit made goes and theirs
+// comes back (`putBack`). `CONTROLS` are the controls whose labels are never selected (styles.css). A browser tab's page
+// is a web view of its own (`Browser.swift`) and keeps its whole menu.
+const EDITABLE = 'textarea, input:not([type="checkbox"], [type="radio"], [type="button"], [type="submit"], [type="reset"], [type="range"], [type="color"], [type="file"], [type="image"]), [contenteditable]:not([contenteditable="false"])';
+const CONTROLS = 'button, select, summary, [role="button"]:not(span, code, img), [role="tab"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="option"], [role="radio"], [role="switch"], [role="treeitem"]';
+const rangesOf = selection => Array.from({ length: selection?.rangeCount || 0 }, (_, at) => selection.getRangeAt(at).cloneRange());
+// The selection at a right-click's press (a secondary button, or ⌃ with the primary), or null: a menu from the keyboard
+// has no press, and WebKit selects nothing for it.
+let atPress = null;
+document.addEventListener('mousedown', event => {
+  atPress = event.button === 2 || (event.button === 0 && event.ctrlKey) ? rangesOf(getSelection()) : null;
+}, true);
+const under = (ranges, { clientX: x, clientY: y }) => ranges.some(range => !range.collapsed
+  && [...range.getClientRects()].some(box => x >= box.left - 1 && x <= box.right + 1 && y >= box.top - 1 && y <= box.bottom + 1));
+const sameRanges = (one, other) => one.length === other.length && one.every((range, at) => range.startContainer === other[at].startContainer
+  && range.startOffset === other[at].startOffset && range.endContainer === other[at].endContainer && range.endOffset === other[at].endOffset);
+// The person's selection as it stood at the press, where WebKit changed it; a caret alone is not put back, so that no
+// box takes the keys from it.
+function putBack(before) {
+  const selection = getSelection();
+  if (!selection || sameRanges(rangesOf(selection), before)) return;
+  selection.removeAllRanges();
+  for (const range of before) if (!range.collapsed) selection.addRange(range);
+}
+// Genuine selected text for a custom context menu (e.g. an assistant reply's Copy / Add to chat / Ask in side chat):
+// for a pointer right-click, only a selection that already stood at the press under the pointer (`atPress`), never the
+// word WebKit auto-selected between `mousedown` and `contextmenu`; for a keyboard-triggered menu (`atPress === null`),
+// the current selection. Restores `atPress` when WebKit altered it so the full selection stays highlighted.
+function rightClickSelection(event, within = null) {
+  const ranges = atPress || rangesOf(getSelection());
+  const active = ranges.filter(range => !range.collapsed);
+  if (!active.length || (within && active.some(range => !within.contains(range.startContainer) || !within.contains(range.endContainer)))) return '';
+  if (atPress && !under(active, event)) return '';
+  if (atPress) putBack(atPress);
+  return getSelection()?.toString() || '';
+}
+document.addEventListener('contextmenu', event => {
+  const before = atPress;
+  atPress = null;
+  const target = event.target instanceof Element ? event.target : null;
+  const control = target?.closest(CONTROLS);
+  // A custom menu (a link's, a tab's, a row's) never leaves WebKit's auto-selected word highlighted; a selection menu's
+  // `before` is the selection it acted on, so putting it back keeps it intact.
+  if (event.defaultPrevented) { if (before) putBack(before); return; }
+  if (target?.closest(EDITABLE)) return;
+  // An image may be a control itself (a message's, which opens on a click), never one inside another (a button's).
+  const image = target?.closest('img');
+  if (image && !image.parentElement?.closest(CONTROLS)) return;
+  if (target && !control && under(before || rangesOf(getSelection()), event)) {
+    // Theirs whole, where a focus leaving a box at the press took it and WebKit selected one word of it: its menu, built
+    // after this event, acts on what they selected.
+    if (before) putBack(before);
+    return;
+  }
+  event.preventDefault();
+  if (before) putBack(before);
+});
 // `POST /api/open`: a web address in the browser, a file in the application "Open files in" names, or a path in Finder;
 // for the chat on screen, or for the project named. An empty `path` with `finder` is the folder itself.
 function open(target, { url: address = null, path, app: application = null, projectId = null } = {}) {
@@ -2572,6 +2675,17 @@ const tabMenu = (event, id, options) => hand().then(module => module.tabMenu(eve
 const renameInPlace = record => hand().then(module => module.renameInPlace(record), fail);
 const newTabMenu = (anchor, paneId) => { hand().then(module => module.newTabMenu(anchor, paneId), fail); };
 const splitMenu = (anchor, leaf, side) => { hand().then(module => module.splitMenu(anchor, leaf, side), fail); };
+const splitDefault = (anchor, leaf, side) => { hand().then(module => module.splitDefault(anchor, leaf, side), fail); };
+// Split's tooltip says where its menu went (`shell.js` `holdAlt` says it too). Its click opens a menu only where the pane
+// would ask (a 1-tab pane whose tab splits none of its own) and Settings' "Split opens" is Show the menu (`splitDefault`).
+const SPLIT_HINT = 'Right-click for more';
+function splitPopup(leaf) {
+  const split = paneParts.get(leaf)?.split;
+  if (!split) return;
+  if (canMoveSplit(leaf) || store.get('split-opens', 'terminal') !== 'menu') split.removeAttribute('aria-haspopup');
+  else split.setAttribute('aria-haspopup', 'menu');
+}
+on('prefs', event => { if (event?.key === 'split-opens') for (const leaf of leavesOf(currentLayout().root)) splitPopup(leaf); });
 // ---- Tab management: rename, pin, batch close, and reopen closed tab --------------------------------------------------
 // Pinned tabs stay grouped at the start of their pane in order.
 const pinnedCount = leaf => leaf.tabs.filter(entry => entry.pinned).length;
@@ -2689,11 +2803,12 @@ function hostOfPanes() {
   if (panesHost) { new ResizeObserver(() => placePanes()).observe(panesHost); watchDrops(panesHost); watchScrolls(panesHost); }
   return panesHost;
 }
-// Keep pane control tooltips synced with active keyboard shortcuts whenever keybindings change.
+// Keep pane control tooltips synced with active keyboard shortcuts whenever keybindings change; `hint`, a line's end after
+// them (Split's "Right-click for more", as the sidebar's Add tag says its right-click).
 const titled = [];
-const drawTitle = item => { const key = commands.keyLabel(item.command); item.node.title = key ? `${item.label} (${key})` : item.label; };
-function titleOf(node, label, command) {
-  const item = { node, label, command };
+const drawTitle = item => { const key = commands.keyLabel(item.command); item.node.title = `${key ? `${item.label} (${key})` : item.label}${item.hint ? ` · ${item.hint}` : ''}`; };
+function titleOf(node, label, command, hint = '') {
+  const item = { node, label, command, hint };
   titled.push(item);
   drawTitle(item);
 }
@@ -2705,26 +2820,34 @@ function partsOf(leaf) {
   const tools = el('div', { class: 'pane-tools' });
   // Tab bar layout: tabs followed immediately by `+`, then right-aligned controls consistent across every pane: active
   // tab tools, Restore (when maximized), Split (when room permits), and ⋯ last.
-  const plus = el('button', { type: 'button', class: 'icon-btn pane-new', 'aria-label': 'New tab', onclick: event => newTabMenu(event.currentTarget, leaf.id) }, icon('plus'));
+  // A button that opens a menu opens it on a right-click too, so that one is never a dead end (the sidebar's Add project).
+  const plus = el('button', { type: 'button', class: 'icon-btn pane-new', 'aria-label': 'New tab', onclick: event => newTabMenu(event.currentTarget, leaf.id),
+    oncontextmenu: event => { event.preventDefault(); newTabMenu(event.currentTarget, leaf.id); } }, icon('plus'));
   titleOf(plus, 'New tab', 'tab.new');
   const restore = el('button', { type: 'button', class: 'icon-btn pane-restore', hidden: true, 'aria-label': 'Restore pane', onclick: () => restorePanes() }, icon('restore'));
   titleOf(restore, 'Restore pane', 'view.full');
-  // Split acts on this pane's active tab: a terminal or browser tab opens a fresh sibling pane immediately, a multi-tab
-  // pane moves its front tab into a new sibling pane, and a 1-tab pane opens the Split picker menu. Holding ⌥ splits down.
+  // Split acts on this pane's front tab: a terminal or browser tab opens a fresh one in a new pane beside, a pane with more
+  // tabs moves its front tab into a new pane, and a pane holding one other tab opens what Settings' "Split opens" names
+  // (`splitDefault`: New terminal unless chosen, as Orca's split button opens a terminal). ⌥ splits down, as VS Code's
+  // Split Editor does. Its right-click is the Split menu at the pointer (`splitMenu`), as Codex's New tab lists the kinds
+  // of tab on its right-click.
   const split = el('button', { type: 'button', class: 'icon-btn pane-split', hidden: true, 'aria-label': 'Split right',
     onclick: event => {
       const id = frontOf(leaf);
       if (!id) return;
       const side = event.altKey ? 'down' : 'right';
       if (canMoveSplit(leaf)) splitTab(id, side);
-      else splitMenu(event.currentTarget, leaf, side);
-    } }, icon('split'));
-  titleOf(split, 'Split right', 'tab.split-right');
+      else splitDefault(event.currentTarget, leaf, side);
+    },
+    oncontextmenu: event => { event.preventDefault(); if (frontOf(leaf)) splitMenu(event, leaf, event.altKey ? 'down' : 'right'); } }, icon('split'));
+  titleOf(split, 'Split right', 'tab.split-right', SPLIT_HINT);
   // Maximize pane (⋯, ⇧⌘F) and Restore expand a pane in place rather than hiding panes.
-  const more = el('button', { type: 'button', class: 'icon-btn pane-more', 'aria-label': 'More actions', 'aria-haspopup': 'menu', onclick: event => {
+  const paneMenu = anchor => {
     const id = frontOf(leaf);
-    if (id && tabRecords.has(id)) tabMenu(event.currentTarget, id, { pane: true });
-  } }, icon('more'));
+    if (id && tabRecords.has(id)) tabMenu(anchor, id, { pane: true });
+  };
+  const more = el('button', { type: 'button', class: 'icon-btn pane-more', 'aria-label': 'More actions', 'aria-haspopup': 'menu', onclick: event => paneMenu(event.currentTarget),
+    oncontextmenu: event => { event.preventDefault(); paneMenu(event.currentTarget); } }, icon('more'));
   more.title = 'More actions';
   strip.append(plus);
   const row = el('div', { class: 'pane-row' }, strip, el('div', { class: 'pane-end' }, tools, restore, split, more));
@@ -2863,8 +2986,7 @@ function renderPanes() {
     parts.node.hidden = !visible;
     parts.row.hidden = !rows;
     parts.split.hidden = !canSplit(leaf);
-    if (canMoveSplit(leaf)) parts.split.removeAttribute('aria-haspopup');
-    else parts.split.setAttribute('aria-haspopup', 'menu');
+    splitPopup(leaf);
     parts.restore.hidden = !(layout.view === 'full' && visible);
     // A closed chat tab stays laid out hidden underneath so its scroll and state survive reopening.
     for (const entry of leaf.tabs) if (entry.closed) tabRecords.get(entry.id)?.body.classList.add('behind');
@@ -2965,12 +3087,17 @@ function watchBar() {
   // What changes a group's width is measured at once, before the frame is laid out, so that the rows and the right
   // panel's head under the groups take the room they leave in that same frame: a control put in a group or taken out
   // (Compare, `compare.js`), a group or one of its controls shown or hidden (`shell.js` `makeHeader`; the left group
-  // keeps its size while hidden, frame.css, so that is heard only here), and the right panel shown or hidden, which gives
-  // the grid's group its right padding or takes it (frame.css). Their writers write only what changed.
-  const shown = new MutationObserver(measure);
+  // keeps its size while hidden, frame.css, so that is heard only here), and the right panel shown or hidden, by its own
+  // toggle or by full view coming or going (`renderPanes`, `workspace-full`), which gives the grid's group its right
+  // padding or takes it (frame.css). Their writers write only what changed; of the frame's other classes none is heard.
+  const full = () => Boolean(shellNode?.classList.contains('workspace-full'));
+  const shown = new MutationObserver(records => {
+    if (records.some(record => record.target !== shellNode || /(^|\s)workspace-full(\s|$)/.test(record.oldValue || '') !== full())) measure();
+  });
   for (const node of [bar.lead, bar.end, bar.corner]) if (node) shown.observe(node, { attributes: true, attributeFilter: ['hidden'], childList: true, subtree: true });
   const panel = document.getElementById('panel-right');
   if (panel) shown.observe(panel, { attributes: true, attributeFilter: ['hidden'] });
+  if (shellNode) shown.observe(shellNode, { attributes: true, attributeFilter: ['class'], attributeOldValue: true });
   // A size no write of the page's changes (a font as it loads) is measured in the next frame, never in this observer's
   // turn: the room written there resizes the right panel's head, at the groups' own depth and already given its size in
   // that turn, which the browser then holds to the next frame and reports as a ResizeObserver loop (`fitTabs` a frame late).
@@ -3022,9 +3149,14 @@ const ROW_LEAST = 216;
 const CHAT_TOOL = 32;
 const rowLeast = leaf => (chatIn(leaf) ? ROW_LEAST + CHAT_TOOL : ROW_LEAST);
 // The room each group takes from the grid's edge, measured (`watchBar`); `leadAs`, while `tabs.least({ lead })` asks
-// how the grid would be with the left group shown or not.
+// how the grid would be with the left group shown or not; `roomAs` false, while `tabs.least({ controls: false })` asks
+// for the panes' own least, without the groups' room.
 const barRoom = { lead: 0, end: 0, corner: 0 };
 let leadAs = null;
+let roomAs = true;
+// The right panel shut for the window's controls: hidden, or an open panel full view hides (styles.css `workspace-full`),
+// as frame.css has it: the grid's group then stands before the corner's toggle.
+const panelShut = () => Boolean(panelParts.right?.host.hidden) || Boolean(document.getElementById('shell')?.classList.contains('workspace-full'));
 // Where a node of the tree `root` (the current layout's, else a copy, `unfoldedRoot`) stands: at the grid's top, its
 // left, its right (one outside the tree: all three).
 function edgesOf(node, root = currentLayout().root) {
@@ -3037,10 +3169,10 @@ function edgesOf(node, root = currentLayout().root) {
   return edges;
 }
 function leastAt(base, edges, row = ROW_LEAST) {
-  if (!edges.top || !bar) return base;
+  if (!edges.top || !bar || !roomAs) return base;
   const leadShown = leadAs ?? Boolean(bar.lead && !bar.lead.hidden);
   const lead = edges.left && leadShown ? barRoom.lead : 0;
-  const end = edges.right ? barRoom.end + (panelParts.right?.host.hidden ? barRoom.corner : 0) : 0;
+  const end = edges.right ? barRoom.end + (panelShut() ? barRoom.corner : 0) : 0;
   return lead || end ? Math.max(base, row + lead + end) : base;
 }
 // The width a pane and a new one beside it need, at their least, where `side` splits it across.
@@ -3644,8 +3776,9 @@ function closeFront() {
   closeByOwner(id);
   return true;
 }
-// Split and move shortcuts: ⌘\ splits right, ⌥⌘\ splits down; ⌃⌘← / ⌃⌘→ move the active tab across panes (creating a
-// pane on the right if needed); ⌃⇧⌘← / ⌃⇧⌘→ reorder it within its strip. Returns false on no-op.
+// Split and move shortcuts: ⌘\ splits right, ⌥⌘\ splits down, each doing what the pane's Split does on a click (VS
+// Code's ⌘\ and its Split Editor button are one); ⌃⌘← / ⌃⌘→ move the active tab across panes (creating a pane on the
+// right if needed); ⌃⇧⌘← / ⌃⇧⌘→ reorder it within its strip. Returns false on no-op.
 function splitFront(side) {
   const leaf = keyPane();
   const id = leaf ? frontOf(leaf) : null;
@@ -3653,11 +3786,11 @@ function splitFront(side) {
   if (canMoveSplit(leaf)) { splitTab(id, side); return true; }
   const parts = paneParts.get(leaf);
   const anchor = parts?.split?.offsetParent ? parts.split : parts?.more?.offsetParent ? parts.more : tabRecords.get(id)?.item || parts?.row;
-  if (anchor) splitMenu(anchor, leaf, side);
+  if (anchor) splitDefault(anchor, leaf, side);
   return true;
 }
 // Every pane with a front tab offers Split; multi-tab panes and self-splitting tabs (terminals, browser) split directly,
-// while 1-tab panes open the Split picker menu.
+// while 1-tab panes open what Settings' "Split opens" names (`splitDefault`).
 const canSplit = leaf => Boolean(frontOf(leaf));
 const canMoveSplit = leaf => { const id = frontOf(leaf); return Boolean(id && (tabRecords.get(id)?.split || liveIn(leaf).length > 1)); };
 function moveFrontAcross(delta) {
@@ -4702,7 +4835,7 @@ export const shell = {
   chatTabs,
   // The chat menu's first items for a chat, `items(chatId)`, given by shell.js, read by `projects.js` `chatMenu`.
   columns: {},
-  emit, dialog, askToSave, fail, ordered, applySummary, readProjects, readSettings, readAgents, keyLabel, parseKey, matchesKey, isMac,
+  emit, dialog, askToSave, fail, ordered, applySummary, readProjects, readSettings, readAgents, keyLabel, parseKey, matchesKey, isMac, rightClickSelection, addUnloadVeto,
   focusBefore, returnFocus,
   chatSummary, projectById, ready, moveChatFolder,
   panel(name, host) { panelParts[name] = makePanel(name, host); return panelParts[name]; },
@@ -4754,11 +4887,13 @@ export const shell = {
     closeOthers,
     reopen: reopenTab,
     // The middle's least width; `{ lead }` as it would be with the left group shown (true) or not (false); `{ unfolded }`
-    // as it would be with its folded splits back (`unfoldedRoot`).
-    least({ lead = null, unfolded = false } = {}) {
+    // as it would be with its folded splits back (`unfoldedRoot`); `{ controls: false }` the panes' own, without the room
+    // the window's controls over the top row take.
+    least({ lead = null, unfolded = false, controls = true } = {}) {
       leadAs = lead;
+      roomAs = controls;
       const root = unfolded ? unfoldedRoot(currentLayout()) : currentLayout().root;
-      try { return leastWidth(root, root) || 320; } finally { leadAs = null; }
+      try { return leastWidth(root, root) || 320; } finally { leadAs = null; roomAs = true; }
     },
     setChatMenu(fn) { chatMenuOf = typeof fn === 'function' ? fn : null; },
     // Inline rename of a chat tab delegates to `projects.js` `setChatTitle` (provided by `shell.js`).

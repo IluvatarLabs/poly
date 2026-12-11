@@ -1609,7 +1609,7 @@ export async function post(poly: Engine, url: URL, body: Body): Promise<Reply> {
   if (approve) { await poly.approveDenied(segment(approve[1]), String(body.id || '')); return json(200, {}); }
   const stopAll = /^\/api\/chats\/([^/]+)\/tasks\/stop-all$/.exec(where);
   if (stopAll) {
-    await poly.stopAllTasks(segment(stopAll[1]), pick(body, ['sub', 'agents']) as Parameters<Engine['stopAllTasks']>[1]);
+    await poly.stopAllTasks(segment(stopAll[1]), pick(body, ['sub', 'agents', 'agent']) as Parameters<Engine['stopAllTasks']>[1]);
     return json(200, {});
   }
   const task = /^\/api\/chats\/([^/]+)\/tasks\/([^/]+)\/stop$/.exec(where);
@@ -1656,7 +1656,7 @@ export async function post(poly: Engine, url: URL, body: Body): Promise<Reply> {
     if (chatWrite[2] === 'memories') return json(200, await poly.setCodexMemories(id, pick(body, ['action', 'use', 'generate']) as unknown as CodexMemoriesInput));
     return json(200, await poly.trustFolder(id));
   }
-  const chat = /^\/api\/chats\/([^/]+)\/(send|stop|answer|select|update|delete|images|terminals|resume-command|restore|folder|take-back|send-now|setup)$/.exec(where);
+  const chat = /^\/api\/chats\/([^/]+)\/(send|stop|force-quit|answer|select|update|delete|images|terminals|resume-command|restore|folder|take-back|send-now|setup)$/.exec(where);
   if (!chat) return json(404, { error: 'Not found.' });
   const id = segment(chat[1]);
   switch (chat[2]) {
@@ -1664,7 +1664,7 @@ export async function post(poly: Engine, url: URL, body: Body): Promise<Reply> {
     case 'send': return json(202, await poly.send(id, pick(body, SEND_FIELDS) as SendInput));
     // `take-back`: returns waiting messages withdrawn from Claude Code; refused for other agents.
     case 'take-back': return json(200, await poly.takeBack(id));
-    // `{ id }`, a waiting message of a Claude turn (`ChatSummary.queued`): `{ outcome }`, Claude Code's own `send_now`.
+    // `{ id }`, a waiting message of a Claude or Codex turn (`ChatSummary.queued`): `{ outcome }`, the CLI's own Send now.
     case 'send-now': return json(200, await poly.sendNow(id, body.id as string));
     // `{ continue: true }`: continues a chat without waiting for its setup script.
     case 'setup':
@@ -1710,6 +1710,8 @@ export async function post(poly: Engine, url: URL, body: Body): Promise<Reply> {
       if (body.requestId !== undefined) return json(200, await poly.cancelSend(id, body.requestId as string));
       poly.stop(id);
       break;
+    // `{ turn }`: Force quit agent, the stopped turn's process ended (`forceQuit`).
+    case 'force-quit': poly.forceQuit(id, body.turn as string); break;
     // Returns `{ failed }` for any external CLI sessions that failed to delete when delete-with-chat is enabled.
     default: return json(200, await poly.deleteChat(id, { stop: body.stop === true }));
   }

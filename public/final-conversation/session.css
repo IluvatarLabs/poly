@@ -21,7 +21,7 @@ p.card-asker { font-size: var(--text-base); font-weight: 500; color: var(--fg); 
 
 /* Sender label for a message not written by the user (`conversation.js` `messageNode`), over its bubble; and, in the
    chat that sent it, whom it went to (`sentNode`). */
-:is(.message-user, .message-sent) > .message-from { width: fit-content; margin-bottom: 4px; padding: 0 4px; font-size: var(--text-base); line-height: 22px; color: var(--fg); }
+:is(.message-user, .message-sent) > .message-from { width: fit-content; margin-bottom: 4px; padding: 0 4px; font-size: var(--text-reading); line-height: var(--reading-line); color: var(--fg); }
 /* An added-while-working message inside an open turn fold keeps even spacing above and below its bubble, as intermediate
    replies in the fold do (`chat.css`): its hover actions float in the gap without adding a 28 px dead band. */
 .turn-fold .message-user.message-steer > .message-actions { position: absolute; right: 0; top: 100%; z-index: 1; height: 22px; padding: 0 0 0 var(--space-2); background: var(--bg); }

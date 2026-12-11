@@ -2,6 +2,8 @@
 // 3-harness integrations (MCP, Plugins, Customize, Permissions, CUA), and SITREP reads.
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import { findCommand, resolveBinary, setPrograms } from '../binaries.ts';
@@ -20,7 +22,7 @@ import { askedFields, chosen, filled, gatewayGroup, keyGroup } from '../final-ma
 import { readJson, writeJson } from '../log.ts';
 import { acpModels, agentFiles, forgetAcpSettings, modelLabel, modelProvider, remember, rememberedOf, unreported, type RememberedSettings } from '../acp-settings.ts';
 import type { AcpFacts } from '../acp.ts';
-import { agentInfos, invalidateAgentProbes, listModels, othersProgram, providerUsage } from '../providers.ts';
+import { agentInfos, archivedAs, fixedSignIn, harnessModes, invalidateAgentProbes, listModels, othersProgram, providerUsage } from '../providers.ts';
 import { agentModels, setModels, type AgentModelsView, type ModelChange } from '../final-machines/agent-models.ts';
 import { agentOffers, isKeyAgent, listedCredentials, loginKey, logoutKey, offeredProviders, providerId, providerTitle, type AgentProgram, type KeyAgent } from '../final-machines/agent-keys.ts';
 import { refusedPaths } from '../../server/explorer.ts';
@@ -31,17 +33,6 @@ import {
 } from './engine-types.ts';
 import { codexSaved, providerKey } from './log-derive.ts';
 import { ReaderPool, type DiskCacheOptions } from './reader-pool.ts';
-
-/** The fields of `settings.json` that may be shared across machines. */
-export const sentFields = (settings: Settings): SettingsPatch => ({
-  forcePush: settings.forcePush === true,
-  order: [...settings.order], atLimit: settings.atLimit, agents: settings.agents.map(agent => ({ ...agent, args: [...agent.args] })),
-  start: { ...settings.start }, hidden: [...settings.hidden], hiddenModels: structuredClone(settings.hiddenModels),
-  tags: settings.tags.map(tag => ({ ...tag })),
-  upstreamRefresh: settings.upstreamRefresh,
-  autoDeleteWorktrees: settings.autoDeleteWorktrees, worktreesToKeep: settings.worktreesToKeep, agentDefaults: structuredClone(settings.agentDefaults),
-  deleteAgentHistory: settings.deleteAgentHistory === true,
-});
 
 /** Validates `settings.json`; with `known`, also checks that `order` only names runnable agents. */
 export function checkSettings(settings: Settings, known: Set<Agent> | null): void {
@@ -251,19 +242,24 @@ const shellWord = (text: string): string => (/^[A-Za-z0-9@%_+=:,./-]+$/.test(tex
 /**
  * What an ACP agent's last `initialize` on this machine said of it, for its `AgentInfo`: its version, the session methods
  * and prompt content it takes, its own sign-in (its `terminal-auth` command, else its terminal method's arguments on its
- * own program, else its connect line), and its mode table less the modes its sessions do not report.
+ * own program, else its connect line), its mode table for the version its sessions report (`harnessModes`) less the modes
+ * they do not report, and the archived program that version is, if it is one (`archivedAs`).
  */
 function heardOf(info: AgentInfo, memory: RememberedSettings | undefined): Partial<AgentInfo> {
   const facts = memory?.facts;
   const reported = memory?.selectors.find(selector => selector.category === 'mode')?.options.map(option => option.value);
-  const modes = info.modes && reported ? Object.fromEntries(Object.entries(info.modes).filter(([, id]) => reported.includes(id))) : info.modes;
+  const table = info.modes && !info.custom ? harnessModes(info.id, reported) ?? info.modes : info.modes;
+  const modes = table && reported ? Object.fromEntries(Object.entries(table).filter(([, id]) => reported.includes(id))) : table;
+  const archived = facts?.version && !info.custom ? archivedAs(info.id, facts.version) : null;
   const fullModes = info.fullModes && reported ? info.fullModes.filter(id => reported.includes(id)) : info.fullModes;
-  const connect = info.connect ? { command: info.connect.line, label: `Sign in to ${info.name}` } : null;
-  let signIn: AgentInfo['signIn'] = connect;
-  const own = facts?.signIn;
+  const fallback = info.signIn ?? (info.connect ? { command: info.connect.line, label: 'Sign in', ...(info.connect.then ? { then: info.connect.then } : {}) } : null);
+  let signIn: AgentInfo['signIn'] = fallback;
+  const own = info.custom || !fixedSignIn(info.id) ? facts?.signIn : null;
   // A sign-in naming another offered agent's program runs the agent's own (Kilo 7.8.40's `terminal-auth` names `opencode`,
-  // its upstream's, while its description says `kilo auth login`).
-  const program = own ? (own.command && !othersProgram(info.id, own.command) ? own.command : info.command) : null;
+  // its upstream's, while its description says `kilo auth login`); so does one naming the JavaScript runtime it runs on,
+  // its `process.execPath` without its script (Qoder CLI 1.1.108 installed by npm: `node login` for `qodercli login`).
+  const runtime = own?.command ? /^(?:node|bun|deno)(?:\.exe)?$/i.test(path.basename(own.command)) : false;
+  const program = own ? (own.command && !runtime && !othersProgram(info.id, own.command) ? own.command : info.command) : null;
   if (own && program) {
     const env = Object.entries(own.env).map(([name, value]) => `${name}=${shellWord(value)}`);
     signIn = { command: [...env, shellWord(program), ...(own.command ? [] : info.args).map(shellWord), ...own.args.map(shellWord)].join(' '), label: own.label };
@@ -271,7 +267,8 @@ function heardOf(info: AgentInfo, memory: RememberedSettings | undefined): Parti
   return {
     ...(modes ? { modes } : {}), ...(fullModes ? { fullModes } : {}),
     ...(facts ? { session: { ...facts.session }, prompt: { ...facts.prompt }, ...(facts.version ? { version: facts.version } : {}) } : {}),
-    ...(facts || connect ? { signIn } : {}),
+    ...(archived && facts?.version ? { archived: { name: archived, version: facts.version } } : {}),
+    ...(facts || fallback ? { signIn } : {}),
   };
 }
 
@@ -1028,15 +1025,43 @@ export class SettingsService {
     return (kept.url || 'http://127.0.0.1:7487').replace(/\/+$/, '');
   }
 
+  /** JSON GET via `node:http`/`node:https` so SITREP does not load undici's WASM HTTP parser. */
+  private httpGet(address: string, timeoutMs = 4000): Promise<{ status: number; ok: boolean; text: string }> {
+    return new Promise((resolve, reject) => {
+      let url: URL;
+      try { url = new URL(address); } catch (error) { reject(error); return; }
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') { reject(new Error(`Unsupported protocol: ${url.protocol}`)); return; }
+      const transport = url.protocol === 'https:' ? https : http;
+      let done = false;
+      const fail = (error: Error) => { if (!done) { done = true; reject(error); } };
+      const req = transport.request(url, { method: 'GET', headers: { accept: 'application/json' }, signal: AbortSignal.timeout(timeoutMs), agent: false }, res => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('error', fail);
+        res.on('end', () => {
+          if (done) return;
+          done = true;
+          const status = res.statusCode ?? 0;
+          resolve({ status, ok: status >= 200 && status < 300, text: Buffer.concat(chunks).toString('utf8') });
+        });
+        res.on('close', () => {
+          if (!done) fail(new Error('Connection closed before response ended.'));
+        });
+      });
+      req.on('error', fail);
+      req.end();
+    });
+  }
+
   private async sitrepState(): Promise<{ status: SitrepStatus; gated: boolean; state: { sessions?: { id: string; nativeId: string }[] } | null }> {
     const base = this.sitrepBase();
     if (!base) return { status: { state: 'off', url: null, dashboard: null, error: null }, gated: false, state: null };
     const status = (state: SitrepStatus['state'], error: string | null): SitrepStatus => ({ state, url: base, dashboard: `${base}/#/`, error });
     try {
-      const answer = await fetch(`${base}/api/fleet/state`, { signal: AbortSignal.timeout(4000), headers: { accept: 'application/json' } });
+      const answer = await this.httpGet(`${base}/api/fleet/state`, 4000);
       if (answer.status === 401) return { status: status('connected', 'SITREP asks for a sign-in to view its sessions. Open it in the browser to see them there.'), gated: true, state: null };
       if (!answer.ok) return { status: status('unreachable', `SITREP answered ${answer.status}.`), gated: false, state: null };
-      return { status: status('connected', null), gated: false, state: await answer.json() as { sessions?: { id: string; nativeId: string }[] } };
+      return { status: status('connected', null), gated: false, state: JSON.parse(answer.text) as { sessions?: { id: string; nativeId: string }[] } };
     } catch (error) {
       return { status: status('unreachable', `SITREP did not answer at ${base}: ${(error as Error).message}`), gated: false, state: null };
     }
@@ -1048,8 +1073,9 @@ export class SettingsService {
 
   private async sitrepTrace(base: string, key: string, url: string): Promise<SitrepTrace | null> {
     const read = async <T>(address: string): Promise<T | null> => {
-      const answer = await fetch(address, { signal: AbortSignal.timeout(4000), headers: { accept: 'application/json' } }).catch(() => null);
-      return answer?.ok ? await answer.json().catch(() => null) as T | null : null;
+      const answer = await this.httpGet(address, 4000).catch(() => null);
+      if (!answer?.ok) return null;
+      try { return JSON.parse(answer.text) as T; } catch { return null; }
     };
     const at = `${base}/api/fleet/sessions/${encodeURIComponent(key)}`;
     const [view, page] = await Promise.all([read<Record<string, unknown>>(at), read<{ rows?: SitrepTrace['rows']; more?: boolean }>(`${at}/rows`)]);

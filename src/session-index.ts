@@ -12,7 +12,7 @@ import type { CliSession } from './contract.ts';
 import { ownWords } from './services/log-derive.ts';
 
 // Bumped when the tables change: an index of another shape is dropped and built again.
-const SCHEMA = '4';
+const SCHEMA = '5';
 
 /**
  * A failure of the index's file itself, which building it again mends: corrupt (SQLITE_CORRUPT) or not a database
@@ -39,8 +39,9 @@ export interface IndexedSession extends CliSession {
   log: string | null; model: string | null; worktree: { main: string; name: string } | null;
 }
 /** What else a row keeps: its folder's real path, and for a folder in a linked worktree the same place in its main
- *  checkout (`there`), for the project scope; its sort name and search words. */
-export interface IndexRow extends IndexedSession { real: string | null; there: string | null; words: string }
+ *  checkout (`there`), for the project scope; whether its folder was not there when these were read (`away`: read again
+ *  once it is, `importer.ts` `syncTrees`); its sort name and search words. */
+export interface IndexRow extends IndexedSession { real: string | null; there: string | null; away: boolean; words: string }
 
 /** A file as last read: its stamp (size, mtime, inode), and what was read of it. */
 export interface FileRow { path: string; agent: string; id: string; stamp: string; info: unknown }
@@ -79,7 +80,7 @@ export interface ListPage {
   children: IndexRow[];
 }
 
-const columns = 'agent, id, title, folder, branch, created, updated, size, messages, kind, archived, parent, log, model, wt_main, wt_name, real, there, name, words';
+const columns = 'agent, id, title, folder, branch, created, updated, size, messages, kind, archived, parent, log, model, wt_main, wt_name, real, there, away, name, words';
 
 type Raw = Record<string, SQLInputValue>;
 const rowOf = (raw: Raw): IndexRow => ({
@@ -88,7 +89,7 @@ const rowOf = (raw: Raw): IndexRow => ({
   size: raw.size === null ? null : Number(raw.size), messages: raw.messages === null ? null : Number(raw.messages), kind: raw.kind as IndexRow['kind'],
   archived: Number(raw.archived) === 1, parent: (raw.parent as string | null) ?? null, log: (raw.log as string | null) ?? null,
   model: (raw.model as string | null) ?? null, worktree: raw.wt_main ? { main: raw.wt_main as string, name: (raw.wt_name as string | null) ?? '' } : null,
-  real: (raw.real as string | null) ?? null, there: (raw.there as string | null) ?? null, words: raw.words as string,
+  real: (raw.real as string | null) ?? null, there: (raw.there as string | null) ?? null, away: Number(raw.away) === 1, words: raw.words as string,
 });
 
 /** A row's place in SQL: `?` a JSON array of folders; true where `column` is one of them or inside one. */
@@ -129,8 +130,10 @@ export class SessionIndex {
             -- in key order would rewrite pages all over itself with each write (two and a half times slower).
             CREATE TABLE sessions (agent TEXT NOT NULL, id TEXT NOT NULL, title TEXT NOT NULL, folder TEXT, branch TEXT, created TEXT,
               updated TEXT NOT NULL, size INTEGER, messages INTEGER, kind TEXT NOT NULL, archived INTEGER NOT NULL, parent TEXT, log TEXT,
-              model TEXT, wt_main TEXT, wt_name TEXT, real TEXT, there TEXT, name TEXT NOT NULL, words TEXT NOT NULL);
+              model TEXT, wt_main TEXT, wt_name TEXT, real TEXT, there TEXT, away INTEGER NOT NULL, name TEXT NOT NULL, words TEXT NOT NULL);
             CREATE UNIQUE INDEX sessions_key ON sessions (agent, id);
+            -- The rows whose folder was not there when placed, for the pass that places them again once it is.
+            CREATE INDEX sessions_away ON sessions (folder) WHERE away = 1;
             CREATE INDEX sessions_updated ON sessions (updated DESC);
             CREATE INDEX sessions_parent ON sessions (agent, parent);
             CREATE TABLE files (path TEXT NOT NULL, agent TEXT NOT NULL, id TEXT NOT NULL, stamp TEXT NOT NULL, info TEXT, dir TEXT NOT NULL, cont TEXT);
@@ -238,7 +241,7 @@ export class SessionIndex {
   put(row: IndexRow): void {
     this.sql(`INSERT OR REPLACE INTO sessions (${columns}) VALUES (${columns.split(', ').map(() => '?').join(', ')})`).run(
       row.agent, row.id, row.title, row.folder, row.branch, row.createdAt, row.updatedAt, row.size, row.messages, row.kind, row.archived ? 1 : 0,
-      row.parent, row.log, row.model, row.worktree?.main ?? null, row.worktree?.name ?? null, row.real, row.there,
+      row.parent, row.log, row.model, row.worktree?.main ?? null, row.worktree?.name ?? null, row.real, row.there, row.away ? 1 : 0,
       nameKey(row.title), row.words);
   }
   remove(agent: string, id: string): void { this.sql('DELETE FROM sessions WHERE agent = ? AND id = ?').run(agent, id); }
@@ -266,6 +269,14 @@ export class SessionIndex {
   /** Every agent's rows of the sessions in `folder`. */
   rowsIn(folder: string): IndexRow[] {
     return (this.sql(`SELECT ${columns} FROM sessions WHERE folder = ?`).all(folder) as Raw[]).map(rowOf);
+  }
+  /** Each folder that was not there when its sessions' rows were placed (`away`). */
+  awayFolders(): string[] {
+    return (this.sql('SELECT DISTINCT folder FROM sessions INDEXED BY sessions_away WHERE away = 1').all() as Raw[]).map(raw => raw.folder as string);
+  }
+  /** Every agent's rows placed while `folder` was not there. */
+  awayIn(folder: string): IndexRow[] {
+    return (this.sql(`SELECT ${columns} FROM sessions INDEXED BY sessions_away WHERE away = 1 AND folder = ?`).all(folder) as Raw[]).map(rowOf);
   }
 
   /** One page of rows, as History shows them (`public/final-sidebar/history.js` `filtered`), with its counts. */

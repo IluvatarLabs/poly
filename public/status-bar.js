@@ -560,7 +560,6 @@ export function mount(frame) {
     const effortEl = watched?.[1] || focused('.effort-control');
     const permEl = watched?.[2] || focused('.permissions');
     const planEl = watched?.[3] || focused('.plan-mode');
-    const readOnlyEl = watched?.[4] || focused('.read-only');
     const chat = focusedChat();
     const sel = chat?.selection || null;
     // No agent installed (the new chat's box, `model-picker.js`): no agent or mode named, as the box names none; nor
@@ -606,15 +605,15 @@ export function mount(frame) {
     }
 
     let badge = null;
-    // A Read only or Plan chip the agent has no mode for is not applied (`composer.js` `drawCarried`): no badge for it.
-    const planOn = planEl ? !planEl.hidden && !planEl.classList.contains('unmet') : Boolean(sel?.plan);
-    const readOnlyOn = readOnlyEl ? !readOnlyEl.hidden && !readOnlyEl.classList.contains('unmet') : sel?.access === 'read';
+    // Plan: Codex's chip or an applied ACP chip beside permissions (never an unmet one, `composer.js` `drawCarried`), or
+    // Claude's or Antigravity's Plan named in the control itself (`plan`).
+    const planOn = planEl || permEl ? Boolean((planEl && !planEl.hidden && !planEl.classList.contains('unmet')) || (permEl && !permEl.hidden && permEl.classList.contains('plan'))) : Boolean(sel?.plan);
     const fullOn = permEl ? (!permEl.hidden && permEl.classList.contains('full')) : sel?.approval === 'full';
-    // Display the active permission mode in the composer's own terminology ("Bypass permissions (CLI)" for Claude Code,
-    // "Full access" for Codex). Always shown; default/plain modes are muted and hidden first on narrow windows (`data-plain`).
+    // Display the active permission mode in the composer's own words, each agent's own ("Bypass permissions (CLI)" for
+    // Claude Code, "Full Access" for Codex). Always shown; default/plain modes are muted and hidden first on narrow windows
+    // (`data-plain`).
     const modeWord = permEl && !permEl.hidden ? permEl.querySelector('.permission-word')?.textContent?.trim() || '' : '';
     if (planOn) badge = { label: 'Plan', tone: 'info' };
-    else if (readOnlyOn) badge = { label: 'Read only', tone: 'muted' };
     else if (fullOn) badge = { label: modeWord || 'Full access', tone: 'warn' };
     else if (modeWord) badge = { label: modeWord, tone: 'muted', plain: true };
 
@@ -669,8 +668,8 @@ export function mount(frame) {
   // ---- 6. Plan usage -------------------------------------------------------------------------------------------------
   function drawUsage() {
     if (!items.usage || !poly.state.project) { usage.hidden = true; return; }
-    const ring = watched?.[5] || focused('.usage-ring');
-    const figure = watched?.[6] || focused('.usage-figure');
+    const ring = watched?.[4] || focused('.usage-ring');
+    const figure = watched?.[5] || focused('.usage-figure');
     const figureShown = Boolean(figure && !figure.hidden && figure.textContent);
     const ringShown = Boolean(ring && !ring.hidden);
     const shareEl = ringShown ? ring.querySelector('.usage-ring-share') : null;
@@ -764,7 +763,6 @@ export function mount(frame) {
       focused('.effort-control'),
       focused('.permissions'),
       focused('.plan-mode'),
-      focused('.read-only'),
       focused('.usage-ring'),
       focused('.usage-figure'),
     ];

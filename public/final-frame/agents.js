@@ -2,7 +2,7 @@
 // with its task, status indicator, elapsed time, and latest tool; Enter opens its transcript, x stops it). Each row
 // opens its tab (`poly.background.open`: a sub-agent's or side chat's session, or a command's output), where it can be
 // read and messaged; Stop sits on the row where its CLI can stop it individually, and Stop all where the CLI stops them
-// together (Codex's commands and sub-agents). Running items list first; completed ones fold under "Done".
+// together (Codex's commands and sub-agents, Claude's sub-agents). Running items list first; completed ones fold under "Done".
 // Under them, the chat's CLI sessions: each agent session the chat holds (including side chats), with its ID, folder,
 // and timestamp, marking the one its agent resumes next (`ChatState.sessions`, sent with every state of the chat so new
 // side-chat sessions show immediately); and when SITREP is enabled, each session's and sub-agent's dashboard link,
@@ -115,7 +115,8 @@ export function agents(poly, host) {
     catch (error) { for (const task of tasks) stopped.delete(task.id); poly.ui.toast(error.message, { error: true }); draw(); }
   }
   // What stops together: Codex's background terminals (of the chat, or of one sub-agent) and Codex's sub-agents, its
-  // `/stop` and its app's "Stop all subagents in this chat".
+  // `/stop` and its app's "Stop all subagents in this chat"; Claude's sub-agents, as Claude Code's Ctrl+X Ctrl+K stops
+  // its running sub-agents.
   function together(live) {
     const groups = [];
     const commands = live.filter(task => task.kind === 'command' && !task.stoppable && !stopped.has(task.id));
@@ -123,8 +124,10 @@ export function agents(poly, host) {
       const members = commands.filter(task => (task.sub || null) === sub);
       groups.push({ label: sub ? `Stop background terminals of ${nameOf(live.find(task => task.id === sub) || { title: 'the sub-agent' })}` : 'Stop background terminals', run: () => stopAll(sub ? { sub } : {}, members), members });
     }
-    const codex = live.filter(task => task.kind === 'agent' && task.agent === 'codex' && !stopped.has(task.id));
-    if (codex.length > 1) groups.push({ label: 'Stop all sub-agents', run: () => stopAll({ agents: true }, codex), members: codex });
+    for (const agent of ['codex', 'claude']) {
+      const agents = live.filter(task => task.kind === 'agent' && task.agent === agent && !stopped.has(task.id));
+      if (agents.length > 1) groups.push({ label: 'Stop all sub-agents', run: () => stopAll({ agents: true, agent }, agents), members: agents });
+    }
     return groups;
   }
 

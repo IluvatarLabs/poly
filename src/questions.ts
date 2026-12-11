@@ -122,8 +122,6 @@ export function codexAnswers(params: CodexQuestionParams | null | undefined, ans
   })) };
 }
 
-const oneLine = (value: string) => value.replace(/\s*\n+\s*/g, ' ');
-
 /**
  * The user's answers, one list per question: the options' labels chosen, and their own words, beside a choice as its
  * note or alone where the question takes a free answer; an empty list leaves that question unanswered (Codex's
@@ -151,13 +149,6 @@ export function checkAnswers(questions: Question[], answers: unknown): string[][
     if (own.length > 1) reject(`Write one answer of your own for ${name}.`);
     return [...chosen, ...own.map(value => value.trim())];
   });
-}
-
-/** What was asked and answered, kept in the conversation for agents that read it later. A hidden answer is not written. */
-export function answerSummary(questions: Question[], answers: string[][] | null): string {
-  if (!answers) return `Skipped ${questions.length === 1 ? 'the question' : `${questions.length} questions`}; the agent continues on its own judgement.`;
-  const lines = questions.map((question, index) => `${oneLine(question.question)} → ${question.secret ? '(hidden)' : answers[index].length ? answers[index].join(', ') : '(no answer)'}`);
-  return ['Answered:', ...lines].join('\n');
 }
 
 // Codex's requests. Codex reads an unanswered request as a rejection, so each gets a real answer: an approval offers what

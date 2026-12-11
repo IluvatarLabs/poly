@@ -656,7 +656,9 @@ export class WorktreeService {
     const run = entry.run;
     if (run) {
       this.host.stopRun(entry, run);
-      // Stop ends the turn by the CLI's interrupt, then its process group by SIGTERM and SIGKILL 3 s apart (`cancel`).
+      // Stop is the CLI's interrupt alone (`cancel`); the move ends the turn's process too, as it ends every other: closed,
+      // then SIGTERM and SIGKILL 3 s apart (`retire`).
+      if (run.proc) this.host.retire(run.proc);
       for (const until = Date.now() + TURN_STOP_MS; entry.run === run && Date.now() < until;) await new Promise(done => setTimeout(done, 50));
       if (entry.run) throw new PolyError('unavailable', 'The turn did not stop in time, so the chat stays in its folder. Try again.');
       if (!this.host.holds(entry)) throw new PolyError('not-found', 'This chat is gone.');

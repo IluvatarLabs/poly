@@ -15,6 +15,12 @@
 // (a wrapper script of another name) once more with one, before any session request. One that names no version Poly can
 // read (a snapshot's `0.0.0-…`, a build from source's `local`), or another agent, keeps how it started.
 //
+// MiMo Code (an OpenCode fork) does the same: `mimo acp` starts its server for its ACP side (`src/cli/cmd/acp.ts`), which
+// answers any local caller (0.1.18: `GET /config/providers` 200 with none set). Its `MIMOCODE_SERVER_PASSWORD` locks it
+// (401), but its ACP side sends no password to it, so its `session/new` then fails ("Internal error"; both seen
+// 2026-12-10): it is never given one, and what it says of itself is kept as a too-old OpenCode's is, with no version yet
+// that protects the keys (`minimum` empty), so Settings says so.
+//
 // The password goes to that process alone, in its environment: Poly never writes, logs, or sends it to the page.
 // OpenCode hands its environment on to the commands its agent runs (`packages/opencode/src/tool/shell.ts`), so a model
 // that runs `env` can read it, as from OpenCode's own desktop app, which puts it in its server's environment the same way
@@ -28,6 +34,8 @@ import type { ServerAuth } from './contract.ts';
 export interface Cli { name: string; variable: string; minimum: string }
 const OPENCODE: Cli = { name: 'OpenCode', variable: 'OPENCODE_SERVER_PASSWORD', minimum: '1.14.34' };
 const KILO: Cli = { name: 'Kilo', variable: 'KILO_SERVER_PASSWORD', minimum: '7.3.2' };
+/** Never given a password (above), so in neither map: only its `initialize` names it. */
+const MIMO: Cli = { name: 'MiMo Code', variable: 'MIMOCODE_SERVER_PASSWORD', minimum: '' };
 /** By Poly's agent id and by a program's name. `kilocode` is `@kilocode/cli`'s second name for `kilo`. */
 const PROGRAMS = new Map([['opencode', OPENCODE], ['kilo', KILO], ['kilocode', KILO]]);
 /** By the npm package a launcher runs (`npx -y opencode-ai acp`, `bunx`, `pnpm dlx`, `npx @kilocode/cli acp`). */
@@ -87,10 +95,10 @@ function reportOf(info: unknown, said: Cli | null): ServerAuth | null {
   const { name, version } = (info && typeof info === 'object' ? info : {}) as { name?: unknown; version?: unknown };
   if (typeof name !== 'string' || typeof version !== 'string') return null;
   const own = name.trim().toLowerCase();
-  const cli = own === 'kilo' ? KILO : own === 'opencode' ? (said === KILO ? KILO : OPENCODE) : null;
+  const cli = own === 'kilo' ? KILO : own === 'opencode' ? (said === KILO ? KILO : OPENCODE) : own === 'mimocode' ? MIMO : null;
   const have = /^v?(\d+)\.(\d+)\.(\d+)(-\S+)?$/.exec(version.trim());
   if (!cli || !have || have.slice(1, 4).every(part => Number(part) === 0)) return null;
-  return { name: cli.name, version: version.trim(), minimum: cli.minimum, on: atLeast(have, cli.minimum) };
+  return { name: cli.name, version: version.trim(), minimum: cli.minimum, on: Boolean(cli.minimum) && atLeast(have, cli.minimum) };
 }
 
 /**
@@ -101,7 +109,7 @@ function reportOf(info: unknown, said: Cli | null): ServerAuth | null {
 export function afterInitialize(info: unknown, start: Start): { report: ServerAuth | null; again: Start | null } {
   const report = reportOf(info, start.named);
   if (!report) return { report, again: null };
-  const cli = report.name === KILO.name ? KILO : OPENCODE;
+  const cli = report.name === KILO.name ? KILO : report.name === MIMO.name ? MIMO : OPENCODE;
   const wanted = report.on && !process.env[cli.variable] ? cli : null;
   return { report, again: wanted === start.given ? null : withPassword(wanted, start.named) };
 }

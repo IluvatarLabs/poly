@@ -12,7 +12,7 @@ import { resolveBinary } from './binaries.ts';
 import { brief, continueText, drawnOrder, PROMPT_LIMIT, readWorkspace, type Workspace } from './brief.ts';
 import { onReading, prOf, readAfterTurn } from './checks.ts';
 import { readClaudeSubagent } from './claude.ts';
-import { approveCodexDenial, CODEX_COMPACT, codexHookInventory, readCodexSubagent, storedGoal } from './codex.ts';
+import { approveCodexDenial, CODEX_COMPACT, codexHookInventory, nameThread, readCodexSubagent, storedGoal } from './codex.ts';
 import { CompareService, normalizeCompareMeta } from './compare.ts';
 import {
   PolyError, type Agent, type AgentCommand, type AgentInfo, type AgentSelector, type AgentState, type Answer,
@@ -50,7 +50,7 @@ import { Schedules, scheduledResult, type ScheduleInput } from './schedules.ts';
 import { openTerminals } from './terminal.ts';
 import { closeSubSteps, endSub, POLY_STOPPED, Turn } from './turn.ts';
 import { unknownUsage } from './usage.ts';
-import type { ApprovalAnswer, ApprovalAsk, ChildMessage, ParentMessage, QuestionAsk, SendNowOutcome, WorkerConfig } from './worker-types.ts';
+import type { ApprovalAnswer, ApprovalAsk, ChildMessage, ClaudeRewindFiles, ParentMessage, QuestionAsk, SendNowOutcome, WorkerConfig } from './worker-types.ts';
 import { CLEANUP } from './worktree.ts';
 import { codexHome, refusedPaths } from '../server/explorer.ts';
 import { ChatBranchService } from './services/chat-branch-service.ts';
@@ -72,6 +72,7 @@ import {
 } from './services/log-derive.ts';
 import { codexModel, makerListFile, makerOptionOf, providerName } from './final-machines/provider-catalogue.ts';
 import { claudeProvider } from './final-machines/permissions.ts';
+import { carried, profileOf, settled } from './permission-modes.ts';
 import { ProjectService } from './services/project-service.ts';
 import { ReaderPool } from './services/reader-pool.ts';
 import { RemoteService } from './services/remote-service.ts';
@@ -83,13 +84,27 @@ export { splitTurnPatch };
 
 const WORKER = fileURLToPath(new URL('./provider-worker.ts', import.meta.url));
 const LIVE_MS = 100;
+/** A process told to end (`retire`) gets SIGTERM after this, and SIGKILL after as long again (`escalate`); Force quit, SIGKILL after it. */
 const KILL_MS = 3000;
 const LEFT_MS = 5000;
 const IDLE_MS: Record<string, number> = { claude: 65 * 60_000, codex: 30 * 60_000 };
-const STEER_MS = 15_000;
+/**
+ * How long after Stop a turn may go on before the chat says the agent is not responding and offers Force quit agent, the
+ * person's own act (`cancel`, `forceQuit`). T3 Code's wait for each of its agents to confirm a Stop before it offers
+ * "Force stop" (`ClaudeAdapterV2.ts` `CLAUDE_STOP_CONFIRM_TIMEOUT_MS`, `CodexAdapterV2.ts` `CODEX_STOP_CONFIRM_TIMEOUT_MS`,
+ * `provider-acp` `ACP_STOP_CONFIRM_TIMEOUT_MS`: 10 s each). Stop itself never ends a process: neither CLI does at Esc.
+ */
+const STUCK_MS = 10_000;
 /** How long a send waits on a read of the reading child (`ReaderPool.readWithin`): a large session's record takes seconds. */
 const READ_MS = 30_000;
+/**
+ * How long Remote Control waits for the chat's Claude process to end or start (`remoteControl`), and a read of the live
+ * adapter no turn waits for (`control`'s `PROBES`) for its answer. A request the person makes of the CLI waits as long as
+ * the CLI takes, as its own client waits: neither Codex's TUI nor Claude Code's sets a limit (`tui/src/app_server_session.rs`).
+ */
 const CONTROL_MS = 15_000;
+/** The adapter's reads that change nothing, bounded by `CONTROL_MS`: what a command printed, a sub-agent's steps, the MCP servers' state. */
+const PROBES = new Set(['task-output', 'subagent', 'mcp-status']);
 const META_SPAN = 64 * 1024;
 /**
  * At most this many messages from other chats wait in one chat (`mailboxDeliver`): each is kept in the chat's log until it
@@ -132,6 +147,8 @@ class PolyEngine implements Engine {
   private readonly procs = new Set<Proc>();
   /** A chat whose Remote Control process is being started, while the note it is given is read (`remoteControl`). */
   private readonly bareStarts = new Map<string, Promise<void>>();
+  /** The name each Claude session of a chat was last given this run, by `<chat>\n<session>` (`nameSessions`). */
+  private readonly claudeNames = new Map<string, string>();
   private readonly listeners = new Set<(event: EngineEvent) => void>();
   private readonly pendingChats = new Set<ChatEntry>();
   private readonly pendingSummaries = new Set<ChatEntry>();
@@ -331,6 +348,8 @@ class PolyEngine implements Engine {
       append: (entry, body) => this.append(entry, body),
       touched: entry => this.touched(entry),
       writeIn: (chatId, write) => this.writeIn(chatId, write),
+      root,
+      claudeFiles: (entry, session, checkpoint, dryRun) => this.claudeFiles(entry, session, checkpoint, dryRun),
     });
     this.followUpService = new FollowUpService({
       isClosed: () => this.closed,
@@ -673,11 +692,14 @@ class PolyEngine implements Engine {
     if (this.sidesEntries(entry.id).some(side => side.run)) return true;
     return shells && Boolean(this.terminals?.busy(entry.id));
   }
-  /** Ends the chat's processes (their tasks, wake-ups and Remote Control with them) and closes its busy shells. */
+  /**
+   * Ends the chat's processes (their tasks, wake-ups and Remote Control with them), a stopped turn's too, which Stop's
+   * interrupt alone leaves running (`cancel`), and closes its busy shells.
+   */
   private async stopWork(entry: ChatEntry): Promise<void> {
     // Remote Control turns off when the chat is archived or deleted (its claude.ai session is kept offline).
     if (entry.meta.remote?.on) this.setMeta(entry, { remote: { on: false, url: null, state: null } });
-    const procs = [...this.procs].filter(proc => proc.chat === entry.id && !proc.run);
+    const procs = [...this.procs].filter(proc => proc.chat === entry.id);
     for (const proc of procs) this.retire(proc);
     if (this.terminals?.busy(entry.id)) await this.terminals.endFor(entry.id);
     await Promise.all(procs.map(proc => proc.done));
@@ -783,6 +805,15 @@ class PolyEngine implements Engine {
     if (record.type === 'chat') entry.createdAt = record.at;
     this.track(entry, record);
     entry.records?.push(keptRecord(record));
+    // A Claude session a turn of the chat reports takes the name the person gave the chat or Poly set (`nameSessions`);
+    // a side chat's "<parent> (side chat)" stands until its own first message names it (`sidePlaceholder`): no name.
+    if (record.type === 'session' && record.agent === 'claude') {
+      setImmediate(() => {
+        const title = entry.meta.title;
+        const placeholder = Boolean(entry.meta.sideParent && !entry.meta.sideParent.startsWith('session:') && title?.text.endsWith(' (side chat)'));
+        if (title?.by === 'owner' && !placeholder && this.entries.has(entry.id)) void this.nameSessions(entry, title.text, 'claude');
+      });
+    }
     if (record.type === 'rewind' || record.type === 'rewind-undo') {
       this.named(entry, record.type === 'rewind' ? record.turn : null);
       // A record a note named holds no turn withdrawn since (`recordFile`).
@@ -944,6 +975,89 @@ class PolyEngine implements Engine {
   }
 
   /**
+   * The chat's name given to the CLI sessions it goes on in, as each CLI's own rename gives one, so that `claude --resume`
+   * and `codex resume` list it by it: Claude Code's `rename_session` (`source: 'host'`) through its live process holding
+   * the session (`claude.ts`), else the SDK's `renameSession` (`importer.ts`); Codex's `thread/name/set` through its live
+   * process (`AdapterControls.setName`), else a one-shot app-server (`codex.ts` `nameThread`). Only sessions the chat
+   * itself started or forked (`ownSession`): never one from History or a fork's source. On the person's rename
+   * (`updateChat`), and, with `only`, for a Claude session a turn reports while the chat holds an owner name (`append`).
+   * Each Claude name once a run; a refusal is said in the chat, which keeps its name. The one place a rename reaches CLIs.
+   */
+  private async nameSessions(entry: ChatEntry, name: string, only?: Agent): Promise<void> {
+    const tasks: Promise<void>[] = [];
+    if (only === undefined || only === 'claude') {
+      const session = this.ownSession(entry, 'claude');
+      const key = `${entry.id}\n${session}`;
+      if (session && this.claudeNames.get(key) !== name) {
+        this.claudeNames.set(key, name);
+        tasks.push((async () => {
+          try {
+            // A process still starting takes no request yet, and one on another session answers `other`: the file then.
+            const named = this.claudeProc(entry) !== undefined && await this.control(entry.id, 'rename', { arg: session, value: name }, 'claude')
+              .then(answer => !(answer && typeof answer === 'object' && 'other' in answer), () => false);
+            if (!named) await this.readerPool.readWithin(60_000, 'renameSession', session, name, this.cwd(entry));
+          } catch (error) {
+            if (this.claudeNames.get(key) === name) this.claudeNames.delete(key);
+            if (this.holds(entry)) this.notice(entry, `Claude Code did not take the name: ${(error as Error).message}`);
+          }
+        })());
+      }
+    }
+    if (only === undefined || only === 'codex') {
+      const thread = this.ownSession(entry, 'codex');
+      if (thread) {
+        tasks.push((async () => {
+          try {
+            const live = [...this.procs].some(proc => proc.chat === entry.id && proc.agent === 'codex' && !proc.exiting && !proc.closing && proc.child.connected);
+            // A process still starting takes no request yet; the thread is named from outside it then.
+            const named = live && await this.control(entry.id, 'set-name', { arg: thread, value: name }, 'codex').then(() => true, () => false);
+            if (!named) await nameThread(this.cwd(entry), thread, name);
+          } catch (error) {
+            if (this.holds(entry)) this.notice(entry, `Codex did not take the name: ${(error as Error).message}`);
+          }
+        })());
+      }
+    }
+    await Promise.all(tasks);
+  }
+
+  /**
+   * The agent's session the chat goes on in (`stateOf`) where the chat itself started or forked it: the first record of
+   * it came from a turn of the chat's own, not from an import (History's Continue or Open, a fork's source, a sub-agent's
+   * transcript), whose session is the user's own or another chat's; else null.
+   */
+  private ownSession(entry: ChatEntry, agent: Agent): string | null {
+    const records = this.load(entry);
+    const session = stateOf(derive(records), agent).session;
+    if (!session || isTranscript(session)) return null;
+    const causes = new Map<string, string>();
+    for (const record of records) {
+      if (record.type === 'turn') causes.set(record.turn, record.cause);
+      else if (record.type === 'session' && record.agent === agent && record.id === session) return causes.get(record.turn) === 'import' ? null : session;
+    }
+    return null;
+  }
+
+  /**
+   * Claude Code's own file rewind (`Query.rewindFiles`) at `checkpoint` in `session`: by the chat's live Claude process
+   * where it holds that session, else by a process of Claude Code's started on it with no prompt, which reaches no model,
+   * runs none of the person's hooks or MCP servers, and ends with the answer (`importer.ts`, `claudeRewindFiles`). A dry
+   * run of the latter is given up after 60 s; the restore itself is waited for, however long it takes.
+   */
+  private async claudeFiles(entry: ChatEntry, session: string, checkpoint: string, dryRun: boolean): Promise<ClaudeRewindFiles> {
+    if (this.claudeProc(entry)) {
+      const answer = await this.control(entry.id, 'rewind-files', { arg: checkpoint, value: JSON.stringify({ session, dryRun }) }, 'claude') as ClaudeRewindFiles | { other: true };
+      if (!('other' in answer)) return answer;
+    } else if (this.claudeWaits(entry)) {
+      throw new PolyError('running', "Claude Code's process for this chat is still ending or starting. Rewind again in a moment.");
+    }
+    const bin = resolveBinary('claude');
+    if (!bin) throw new PolyError('not-installed', "Claude Code's CLI was not found, and the code Claude changed is restored by its own rewind.");
+    return dryRun ? this.readerPool.readWithin(60_000, 'claudeRewindFiles', bin, this.cwd(entry), session, checkpoint, true)
+      : this.readerPool.read('claudeRewindFiles', bin, this.cwd(entry), session, checkpoint, false);
+  }
+
+  /**
    * A turn withdrawn (`withdrawn`: a send cancelled, a message edited, the conversation rewound) or brought back: the chat
    * is named only from what reached an agent. The CLI's title that came in the withdrawn turn goes, and the name from the
    * first message is read again from the messages that stand (a side chat's from its own, after its first `selection`),
@@ -1075,7 +1189,8 @@ class PolyEngine implements Engine {
     if (barred) return `${info.name} runs in its ${barred} mode, so Full access is off for it.`;
     if (asked === 'cli' || (asked === 'full' && (info.fullLaunch || info.fullModes?.length))) return null;
     if (modeFor(info.modes, { mode: selection.access, approvalPolicy: selection.approval, plan: selection.plan === true }) !== null) return null;
-    const named = { read: 'Read only', plan: 'Plan', ask: 'Ask', auto: 'Auto', full: 'Full access' }[asked] ?? asked;
+    const words: Record<string, string> = { read: 'Read only', plan: 'Plan', manual: 'Manual', edits: 'Accept edits', auto: 'Auto', full: 'Full access' };
+    const named = words[profileOf(asked) ? 'manual' : asked] ?? asked;
     return `${info.name} has no mode for ${named}, so it runs as its own settings say.`;
   }
 
@@ -1190,6 +1305,8 @@ class PolyEngine implements Engine {
         if (project.connection) throw invalid('Scheduled tasks use local projects.');
         if (!this.known(input.agent)) throw invalid('Choose an installed agent.');
         if (input.chatId && this.projectOf(this.entry(input.chatId)) !== input.project) throw invalid('Choose a chat in this project.');
+        // Full access goes with a task only where it is the agent's launch setting (OpenCode's, Kilo's), as its mode control offers it.
+        if (input.approval !== undefined && !harnessAcp(input.agent).fullEnv) throw invalid('Invalid scheduled task.');
       },
       launch: async (task, run, attach) => {
         if (this.closed) throw new Error('Poly is shutting down.');
@@ -1198,7 +1315,7 @@ class PolyEngine implements Engine {
         if (chat.archived) throw invalid('Unarchive the scheduled chat before running it.');
         if (!task.chatId) this.updateChat(chat.id, { title: task.name });
         const sent = await this.deliver(chat.id, { text: await this.scheduledText(task), requestId: run.id, agent: task.agent, model: task.model, effort: task.effort,
-          ...(task.options ? { options: { ...task.options } } : {}) }, { wait: true });
+          ...(task.options ? { options: { ...task.options } } : {}), ...(task.approval ? { approval: task.approval } : {}) }, { wait: true });
         const end = this.load(this.entry(chat.id)).findLast(record => record.type === 'turn-end' && record.turn === sent.turn);
         if (end?.type === 'turn-end') this.scheduledTasks?.finish(run.id, end.status, end.error?.message ?? null, sent.turn, this.scheduleReply(this.entry(chat.id), sent.turn));
         return { chatId: chat.id, turn: sent.turn };
@@ -1899,6 +2016,8 @@ class PolyEngine implements Engine {
     if (Object.keys(change).length) {
       this.setMeta(entry, change);
     }
+    // The person's rename reaches the CLI's own session too, as its own rename does (`nameSessions`); the chat answers at once.
+    if (change.title) void this.nameSessions(entry, change.title.text);
     if (change.archived !== undefined) this.index();
     return this.summary(entry);
   }
@@ -1942,6 +2061,7 @@ class PolyEngine implements Engine {
     if (sessions.length) this.append(entry, { type: 'sessions-deleted' });
     this.entries.delete(chatId);
     clearTimeout(entry.liveTimer);
+    this.rewindService.forget(chatId);
     if (this.opened === entry) this.opened = null;
     // A deleted chat's sessions are held by no log: History reads the logs again when it is next entered.
     if (entry.lastTurn !== null) this.historyService.invalidateHeld();
@@ -2660,6 +2780,7 @@ class PolyEngine implements Engine {
     // are given until the user picks one.
     const { start } = this.current;
     let base: Selection = d.selection ?? { agent: start.agent, model: start.model, effort: start.effort, access: 'edit', approval: 'cli', ...(start.options ? { options: { ...start.options } } : {}) };
+    const from = base;
     if (input.agent !== undefined && input.agent !== base.agent) {
       // A speed is one agent's own (Codex's service tiers, Claude's fast mode), as T3 keeps it among each provider's
       // options (`ComposerModelEffort.tsx`, `splitSpeed`): another agent begins at its CLI's own. Plan mode stays chosen.
@@ -2681,7 +2802,7 @@ class PolyEngine implements Engine {
       ? Object.fromEntries(Object.entries(laid).filter(([, value]) => value !== null)) : laid;
     const speed = input.speed !== undefined ? input.speed : base.speed;
     const plan = input.plan !== undefined ? input.plan : base.plan;
-    return {
+    const picked: Selection = {
       agent: base.agent,
       model: input.model !== undefined ? input.model : base.model,
       effort: input.effort !== undefined ? input.effort : base.effort,
@@ -2693,6 +2814,13 @@ class PolyEngine implements Engine {
       ...(speed !== undefined && speed !== null ? { speed } : {}),
       ...(plan !== undefined && plan !== false ? { plan } : {}),
     };
+    // Plan mode and the choice under it carried by a switch, as the new agent's closest that is never more permissive
+    // (`carried`): a choice named with the switch, other than the one carried, is the caller's own. Leaving an agent's
+    // own plan/read-only mode (`ownPlanPicked`, whose `options` drop on switch) carries Plan over Manual/Read Only.
+    const keepApproval = input.approval === undefined || input.approval === from.approval;
+    const fromOwnPlan = from.agent !== picked.agent && Boolean(ownPlanPicked(from.agent, from.options));
+    if (fromOwnPlan && keepApproval) return carried(from.agent, picked, true);
+    return from.plan === true && keepApproval ? carried(from.agent, picked) : picked;
   }
 
   /**
@@ -2754,7 +2882,8 @@ class PolyEngine implements Engine {
 
   private resolve(entry: ChatEntry, input: Partial<Selection>): Selection {
     if (!input || typeof input !== 'object') throw invalid('Send an object.');
-    const selection = this.pick(derive(this.load(entry)), input);
+    // An older Read only or `ask` given by a caller (Compare's shared folder asks Read only) is read as the log's is (`settled`).
+    const selection = settled(this.pick(derive(this.load(entry)), input));
     checkSelection(selection, agent => this.known(agent));
     return selection;
   }
@@ -2765,16 +2894,20 @@ class PolyEngine implements Engine {
     const selection = this.resolve(entry, input);
     if (entry.run && selection.agent !== entry.run.agent) throw new PolyError('running', 'Stop the turn before choosing another agent.');
     const current = derive(this.load(entry)).selection;
-    // The user picked a permission choice (an access or an approval that differs from the chat's own) while the session
-    // reports another mode it was put in on approval: the next turn starts a new process on the same session, with the
-    // choice. The page sends both with every save, so their presence alone is no pick.
-    const picked = (input.access !== undefined && input.access !== current?.access) || (input.approval !== undefined && input.approval !== current?.approval);
+    // The user picked a permission choice (an access, an approval or plan mode that differs from the chat's own) while the
+    // session reports another mode it was put in on approval: the next turn starts a new process on the same session, with
+    // the choice. The page sends all three with every save, so their presence alone is no pick.
+    const picked = (input.access !== undefined && input.access !== current?.access) || (input.approval !== undefined && input.approval !== current?.approval)
+      || (input.plan !== undefined && (input.plan === true) !== (current?.plan === true));
+    // A live process taking no turn takes the choice with its next one (`inPlace`, else a new process): what its session
+    // last reported is no longer shown as in force (`shownMode`), as Claude Code shows the mode just chosen.
     if (picked) {
       for (const proc of this.procs) {
-        if (proc.chat === entry.id && proc.agent === selection.agent && !proc.closing && this.shownMode(entry, proc.agent, current)) {
+        if (proc.chat !== entry.id || proc.agent !== selection.agent || proc.closing) continue;
+        if (this.shownMode(entry, proc.agent, current)) {
           proc.repick = true;
           proc.mode = null;
-        }
+        } else if (proc !== entry.run?.proc) proc.mode = null;
       }
     }
     if (!current || !sameSelection(current, selection)) this.append(entry, { type: 'selection', ...selection });
@@ -2801,6 +2934,7 @@ class PolyEngine implements Engine {
         return false;
       });
       if (!taken) proc.selection = before;
+      else proc.mode = null;
       this.touched(entry);
     }
     // An ACP agent's model, effort or other picks made while it works reach its session at once by its own
@@ -3213,8 +3347,8 @@ class PolyEngine implements Engine {
     if (steered) {
       const run = entry.run;
       if (run?.id !== steered.turn) return { outcome: 'ended' };
-      // Its hand-off settles within `STEER_MS` (`steer`); until then it is neither queued nor refused.
-      for (const until = Date.now() + STEER_MS; run.steers.has(steered.message) && Date.now() < until;) await new Promise(done => setTimeout(done, 50));
+      // Its hand-off settles when the CLI answers it, or the turn ends (`steer`); until then it is neither queued nor refused.
+      while (run.steers.has(steered.message) && !run.finished) await new Promise(done => setTimeout(done, 50));
       if (run.agent !== 'claude' || !run.queued.some(item => item.id === steered.message)) return { outcome: 'given' };
       const dropped = await this.control(chatId, 'take-back', { ids: [steered.message] }, 'claude');
       if (!Array.isArray(dropped) || !dropped.includes(steered.message) || !run.queued.some(item => item.id === steered.message)) return { outcome: 'given' };
@@ -3293,8 +3427,8 @@ class PolyEngine implements Engine {
       let shell: string | null;
       if (continuing) shell = null;
       else if (how.shell === true) {
-        if (target !== 'codex') {
-          throw new PolyError('invalid', `Shell commands (!) only run in Codex, not ${this.name(target)}. Switch back to Codex to retry, or edit it.`);
+        if (target !== 'codex' && target !== 'claude') {
+          throw new PolyError('invalid', `Shell commands (!) run in Claude Code and Codex, not ${this.name(target)}. Switch back to one of them to retry, or edit it.`);
         }
         shell = text?.startsWith('!') ? text.slice(1) : text ?? '';
       } else if (how.shell === false) {
@@ -3309,10 +3443,11 @@ class PolyEngine implements Engine {
       // `src/codex.ts` `startNativeGoal`); the rest are answered at once in the chat (`codexGoal`).
       const goal = !continuing && shell === null && target === 'codex' && !images.length ? /^\s*\/goal(?:\s+([\s\S]*))?$/.exec(text ?? '') : null;
       const goalArg = goal ? goal[1]?.trim() ?? '' : null;
-      // Codex's `/memories` is its screen's picker (`setCodexMemories`; the composer opens Poly's), never a message, which
-      // `turn/start` would give the model as text.
+      // Codex's `/memories` is its screen's picker, never a message, which `turn/start` would give the model as text: typed
+      // in a chat's box or a side chat's, it opens Poly's (`composer.js` `showMemories`, `setCodexMemories`). What reaches the
+      // engine as text came another way (another chat's message, a scheduled task, a queued message edited to it).
       if (!continuing && shell === null && target === 'codex' && /^\s*\/memories(?:\s[\s\S]*)?$/.test(text ?? '')) {
-        throw invalid('Codex’s /memories opens its memory settings: choose it in the / menu.');
+        throw invalid('Codex’s /memories opens its memory settings, not a message: type it in the chat’s box.');
       }
       const goalTurn = goalArg !== null && !entry.run && !['', 'clear', 'edit', 'pause'].includes(goalArg);
       if (goalArg !== null && !goalTurn) {
@@ -3351,6 +3486,9 @@ class PolyEngine implements Engine {
         if (how.shell === false && run.agent === 'codex' && shellOf('codex', text) !== null) {
           throw new PolyError('not-steerable', 'Plain messages starting with "!" wait for the Codex turn to finish.');
         }
+        // A `!` command typed while Claude works waits for its turn's end (the page queues it, `public/composer.js`): Poly
+        // runs it as a turn of its own (`claude.ts`, `shellTurn`), never given to the running turn as words.
+        if (shell !== null && run.agent === 'claude') throw new PolyError('not-steerable', wait ?? 'Claude is working: the command waits for its turn to end.');
         // Images go with a message added to a running turn, as each CLI takes them (Claude Code's queued message with
         // its image blocks; Codex's `turn/steer` with its `localImage` items).
         if (mark?.withdrawn) throw withdrawn();
@@ -3441,18 +3579,18 @@ class PolyEngine implements Engine {
     if (requestId !== null) entry.steers.set(requestId, { turn: run.id, text, message: id });
     // Return the worker's own message when it refuses the steer (e.g. Codex refusing "/compact" during a task).
     const said = { words: '' };
+    // It waits as long as the CLI takes to answer, as its own client waits (Codex's TUI sets `turn/steer` no limit,
+    // `tui/src/app_server_session.rs`): a limit of Poly's would refuse a message the CLI then takes. The turn's end
+    // answers it no (`finish`), and so does its process's (`exited`).
     const ok = await new Promise<boolean>(resolve => {
-      const timer = setTimeout(() => { run.steers.delete(id); resolve(false); }, STEER_MS).unref();
       // It waits from its `steer-result`, in the same step, so that a `taken` read with that answer finds it.
       run.steers.set(id, (value, error) => {
-        clearTimeout(timer);
         if (value && !run.finished) run.queued.push({ id, text, ...(shell ? { shell } : {}), ...(images.length ? { images, ...(imageNames ? { imageNames } : {}) } : {}) });
         if (!value && typeof error === 'string' && error.trim()) said.words = error;
         resolve(value);
       });
       if (!this.tell(run.proc, { type: 'steer', id, text, ...(images.length ? { images: images.map(image => path.join(this.attachments(entry), image)) } : {}) })) {
         run.steers.delete(id);
-        clearTimeout(timer);
         resolve(false);
       }
     });
@@ -3495,13 +3633,15 @@ class PolyEngine implements Engine {
   }
 
   /**
-   * Send now, in a Claude chat: a waiting message (an id of `ChatSummary.queued`) sent at once by Claude Code's own Send now,
-   * its interrupt with `send_now` and the message's uuid (through the worker's `send-now`), which cuts the running tool or
-   * request and runs that message next, in the same session and the same turn of Poly's, whose `taken` writes its record as
-   * for any waiting message. Nothing is stopped, withdrawn or paused here; the cut is drawn interrupted and its result is
-   * no error (`Turn.sendingNow`). Not offered for Codex, nor for Antigravity: a message Antigravity waits to take is its
-   * own steer, already given to it and kept in its conversation through a cancel, so sending it again would duplicate the
-   * words; a queued follow-up not yet sent to Antigravity is sent now by `sendFollowUpNow`.
+   * Send now: a waiting message (an id of `ChatSummary.queued`) sent at once by its CLI's own Send now (through the
+   * worker's `send-now`), in the same session and the same turn of Poly's, whose `taken` writes its record as for any
+   * waiting message. Nothing is stopped, withdrawn or paused here. Claude: Claude Code's interrupt with `send_now` and the
+   * message's uuid, which cuts the running tool or request and runs that message next; the cut is drawn interrupted and its
+   * result is no error (`Turn.sendingNow`). Codex: its screen's Esc while messages wait, its `turn/interrupt`, then every
+   * message still waiting sent again as one, in a turn of the thread's own (`codex.ts` `joinNotes`), which this turn
+   * goes on in. Not offered for Antigravity: a message Antigravity waits to take is its own steer, already given to it and
+   * kept in its conversation through a cancel, so sending it again would duplicate the words; a queued follow-up not yet
+   * sent to Antigravity is sent now by `sendFollowUpNow`.
    */
   async sendNow(chatId: string, id: string): Promise<{ outcome: SendNowOutcome }> {
     if (typeof id !== 'string' || !id) throw invalid('Name the waiting message.');
@@ -3509,13 +3649,13 @@ class PolyEngine implements Engine {
     const run = entry.run;
     if (!run) throw new PolyError('idle', 'No turn is running in this chat.');
     if (run.ending) throw new PolyError('running', `${this.name(run.agent)} is stopping.`);
-    if (run.agent !== 'claude') throw new PolyError('unavailable', `${this.name(run.agent)} has no Send now for a message it is waiting to take: it takes it at its next step.`);
+    if (run.agent !== 'claude' && run.agent !== 'codex') throw new PolyError('unavailable', `${this.name(run.agent)} has no Send now for a message it is waiting to take: it takes it at its next step.`);
     if (!run.queued.some(item => item.id === id)) return { outcome: 'nothing_waiting' };
     // From before the request, so that what the cut reports, which can come before the answer, is read as the cut.
     run.turn.sendingNow.set(id, 'asked');
     let outcome: SendNowOutcome;
     try {
-      const value = await this.control(chatId, 'send-now', { ids: [id] }, 'claude');
+      const value = await this.control(chatId, 'send-now', { ids: [id] }, run.agent);
       outcome = value === 'delivering' || value === 'nothing_waiting' ? value : 'stopped';
     } catch (error) {
       run.turn.sendingNow.delete(id);
@@ -3693,6 +3833,9 @@ class PolyEngine implements Engine {
     // the next turn's choice of session (`sessionFor`) and the switch's line; a Codex model of a maker's, the model and its
     // provider apart for the thread (`codexModel`), with that maker's model list where Poly wrote one (`makerListFile`).
     const ranOn = providerOf(selection);
+    // Claude's prompt goes under a uuid of Poly's, kept on the turn, which names Claude Code's own file checkpoint at it
+    // (`rewind-service.ts`); a `!` command sends no prompt.
+    const checkpoint = selection.agent === 'claude' && how.shell === undefined ? randomUUID() : undefined;
     const onMaker = selection.agent === 'codex' ? codexModel(selection.model) : null;
     const makerList = onMaker?.provider && fs.existsSync(makerListFile(onMaker.provider)) ? makerListFile(onMaker.provider) : null;
     // A new session counts from nothing; a resumed one from its last counters, unknown where they were not reported.
@@ -3704,6 +3847,7 @@ class PolyEngine implements Engine {
       // user's message. Kept on the `turn` record, which no note and no choice of session reads (`brief`, `sessionFor`,
       // `derive`), so that what every later turn is given stays as it was. Onto another agent it is the switch, as before.
       ...(how.cause === 'continue' && same ? { words: message } : {}),
+      ...(checkpoint ? { checkpoint } : {}),
     }, choice.session === 'new' ? null : state.totals ?? unknownUsage());
     const notices: string[] = [];
     // A side chat whose main chat is gone (left unreadable at start, or deleted while it stayed): a new session of it cannot
@@ -3746,6 +3890,7 @@ class PolyEngine implements Engine {
         // The turn is Codex's `review/start` of this target, its prompt empty.
         ...(how.review ? { review: how.review } : {}),
         ...(how.shell !== undefined ? { shell: how.shell } : {}),
+        ...(checkpoint ? { checkpoint } : {}),
         ...(how.nativeGoal ? { nativeGoal: how.nativeGoal } : {}),
         ...(entry.meta.subagent?.type ? { agentType: entry.meta.subagent.type } : {}),
         // Another chat's message to Claude Code goes as its own kind for a message from another session, not the person's.
@@ -3783,6 +3928,8 @@ class PolyEngine implements Engine {
     // The record read for the last turn is let go: the next is read for this one, where its end leaves anything to know.
     entry.ownRead = undefined;
     this.append(entry, { type: 'turn', turn: id, ...body });
+    // A turn's start ends the last rewind's Redo (`derive`, `restore`): the files kept for it go.
+    this.rewindService.forget(entry.id);
     const turn = new Turn({
       id, agent: body.agent, name: this.name(body.agent), project: this.cwd(entry), baseline, subs: entry.subs, subSteps: entry.subSteps, ended: entry.ended,
       append: record => { this.append(entry, record); },
@@ -3889,7 +4036,7 @@ class PolyEngine implements Engine {
   private keyRefused(entry: ChatEntry, run: Run, outcome: ReturnType<Turn['end']>): boolean {
     const http = outcome.http ?? (isKeyAgent(run.agent) ? acpStatus(outcome.error?.message ?? '') : null);
     const why = keyFault({ http, error: outcome.error });
-    if (!why || !run.key || (http !== null && http >= 500) || this.closed || !this.holds(entry) || entry.run) return false;
+    if (!why || !run.key || run.userStopped || (http !== null && http >= 500) || this.closed || !this.holds(entry) || entry.run) return false;
     const d = derive(this.load(entry));
     const last = d.turns.at(-1)?.rec;
     if (!last || last.turn !== run.id || !['send', 'continue', 'limit'].includes(last.cause)) return false;
@@ -3950,6 +4097,30 @@ class PolyEngine implements Engine {
       this.unkeyed(entry, run, outcome, keying.stopped);
     });
     return true;
+  }
+
+  /**
+   * Claude Code retrying a request its provider refused for the key (its `api_retry`, HTTP 401: up to its own 10 retries,
+   * about three minutes on OpenRouter, which sends no `x-should-retry: false` as Anthropic does), where Poly keeps another
+   * of that provider's keys the turn's chain has not tried (`keys.ts` `hasNext`) and the turn is one `keyRefused` carries
+   * on: the turn is stopped at that first retry by the CLI's own interrupt, as Stop stops it, and ends failed for its key
+   * (`Turn.keyCut`), so the next key takes over at once. Claude Code's retry count (`CLAUDE_CODE_MAX_RETRIES`) is left as
+   * the user has it: it caps every retry, overloads and dropped connections too. With no other key the retries go on as in
+   * the CLI's own terminal. The message names no sub-agent (`sdk.d.ts` `SDKAPIRetryMessage`); Claude Code reports a
+   * sub-agent's retries in its tool progress instead (`subagent_retry`), which this does not read.
+   */
+  private keyRetry(entry: ChatEntry, run: Run, event: import('./worker-types.ts').ProviderEvent): void {
+    if (run.agent !== 'claude' || !run.key || run.ending || event.type !== 'system' || event.subtype !== 'api_retry') return;
+    if ((event as { error_status?: unknown }).error_status !== 401) return;
+    try {
+      if (!this.settingsService.keys.hasNext(run.key, entry.tried ?? new Set())) return;
+    } catch {
+      return; // A keys file Poly cannot read is said once a run (`keys.ts` `unreadable`); the CLI's retries go on.
+    }
+    const last = derive(this.load(entry)).turns.at(-1)?.rec;
+    if (!last || last.turn !== run.id || !['send', 'continue', 'limit'].includes(last.cause)) return;
+    run.turn.keyCut(401);
+    this.cancel(entry, run);
   }
 
   /**
@@ -4024,6 +4195,8 @@ class PolyEngine implements Engine {
         proc.scheduled !== 0 ? `${proc.scheduled === null ? 'any task' : `${proc.scheduled} ${proc.scheduled === 1 ? 'task' : 'tasks'}`} it had scheduled` : '',
         // Remote Control lives in its process and ends with it.
         proc.agent === 'claude' && entry.meta.remote?.on ? 'Remote Control' : '',
+        // So does what the person allowed for this session (`Proc.granted`).
+        proc.granted ? 'what you allowed for this session' : '',
       ].filter(Boolean);
       if (ended.length) this.notice(entry, `${this.name(proc.agent)}'s process was ended for this turn. With it ended: ${ended.join(' and ')}.`);
       if (ended.length) proc.said = true;
@@ -4357,8 +4530,9 @@ class PolyEngine implements Engine {
             entry.questions.set(id, questions);
             turn.live.requests.push(this.pending(proc.agent, 'question', { ...message.request, questions }, id));
           } else {
-            // Claude asking to leave plan mode with its plan is the plan's card.
-            const plan = message.request.kind === 'ExitPlanMode' && typeof message.request.plan === 'string';
+            // Claude asking to leave plan mode with its plan, or an ACP agent asking to switch modes (`switch_mode`), is the
+            // plan's card: its choices are the agent's, in its order (`final-tasks/cards.js`).
+            const plan = ['ExitPlanMode', 'switch_mode'].includes(message.request.kind) && typeof message.request.plan === 'string';
             turn.live.requests.push(this.pending(proc.agent, plan ? 'plan' : 'approval', message.request, id));
           }
           // A scheduled run with Important updates that waits for the user triggers a notification.
@@ -4373,6 +4547,7 @@ class PolyEngine implements Engine {
         case 'event':
           if (this.keepConversationImage(entry, run.id, message.event)) return;
           run.turn.event(message.event);
+          this.keyRetry(entry, run, message.event);
           return;
         case 'metadata':
           run.turn.metadata(message.metadata);
@@ -4421,6 +4596,7 @@ class PolyEngine implements Engine {
       if (run && !run.finished) {
         run.turn.fail((error as Error).message, classifyError(error));
         this.cancel(entry, run);
+        if (run.proc) this.retire(run.proc);
       } else if (message.type === 'turn-start') {
         this.retire(proc);
       }
@@ -4500,20 +4676,23 @@ class PolyEngine implements Engine {
     const given: ApprovalAnswer = { allow, ...(chosen && offered ? { choice: chosen.id } : {}), ...(said ? { note: said } : {}) };
     holder.turn.live.requests.splice(index, 1);
     if (!allow) holder.turn.decline(requestId);
+    // A choice for this session lives in the process that took it alone (`Proc.granted`, `idle`).
+    if (allow && taken?.kind === 'session' && holder.proc) holder.proc.granted = true;
     if (reply) {
       offline?.replies.delete(requestId);
       if (offline && !offline.turn.live.requests.length) this.offlineAsks.delete(entry.id);
       reply(given);
     } else this.tell(holder.proc, { type: 'approval-result', id: requestId, answer: given });
-    const words = request.kind === 'plan' ? (allow ? 'Approved' : 'Kept planning') : taken?.label ?? (allow ? 'Allowed' : 'Denied');
+    const words = taken?.label ?? (request.kind === 'plan' ? (allow ? 'Approved' : 'Kept planning') : allow ? 'Allowed' : 'Denied');
     this.append(entry, {
       type: 'answer', turn, agent: request.agent, kind: request.kind, asked: request.kind === 'plan' ? 'Leave plan mode with this plan' : asked(request.ask),
       answered: said ? `${words}: ${said}` : words, ...sub, ...(taken ? { choice: taken.kind } : {}),
     });
-    // At a plan's approval the chat leaves Read only, and the answer is the chat's choice. Claude Code puts the
-    // session in the mode the permissions control shows, or, under CLI settings, its `default`, which asks.
-    // Claude's plan mode chosen as the selection's `plan` is left the same way, or the next turn would put it back.
-    if (request.kind === 'plan' && allow) {
+    // At Claude's plan's approval the chat leaves Read only, and the approval stays the chat's choice: the session goes
+    // on in the mode the person took on the card (`src/claude.ts`, `claudePlanChoices`), for the session, as Claude Code's own.
+    // Claude's plan mode chosen as the selection's `plan` is left the same way, or the next turn would put it back. An
+    // ACP agent's mode is its own selector's, as it reports it.
+    if (request.kind === 'plan' && request.agent === 'claude' && allow) {
       const current = derive(this.load(entry)).selection;
       if (current && (current.access === 'read' || current.plan === true)) {
         const { plan: _plan, ...rest } = current;
@@ -4522,7 +4701,7 @@ class PolyEngine implements Engine {
       const proc = holder.proc;
       if (proc) {
         const { plan: _was, ...ran } = proc.selection;
-        // The approval stays the chat's: under CLI settings Claude Code goes on in its own mode (`src/claude.ts`, ExitPlanMode).
+        // The approval stays the chat's; the session's mode is the one taken on the card (`src/claude.ts`, ExitPlanMode).
         proc.selection = { ...ran, access: 'edit' };
       }
     }
@@ -4564,8 +4743,9 @@ class PolyEngine implements Engine {
     this.stopRun(entry, run);
   }
 
-  // The user's Stop. A turn already ending keeps the reason it ended for.
+  // The user's Stop. A turn already ending keeps the reason it ended for, while `userStopped` blocks any pending key failover.
   private stopRun(entry: ChatEntry, run: Run): void {
+    run.userStopped = true;
     if (!run.ending) run.turn.stopped = true;
     this.cancel(entry, run);
   }
@@ -4582,8 +4762,12 @@ class PolyEngine implements Engine {
     if (kept.length && run.proc) this.idleTurn(entry, run.proc).live.requests.push(...kept);
   }
 
-  // Cancels the turn by the CLI's own interrupt; its process stays. If the turn has not ended 3 s later, the process group
-  // is ended: SIGTERM, then SIGKILL after 3 s more.
+  /**
+   * Cancels the turn by the CLI's own interrupt, and only that: its process stays, with every command, sub-agent, monitor,
+   * session grant and Remote Control it holds, as after Esc in either CLI (Claude Code: "Claude keeps the work done so
+   * far"; Codex's `Op::Interrupt`, "Abort current task without terminating background terminal processes"). A turn that
+   * has not ended `STUCK_MS` later is marked so (`LiveTurn.stopping`), and the chat offers Force quit agent (`forceQuit`).
+   */
   private cancel(entry: ChatEntry, run: Run): void {
     if (run.ending) return;
     run.ending = true;
@@ -4595,8 +4779,36 @@ class PolyEngine implements Engine {
       return;
     }
     this.tell(run.proc, { type: 'cancel' });
-    this.escalate(run.proc);
+    const stopping = { since: new Date().toISOString(), stuck: false };
+    run.turn.live.stopping = stopping;
+    run.stuck = setTimeout(() => {
+      if (run.finished) return;
+      stopping.stuck = true;
+      this.touched(entry);
+    }, STUCK_MS).unref();
     this.touched(entry);
+  }
+
+  /**
+   * Force quit agent, the person's own act when Stop has not ended the turn (`LiveTurn.stopping.stuck`): the turn's
+   * process is told to close and its group gets SIGTERM at once, then SIGKILL after `KILL_MS`, as T3 Code's Force stop
+   * ends an agent that no longer answers Stop. What it held ends with it, as at any end of a process (`exited`). Named by
+   * its turn, so that a request left open cannot end a newer turn's process.
+   */
+  forceQuit(chatId: string, turnId: string): void {
+    if (typeof turnId !== 'string' || !turnId) throw invalid('Name the turn whose agent to quit.');
+    const entry = this.entry(chatId);
+    const run = entry.run;
+    if (!run || run.id !== turnId) throw new PolyError('idle', 'That turn has ended.');
+    if (!run.ending) throw new PolyError('running', `Stop ${this.name(run.agent)} first.`);
+    const proc = run.proc;
+    if (!proc || proc.exiting) return;
+    proc.closing = true;
+    clearTimeout(proc.idleTimer);
+    this.tell(proc, { type: 'close' });
+    clearTimeout(proc.killTimer);
+    this.signal(proc, 'SIGTERM');
+    proc.killTimer = setTimeout(() => this.signal(proc, 'SIGKILL'), KILL_MS).unref();
   }
 
   // ---- Background work and sub-agents -------------------------------------------------------------------------------
@@ -4612,10 +4824,13 @@ class PolyEngine implements Engine {
     if (!proc) throw new PolyError('not-found', 'This chat\'s agent is not running, so what it left running has ended with it.');
     const id = randomUUID();
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      // A read no turn waits for is given up after `CONTROL_MS`; a request that acts (including Claude Code's `rewind-files`,
+      // `rewind-service.ts` `restoreCode`) waits for the CLI's answer, as the CLI's own client waits, so that the chat never
+      // says no to what the CLI then does. Its process's end answers it (`exited`).
+      const timer = PROBES.has(op) ? setTimeout(() => {
         this.controls.delete(id);
         reject(new Error(`${this.name(proc.agent)} did not answer.`));
-      }, CONTROL_MS).unref();
+      }, CONTROL_MS).unref() : undefined;
       this.controls.set(id, { proc, settle: (error, value) => { clearTimeout(timer); if (error) reject(error); else resolve(value); } });
       if (!this.tell(proc, { type: 'control', id, op, ...options })) {
         this.controls.get(id)?.settle(new PolyError('not-found', 'This chat\'s agent is not running.'));
@@ -4629,8 +4844,9 @@ class PolyEngine implements Engine {
     await this.control(chatId, 'stop-task', { arg: taskId });
   }
 
-  async stopAllTasks(chatId: string, options: { sub?: string; agents?: boolean } = {}): Promise<void> {
-    await this.control(chatId, 'stop-all', { ...(typeof options?.sub === 'string' ? { sub: options.sub } : {}), ...(options?.agents === true ? { agents: true } : {}) });
+  async stopAllTasks(chatId: string, options: { sub?: string; agents?: boolean; agent?: Agent } = {}): Promise<void> {
+    const via = options?.agent === 'claude' || options?.agent === 'codex' ? options.agent : undefined;
+    await this.control(chatId, 'stop-all', { ...(typeof options?.sub === 'string' ? { sub: options.sub } : {}), ...(options?.agents === true ? { agents: true } : {}) }, via);
   }
 
   /**
@@ -4798,15 +5014,14 @@ class PolyEngine implements Engine {
   /**
    * A process that has had no turn for `IDLE_MS` is ended when it holds nothing. One that still holds work the agent
    * started (a command, a sub-agent, a command under a sub-agent's thread, another task), or a task Claude scheduled, or
-   * whose count of those tasks is in doubt, gets the time again. A turn given to it, or one the
-   * agent starts by itself, stops the clock.
+   * whose count of those tasks is in doubt, gets the time again; so does one holding what the person allowed for this
+   * session (`Proc.granted`), which lives in that process alone and a new one would not have: Claude Code's
+   * `destination: 'session'` updates (`sdk.d.ts`, `PermissionUpdate`), Codex's `acceptForSession`. A turn given to it, or
+   * one the agent starts by itself, stops the clock.
    */
   private idle(proc: Proc): void {
-    // A side chat's process is not ended for idleness: its temporary session lives only in it, as the Codex app's
-    // side chat thread stays loaded while its tab holds it (`thread_lifecycle.rs`, `UnloadingState`, unloading only a thread
-    // with no subscriber). It ends with the side chat: closed, its main chat deleted or archived, or Poly quitting.
     // A process with Remote Control on is not ended for idleness: the other device reaches the chat through it.
-    proc.idleTimer = setTimeout(() => (this.holding(proc) ? this.idle(proc) : this.retire(proc)), IDLE_MS[proc.agent] ?? IDLE_MS.codex).unref();
+    proc.idleTimer = setTimeout(() => (this.holding(proc) || proc.granted ? this.idle(proc) : this.retire(proc)), IDLE_MS[proc.agent] ?? IDLE_MS.codex).unref();
   }
 
   /** What a retire would end with the process: work the agent started or scheduled (`holdsWork`), or Remote Control. */
@@ -4814,10 +5029,6 @@ class PolyEngine implements Engine {
     return holdsWork(proc) || (proc.agent === 'claude' && Boolean(this.entries.get(proc.chat)?.meta.remote?.on));
   }
 
-  /**
-   * Ends an idle process: its input is closed, so the CLI exits by itself, with the
-   * escalation of `escalate` behind it.
-   */
   async integrations(input: IntegrationInput, projectId?: string, options?: { fresh?: boolean }): Promise<unknown> {
     // Computer use's helper follows the `poly-cua` preset as each reading or switch of it finds it, in the order the
     // readings began (`CuaStreamService.reading`); the person's turning it on answers once the helper has started or
@@ -4849,6 +5060,10 @@ class PolyEngine implements Engine {
   discoverHosts(): Promise<{ hosts: string[]; warnings: string[] }> { return this.settingsService.discoverHosts(); }
   hostAgents(): Promise<HostAgent[]> { return this.settingsService.hostAgents(); }
 
+  /**
+   * Ends a process (idle end, a switch, archive, delete, Quit and the like): its input is closed, so the CLI exits by
+   * itself, with the escalation of `escalate` behind it. Stop never comes here (`cancel`).
+   */
   private retire(proc: Proc): void {
     if (proc.closing) return;
     proc.closing = true;
@@ -4955,6 +5170,7 @@ class PolyEngine implements Engine {
   private finish(entry: ChatEntry, run: Run, how: { over: boolean; exit: number | null; signal: NodeJS.Signals | null }): void {
     if (run.finished) return;
     run.finished = true;
+    clearTimeout(run.stuck);
     for (const resolve of run.steers.values()) resolve(false);
     run.steers.clear();
     // A message not taken by now is given to no agent and never written; the page puts it back into the box.
@@ -5132,10 +5348,11 @@ class PolyEngine implements Engine {
     // An ACP agent's own picks in this chat, else its Settings default's (`takesOverWith`).
     const own = this.takesOverWith(d, to);
     const picks = d.options[to] ?? own.options;
-    const selection: Selection = {
+    const fromOwnPlan = Boolean(ownPlanPicked(d.selection.agent, d.selection.options));
+    const selection: Selection = carried(d.selection.agent, {
       agent: to, model: own.model, effort: own.effort, access: d.selection.access, approval: d.selection.approval,
       ...(picks ? { options: { ...picks } } : {}), ...(d.selection.plan === true ? { plan: true } : {}),
-    };
+    }, fromOwnPlan);
     const on = providerName(to, providerOf(selection));
     this.notice(entry, `${this.name(limited.agent)} reached its usage limit, so Poly continues with ${this.name(to)}${on ? ` on ${on}` : ''}.`);
     // A session of the takeover agent being resumed is read first, as a send reads it (`sessionRecord`, `decide`).
@@ -5250,7 +5467,8 @@ class PolyEngine implements Engine {
       }
       this.cancel(entry, run);
     }
-    for (const proc of this.procs) if (!proc.run) this.retire(proc);
+    // Every process ends, a running turn's too: Stop's interrupt alone never ends one (`cancel`).
+    for (const proc of this.procs) this.retire(proc);
     this.awake();
     await Promise.all([
       ...[...this.procs].map(proc => proc.done),
@@ -5321,22 +5539,24 @@ class PolyEngine implements Engine {
   }
 
   /**
-   * What a chat's agent may do by itself, for chat-to-chat messages ("Read only < Edit; plan <
-   * not plan; Ask < Auto < Full"): 0 Read only or plan mode, which every CLI runs as reading only whatever its approval
-   * (`claude.ts` `permissionMode`, `codex.ts` `permissions`, `acp.ts` `modeFor`); 1 asks; 2 acts by itself
-   * within limits (Auto); 3 acts without asking (Full access). On the CLI's own settings (`cli`), the CLI's starting mode
-   * as Settings and the composer read it (`final-machines/permissions.ts`); Claude Code's with none set is its own
-   * `default`, which asks. Another ACP agent's, where its own mode table has the choice (`AgentInfo.modes`) or Full access
-   * is its launch setting or a mode of its own (`fullLaunch`, `fullModes`). Null where it is not known: an ACP agent with no
-   * mode for the choice, which then runs as its own settings say, a custom or unset Codex or Antigravity setting, or one
-   * that could not be read. `key`: two chats with the same key have the same access.
+   * What a chat's agent may do by itself, for chat-to-chat messages, by the mode the chat's choice gives its agent
+   * (`permission-modes.ts`): 0 reads only (Claude's and Antigravity's Plan, Codex's Read Only); 1 asks; 2 acts by itself
+   * within limits (Accept edits, Auto, Approve for me); 3 acts without asking (Bypass permissions, Full Access). On the
+   * CLI's own settings (`cli`), the CLI's starting mode as Settings and the composer read it (`final-machines/permissions.ts`);
+   * Claude Code's with none set is its own `default`, which asks. Another ACP agent's, where its own mode table has the
+   * choice (`AgentInfo.modes`) or Full access is its launch setting or a mode of its own (`fullLaunch`, `fullModes`). Null
+   * where it is not known: an ACP agent with no mode for the choice, which then runs as its own settings say, a person's
+   * own Codex profile, a custom or unset Codex or Antigravity setting, or one that could not be read. `key`: two chats with
+   * the same key have the same access.
    */
   private async mailboxAccess(entry: ChatEntry): Promise<{ level: number | null; key: string }> {
     const selection = this.resolve(entry, {});
     const barred = ownPlanPicked(selection.agent, selection.options);
     const key = JSON.stringify([selection.agent, selection.access, selection.plan === true, selection.approval,
       selection.approval === 'cli' ? this.projectOf(entry) : null, barred]);
-    const ladder: Record<string, number> = { ask: 1, auto: 2, full: 3 };
+    // On the ladder the CLI's own settings are read on below: Claude's and Antigravity's Manual 1 and Accept edits 2; Codex's
+    // Read Only 0 and Ask for approval 1; a Codex profile of the person's not known (Manual 1 for other agents).
+    const chosenLevel: Record<string, number> = selection.agent === 'codex' ? { manual: 0, edits: 1, auto: 2, full: 3 } : { manual: 1, edits: 2, auto: 2, full: 3 };
     if (!isNative(selection.agent) && selection.agent !== 'antigravity') {
       const info = this.settingsService.agents().find(item => item.id === selection.agent);
       const mapped = info ? modeFor(info.modes, { mode: selection.access, approvalPolicy: selection.approval, plan: selection.plan === true }) : null;
@@ -5344,10 +5564,13 @@ class PolyEngine implements Engine {
       // Its own plan or read-only mode, which Full access never lifts (`ownPlanPicked`): reading only.
       if (selection.approval === 'full' && barred) return { level: 0, key };
       if (selection.approval === 'full' && (info?.fullLaunch || mapped)) return { level: 3, key };
-      return { level: mapped ? ladder[selection.approval] ?? null : null, key };
+      const levelKey = profileOf(selection.approval) ? 'manual' : selection.approval;
+      return { level: mapped ? chosenLevel[levelKey] ?? null : null, key };
     }
-    if (selection.access === 'read' || selection.plan) return { level: 0, key };
-    if (selection.approval !== 'cli') return { level: ladder[selection.approval] ?? null, key };
+    // Codex's Plan is a collaboration mode, its permission profile in force under it (`permission-modes.ts`).
+    if (selection.access === 'read' || (selection.plan && selection.agent !== 'codex')) return { level: 0, key };
+    if (selection.approval !== 'cli') return { level: chosenLevel[selection.approval] ?? null, key };
+    const ladder: Record<string, number> = { ask: 1, auto: 2, full: 3 };
     let mode: string | null;
     try {
       const read = await this.settingsService.integrations({ kind: 'permissions', agent: selection.agent, action: 'list' } as IntegrationInput, this.projectOf(entry)) as { mode?: string | null };

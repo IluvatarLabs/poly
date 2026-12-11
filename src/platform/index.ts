@@ -3,7 +3,6 @@
 // tools vary) for file opening, revealing, trashing, port discovery, process-tree inspection, sleep prevention, shell
 // discovery, and OpenSSH control socket support.
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -728,46 +727,6 @@ export function cleanupShell(env: NodeJS.ProcessEnv = process.env, platform: Nod
   return { program: bash, argsFor: script => ['-lc', script] };
 }
 
-/**
- * Captures the user's login-shell environment once on POSIX desktop hosts where GUI apps inherit a minimal PATH.
- * On Windows, GUI processes inherit the user and system registry PATH directly, so returns a shallow copy of `process.env`.
- */
-export async function shellEnv(options: { timeoutMs?: number } = {}): Promise<Record<string, string>> {
-  const own: Record<string, string> = {};
-  for (const [key, value] of Object.entries(process.env)) if (typeof value === 'string') own[key] = value;
-  if (process.platform === 'win32') return own;
-
-  const shell = defaultLoginShell();
-  const opening = randomUUID();
-  const closing = randomUUID();
-  const envBin = fs.existsSync('/usr/bin/env') ? '/usr/bin/env' : 'env';
-  const timeout = options.timeoutMs ?? 10_000;
-  try {
-    const { stdout } = await execFileAsync(
-      shell,
-      ['-l', '-i', '-c', `printf %s ${opening}; ${envBin} -0; printf %s ${closing}`],
-      { timeout, maxBuffer: 4 * 1024 * 1024, encoding: 'buffer' },
-    );
-    const openBuf = Buffer.from(opening, 'utf8');
-    const closeBuf = Buffer.from(closing, 'utf8');
-    const start = stdout.indexOf(openBuf);
-    const end = stdout.lastIndexOf(closeBuf);
-    if (start < 0 || end < 0 || start + openBuf.length > end) return own;
-    const parsed: Record<string, string> = {};
-    let cursor = start + openBuf.length;
-    while (cursor < end) {
-      const zero = stdout.indexOf(0, cursor);
-      const sliceEnd = zero === -1 || zero > end ? end : zero;
-      const entry = stdout.subarray(cursor, sliceEnd).toString('utf8');
-      const eq = entry.indexOf('=');
-      if (eq > 0) parsed[entry.slice(0, eq)] = entry.slice(eq + 1);
-      cursor = sliceEnd + 1;
-    }
-    return Object.keys(parsed).length ? parsed : own;
-  } catch {
-    return own;
-  }
-}
 
 /** Opens a temporary shell script in an external terminal emulator (macOS Terminal.app / iTerm2, Linux terminals). */
 export async function openInTerminalApp(script: string, app: string): Promise<void> {
