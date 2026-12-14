@@ -171,6 +171,9 @@ export function keysField(agent, { connection = null, input, label = 'API key', 
     try {
       rows = await poly.post(`/api/provider-keys${connection ? `?connection=${encodeURIComponent(connection)}` : ''}`, { group, ...body });
       failed = null;
+      if ((agent === 'codex' || agent === 'claude') && (body.action === 'use' || body.action === 'remove')) {
+        providerSaved(agent, connection);
+      }
     } catch (error) { failed = error.message; }
     busy = false;
     renaming = null;

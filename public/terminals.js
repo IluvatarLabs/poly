@@ -789,9 +789,20 @@ export function terminals(poly, kit) {
         else break;
       }
       const place = /^(.*?)(?::(\d+))?(?::(\d+))?$/.exec(value);
-      const path = place[1];
+      let path = place[1];
+      let line = place[2] ? Number(place[2]) : null;
+      let end = start + value.length;
+      const htmlCut = /^(.*?\.html?)(?:\/.*)$/i.exec(path);
+      if (htmlCut) {
+        const base = htmlCut[1].slice(htmlCut[1].lastIndexOf('/') + 1);
+        if (base && !base.startsWith('.')) {
+          path = htmlCut[1];
+          line = null;
+          end = start + path.length;
+        }
+      }
       if (!path || !path.includes('/') || path.endsWith('/') || /^\.{1,2}$/.test(path) || path === '~') continue;
-      found.push({ start, end: start + value.length, path, line: place[2] ? Number(place[2]) : null });
+      found.push({ start, end, path, line });
     }
     return found;
   }
@@ -1130,7 +1141,7 @@ export function terminals(poly, kit) {
     vibe: 'mistral-vibe', 'vibe-acp': 'mistral-vibe', 'mistral-vibe': 'mistral-vibe', goose: 'goose', droid: 'factory-droid',
     'factory-droid': 'factory-droid', auggie: 'auggie', cline: 'cline', muse: 'muse-code', 'muse-code': 'muse-code',
     'command-code': 'command-code', commandcode: 'command-code', cmdc: 'command-code', poolside: 'poolside', omp: 'omp', 'oh-my-pi': 'omp',
-    'gitlab-duo': 'gitlab-duo', cortex: 'cortex-code', 'cortex-code': 'cortex-code' };
+    'gitlab-duo': 'gitlab-duo', cortex: 'cortex-code', 'cortex-code': 'cortex-code', freehand: 'freehand' };
   const markOf = app => {
     if (!app) return null;
     const key = String(app).toLowerCase();

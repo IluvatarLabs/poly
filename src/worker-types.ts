@@ -272,7 +272,9 @@ export interface ApprovalAnswer { allow: boolean; choice?: string; note?: string
  * reports it, or the task's description.
  */
 export interface TaskInfo extends SubagentProgress {
-  id: string; kind: 'command' | 'agent' | 'task'; title: string; cwd: string | null; sub: string | null;
+  id: string;
+  pendingId?: string;
+  kind: 'command' | 'agent' | 'task'; title: string; cwd: string | null; sub: string | null;
   state: 'running' | 'waiting' | 'done' | 'failed' | 'stopped';
   stoppable: boolean; output: boolean;
 }

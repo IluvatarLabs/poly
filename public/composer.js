@@ -16,169 +16,12 @@ import { confirmFull, createPicker, effortWord } from './model-picker.js';
 import * as usage from './usage.js';
 import { treeDetail } from './projects.js';
 import { agentMakers, makersOf } from './final-settings/provider-catalogue.js';
+import {
+  AGENT_MODES, CHOICE_WORD, CLI_SETTINGS, chosenWord, cliEntry, fullAccessConfirmed, getCliPermissions, isCliFull,
+  modeRow, nextMode, onCliPermissions, ownPlanPicked, permissionItems, planIsMode, profileId, reportedWord,
+} from './final-compose/permissions.js';
 
-// Each agent's own permission modes, in its CLI's words and order. The chat's choice (`Selection.approval`, and `plan`
-// for Claude's and Antigravity's Plan) has one meaning for every agent, each running it as its own CLI's mode
-// (`src/permission-modes.ts`), so a switch carries it as the new agent's closest mode, never a more permissive one.
-// `cli` names the mode the CLI's own settings start in (`default-permissions`' `mode`). Full access (`full`)
-// is in every agent's menu; the first pick on this Mac asks once (`model-picker.js` `confirmFull`), as Codex does, and
-// ⇧Tab reaches it only after that.
-export const AGENT_MODES = {
-  // Claude Code's, in its ⇧Tab order: "`default` (labeled Manual in the mode indicator), `acceptEdits`, and `plan`, then
-  // `bypassPermissions` and `auto` where available" (code.claude.com/docs/en/interactive-mode); each line its
-  // permission-modes page's "What runs without asking".
-  claude: [
-    { value: 'manual', cli: 'default', label: 'Manual', line: 'Reads files without asking; asks before edits and\u00a0commands' },
-    { value: 'edits', cli: 'acceptEdits', label: 'Accept edits', line: 'Reads, file edits and common filesystem commands without\u00a0asking' },
-    { value: 'plan', cli: 'plan', label: 'Plan', line: 'Reads and plans; changes nothing until you approve the\u00a0plan' },
-    { value: 'full', cli: 'bypassPermissions', label: 'Bypass permissions', line: 'Everything without asking, with a few\u00a0exceptions' },
-    { value: 'auto', cli: 'auto', label: 'Auto', line: 'Everything, with background safety\u00a0checks' },
-  ],
-  // Codex's `/permissions`, in its order and words (`tui/src/chatwidget/permissions_menu.rs` at `rust-v0.174.0`); the
-  // person's own profiles follow (`permissionProfile/list`), then its Plan, a collaboration mode beside them.
-  codex: [
-    { value: 'edits', cli: 'ask', label: 'Ask for approval', line: 'Read and edit workspace files and run commands, with approval required for internet access or edits outside the\u00a0workspace' },
-    { value: 'auto', cli: 'auto', label: 'Approve for me', line: 'Only ask for actions detected as potentially\u00a0unsafe' },
-    { value: 'full', cli: 'full', label: 'Full Access', line: 'Use with caution: Codex can edit files outside this workspace and access the internet without\u00a0approval' },
-    { value: 'manual', cli: 'read-only', label: 'Read Only', line: 'Read workspace files, with approval required for edits or internet\u00a0access' },
-  ],
-  // Antigravity's own modes, `default`, `accept-edits`, `auto` and `plan`, each in its own words (its `agy` binary 1.5.28);
-  // Full access is its `--dangerously-skip-permissions`.
-  antigravity: [
-    { value: 'manual', label: 'Default', line: 'Standard\u00a0behavior' },
-    { value: 'edits', label: 'Accept edits', line: 'Auto-approve file edits, prompt for\u00a0commands' },
-    { value: 'auto', label: 'Auto', line: 'Auto-approve edits and safe commands, prompt on irreversible\u00a0actions' },
-    { value: 'plan', label: 'Plan', line: 'Research and plan without making\u00a0changes' },
-    { value: 'full', label: 'Full access', line: 'Auto-approve all tool permission requests without\u00a0prompting' },
-  ],
-};
-const fullAccessConfirmed = store => store.get('full-access-confirmed', false) === true;
-// An ACP agent's own plan or read-only mode picked from its mode menu (`options.mode`, else `options.modes`), given its
-// `AgentInfo.modes`; else null. Where its Full access is a launch setting (`AgentInfo.fullLaunch`), the engine starts it
-// without that setting while one is picked and says so, the choice kept for the next mode (`src/providers.ts`
-// `ownPlanPicked`, whose rule this mirrors, as `AgentInfo` carries no field for it).
-export function ownPlanPicked(modes, options) {
-  const picked = options?.mode ?? options?.modes;
-  return modes && picked && (picked === modes.plan || picked === modes.read) ? picked : null;
-}
-const CLI_SETTINGS = 'CLI settings';
-// A choice carried into an ACP agent whose modes are its own (`acpCarried`), and Full access where it is that agent's
-// launch setting (`launchFull`), in words of no one CLI's: those Claude Code's and Antigravity's share, and Full access.
-const CHOICE_WORD = { manual: 'Manual', edits: 'Accept edits', auto: 'Auto', full: 'Full access' };
-// A Codex permission profile of the person's own (`Selection.approval` `profile:<id>`), by its id; else null.
-const profileId = approval => (typeof approval === 'string' && approval.startsWith('profile:') ? approval.slice(8) : null);
-// Whether plan mode is the agent's mode (Claude's and Antigravity's Plan), not Codex's collaboration mode beside its permissions.
-const planIsMode = agent => agent !== 'codex';
-/**
- * The agent's own mode a choice gives it (`AGENT_MODES` row), null for CLI settings: plan mode where it is the agent's
- * mode; a Codex profile its own row; a Codex profile for another agent as its Manual or Default, as the engine runs it;
- * Approve for me where Codex does not offer it (`cli.approveForMe` false) as its Ask for approval, as the engine gives
- * it (`permission-modes.ts` `codexPermissions`).
- */
-export function modeRow(agent, sel, cli = null) {
-  const rows = AGENT_MODES[agent];
-  if (!rows || !sel) return null;
-  if (sel.plan && planIsMode(agent)) return rows.find(row => row.value === 'plan');
-  const profile = profileId(sel.approval);
-  if (profile) return agent === 'codex' ? { value: sel.approval, label: profile, line: '' } : rows.find(row => row.value === 'manual');
-  const value = agent === 'codex' && sel.approval === 'auto' && cli?.approveForMe === false ? 'edits' : sel.approval;
-  return rows.find(row => row.value === value) || null;
-}
-// The control's word: the mode's, else the CLI's own starting mode in its words, "(CLI)" after it, else "CLI settings".
-export function chosenWord(agent, sel, cli) {
-  const row = modeRow(agent, sel, cli);
-  if (row) return row.label;
-  const own = cli?.mode ? AGENT_MODES[agent]?.find(item => item.cli === cli.mode)?.label : null;
-  return own || cli?.label ? `${own || cli.label} (CLI)` : CLI_SETTINGS;
-}
-// Claude Code's mode its live session reports (`ChatState.agents[agent].mode`) in its words.
-export const reportedWord = mode => AGENT_MODES.claude.find(row => row.cli === mode)?.label || (mode === 'dontAsk' ? 'Don’t ask' : mode);
-/**
- * The modes an agent offers now, in its order: Full access where offered (`fullShown`: always in the menu, by ⇧Tab once
- * turned on here, `confirmFull`); Claude's Bypass permissions also where its settings do not turn it off, and its Auto where the model supports it (Claude Code's own test,
- * `supportsAutoMode`) and its settings do not turn it off; Codex's Approve for me where its `guardian_approval` feature
- * is on, as its `/permissions` lists it. The chat's own choice is always listed.
- */
-function offeredModes(agent, sel, { cli, fullShown, autoModel }) {
-  const current = modeRow(agent, sel, cli)?.value;
-  return (AGENT_MODES[agent] || []).filter(row => {
-    if (row.value === current) return true;
-    if (row.value === 'full') return fullShown && !(agent === 'claude' && cli?.bypass === false);
-    if (row.value === 'auto' && agent === 'claude') return autoModel === true && cli?.auto !== false;
-    if (row.value === 'auto' && agent === 'codex') return cli?.approveForMe !== false;
-    return true;
-  });
-}
-/**
- * The permissions menu for an agent with Poly's own controls (Claude, Codex, Antigravity): CLI settings first, which gives
- * nothing, then the agent's own modes in its words and order (`offeredModes`), then Codex's own profiles (a disallowed
- * one shown as Codex shows it) and its Plan. `pick(patch)` saves a choice: a mode clears plan where plan is a mode.
- */
-// Codex's built-in profile under each of its modes (`permission-modes.ts` `codexPermissions`).
-const CODEX_BUILTIN = { manual: ':read-only', edits: ':workspace', auto: ':workspace', full: ':danger-full-access' };
-export function permissionItems(agent, sel, { cli, agentName, fullShown, autoModel, pick }) {
-  const row = modeRow(agent, sel, cli);
-  const cliLine = cli?.label || cli?.mode ? `Your ${agentName} settings: ${chosenWord(agent, { approval: 'cli' }, cli).replace(/ \(CLI\)$/, '')}` : `Uses your own ${agentName} settings`;
-  const items = [{ label: CLI_SETTINGS, detail: cliLine, checked: !row, run: () => pick({ approval: 'cli', ...(planIsMode(agent) ? { plan: false } : {}) }) }];
-  for (const mode of offeredModes(agent, sel, { cli, fullShown, autoModel })) {
-    // A built-in Codex's requirements do not allow, greyed out as its `/permissions` shows it (`permission_discovery.rs`).
-    const barred = agent === 'codex' && cli?.builtins?.[CODEX_BUILTIN[mode.value]] === false && row?.value !== mode.value;
-    items.push({
-      label: mode.label, detail: mode.line, checked: row?.value === mode.value,
-      ...(barred ? { disabled: true, title: 'Disabled by requirements' } : {}),
-      run: () => pick(mode.value === 'plan' ? { plan: true } : { approval: mode.value, ...(planIsMode(agent) ? { plan: false } : {}) }),
-    });
-  }
-  if (agent === 'codex') {
-    const own = Array.isArray(cli?.profiles) ? cli.profiles : [];
-    const chosen = profileId(sel.approval);
-    // The chat's own profile where Codex no longer lists it: shown as its `/permissions` shows one, current and unavailable;
-    // where Codex's list is not read, current.
-    const unlisted = chosen && !own.some(item => item.id === chosen);
-    const read = Array.isArray(cli?.profiles);
-    const listed = unlisted ? [...own, { id: chosen, description: 'Current permission profile', allowed: !read, gone: read }] : own;
-    for (const profile of listed) {
-      items.push({
-        label: profile.id, detail: profile.description || 'Configured permission profile', checked: chosen === profile.id,
-        disabled: !profile.allowed, title: profile.allowed ? null : profile.gone ? 'Not available on this server' : 'Disabled by requirements',
-        run: () => pick({ approval: `profile:${profile.id}` }),
-      });
-    }
-    items.push('-', { label: 'Plan', checked: Boolean(sel.plan), run: () => pick({ plan: !sel.plan }) });
-  }
-  return items;
-}
-/**
- * ⇧Tab's next mode, in the agent's own order (`offeredModes`, profiles left out), from the mode in force: the one its live
- * session reports (`inForce`, Claude Code's), else the chat's choice, else under CLI settings the mode they start in; as
- * Claude Code's own ⇧Tab cycles from the mode it is in. Codex's ⇧Tab is its Plan, not this. Null where none.
- */
-export function nextMode(agent, sel, { cli, fullShown, autoModel, inForce }) {
-  const rows = offeredModes(agent, sel, { cli, fullShown, autoModel });
-  if (!rows.length) return null;
-  // Claude Code with no starting mode set starts in its `default` (Manual).
-  const starts = cli?.mode || (agent === 'claude' ? 'default' : null);
-  const now = (inForce && rows.find(row => row.cli === inForce)?.value) || modeRow(agent, sel, cli)?.value || rows.find(row => row.cli && row.cli === starts)?.value;
-  const next = rows[(rows.findIndex(row => row.value === now) + 1) % rows.length];
-  return { row: next, patch: next.value === 'plan' ? { plan: true } : { approval: next.value, plan: false } };
-}
-
-/**
- * What a CLI's own settings say (`GET /api/agents/:agent/default-permissions`, or Settings' `cli-permissions` after it
- * writes them): the mode they start in and its words, defaults, and what decides the modes offered (`offeredModes`); a
- * field an answer leaves out is kept from before (`prev`). Null where it says nothing.
- */
-export function cliEntry(answer, prev = null) {
-  const kept = name => (answer?.[name] !== undefined ? answer[name] : prev?.[name] ?? null);
-  const efforts = kept('modelEfforts');
-  const entry = {
-    mode: answer?.mode ?? null, label: answer?.label ?? null, defaultModel: kept('defaultModel') || null, defaultEffort: kept('defaultEffort') || null,
-    modelEfforts: efforts && typeof efforts === 'object' && Object.keys(efforts).length ? efforts : null,
-    auto: kept('auto'), bypass: kept('bypass'), approveForMe: kept('approveForMe'), profiles: Array.isArray(kept('profiles')) ? kept('profiles') : null,
-    builtins: kept('builtins') && typeof kept('builtins') === 'object' ? kept('builtins') : null,
-  };
-  return Object.values(entry).some(value => value !== null) ? entry : null;
-}
+export { AGENT_MODES, chosenWord, cliEntry, modeRow, nextMode, ownPlanPicked, permissionItems, reportedWord };
 
 // Agent task list (Claude TodoWrite/task tools, Codex plan updates, Antigravity `update_steps`, ACP `plan`: `PlanStep`),
 // rendered above the composer while live (`createTaskList`) and inside the turn's fold once finished (`conversation.js`,
@@ -248,6 +91,18 @@ export function createTaskList(view) {
 }
 const IMAGE_FILE = /\.(?:png|jpe?g|gif|webp|bmp|heic|tiff?)$/i;
 export const baseName = path => String(path).replace(/\/+$/, '').split('/').pop();
+// Wrap paths containing whitespace or delimiters that break plain-text/Markdown parsing in inline code backticks so
+// every CLI agent and the conversation renderer treat the whole path as one unambiguous token. Bare root-level
+// relative names with whitespace get `./` so inline-code linkification recognizes them as paths rather than commands.
+export function quotePathForPrompt(path) {
+  let value = String(path || '');
+  if (!/[\s()[\]<>]/.test(value)) return value;
+  if (/\s/.test(value) && !value.includes('/') && !value.startsWith('~')) value = `./${value}`;
+  const longest = Math.max(0, ...(value.match(/`+/g) || []).map(run => run.length));
+  const ticks = '`'.repeat(longest + 1);
+  const pad = value.startsWith('`') || value.endsWith('`') || (value.startsWith(' ') && value.endsWith(' ')) ? ' ' : '';
+  return `${ticks}${pad}${value}${pad}${ticks}`;
+}
 // Active send shortcut from Settings › General (`send-shortcut`: Enter, ⌘ Enter on multiline, or ⌘ Enter always),
 // used for hints and screen-reader labels.
 const SEND_HINT = {
@@ -514,7 +369,7 @@ export function createIntake(view, { items, setItems, strip, form, dropHint, ins
     }
     drawAttachments();
     drawAction();
-    if (inserted.length) insert(inserted.join(' '));
+    if (inserted.length) insert(inserted.map(quotePathForPrompt).join(' '));
   }
   // Browser fallback where local file paths are unavailable: images attach by bytes, and other files stage to disk via
   // `POST /api/files/stage?name=` so their staged path can be inserted for the agent's tools. The Mac app provides real
@@ -569,8 +424,8 @@ export function createIntake(view, { items, setItems, strip, form, dropHint, ins
   const POLY_PATH = 'application/x-poly-path';
   const carriesFiles = event => [...(event.dataTransfer?.types || [])].some(type => type === 'Files' || type === POLY_PATH);
   const mentionOf = path => {
-    if (agent() !== 'claude') return path;
-    return /\s/.test(path) ? `@"${path}"` : `@${path}`;
+    if (agent() !== 'claude') return quotePathForPrompt(path);
+    return /[\s()[\]<>]/.test(path) ? `@"${path}"` : `@${path}`;
   };
   function dragOver(event) {
     if (!carriesFiles(event) || blocked()) return;
@@ -1043,6 +898,24 @@ export function createComposer(view) {
   const footer = make('div', 'composer-footer');
   footer.append(whereChip, branchChip, remoteChip);
   footer.hidden = true;
+  let compareFooterNode = null;
+  let broadcast = null;
+  const syncFooterVisibility = () => {
+    footer.hidden = whereChip.hidden && branchChip.hidden && remoteChip.hidden && (!compareFooterNode || compareFooterNode.hidden);
+  };
+  function setCompareFooter(node) {
+    if (compareFooterNode && compareFooterNode !== node && compareFooterNode.parentNode === footer) compareFooterNode.remove();
+    compareFooterNode = node || null;
+    if (compareFooterNode && compareFooterNode.parentNode !== footer) footer.append(compareFooterNode);
+    syncFooterVisibility();
+  }
+  function setBroadcastHandler(handler) {
+    broadcast = handler || null;
+    update();
+  }
+  function refreshBroadcast() {
+    update();
+  }
   // Missing-folder / restore banner directly above the composer.
   const worktreeBar = make('div', 'worktree-bar');
   worktreeBar.hidden = true;
@@ -2122,6 +1995,38 @@ export function createComposer(view) {
     if (view.scroller.scrollTop !== place) view.scroller.scrollTop = place;
   }
   function edited() { resize(); saveDraft(); drawAction(); drawHint(); }
+  function exportDraft() {
+    return {
+      text: input.value,
+      composedText: composedText(),
+      attachments: attachments.map(item => ({ ...item })),
+    };
+  }
+  function sameAttachment(a, b) {
+    if (!a || !b) return false;
+    if (typeof a.text === 'string' || typeof b.text === 'string') {
+      return typeof a.text === 'string' && typeof b.text === 'string' && a.name === b.name && a.text === b.text;
+    }
+    if (a.path && b.path) return a.path === b.path;
+    if (a.file && b.file) return a.file === b.file && a.savedFor === b.savedFor;
+    if (a.url && b.url) return a.url === b.url && a.name === b.name;
+    return false;
+  }
+  function clearDraftIfMatches(snapshot) {
+    if (!snapshot || typeof snapshot !== 'object') return false;
+    if (input.value !== (snapshot.text ?? '')) return false;
+    const snapItems = Array.isArray(snapshot.attachments) ? snapshot.attachments : [];
+    if (attachments.length !== snapItems.length) return false;
+    for (let i = 0; i < attachments.length; i += 1) {
+      if (!sameAttachment(attachments[i], snapItems[i])) return false;
+    }
+    input.value = '';
+    rich?.setText('');
+    attachments = [];
+    drawAttachments();
+    edited();
+    return true;
+  }
   // Prepend recalled follow-ups, unqueued items, or an edited message ahead of current draft text (with their images),
   // placing the caret right after the restored block.
   function putBack(texts, items = []) {
@@ -2437,8 +2342,11 @@ export function createComposer(view) {
       if (entry.app) runAppCommand(appCommands().find(command => command.name === entry.name) || { ...entry, disabled: true }); else entry.choose();
       return;
     }
-    // Insert a file or folder using the CLI's mention syntax: `@path` in Claude, plain path elsewhere.
-    const text = mention.kind === 'command' ? `/${entry.name}` : mention.kind === 'at' && (!entry.kind || entry.kind === 'folder') ? mentionOf(entry.text) : entry.text;
+    // Insert a file or folder using the CLI's mention syntax: `@path` in Claude, plain/quoted path elsewhere.
+    const text = mention.kind === 'command' ? `/${entry.name}`
+      : mention.kind === 'at' && (!entry.kind || entry.kind === 'folder') ? mentionOf(entry.text)
+      : entry.kind === 'chat' ? quotePathForPrompt(entry.text)
+      : entry.text;
     replace(`${text} `);
     closeMention();
     edited();
@@ -2511,8 +2419,62 @@ export function createComposer(view) {
     const words = `${SEND_HINT[sendKey()] || SEND_HINT.enter}${other ? ` Tab to ${other.toLowerCase()} message.` : ''}`;
     if (hint.textContent !== words) hint.textContent = words;
   }
-  // Return, the round button and Tab: to the queue, or to `send` (a new turn, or the running turn).
-  const submit = (queueing = returnQueues()) => (queueing ? queue() : send());
+  // Compare broadcast helpers: slash commands, `!` shell prefixes, and edit-last-message mode always stay local to this pane.
+  function broadcastLocalReason() {
+    if (editing !== null) return 'Editing targets this pane only';
+    const trimmed = composedText().trim();
+    if (trimmed.startsWith('/')) return 'Slash commands run in this pane only';
+    if (opensCommand()) return 'Shell commands run in this pane only';
+    return null;
+  }
+  function shouldBroadcast(override = null) {
+    if (override === false) return false;
+    if (broadcastLocalReason()) return false;
+    if (override === true) return Boolean(broadcast?.canBroadcast?.());
+    return Boolean(broadcast?.isActive?.());
+  }
+  function blockedBroadcastImages() {
+    if (unsettled() || !attachments.some(item => typeof item.text !== 'string')) return [];
+    const names = new Set(broadcast?.imagelessPeers?.() || []);
+    const own = imagelessName(sel.agent);
+    if (own) names.add(own);
+    return [...names];
+  }
+  const listNames = names => (names.length < 3 ? names.join(' and ') : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`);
+  async function sendBroadcast() {
+    if (unsettled() && !(await selectionReady())) return;
+    const startKey = chatKeyOf();
+    if (!startKey || pendingByChat.has(startKey) || off() || noAgent() || missing()) return;
+    const text = composedText().trim();
+    if (!text && !attachments.length) return;
+    const blocked = blockedBroadcastImages();
+    if (blocked.length) {
+      const count = broadcast?.peerCount?.() || '';
+      poly.ui.toast(`${listNames(blocked)} ${blocked.length === 1 ? 'doesn’t' : 'don’t'} accept images — remove the image or turn off All ${count}`.trim(), { error: true });
+      return;
+    }
+    const sending = attachments.slice();
+    const entry = { kind: 'send' };
+    pendingByChat.set(startKey, entry);
+    const flightEntry = takeOff(draftKey());
+    update();
+    try {
+      await broadcast.onSubmit({ text, attachments: sending, sourceChatId: poly.state.chatId });
+      landed(flightEntry);
+    } catch (error) {
+      giveBack(flightEntry, null, sending.filter(item => !item.refused));
+      poly.ui.toast(error?.message || 'Could not send to compare panes.', { error: true });
+    } finally {
+      if (pendingByChat.get(startKey) === entry) pendingByChat.delete(startKey);
+      update();
+      if (chatKeyOf() === startKey) focus();
+    }
+  }
+  // Return, the round button and Tab: broadcast when Compare broadcast applies, else to the queue or `send`.
+  const submit = (queueing = returnQueues(), { broadcastOverride = null } = {}) => {
+    if (shouldBroadcast(broadcastOverride)) return sendBroadcast();
+    return queueing ? queue() : send();
+  };
   input.addEventListener('input', () => { edited(); updateMention(); });
   input.addEventListener('blur', boxBlur);
   function boxBlur() { setTimeout(() => { if (document.activeElement !== input && !rich?.dom.contains(document.activeElement)) closeMention(); }, 150); }
@@ -2702,6 +2664,27 @@ export function createComposer(view) {
     if (mention.open && mentionKey(event)) return;
     const plain = !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey;
     if (event.key === 'Escape' && plain && canCancelSend()) { event.preventDefault(); stop(); return; }
+    // ⇧⌘⏎ (or ⇧⌃⏎): invert Compare broadcast target for one send (this pane only while broadcast is ON;
+    // one-shot broadcast while broadcast is OFF). Must preventDefault() here so ProseMirror (`rich.js`) doesn't swallow it.
+    if (event.key === 'Enter' && event.shiftKey && (event.metaKey || event.ctrlKey) && !event.altKey && broadcast?.canBroadcast?.()) {
+      event.preventDefault();
+      const gone = missing();
+      if (gone && (input.value.trim() || attachments.length)) { poly.ui.toast(gone.words); return; }
+      if (!(input.value.trim() || attachments.length)) return;
+      const localReason = broadcastLocalReason();
+      if (broadcast.isActive?.()) {
+        if (!off() && !currentPending() && !noAgent()) {
+          const imageless = !unsettled() && attachments.some(item => typeof item.text !== 'string') ? imagelessName(sel.agent) : null;
+          if (imageless) { poly.ui.toast(`${imageless} doesn’t take images`, { error: true }); return; }
+          submit(returnQueues(), { broadcastOverride: false });
+        }
+      } else if (!localReason) {
+        if (!off() && !currentPending() && !noAgent()) submit(returnQueues(), { broadcastOverride: true });
+      } else if (!action.disabled) {
+        submit(returnQueues(), { broadcastOverride: false });
+      }
+      return;
+    }
     if (event.key === 'Enter' && !event.shiftKey && !event.altKey && !event.ctrlKey && sends(event.metaKey)) {
       event.preventDefault();
       enterSend();
@@ -2709,7 +2692,7 @@ export function createComposer(view) {
     }
     // Tab, with no @ or / list open; ⇧← in an empty box takes the last queued follow-up back into it, as Codex's own
     // screen does (`pending_input_preview.rs:46`, `chatwidget/input_restore.rs:300`).
-    if (event.key === 'Tab' && plain && !mention.open && canTab()) { event.preventDefault(); submit(!returnQueues()); return; }
+    if (event.key === 'Tab' && plain && !mention.open && canTab()) { event.preventDefault(); submit(!returnQueues(), { broadcastOverride: false }); return; }
     if (event.key === 'Tab' && event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey && !mention.open && cycleMode()) { event.preventDefault(); return; }
     if (event.key === 'ArrowLeft' && event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey && !input.value && followUps().some(item => !item.from)) {
       event.preventDefault();
@@ -2804,7 +2787,8 @@ export function createComposer(view) {
       if (typeof words === 'string' && words.trim()) body.text = words;
     }
     const sending = fromBox ? attachments.slice() : [];
-    const fingerprint = JSON.stringify([project.id, startChatId, body, sending.map(item => item.text ?? item.path ?? item.url)]);
+    const fingerprintBody = { ...body };
+    const fingerprint = JSON.stringify([project.id, startChatId, fingerprintBody, sending.map(item => item.text ?? item.path ?? item.url)]);
     const requestId = retry?.key === fingerprint ? retry.id : crypto.randomUUID();
     retry = { key: fingerprint, id: requestId };
     const name = view.agentName(offer || (busyTurn ? chat.turn.agent : body.agent));
@@ -2968,15 +2952,22 @@ export function createComposer(view) {
       if (error?.code === 'cancelled') { await dropped(); return; }
       settled = true;
       pendingEntry.cancel = null;
+      const uncertain = error?.code === 'uncertain';
       if (made && (chatKeyOf() === startKey || poly.state.chatId === made)) {
         const kept = sel;
         await Promise.resolve(poly.openChat(made)).catch(() => {});
         if (poly.state.chatId === made) sel = kept;
       }
       if (flightEntry) giveBack(flightEntry, made, sending.filter(item => !item.refused));
+      if (uncertain) {
+        const retryKey = made
+          ? JSON.stringify([project.id, made, fingerprintBody, sending.map(item => item.text ?? item.path ?? item.url)])
+          : fingerprint;
+        retry = { key: retryKey, id: requestId };
+      }
       if (error.code === 'unavailable' && poly.state.chatId) poly.worktree.check();
-      if (edits && error.status > 0 && editing?.turn === edits) editing = null;
-      refusal = fromBox && error.status > 0 ? poly.ui.toast(error.message, { error: true })
+      if (edits && error.status > 0 && !uncertain && editing?.turn === edits) editing = null;
+      refusal = fromBox && error.status > 0 && !uncertain ? poly.ui.toast(error.message, { error: true })
         : view.fail(error.message, () => send({ continuing, offer, text: given, selection: chosen, plan, clearContext }));
     } finally {
       settled = true;
@@ -3236,7 +3227,7 @@ export function createComposer(view) {
     }));
   }
   // Drawn as its chat's summary comes, which may be before the records that follow it.
-  poly.on('summary', summary => { if (summary?.id && summary.id === poly.state.chatId) { drawFollowUps(); drawRemote(); footer.hidden = whereChip.hidden && branchChip.hidden && remoteChip.hidden; } });
+  poly.on('summary', summary => { if (summary?.id && summary.id === poly.state.chatId) { drawFollowUps(); drawRemote(); syncFooterVisibility(); } });
   // ---- Remote Control ------------------------------------------------------------------------------------------------
   // State comes from `ChatSummary.remote`; toggling calls the CLI's `remote_control` via the engine and reports refusals
   // in the CLI's own words.
@@ -3440,47 +3431,12 @@ export function createComposer(view) {
     view.announce(next.row.label);
     return true;
   }
-  // Resolve each CLI's own default permissions (`{ mode, label }` via `GET /api/agents/:agent/default-permissions`),
-  // cached per `(connection, agent, project)`—including user-level defaults when no project is open—so switching chats
-  // within a project avoids redundant fetches. Transient failures are not cached as null so renders retry cleanly, and
-  // Settings › Agents updates propagate immediately via `cli-permissions`.
-  const cliModes = new Map();
-  const cliLatest = new Map();
-  const cliPending = new Set();
-  const isCliFull = info => Boolean(info && (info.mode === 'full' || info.mode === 'bypassPermissions'));
-  poly.on('cli-permissions', event => {
-    if (!event?.agent) return;
-    const conn = event.connection || 'local';
-    const baseKey = `${conn}:${event.agent}`;
-    const prevLatest = cliLatest.get(baseKey);
-    const merge = prev => cliEntry(event, prev);
-    cliLatest.set(baseKey, merge(prevLatest));
-    const prefix = `${baseKey}:`;
-    for (const key of [...cliModes.keys()]) {
-      if (key.startsWith(prefix)) cliModes.set(key, merge(cliModes.get(key)));
-    }
-    update();
-  });
+  // Shared CLI default-permissions cache (`final-compose/permissions.js`).
+  onCliPermissions(() => update());
   function cliPermissions(agent) {
     if (!hasNativeControls(agent)) return null;
     const project = poly.state.project;
-    const conn = project?.connection || 'local';
-    const key = `${conn}:${agent}:${project?.id || ''}`;
-    if (!cliModes.has(key) && !cliPending.has(key)) {
-      cliPending.add(key);
-      const query = project?.id ? `?projectId=${enc(project.id)}` : '';
-      poly.get(`/api/agents/${enc(agent)}/default-permissions${query}`)
-        .then(
-          answer => {
-            cliPending.delete(key);
-            cliModes.set(key, cliEntry(answer));
-            update();
-          },
-          () => { cliPending.delete(key); },
-        );
-    }
-    if (cliModes.has(key)) return cliModes.get(key);
-    return cliLatest.has(`${conn}:${agent}`) ? cliLatest.get(`${conn}:${agent}`) : null;
+    return getCliPermissions(poly, agent, { connection: project?.connection || null, projectId: project?.id || null });
   }
   // ACP selectors: its live session's while its process runs, else its settings list's (`picker.acpSettings`, read
   // without a session and kept from its sessions' reports), so they show before the first message and after its process
@@ -3750,9 +3706,16 @@ export function createComposer(view) {
     const pKind = pendingKind();
     const cancellingSend = canCancelSend();
     const stopping = cancellingSend || (Boolean(turn) && !hasMessage);
-    // Style the composer and Send button distinctly for `!` shell commands before execution.
+    // Style the composer and Send button distinctly for `!` shell commands before execution, or Compare broadcast.
     const shell = !stopping && shellMode();
+    const localReason = broadcastLocalReason();
+    const canCast = Boolean(broadcast?.canBroadcast?.());
+    const broadcastOn = Boolean(broadcast?.isActive?.());
+    const effectiveBroadcast = broadcastOn && !localReason;
+    const hasImages = attachments.some(item => typeof item.text !== 'string');
+    const peerCount = broadcast?.peerCount?.() || 2;
     form.classList.toggle('shell-mode', shell);
+    form.classList.toggle('broadcast-on', effectiveBroadcast && !stopping && !shell);
     action.dataset.mode = stopping ? 'stop' : 'send';
     action.replaceChildren(svg(stopping ? 'stop' : shell ? 'terminal' : 'send'));
     if (cancellingSend) {
@@ -3761,6 +3724,18 @@ export function createComposer(view) {
     } else if (stopping) {
       action.title = pKind === 'stop' ? 'Stopping…' : stopWords();
       action.disabled = Boolean(pKind);
+    } else if (effectiveBroadcast) {
+      const command = sendKey() === 'cmd' || (sendKey() === 'cmd-multiline' && multiline());
+      const gone = missing();
+      const blocked = blockedBroadcastImages();
+      const imagelessMsg = blocked.length
+        ? `${listNames(blocked)} ${blocked.length === 1 ? 'doesn’t' : 'don’t'} accept images — remove the image or turn off All ${peerCount}`
+        : null;
+      action.title = pKind === 'send'
+        ? 'Sending…'
+        : gone ? gone.words
+        : imagelessMsg || `Send to all ${peerCount} compare panes (${command ? '⌘⏎' : '⏎'}) · Send to this pane only (⇧⌘⏎)`;
+      action.disabled = off() || Boolean(pKind) || !hasMessage || Boolean(gone) || noAgent() || Boolean(imagelessMsg);
     } else {
       const command = sendKey() === 'cmd' || (sendKey() === 'cmd-multiline' && multiline());
       const gone = missing();
@@ -3769,8 +3744,9 @@ export function createComposer(view) {
       const verb = shell ? (turn && queueing ? 'Queue command' : 'Run command') : !turn ? 'Send' : queueing ? 'Queue' : 'Steer';
       // Images in the box for an agent that takes none (`AgentInfo.prompt.image`): nothing goes until they are removed,
       // as the agent would refuse the whole message.
-      const imageless = !unsettled() && attachments.some(item => typeof item.text !== 'string') ? imagelessName(sel.agent) : null;
-      action.title = pKind === 'send' ? 'Sending…' : gone ? gone.words : imageless ? `${imageless} doesn’t take images` : `${verb} ${command ? '⌘⏎' : '⏎'}${other ? ` · ${other} ⇥` : ''}`;
+      const imageless = !unsettled() && hasImages ? imagelessName(sel.agent) : null;
+      const castHint = canCast && !localReason && !imageless ? ` · All ${peerCount} (⇧⌘⏎)` : '';
+      action.title = pKind === 'send' ? 'Sending…' : gone ? gone.words : imageless ? `${imageless} doesn’t take images` : `${verb} ${command ? '⌘⏎' : '⏎'}${other ? ` · ${other} ⇥` : ''}${castHint}`;
       action.disabled = off() || Boolean(pKind) || !hasMessage || Boolean(gone) || noAgent() || Boolean(imageless);
     }
     action.setAttribute('aria-label', action.title);
@@ -3780,6 +3756,7 @@ export function createComposer(view) {
       stopButton.setAttribute('aria-label', stopButton.title);
       stopButton.disabled = Boolean(pKind);
     }
+    broadcast?.onStateChange?.({ localOnly: Boolean(localReason), localReason, hasImages, editing: editing !== null });
   }
   // Progressively fold secondary toolbar labels to icons when the composer narrows (`fitBar`, shared with side chats).
   // Skip redundant reflows during stream ticks when bar contents and visibility have not changed; resizes still trigger `fit`.
@@ -3839,6 +3816,7 @@ export function createComposer(view) {
     else if (editing) input.placeholder = 'Edit message';
     // An ACP agent's Plan only where it runs as a mode of the agent's own (`acpCarried`).
     else if (sel.plan && !waiting && (!isGenericAcp(sel.agent) || Boolean(acpCarried()?.plan?.mode))) input.placeholder = 'Describe your task to generate a plan...';
+    else if (broadcast?.isActive?.() && !broadcastLocalReason()) input.placeholder = `Follow up to all ${broadcast.peerCount?.() || 2} panes…`;
     else input.placeholder = ordinary;
     input.setAttribute('aria-label', `Message ${view.agentName(named)}`);
     attach.disabled = off();
@@ -3905,7 +3883,7 @@ export function createComposer(view) {
     drawStart();
     drawWhere();
     drawRemote();
-    footer.hidden = whereChip.hidden && branchChip.hidden && remoteChip.hidden;
+    syncFooterVisibility();
     rich?.refresh();
     drawBar();
     drawTrust();
@@ -3952,6 +3930,7 @@ export function createComposer(view) {
 
   return Object.assign(self, {
     picker, update, syncSelection, route, send, stop, fill, insert, comment, dragOver, drop, dragEnd, edit, moveChat, take, restoreMessage, unrestoreMessage, resize,
+    exportDraft, clearDraftIfMatches, setCompareFooter, setBroadcastHandler, refreshBroadcast,
     busy: () => Boolean(currentPending()),
     pending: () => pendingKind(),
     canCancelSend,

@@ -105,17 +105,8 @@ export async function retryMachine(status, { fail = shell.fail } = {}) {
   try { await poly.post(`/api/connections/${enc(status.id)}/connect`); } catch (error) { fail(error.message || String(error)); }
 }
 export async function disconnectMachine(status, options = {}) {
-  const { fail = shell.fail } = options;
-  let stop = false;
-  try {
-    const running = await runningOn(status);
-    if (running.count) {
-      const ok = await poly.ui.confirm({ title: connectionLabel(status.id, `Disconnect ${status.name}?`), body: `${running.words} Disconnecting stops ${running.count === 1 ? 'it' : 'them'}.`, confirm: 'Disconnect', danger: true });
-      if (!ok) return;
-      stop = true;
-    }
-  } catch (error) { fail(error.message || String(error)); return; }
-  await updateMachine(status, { on: false, stop }, options);
+  // Detaches cleanly without stopping remote work; turns and terminals continue running on the remote host.
+  await updateMachine(status, { on: false, stop: false }, options);
 }
 export function copySignIn(status, { tell = toast } = {}) {
   navigator.clipboard.writeText(status.signIn).then(() => tell('Copied'), error => tell(error.message));

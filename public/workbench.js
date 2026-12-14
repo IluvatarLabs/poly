@@ -43,7 +43,7 @@ function bindDocZoomKeys(poly) {
 
 export function mount(poly) {
   const kit = toolkit(poly);
-  mountCompare(poly);
+  mountCompare(poly, kit);
   const shells = terminals(poly, kit);
   // The panel's tabs in order: Changes, Files, Checks (Brief is added by the chat's mount, after this one).
   const changes = review(poly, kit);
@@ -268,6 +268,7 @@ function toolkit(poly) {
         value = value.slice(root.length + 1);
       }
       while (value.startsWith('./')) value = value.slice(2);
+      value = value.replace(/(\.html?)\/+$/i, '$1');
       if (!value || value.endsWith('/') || value.split('/').some(part => !part || part === '.' || part === '..')) return null;
       return value;
     },

@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { antigravitySubagentInfo, antigravitySubagentsFor, messageAntigravitySubagent, modeFor, onAcpFacts, readAntigravitySubagent, type OfflineSubagentHandle } from './acp.ts';
+import { antigravitySubagentInfo, antigravitySubagentsFor, messageAntigravitySubagent, modeFor, onAcpFacts, readAcpSession, readAntigravitySubagent, type OfflineSubagentHandle } from './acp.ts';
 import { makerPlan, modelLabel, modelProvider, otherProviders, planOf } from './acp-settings.ts';
 import { resolveBinary } from './binaries.ts';
 import { brief, continueText, drawnOrder, PROMPT_LIMIT, readWorkspace, type Workspace } from './brief.ts';
@@ -15,11 +15,12 @@ import { readClaudeSubagent } from './claude.ts';
 import { approveCodexDenial, CODEX_COMPACT, codexHookInventory, nameThread, readCodexSubagent, storedGoal } from './codex.ts';
 import { CompareService, normalizeCompareMeta } from './compare.ts';
 import {
-  PolyError, type Agent, type AgentCommand, type AgentInfo, type AgentSelector, type AgentState, type Answer,
+  PolyError, SHARED_SETTINGS_KEYS, type Agent, type AgentCommand, type AgentInfo, type AgentSelector, type AgentState, type Answer,
   type ApprovalChoice, type BackgroundTask, type BranchChatInput, type BranchPoint, type BriefKind, type BriefPreview,
   type ChatCheckout, type ChatSession, type ChatSitrep, type ChatSources, type ChatState, type ChatSummary,
   type Checkpoint, type CloneRepoInput, type CommandsAnswer, type CompareCreateInput, type CompareCreateResult,
-  type CompareGroupStatus, type CompareResolveInput, type CompareResolveResult, type ConnectionStatus,
+  type CompareGroupStatus, type CompareResolveInput, type CompareResolveResult, type CompareSendInput,
+  type CompareSendResult, type ConnectionStatus,
   type ConversationNavigation, type CreateChatOptions,
   type CuaControlInput, type CuaFrame, type CuaLiveStatus, type EditInput, type EndedSubagent, type Engine, type ErrorCode,
   type CodexMemories, type CodexMemoriesInput, type EngineEvent, type FolderListing, type FolderTrust, type FollowUp, type FollowUpInput, type GitContents,
@@ -27,7 +28,7 @@ import {
   type HookTrust, type HostAgent, type HunkInput, type ImportSources, type KeyAction, type KeyGroupRows, type AgentKeysView, type LimitState, type LogRecord, type MailboxDeliverResult, type MailboxSenderMeta, type McpServer,
   type NativeConfigAction, type NativeConfigResult, type OpenEngine, type PendingRequest, type PlanUsage, type Plugin,
   type PrAction, type PrActionResult, type PrComment, type PrInput, type Project, type ProjectAppearance,
-  type ProjectPorts, type ProjectTree, type PullRequestSummary, type RecordBody, type RelayReply, type RemoteMailboxBridge, type RemoteMailboxRequest, type Remotes, type ReviewInput, type ReviewWrite,
+  type ProjectPorts, type ProjectTree, type PullRequestSummary, type RecordBody, type RelayReply, type RemoteMailboxBridge, type RemoteMailboxRequest, type Remotes, type ReviewFinding, type ReviewInput, type ReviewWrite,
   type RewindAnswer, type RewindPreview, type SearchHit, type Selection, type SendInput, type Settings,
   type SettingsAnswer, type SettingsPatch, type SideChat, type SitrepStatus, type SourceFileActivity,
   type StartWithModel, type StorageReport, type SubagentRecord, type Terminals, type TurnCause, type Usage,
@@ -43,7 +44,7 @@ import { KeysUnreadable, keyFault, type ProviderKeys, type TurnKey } from './fin
 import { acpStatus, isKeyAgent, providerTitle, type KeyAgent } from './final-machines/agent-keys.ts';
 import { cloneRepository, endGit, gitIn, listGithubRepos, turnFiles, turnTrees } from './git.ts';
 import { lockDataFolder } from './lock.ts';
-import { appendLines, appendRecord, expandLog, expandMentioned, parseLine, readLog, recordStamp, scanLog, typeOf } from './log.ts';
+import { appendLines, appendRecord, closeLog, expandLog, expandMentioned, flushAllLogs, parseLine, readLog, recordStamp, scanLog, typeOf } from './log.ts';
 import { keepAwake, type AwakeGuard } from './platform/index.ts';
 import { claudeCommandsIn, classifyError, codexCommands, harnessAcp, knownModels, ownPlanPicked } from './providers.ts';
 import { checkAnswers, cleanQuestions } from './questions.ts';
@@ -124,6 +125,32 @@ const MAILBOX_BYTES = 131_072;
 const REMOTE_MAILBOX_LIST_MS = 3_000;
 /** Timeout for a cross-machine `read_chat` or `send_to_chat` request over SSH stdio. */
 const REMOTE_MAILBOX_OP_MS = 12_000;
+/** TTL for cached `isDirectory(cwd)` checks on the 120 ms `poly.chat(id)` streaming poll path. */
+const DIR_CACHE_TTL_MS = 2_000;
+/** Synthetic toolCallId prefixes that are never real persisted OpenCode/Kilo session ids. */
+const SYNTHETIC_TOOL_CALL_ID = /^(?:call_|toolu_|tooluse_|tool_|fc_|tc_|function_call_|chatcmpl-)/i;
+const isRealOcSubagentId = (id: string): boolean =>
+  Boolean(id) && id.length <= 200 && !/\s/.test(id) && !SYNTHETIC_TOOL_CALL_ID.test(id);
+
+interface ExtrasBase {
+  agySessions: string[];
+  subagents: Map<string, EndedSubagent>;
+  files: ChatSources['files'];
+  searches: string[];
+  servers: Map<string, McpServer>;
+  activity: SourceFileActivity[];
+}
+
+interface ChatDerivedCache {
+  records: LogRecord[];
+  seq: number;
+  length: number;
+  derived: Derived;
+  ended: TurnInfo | undefined;
+  reviewed: { turn: string; findings: ReviewFinding[] } | null;
+  automaticReviews: NonNullable<ChatState['automaticReviews']>;
+  extrasBase: ExtrasBase;
+}
 
 class PolyEngine implements Engine {
   readonly terminals: Terminals;
@@ -170,6 +197,8 @@ class PolyEngine implements Engine {
   private readonly readings = new Map<Agent, PlanUsage>();
   private readonly resumeTimers = new Map<string, NodeJS.Timeout>();
   private readonly sessionLists = new Map<string, { seq: number; sessions: Omit<ChatSession, 'kind'>[] }>();
+  private readonly chatCache = new WeakMap<ChatEntry, ChatDerivedCache>();
+  private readonly dirCache = new Map<string, { ok: boolean; at: number }>();
   private readonly bringing = new Map<string, Promise<void>>();
   private readonly unreadable: { file: string; error: string }[] = [];
   private scheduledTasks: Schedules | null = null;
@@ -184,12 +213,13 @@ class PolyEngine implements Engine {
 
   private get current(): Settings { return this.settingsService.current; }
   private get infos(): AgentInfo[] { return this.settingsService.infos; }
+  get dataDir(): string { return this.root; }
 
-  constructor(dataDir: string, remote: string | null) {
+  constructor(dataDir: string, remote: string | null, holder?: { socket: string; version: string }) {
     this.remote = remote;
     fs.mkdirSync(path.join(path.resolve(dataDir), 'chats'), { recursive: true, mode: 0o700 });
     const root = fs.realpathSync(path.resolve(dataDir));
-    this.unlock = lockDataFolder(root, { remote });
+    this.unlock = lockDataFolder(root, { remote, ...(holder ? { mode: 'holder', socket: holder.socket, version: holder.version } : {}) });
     this.root = root;
     this.chatsDir = path.join(root, 'chats');
     this.trashDir = path.join(root, 'trash');
@@ -300,7 +330,27 @@ class PolyEngine implements Engine {
       touched: entry => this.touched(entry),
       index: () => this.index(),
       chatWork: entry => this.chatWork(entry),
+      isRunning: entry => entry.run !== null,
+      isPaused: entry => entry.meta.followUpsPaused === true,
+      isAtLimit: entry => !entry.run && Boolean(entry.limited) && !entry.keying,
       attachments: entry => this.attachments(entry),
+      saveImage: async (chatId, image) => {
+        if (typeof image.path === 'string' && image.path.trim()) {
+          const file = await this.saveImage(chatId, { path: image.path });
+          return { file, name: typeof image.name === 'string' && image.name.trim() ? image.name.trim() : path.basename(image.path) };
+        }
+        let type = typeof image.type === 'string' ? image.type.trim().toLowerCase() : '';
+        let data = typeof image.data === 'string' ? image.data.trim() : '';
+        if (data.startsWith('data:')) {
+          const match = /^data:([^;,]+);base64,([\s\S]+)$/i.exec(data);
+          if (!match) throw invalid('Send a valid base64 image.');
+          if (!type) type = match[1].trim().toLowerCase();
+          data = match[2];
+        }
+        const name = typeof image.name === 'string' && image.name.trim() ? image.name.trim() : 'image';
+        const file = await this.saveImage(chatId, { name, type, data });
+        return { file, name };
+      },
       audio: (chatId, file) => this.audio(chatId, file),
       branchPoints: chatId => this.branchPoints(chatId),
       branchDestination: (source, worktree) => this.branchService.branchDestination(source, worktree),
@@ -309,6 +359,14 @@ class PolyEngine implements Engine {
       forkChat: (chatId, input) => this.forkChat(chatId, input),
       select: (chatId, input) => this.select(chatId, input),
       send: (chatId, input) => this.send(chatId, input),
+      sendWait: async (chatId, input) => {
+        const entry = this.entries.get(chatId);
+        if (entry) this.clearResume(entry);
+        this.mailbox.heard(chatId);
+        await this.cuaStream.clearKilledForUserTurn();
+        return this.deliver(chatId, input, { wait: true });
+      },
+      addFollowUp: (chatId, input) => this.addFollowUp(chatId, input),
       updateChat: (chatId, patch, onWorktreeRefused) => this.updateChat(chatId, patch, onWorktreeRefused),
       discardChat: id => this.discardChat(id),
     });
@@ -446,7 +504,7 @@ class PolyEngine implements Engine {
     this.remotes = this.remoteService.remotes;
     if (this.remote === null) {
       this.remotes.setMailboxHandler((connectionId, request) => this.handleRemoteMailbox(connectionId, request));
-      this.syncRemoteTags();
+      this.syncRemoteSettings();
     }
     this.unhear = onReading(folder => {
       for (const entry of this.entries.values()) if (path.resolve(this.cwd(entry)) === folder) this.pendingSummaries.add(entry);
@@ -1217,7 +1275,10 @@ class PolyEngine implements Engine {
     if (this.opened === entry) return;
     const before = this.opened;
     this.opened = entry;
-    if (before && !before.run) before.records = null;
+    if (before && !before.run) {
+      before.records = null;
+      this.chatCache.delete(before);
+    }
   }
 
   private entry(chatId: string): ChatEntry {
@@ -1445,6 +1506,7 @@ class PolyEngine implements Engine {
     const words = typeof text === 'string' ? text : '';
     const files = Array.isArray(images) ? images : [];
     if (!words.trim() && !files.length) throw invalid('Write a message.');
+    await this.cuaStream.clearKilledForUserTurn();
     const entry = this.entry(chatId);
     const { agent, name, session } = this.subagentOf(entry, subId);
     if (agent === 'claude') throw invalid('A Claude Code sub-agent is messaged in its own session.');
@@ -1615,12 +1677,15 @@ class PolyEngine implements Engine {
   forkChat(chatId: string, input: BranchChatInput): Promise<ChatSummary> { return this.branchService.forkChat(chatId, input); }
   createCompare(input: CompareCreateInput): Promise<CompareCreateResult> { return this.compareService.create(input); }
   compareStatus(group: string): Promise<CompareGroupStatus> { return this.compareService.status(group); }
+  sendCompare(group: string, input: CompareSendInput): Promise<CompareSendResult> { return this.compareService.send(group, input); }
   resolveCompare(group: string, input: CompareResolveInput): Promise<CompareResolveResult> { return this.compareService.resolve(group, input); }
 
   private async discardChat(id: string): Promise<void> {
     const last = this.lastDeleted;
     await this.deleteChat(id, { stop: true }).catch(failure => console.error(`Poly could not remove ${id}:`, (failure as Error).message));
     this.lastDeleted = last;
+    closeLog(path.join(this.chatsDir, `${id}.jsonl`));
+    closeLog(path.join(this.trashDir, `${id}.jsonl`));
     fs.rmSync(path.join(this.trashDir, `${id}.jsonl`), { force: true });
     fs.rmSync(path.join(this.trashDir, 'attachments', id), { recursive: true, force: true });
   }
@@ -1949,15 +2014,27 @@ class PolyEngine implements Engine {
   }
   reviewWorktrees(): ReturnType<Engine['reviewWorktrees']> { return this.worktreeService.reviewWorktrees(); }
   createReviewWorktreeChat(id: string): Promise<ChatSummary> { return this.worktreeService.createReviewWorktreeChat(id); }
-  deleteReviewWorktree(id: string): Promise<void> { return this.worktreeService.deleteReviewWorktree(id); }
+  deleteReviewWorktree(id: string, options?: { safeOnly?: boolean }): Promise<void> { return this.worktreeService.deleteReviewWorktree(id, options); }
   reviewIdle(folder: WorkFolder): void { this.worktreeService.reviewIdle(folder); }
   worktreeState(chatId: string): Promise<WorktreeState> { return this.worktreeService.worktreeState(chatId); }
-  restoreWorktree(chatId: string): Promise<ChatSummary> { return this.worktreeService.restoreWorktree(chatId); }
-  moveChatFolder(chatId: string, given: string, options?: { stop?: boolean }): Promise<ChatSummary> { return this.worktreeService.moveChatFolder(chatId, given, options); }
+  async restoreWorktree(chatId: string): Promise<ChatSummary> {
+    const result = await this.worktreeService.restoreWorktree(chatId);
+    this.dirCache.clear();
+    return result;
+  }
+  async moveChatFolder(chatId: string, given: string, options?: { stop?: boolean }): Promise<ChatSummary> {
+    const result = await this.worktreeService.moveChatFolder(chatId, given, options);
+    this.dirCache.clear();
+    return result;
+  }
   writeIn<T>(chatId: string | null, write: () => Promise<T> | T): Promise<T> { return this.worktreeService.writeIn(chatId, write); }
   projectTrees(projectId: string): Promise<ProjectTree[]> { return this.worktreeService.projectTrees(projectId); }
   createChatIn(projectId: string, folder: string): Promise<ChatSummary> { return this.worktreeService.createChatIn(projectId, folder); }
-  handoff(chatId: string, input: HandoffInput): Promise<ChatSummary> { return this.worktreeService.handoff(chatId, input); }
+  async handoff(chatId: string, input: HandoffInput): Promise<ChatSummary> {
+    const result = await this.worktreeService.handoff(chatId, input);
+    this.dirCache.clear();
+    return result;
+  }
 
   reviewDetail(folder: WorkFolder, url: string) { return this.gitReviewService.reviewDetail(folder, url); }
   writeReview(folder: WorkFolder, input: ReviewWrite) { return this.gitReviewService.writeReview(folder, input); }
@@ -2223,6 +2300,7 @@ class PolyEngine implements Engine {
     this.holdSchedules(entry);
     if (sessions.length) this.append(entry, { type: 'sessions-deleted' });
     this.entries.delete(chatId);
+    this.chatCache.delete(entry);
     clearTimeout(entry.liveTimer);
     this.rewindService.forget(chatId);
     this.mailbox.forget(chatId);
@@ -2233,6 +2311,7 @@ class PolyEngine implements Engine {
     for (const proc of this.procs) if (proc.chat === entry.id) this.retire(proc);
     void this.terminals.endFor(entry.id);
     this.index();
+    closeLog(entry.file);
     fs.mkdirSync(path.join(this.trashDir, 'attachments'), { recursive: true, mode: 0o700 });
     fs.renameSync(entry.file, path.join(this.trashDir, `${entry.id}.jsonl`));
     fs.rmSync(this.recordFile(entry), { force: true });
@@ -2601,10 +2680,9 @@ class PolyEngine implements Engine {
    * a step written before it kept one) and each its CLI reported in this run, with its state; and each web search's query.
    * The CLIs' built-in tools are not sources.
    */
-  private extras(entry: ChatEntry, log: LogRecord[]): { subagents: EndedSubagent[]; sources: ChatSources } {
-    // A withdrawn turn's images, sub-agents, searches and calls are excluded alongside its conversation.
-    const records = shown(log, withdrawnOf(log));
-    const ended = new Map<string, EndedSubagent>();
+  /** Pure log-derived portion of `extras`, safe to cache by `(records, lastSeq)` and overlaid with live state per call. */
+  private extrasBaseOf(records: LogRecord[]): ExtrasBase {
+    const subagents = new Map<string, EndedSubagent>();
     const files: ChatSources['files'] = [];
     const searches: string[] = [];
     const servers = new Map<string, McpServer>();
@@ -2619,7 +2697,6 @@ class PolyEngine implements Engine {
       if (typeof text === 'string' && text.trim()) searches.push(text.trim());
     };
     const agySessions = new Set<string>();
-    const openCodex = this.openCodexSubagents(entry);
     for (const record of records) {
       if (record.type === 'session' && record.agent === 'antigravity' && record.id) {
         agySessions.add(record.id);
@@ -2629,25 +2706,20 @@ class PolyEngine implements Engine {
       }
       if (record.type !== 'step') continue;
       if (record.kind === 'agent') {
-        ended.delete(record.id);
-        // Its kind, task, counts and time as its CLI reported them (`src/turn.ts`, `subRecord`); Antigravity and
-        // still-open Codex sub-agent threads remain messageable after a turn stops or finishes.
+        subagents.delete(record.id);
+        // Its kind, task, counts and time as its CLI reported them (`src/turn.ts`, `subRecord`).
         const input = record.input && typeof record.input === 'object' ? record.input as Record<string, unknown> : {};
         const text = (value: unknown) => (typeof value === 'string' && value ? value : null);
         const count = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) ? value : null);
         const ms = count((record as { ms?: unknown }).ms);
-        const liveCodex = record.agent === 'codex' ? openCodex.get(record.id) : undefined;
-        const codexState: EndedSubagent['state'] | null = liveCodex && !running(liveCodex)
-          ? (liveCodex.state === 'done' || liveCodex.state === 'failed' || liveCodex.state === 'stopped' ? liveCodex.state : null)
-          : null;
-        ended.set(record.id, {
+        subagents.set(record.id, {
           id: record.id, agent: record.agent, name: record.title,
-          state: codexState ?? (record.status === 'ok' ? 'done' : record.status === 'failed' ? 'failed' : 'stopped'),
+          state: record.status === 'ok' ? 'done' : record.status === 'failed' ? 'failed' : 'stopped',
           startedAt: ms === null ? null : new Date(Date.parse(record.at) - ms).toISOString(), endedAt: record.at,
           type: text(input.type) ?? text(input.path), task: text(input.task),
-          tokens: liveCodex?.tokens ?? count(record.tokens) ?? count(input.tokens),
-          tools: liveCodex?.tools ?? count(record.tools) ?? count(input.tools),
-          latest: null, canMessage: record.agent === 'antigravity' || Boolean(liveCodex),
+          tokens: count(record.tokens) ?? count(input.tokens),
+          tools: count(record.tools) ?? count(input.tools),
+          latest: null, canMessage: record.agent === 'antigravity',
         });
       } else if (record.kind === 'search' && record.agent === 'codex') {
         query(record.input);
@@ -2668,7 +2740,32 @@ class PolyEngine implements Engine {
         if (typeof url === 'string' && url.trim()) searches.push(url.trim());
       }
     }
-    for (const sessionId of agySessions) {
+    return { agySessions: [...agySessions], subagents, files, searches, servers, activity: this.sourceFiles(records) };
+  }
+
+  private extras(entry: ChatEntry, log: LogRecord[], cachedBase?: ExtrasBase): { subagents: EndedSubagent[]; sources: ChatSources } {
+    // A withdrawn turn's images, sub-agents, searches and calls are excluded alongside its conversation.
+    const base = cachedBase ?? this.extrasBaseOf(shown(log, withdrawnOf(log)));
+    const ended = new Map<string, EndedSubagent>();
+    const openCodex = this.openCodexSubagents(entry);
+    for (const [id, item] of base.subagents) {
+      if (item.agent === 'codex') {
+        const liveCodex = openCodex.get(id);
+        const codexState: EndedSubagent['state'] | null = liveCodex && !running(liveCodex)
+          ? (liveCodex.state === 'done' || liveCodex.state === 'failed' || liveCodex.state === 'stopped' ? liveCodex.state : null)
+          : null;
+        ended.set(id, {
+          ...item,
+          state: codexState ?? item.state,
+          tokens: liveCodex?.tokens ?? item.tokens,
+          tools: liveCodex?.tools ?? item.tools,
+          canMessage: Boolean(liveCodex),
+        });
+      } else {
+        ended.set(id, { ...item });
+      }
+    }
+    for (const sessionId of base.agySessions) {
       for (const sub of antigravitySubagentsFor(sessionId)) {
         const prev = ended.get(sub.id);
         if (!prev) ended.set(sub.id, sub);
@@ -2684,13 +2781,53 @@ class PolyEngine implements Engine {
         }
       }
     }
+    const servers = new Map<string, McpServer>();
+    for (const [k, item] of base.servers) servers.set(k, { ...item });
+    const key = (agent: Agent, name: string) => `${agent}\0${agent === 'claude' ? claudeServerName(name) : name}`;
+    const server = (agent: Agent, name: string) => {
+      const found = servers.get(key(agent, name)) ?? { name, agent, status: null, calls: 0 };
+      servers.set(key(agent, name), found);
+      return found;
+    };
     for (const [agent, list] of entry.mcp) {
       for (const item of list) Object.assign(server(agent, item.name), { name: item.name, status: item.status || null });
     }
     // The agents whose process runs for the chat now, as `reconnectMcp` tests it: This chat offers a failed server's
     // Reconnect only for these (a process's start reports its servers and its end touches the chat, so this stays true).
     const live = [...new Set([...this.procs].filter(proc => proc.chat === entry.id && !proc.closing && proc.child.connected).map(proc => proc.agent))];
-    return { subagents: [...ended.values()], sources: { files, servers: [...servers.values()], searches, activity: this.sourceFiles(records), live } };
+    return {
+      subagents: [...ended.values()],
+      sources: { files: [...base.files], servers: [...servers.values()], searches: [...base.searches], activity: [...base.activity], live },
+    };
+  }
+
+  /** Pure log-derived snapshot cached per `(entry.records, entry.lastSeq, records.length)` so 120 ms streaming ticks avoid O(N) re-derivation. */
+  private chatDerived(entry: ChatEntry, records: LogRecord[]): ChatDerivedCache {
+    const cached = this.chatCache.get(entry);
+    if (cached && cached.records === records && cached.seq === entry.lastSeq && cached.length === records.length) {
+      return cached;
+    }
+    const derived = derive(records);
+    const visible = shown(records, derived.withdrawn);
+    const ended = derived.turns.findLast(info => info.end);
+    const reviewedMsg = visible.findLast((record): record is Of<'message'> => record.type === 'message' && Array.isArray(record.findings));
+    const reviewed = reviewedMsg?.turn && reviewedMsg.findings ? { turn: reviewedMsg.turn, findings: reviewedMsg.findings } : null;
+    const automaticReviews = this.automaticReviews(visible);
+    const extrasBase = this.extrasBaseOf(visible);
+    const next: ChatDerivedCache = { records, seq: entry.lastSeq, length: records.length, derived, ended, reviewed, automaticReviews, extrasBase };
+    this.chatCache.set(entry, next);
+    return next;
+  }
+
+  /** Cached `isDirectory(folder)` with a short TTL so `chat(id)` polling does not call `statSync` 8x/sec on the main thread. */
+  private isDirectoryCached(folder: string): boolean {
+    const now = Date.now();
+    const hit = this.dirCache.get(folder);
+    if (hit && now - hit.at < DIR_CACHE_TTL_MS) return hit.ok;
+    const ok = isDirectory(folder);
+    if (this.dirCache.size > 512) this.dirCache.clear();
+    this.dirCache.set(folder, { ok, at: now });
+    return ok;
   }
 
   // ---- State --------------------------------------------------------------------------------------------------------
@@ -2727,8 +2864,9 @@ class PolyEngine implements Engine {
     const entry = this.entry(chatId);
     this.opening(entry);
     const records = this.load(entry);
-    const d = derive(records);
-    const ended = d.turns.findLast(info => info.end);
+    const cached = this.chatDerived(entry, records);
+    const d = cached.derived;
+    const ended = cached.ended;
     const live = entry.run?.turn.live;
     const maker = claudeProvider().named;
     // An agent's session shows as null when a send to it now would start a new one (contract `AgentState.session`).
@@ -2750,16 +2888,14 @@ class PolyEngine implements Engine {
         ...this.kept(entry, agent, d.selection), ...(d.options[agent] ? { options: { ...d.options[agent] } } : {}),
       }];
     })) as Record<Agent, AgentState>;
-    const { subagents, sources } = this.extras(entry, records);
-    // The last review's findings, from the newest message that carries them, for Changes to draw.
-    const reviewed = records.findLast((record): record is Of<'message'> => record.type === 'message' && Array.isArray(record.findings) && !hidden(record, d.withdrawn));
+    const { subagents, sources } = this.extras(entry, records, cached.extrasBase);
     const cwd = this.cwd(entry);
     // While the chat has no turn, it is not the selected agent, or the one new chats start with (contract `ChatState.takeover`).
     const takeover = this.takeover(d, entry.chain.length ? entry.chain : [d.selection?.agent ?? this.current.start.agent]);
     return {
       id: entry.id, project: this.projectOf(entry), title: this.title(entry), titleBy: entry.meta.title?.by ?? null,
       pinned: entry.meta.pinned, archived: entry.meta.archived, worktree: entry.worktree, cwd,
-      ...(isDirectory(cwd) ? {} : { folderMissing: true }),
+      ...(this.isDirectoryCached(cwd) ? {} : { folderMissing: true }),
       createdAt: entry.createdAt, updatedAt: entry.updatedAt, lastSeq: entry.lastSeq, status: entry.run ? 'running' : 'idle',
       selection: d.selection, agents, plan: d.plan,
       turn: live ? { ...live, text: live.text ? { ...live.text } : null, steps: live.steps.map(step => ({ ...step })), requests: [...live.requests] } : null,
@@ -2777,8 +2913,8 @@ class PolyEngine implements Engine {
       // What the live session of the chat's agent reports, and nothing of a session that has ended.
       background: this.tasks(entry), selectors: this.selectors(entry, d.selection?.agent ?? this.current.start.agent),
       tags: this.tagsOf(entry), subagents, sources,
-      automaticReviews: this.automaticReviews(shown(records, d.withdrawn)),
-      review: reviewed?.turn && reviewed.findings ? { turn: reviewed.turn, findings: reviewed.findings } : null,
+      automaticReviews: { items: [...cached.automaticReviews.items], revision: cached.automaticReviews.revision, ended: cached.automaticReviews.ended },
+      review: cached.reviewed,
       sides: this.branchService.sidesOf(entry),
       // Include the sessions with the state so a side chat's new session shows at its parent's next `chat` event.
       sessions: this.chatSessions(entry.id),
@@ -3004,7 +3140,7 @@ class PolyEngine implements Engine {
     // own plan/read-only mode (`ownPlanPicked`, whose `options` drop on switch) carries Plan over Manual/Read Only.
     const keepApproval = input.approval === undefined || input.approval === from.approval;
     const fromOwnPlan = from.agent !== picked.agent && Boolean(ownPlanPicked(from.agent, from.options));
-    if (fromOwnPlan && keepApproval) return carried(from.agent, picked, true);
+    if (fromOwnPlan && keepApproval && input.plan !== false) return carried(from.agent, picked, true);
     return from.plan === true && keepApproval ? carried(from.agent, picked) : picked;
   }
 
@@ -3405,7 +3541,7 @@ class PolyEngine implements Engine {
     let kept = this.sessionLists.get(chat.id);
     if (!kept || kept.seq !== chat.lastSeq) {
       const records = this.load(chat);
-      const d = derive(records);
+      const d = this.chatDerived(chat, records).derived;
       const sessions: Omit<ChatSession, 'kind'>[] = [];
       for (const record of records) {
         if (record.type !== 'session' || sessions.some(item => item.id === record.id)) continue;
@@ -3417,11 +3553,16 @@ class PolyEngine implements Engine {
     return kept.sessions.map(session => ({ ...session, kind }));
   }
 
-  /** Returns the CLI's own command to resume a sub-agent's own session in a terminal: a Codex thread or Antigravity conversation. */
+  /** Returns the CLI's own command to resume a sub-agent's own session in a terminal: a Codex thread, Antigravity conversation, or OpenCode/Kilo child session. */
   async subagentResumeCommand(chatId: string, subId: string): Promise<{ command: string; cwd: string }> {
     const entry = this.entry(chatId);
     const { agent } = this.subagentOf(entry, subId);
-    if (agent !== 'codex' && agent !== 'antigravity') throw new PolyError('unavailable', `A ${this.name(agent)} sub-agent has no session of its own to resume.`);
+    if (agent !== 'codex' && agent !== 'antigravity' && agent !== 'opencode' && agent !== 'kilo') {
+      throw new PolyError('unavailable', `A ${this.name(agent)} sub-agent has no session of its own to resume.`);
+    }
+    if ((agent === 'opencode' || agent === 'kilo') && !isRealOcSubagentId(subId)) {
+      throw new PolyError('unavailable', `This ${this.name(agent)} sub-agent has no session of its own to resume.`);
+    }
     const cwd = this.cwd(entry);
     return { command: this.historyService.formatResumeCommand(agent, subId, null), cwd };
   }
@@ -3496,6 +3637,7 @@ class PolyEngine implements Engine {
     const entry = this.entries.get(chatId);
     if (entry) this.clearResume(entry);
     this.mailbox.heard(chatId);
+    await this.cuaStream.clearKilledForUserTurn();
     return this.deliver(chatId, input, {});
   }
 
@@ -3871,6 +4013,7 @@ class PolyEngine implements Engine {
    */
   async sendNow(chatId: string, id: string): Promise<{ outcome: SendNowOutcome }> {
     if (typeof id !== 'string' || !id) throw invalid('Name the waiting message.');
+    await this.cuaStream.clearKilledForUserTurn();
     const entry = this.entry(chatId);
     const run = entry.run;
     if (!run) throw new PolyError('idle', 'No turn is running in this chat.');
@@ -5154,6 +5297,27 @@ class PolyEngine implements Engine {
     }
     if (agent === 'codex') return { records: await readCodexSubagent(subId, this.cwd(entry)), session: own };
     if (agent === 'antigravity') return { records: await readAntigravitySubagent(subId, this.cwd(entry)), session: own };
+    if (agent === 'opencode' || agent === 'kilo') {
+      const step = this.load(entry).findLast((record): record is Of<'step'> => record.type === 'step' && record.kind === 'agent' && record.id === subId);
+      const fallback: SubagentRecord[] = [];
+      const input = step?.input && typeof step.input === 'object' ? step.input as Record<string, unknown> : null;
+      if (typeof input?.task === 'string' && input.task.trim()) fallback.push({ type: 'message', role: 'user', text: input.task, at: step?.at ?? null });
+      if (typeof step?.output === 'string' && step.output.trim()) fallback.push({ type: 'message', role: 'assistant', text: step.output, at: step?.at ?? null });
+      if (!isRealOcSubagentId(subId)) {
+        if (fallback.length) return { records: fallback, session: own };
+        throw new PolyError('not-found', `This ${this.name(agent)} sub-agent has no saved session to read.`);
+      }
+      const info = this.infos.find(item => item.id === agent);
+      const bin = this.settingsService.program(agent) || info?.command;
+      if (!bin) throw new PolyError('not-installed', `${this.name(agent)}'s command was not found on the login shell's PATH.`);
+      try {
+        const loaded = await readAcpSession(agent, bin, info ? [...info.args] : [], subId, this.cwd(entry));
+        return { records: loaded.records.length ? loaded.records : fallback, session: own };
+      } catch (error) {
+        if (fallback.length) return { records: fallback, session: own };
+        throw error;
+      }
+    }
     throw new PolyError('not-found', `${this.name(agent)}'s sub-agents can be read only while its process runs.`);
   }
 
@@ -5165,6 +5329,21 @@ class PolyEngine implements Engine {
     const agent = open?.agent ?? step?.agent;
     const turn = open?.turn ?? step?.turn;
     if (agent === undefined || turn === undefined || turn === null) {
+      // Fall back to live adapter task lists so pending and just-promoted OpenCode/Kilo sub-agents (`id` or `pendingId`)
+      // reach the live worker's `subagent` control instead of 404ing before their step record is persisted.
+      for (const proc of this.procs) {
+        if (proc.chat !== entry.id || proc.exiting) continue;
+        const liveTask = proc.tasks.find(task => task.kind === 'agent' && (task.id === subId || task.pendingId === subId));
+        if (liveTask) {
+          const openForTask = entry.subs.get(liveTask.id);
+          return {
+            agent: proc.agent,
+            turn: openForTask?.turn ?? (entry.run?.agent === proc.agent ? entry.run.id : entry.lastTurn ?? ''),
+            name: liveTask.title,
+            session: stateOf(derive(records), proc.agent).session,
+          };
+        }
+      }
       // Fallback for Antigravity sub-agents referenced by `conversation://<id>` in chats recorded before native tracking.
       const agySessions = [...new Set(records.filter((r): r is Of<'session'> => r.type === 'session' && r.agent === 'antigravity').map(r => r.id))].reverse();
       for (const sessionId of agySessions) {
@@ -5179,7 +5358,7 @@ class PolyEngine implements Engine {
       if (record.type === 'session' && record.agent === agent) session = record.id;
       if (record.type === 'turn-end' && record.turn === turn) break;
     }
-    const name = this.tasks(entry).find(task => task.id === subId)?.title ?? step?.title ?? '';
+    const name = this.tasks(entry).find(task => task.id === subId || task.pendingId === subId)?.title ?? step?.title ?? '';
     return { agent, turn, name, session };
   }
 
@@ -5490,7 +5669,10 @@ class PolyEngine implements Engine {
     // Read the turn's last assistant reply before letting go of records, for spawned child completion callbacks.
     const reply = !this.closed && this.holds(entry) ? this.scheduleReply(entry, run.id) : null;
     // A chat the page does not have open lets go of its records once its turn is over.
-    if (entry !== this.opened) entry.records = null;
+    if (entry !== this.opened) {
+      entry.records = null;
+      this.chatCache.delete(entry);
+    }
     this.awake();
     this.touched(entry);
     // A turn's end reads the folder's branch's pull request again where the branch has an upstream (`readAfterTurn`,
@@ -5664,18 +5846,32 @@ class PolyEngine implements Engine {
 
   // ---- Settings & CUA (delegated to SettingsService & CuaStreamService) ---------------------------------------------
 
-  private syncRemoteTags(): void {
-    this.remotes.settings({ tags: this.settingsService.current.tags.map(tag => ({ ...tag })) });
+  private syncRemoteSettings(): void {
+    const current = this.settingsService.current;
+    const shared: SettingsPatch = { _sharedSync: true };
+    for (const key of SHARED_SETTINGS_KEYS) {
+      if (current[key] !== undefined) {
+        (shared as Record<string, unknown>)[key] = structuredClone(current[key]);
+      }
+    }
+    this.remotes.settings(shared);
   }
 
   settings(): SettingsAnswer { return this.settingsService.settings(); }
   async setSettings(patch: SettingsPatch): Promise<SettingsAnswer> {
     const answer = await this.settingsService.setSettings(patch);
-    if (this.remote === null && patch.tags !== undefined) this.syncRemoteTags();
+    if (this.remote === null && patch._localOnly !== true && (
+      patch._sharedSync === true
+      || patch._clearOverride !== undefined
+      || patch.localOverrides !== undefined
+      || SHARED_SETTINGS_KEYS.some(key => patch[key] !== undefined)
+    )) {
+      this.syncRemoteSettings();
+    }
     return answer;
   }
   agents(): AgentInfo[] { return this.settingsService.agents(); }
-  acpModels(agent: Agent, options: { refresh?: boolean; wait?: boolean; workspace?: string } = {}): Promise<Record<string, unknown>> { return this.settingsService.acpModels(agent, options); }
+  acpModels(agent: Agent, options: { refresh?: boolean; wait?: boolean; workspace?: string; force?: boolean } = {}): Promise<Record<string, unknown>> { return this.settingsService.acpModels(agent, options); }
   refreshAgents(agent?: Agent): Promise<{ refreshed: Agent[] }> {
     if (agent !== undefined && (typeof agent !== 'string' || !this.known(agent))) throw invalid('Choose one of the agents Poly can run.');
     return this.settingsService.refreshAgents(agent, (which, reading) => {
@@ -5751,6 +5947,7 @@ class PolyEngine implements Engine {
       endGit(),
       machines,
     ]);
+    flushAllLogs();
     this.unlock();
   }
 
@@ -5759,8 +5956,14 @@ class PolyEngine implements Engine {
   addFollowUp(chatId: string, input: FollowUpInput): Promise<FollowUp> { this.mailbox.heard(chatId); return this.followUpService.addFollowUp(chatId, input); }
   updateFollowUp(chatId: string, id: string, input: FollowUpInput): FollowUp { return this.followUpService.updateFollowUp(chatId, id, input); }
   deleteFollowUp(chatId: string, id: string): void { this.followUpService.deleteFollowUp(chatId, id); }
-  sendFollowUp(chatId: string, id: string): Promise<SendAnswer> { return this.followUpService.sendFollowUp(chatId, id); }
-  sendFollowUpNow(chatId: string, id: string): Promise<SendAnswer | { next: true }> { return this.followUpService.sendFollowUpNow(chatId, id); }
+  async sendFollowUp(chatId: string, id: string): Promise<SendAnswer> {
+    await this.cuaStream.clearKilledForUserTurn();
+    return this.followUpService.sendFollowUp(chatId, id);
+  }
+  async sendFollowUpNow(chatId: string, id: string): Promise<SendAnswer | { next: true }> {
+    await this.cuaStream.clearKilledForUserTurn();
+    return this.followUpService.sendFollowUpNow(chatId, id);
+  }
   resumeFollowUps(chatId: string): Promise<void> { return this.followUpService.resumeFollowUps(chatId); }
 
   // ---- Chat-to-chat messages (`src/services/mailbox-service.ts`) ----------------------------------------------------
@@ -6413,6 +6616,7 @@ class PolyEngine implements Engine {
     const { turn, ...message } = input;
     if (typeof turn !== 'string' || !turn) throw invalid('Name the turn whose message you edit.');
     this.mailbox.heard(chatId);
+    await this.cuaStream.clearKilledForUserTurn();
     return this.deliver(chatId, message, { rewind: turn });
   }
 
@@ -6514,7 +6718,7 @@ class PolyEngine implements Engine {
 }
 
 /** With `remote`, the engine runs on another machine for that connection, and connects to none itself. */
-export const openEngine: OpenEngine = ({ dataDir, remote }) => new PolyEngine(dataDir, remote ?? null);
+export const openEngine: OpenEngine = ({ dataDir, remote, holder }) => new PolyEngine(dataDir, remote ?? null, holder);
 
 /** The chat's current run of turns ended at a usage limit: back to the last turn that completed, the last first. */
 function limitRun(turns: TurnInfo[]): TurnInfo[] {

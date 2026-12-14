@@ -148,12 +148,15 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
         guard var path = value as? String, !path.isEmpty else { throw failure("Name a file.") }
         if path == "~" || path.hasPrefix("~/") { path = NSHomeDirectory() + path.dropFirst() }
         guard path.hasPrefix("/") else { throw failure("Give the file's whole path.") }
-        let file = URL(filePath: path).standardizedFileURL.resolvingSymlinksInPath()
+        while path.count > 1, path.hasSuffix("/") { path.removeLast() }
+        let candidate = URL(filePath: path, directoryHint: .notDirectory).standardizedFileURL.resolvingSymlinksInPath()
         var isFolder: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: file.path, isDirectory: &isFolder) else {
+        guard FileManager.default.fileExists(atPath: candidate.path, isDirectory: &isFolder) else {
             throw failure("There is no file at \(path).")
         }
         guard !isFolder.boolValue else { throw failure("\(path) is a folder, not a file.") }
+        // Guarantee a non-directory file URL so WebKit never resolves relative assets under `index.html/...`.
+        let file = URL(filePath: candidate.path, directoryHint: .notDirectory)
         var root = file.deletingLastPathComponent()
         if let text = given as? String, text.hasPrefix("/") {
             let folder = URL(filePath: text, directoryHint: .isDirectory).standardizedFileURL.resolvingSymlinksInPath()
@@ -333,6 +336,19 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
     private static func isHTMLPath(_ path: String) -> Bool {
         let lower = path.lowercased()
         return lower.hasSuffix(".html") || lower.hasSuffix(".htm")
+    }
+
+    private func canonicalRemoteURL(for url: URL, resolved: (scope: RemoteScope, file: String)) -> URL? {
+        let rawPath = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath ?? ""
+        guard rawPath.hasSuffix("/"), Self.isHTMLPath(resolved.file),
+            let token = url.host()?.lowercased(),
+            let canonical = try? remoteURL(token: token, scope: resolved.scope, file: resolved.file)
+        else { return nil }
+        var comps = URLComponents(url: canonical, resolvingAgainstBaseURL: false)
+        let orig = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        comps?.percentEncodedQuery = orig?.percentEncodedQuery
+        comps?.percentEncodedFragment = orig?.percentEncodedFragment
+        return comps?.url ?? canonical
     }
 
     /// Strips Poly's own app CSP and internal `X-Poly-*` metadata headers before handing bytes to an isolated
@@ -872,7 +888,21 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
         case "about", "blob", "data":
             return .allow
         case "file":
-            if root(of: url, in: tab) != nil { return .allow }
+            if let folder = root(of: url, in: tab) {
+                if url.hasDirectoryPath, Self.isHTMLPath(url.path), action.targetFrame?.isMainFrame != false {
+                    var isDir: ObjCBool = false
+                    if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue {
+                        let canonical = URL(filePath: url.path, directoryHint: .notDirectory)
+                        var comps = URLComponents(url: canonical, resolvingAgainstBaseURL: false)
+                        let orig = URLComponents(url: url, resolvingAgainstBaseURL: false)
+                        comps?.percentEncodedQuery = orig?.percentEncodedQuery
+                        comps?.percentEncodedFragment = orig?.percentEncodedFragment
+                        tab.view.loadFileURL(comps?.url ?? canonical, allowingReadAccessTo: folder)
+                        return .cancel
+                    }
+                }
+                return .allow
+            }
             if action.targetFrame?.isMainFrame != false {
                 tab.error = [
                     "domain": "PolyBrowser", "code": 2, "url": url.absoluteString,
@@ -882,7 +912,14 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
             }
             return .cancel
         case Self.remoteScheme:
-            if Self.resolveRemote(url, in: tab) != nil {
+            if let resolved = Self.resolveRemote(url, in: tab) {
+                if action.targetFrame?.isMainFrame != false, !action.shouldPerformDownload,
+                    let canonical = canonicalRemoteURL(for: url, resolved: resolved)
+                {
+                    tab.lastRemoteURL = canonical
+                    tab.view.load(URLRequest(url: canonical))
+                    return .cancel
+                }
                 return action.shouldPerformDownload ? .download : .allow
             }
             if action.targetFrame?.isMainFrame != false {

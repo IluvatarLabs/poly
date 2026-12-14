@@ -145,14 +145,34 @@ function composeAgentRows(all = []) {
 }
 // A row has a title, its control, and at most one line of live state underneath (`hint`: a path, count, or error). Any
 // extra explanation goes in the title's hover tooltip (`tip`), which is also indexed by Settings search.
+function sharedMetaNode(sharedKey) {
+  if (!sharedKey || !hasRemoteMachines()) return null;
+  if (settingsHost) {
+    if (!isOverriddenOnSelected(sharedKey)) return null;
+    const name = hostNameOf(settingsHost);
+    return el('span', { class: 'setting-scope-meta' },
+      el('span', { class: 'badge setting-override-badge' }, `Overridden on ${name}`),
+      el('button', { type: 'button', class: 'settings-link', onclick: () => resetRemoteOverride(sharedKey, settingsHost).catch(error => tell(error.message)) }, 'Reset to shared'));
+  }
+  if (isAllMachinesScope()) {
+    const over = remotesOverriding(sharedKey);
+    if (!over.length) return null;
+    const names = over.map(item => item.name).join(', ');
+    return el('span', { class: 'setting-scope-meta' },
+      el('span', { class: 'badge setting-override-badge' }, `Override on ${names}`),
+      el('button', { type: 'button', class: 'settings-link', onclick: () => pushSharedKeyToAll(sharedKey, over).catch(error => tell(error.message)) }, 'Push to all'));
+  }
+  return null;
+}
 function rowNode(spec) {
   const error = el('span', { class: 'setting-error', role: 'alert', hidden: true });
   const body = spec.body ? spec.body() : null;
   const hint = typeof spec.hint === 'function' ? spec.hint() : spec.hint;
+  const sharedMeta = sharedMetaNode(spec.sharedKey);
   const tip = spec.tip || null;
   const node = el('div', { class: `setting${body ? ' has-body' : ''}`, dataset: { keywords: [spec.keywords, tip].filter(Boolean).join(' '), row: spec.id } },
     el('div', { class: 'setting-text' }, el('span', { class: `setting-name${spec.untitled ? ' sr-only' : ''}`, title: tip }, spec.title),
-      hint ? el('span', { class: 'setting-hint' }, hint) : null, spec.warning ? el('span', { class: 'setting-error' }, spec.warning) : null, error),
+      hint ? el('span', { class: 'setting-hint' }, hint) : null, sharedMeta, spec.warning ? el('span', { class: 'setting-error' }, spec.warning) : null, error),
     el('div', { class: 'setting-control' }, ...[spec.controls ? spec.controls() : null].flat().filter(Boolean)),
     body ? el('div', { class: 'setting-body' }, body) : null);
   node.showError = (text, ...extra) => { error.replaceChildren(text || '', ...extra); error.hidden = !text; };
@@ -246,22 +266,157 @@ function waitNotificationRows() {
 // Saves a patch of the engine's settings. `saveEngine` does it from a row: on a refusal the row says why and its
 // control is drawn again from what the engine holds. While a save is pending the page does not close, so that a
 // refused save's error is seen.
+// Settings keys shared across machines: editing them on This Mac / All machines syncs to connected remotes unless a
+// remote explicitly overrides that key (`localOverrides`). Editing them on a specific remote marks `_markOverride: true`.
+const SHARED_SETTINGS_KEYS = new Set([
+  'tags', 'order', 'start', 'hidden', 'hiddenModels', 'agentDefaults', 'agents',
+  'atLimit', 'autoDeleteWorktrees', 'worktreesToKeep', 'upstreamRefresh', 'forcePush',
+  'deleteAgentHistory',
+]);
+const SHARED_BOOLEAN_DEFAULTS = new Set(['upstreamRefresh', 'forcePush', 'deleteAgentHistory']);
+function sharedPayloadFor(key) {
+  if (poly.state.settings && Object.hasOwn(poly.state.settings, key) && poly.state.settings[key] !== undefined) {
+    return { [key]: poly.state.settings[key] };
+  }
+  if (SHARED_BOOLEAN_DEFAULTS.has(key)) return { [key]: false };
+  return {};
+}
 let pending = 0;
-async function saveSettings(patch) {
-  pending += 1;
-  page?.setAttribute('aria-busy', 'true');
-  try {
-    const selected = settingsHost;
-    const saved = await poly.post(hostAddress('/api/settings', selected), patch);
-    if (selected) {
-      hostSettings.set(selected, saved);
-      hostAgents.set(selected, await poly.get(hostAddress('/api/agents', selected)));
+const inFlightSaves = new Set();
+let applyingToAll = false;
+function trackSave(promise) {
+  inFlightSaves.add(promise);
+  promise.finally(() => inFlightSaves.delete(promise));
+  return promise;
+}
+async function waitInFlightSaves() {
+  while (inFlightSaves.size) await Promise.allSettled([...inFlightSaves]);
+}
+async function saveSettings(patch, targetHost = settingsHost, targetScope = settingsScope, { markOverride = true } = {}) {
+  const selected = targetHost ?? settingsHost;
+  const scope = targetScope ?? (selected ? selected : settingsScope);
+  if (selected && !connectedHosts().some(item => item.id === selected)) {
+    throw new Error(`${hostNameOf(selected)} is no longer connected.`);
+  }
+  const run = (async () => {
+    pending += 1;
+    page?.setAttribute('aria-busy', 'true');
+    try {
+      const touchesShared = Object.keys(patch).some(key => SHARED_SETTINGS_KEYS.has(key));
+      let body = patch;
+      if (selected && markOverride && touchesShared && patch._markOverride === undefined && patch._clearOverride === undefined) {
+        body = { ...patch, _markOverride: true };
+      } else if (!selected && scope === 'local' && touchesShared && patch._localOnly === undefined) {
+        body = { ...patch, _localOnly: true };
+      }
+      const saved = await poly.post(hostAddress('/api/settings', selected), body);
+      if (selected) {
+        hostSettings.set(selected, saved);
+        hostAgents.set(selected, await poly.get(hostAddress('/api/agents', selected)));
+      }
+      rememberHostSettings(selected, saved);
+      if (!selected && scope !== 'local' && touchesShared && connectedHosts().length) {
+        // Refresh connected remotes' cached settings in the background so override state stays accurate.
+        void Promise.all(connectedHosts().map(item => readSettingsForHost(item.id, true)
+          .then(value => { if (value) hostSettings.set(item.id, value); })
+          .catch(() => {}))).then(() => { if (page) draw(pageName); });
+      }
+      return saved;
+    } finally {
+      pending -= 1;
+      if (!pending) page?.removeAttribute('aria-busy');
     }
-    rememberHostSettings(selected, saved);
-    return saved;
+  })();
+  return trackSave(run);
+}
+async function resetRemoteOverride(key, hostId = settingsHost) {
+  if (!hostId || pending) return;
+  const run = (async () => {
+    pending += 1;
+    page?.setAttribute('aria-busy', 'true');
+    try {
+      const shared = sharedPayloadFor(key);
+      const saved = await poly.post(hostAddress('/api/settings', hostId), { ...shared, _clearOverride: key });
+      hostSettings.set(hostId, saved);
+      if (key === 'agents') hostAgents.set(hostId, await poly.get(hostAddress('/api/agents', hostId)));
+      rememberHostSettings(hostId, saved);
+      if (page) for (const [name] of PAGES) draw(name);
+      tell(`Reset to shared setting on ${hostNameOf(hostId)}`);
+    } finally {
+      pending -= 1;
+      if (!pending) page?.removeAttribute('aria-busy');
+    }
+  })();
+  return trackSave(run);
+}
+async function pushSharedKeyToAll(key, hosts) {
+  if (!hosts?.length || pending) return;
+  const run = (async () => {
+    pending += 1;
+    page?.setAttribute('aria-busy', 'true');
+    try {
+      const shared = sharedPayloadFor(key);
+      const settled = await Promise.allSettled(hosts.map(async host => {
+        const saved = await poly.post(hostAddress('/api/settings', host.id), { ...shared, _clearOverride: key });
+        hostSettings.set(host.id, saved);
+        if (key === 'agents') hostAgents.set(host.id, await poly.get(hostAddress('/api/agents', host.id)));
+        rememberHostSettings(host.id, saved);
+        return host.name;
+      }));
+      const ok = [];
+      const failed = [];
+      settled.forEach((result, idx) => {
+        if (result.status === 'fulfilled') ok.push(result.value);
+        else failed.push(`${hosts[idx].name} refused: ${result.reason?.message || String(result.reason)}`);
+      });
+      if (page) draw(pageName);
+      if (failed.length) tell(`${ok.length ? `Pushed to ${ok.join(', ')} · ` : ''}${failed.join(' · ')}`);
+      else if (ok.length) tell(`Pushed to ${ok.join(', ')}`);
+    } finally {
+      pending -= 1;
+      if (!pending) page?.removeAttribute('aria-busy');
+    }
+  })();
+  return trackSave(run);
+}
+async function applyPatchToAllMachines(patchOrFn, label = '') {
+  if (applyingToAll) return false;
+  applyingToAll = true;
+  try {
+    await waitInFlightSaves();
+    const targets = [{ id: '', name: 'This Mac' }, ...connectedHosts().map(item => ({ id: item.id, name: item.name }))];
+    pending += 1;
+    page?.setAttribute('aria-busy', 'true');
+    try {
+      const settled = await Promise.allSettled(targets.map(async target => {
+        const current = target.id ? (remoteSettingsOf(target.id) || await readSettingsForHost(target.id)) : poly.state.settings;
+        const patch = typeof patchOrFn === 'function' ? await patchOrFn(target.id, current) : patchOrFn;
+        const saved = await poly.post(hostAddress('/api/settings', target.id), patch);
+        if (target.id) {
+          hostSettings.set(target.id, saved);
+          if ('programs' in patch || 'agents' in patch) hostAgents.set(target.id, await poly.get(hostAddress('/api/agents', target.id)));
+        }
+        rememberHostSettings(target.id, saved);
+        if (!target.id && ('programs' in patch || 'agents' in patch)) await shell.readAgents().catch(() => {});
+        return target.name;
+      }));
+      const ok = [];
+      const failed = [];
+      settled.forEach((result, idx) => {
+        if (result.status === 'fulfilled') ok.push(result.value);
+        else failed.push(`${targets[idx].name} refused: ${result.reason?.message || String(result.reason)}`);
+      });
+      if (page) for (const [name] of PAGES) draw(name);
+      const prefix = label ? `${label} applied` : 'Applied';
+      if (failed.length) tell(`${ok.length ? `${prefix} to ${ok.join(', ')} · ` : ''}${failed.join(' · ')}`);
+      else if (ok.length) tell(`${prefix} to ${ok.join(', ')}`);
+      return failed.length === 0;
+    } finally {
+      pending -= 1;
+      if (!pending) page?.removeAttribute('aria-busy');
+    }
   } finally {
-    pending -= 1;
-    if (!pending) page?.removeAttribute('aria-busy');
+    applyingToAll = false;
   }
 }
 async function saveEngine(line, patch) {
@@ -277,22 +432,27 @@ async function saveEngine(line, patch) {
     return false;
   }
 }
-const unreadable = name => el('p', { class: 'settings-empty' }, 'Settings could not be read. ',
-  el('button', { type: 'button', class: 'btn', onclick: () => readHostSettings().then(() => draw(name), shell.fail) }, 'Retry'));
+const unreadable = name => (isHostLoading(settingsHost)
+  ? el('p', { class: 'settings-empty' }, `Loading settings on ${hostNameOf(settingsHost)}…`)
+  : el('p', { class: 'settings-empty' }, 'Settings could not be read. ',
+    el('button', { type: 'button', class: 'btn', onclick: () => readHostSettings().then(() => draw(name), error => { draw(name); shell.fail(error); }) }, 'Retry')));
 
 // Banner notice at the top of Settings (matching the chat toast bar): message, optional Undo action, and dismiss button,
 // placed inside Settings' own container so only subsequent Settings notices replace it.
 function projectlessFolderRow() {
   // The field's placeholder is the default, ~; the title's tooltip says it again for when the field holds a folder.
   return { id: 'projectless-folder', title: 'General chat folder', tip: 'Default: ~ (Home folder)', keywords: 'general standalone projectless folder home', controls: () => {
-    const input = el('input', { class: 'input settings-font', value: poly.state.settings?.projectlessFolder || '', placeholder: '~ (Home folder)', 'aria-label': 'General chat folder' });
+    const input = el('input', { class: 'input settings-font', value: selectedSettings()?.projectlessFolder || '', placeholder: '~ (Home folder)', 'aria-label': 'General chat folder' });
     input.addEventListener('change', () => saveEngine(rowOf('projectless-folder'), { projectlessFolder: input.value.trim() }));
-    return input;
+    const applyAll = connectedHosts().length ? button('Apply to all', () => applyPatchToAllMachines({ projectlessFolder: input.value.trim() }, 'General chat folder'), {
+      class: 'btn btn-small', title: 'Apply this folder path to This Mac and all connected remote machines',
+    }) : null;
+    return [input, applyAll].filter(Boolean);
   } };
 }
 function upstreamRefreshRow() {
-  return { id: 'upstream-refresh', title: 'Always fetch upstream before creating worktrees', keywords: 'worktrees upstream fetch',
-    controls: () => toggle(Boolean(poly.state.settings.upstreamRefresh), 'Always fetch upstream before creating worktrees',
+  return { id: 'upstream-refresh', title: 'Always fetch upstream before creating worktrees', sharedKey: 'upstreamRefresh', keywords: 'worktrees upstream fetch',
+    controls: () => toggle(Boolean(selectedSettings()?.upstreamRefresh), 'Always fetch upstream before creating worktrees',
       checked => saveEngine(rowOf('upstream-refresh'), { upstreamRefresh: checked })) };
 }
 function tell(text, { action = null, run = null } = {}) {
@@ -413,6 +573,14 @@ function general() {
         ...externalApps,
       ];
     }
+    if (/^(?:json|jsonl|ndjson)$/.test(ext)) {
+      return [
+        ['', 'Source (Text editor)'],
+        ['tree', 'Tree'],
+        ['external:', 'System default app'],
+        ...externalApps,
+      ];
+    }
     return [
       ['', 'In Poly'],
       ['external:', 'System default app'],
@@ -426,12 +594,13 @@ function general() {
     split: 'Side by side',
     preview: 'Preview',
     live: 'Live preview',
+    tree: 'Tree',
     source: 'Source',
   }[value] || value.replace(/^external:/, '') || 'System default app');
   const fileViewers = {
     id: 'file-viewers', title: 'File viewers by type',
     tip: 'Default view when opening a file type; right-click any file to open in another view once.',
-    keywords: 'file viewers viewer type extension md markdown html htm svg csv tsv json pdf png source preview split table browser render open external app',
+    keywords: 'file viewers viewer type extension md markdown html htm svg csv tsv json jsonl ndjson pdf png source preview split table tree browser render open external app',
     controls: () => {
       const addBtn = el('button', {
         type: 'button', class: 'btn', title: 'Override how specific file extensions open', 'aria-haspopup': 'menu',
@@ -453,9 +622,11 @@ function general() {
     ...(activeTypes.length ? {
       body: () => el('div', { class: 'settings-viewers' }, ...activeTypes.map(ext => {
         const rawValue = Object.hasOwn(viewerChoices, ext) ? String(viewerChoices[ext] || '') : '';
+        const isJsonExt = /^(?:json|jsonl|ndjson)$/.test(ext);
         const value = ((ext === 'svg' || /^(?:csv|tsv)$/.test(ext)) && rawValue === 'preview')
-          || (/^(?:html|htm)$/.test(ext) && rawValue === 'source')
-          ? '' : rawValue;
+          || ((/^(?:html|htm)$/.test(ext) || isJsonExt) && rawValue === 'source')
+          ? ''
+          : (isJsonExt && rawValue === 'preview' ? 'tree' : rawValue);
         const options = viewerOptionsFor(ext);
         if (value && !options.some(([key]) => key === value)) options.push([value, fallbackViewerLabel(value)]);
         options.push(['\u0000other', 'Other…']);
@@ -513,6 +684,7 @@ function general() {
     controls: () => toggle(settings.keepAwake, 'Keep the Mac awake while an agent works', checked => saveEngine(rowOf('keep-awake'), { keepAwake: checked })),
   } : null;
   // Chat and window behaviour, then files & storage.
+  if (settingsHost && !settings) return [{ rows: [], note: unreadable('general') }];
   return [{ rows: [send, followUp, sidePlacement, splitOpensRow, plain, output, fullViewRow(), awake].filter(Boolean), note: settings ? null : unreadable('general') },
     { rows: [opener, fileViewers, autoSave, projectlessFolderRow(), storageRow()] }];
 }
@@ -553,7 +725,7 @@ function readModels(again = false, fresh = null) {
     const where = whereOf(agent.id);
     const known = poly.models.list(agent.id, where) && !poly.models.failure(agent.id, where);
     if (agent.id !== fresh && known && !(again && where.own)) continue;
-    poly.models.read(agent.id, { ...where, refresh: agent.id === fresh }).catch(() => {});
+    poly.models.read(agent.id, { ...where, refresh: agent.id === fresh, ...(agent.id === fresh ? { force: true } : {}) }).catch(() => {});
   }
 }
 poly.on('models', () => { if (page && pageName === 'agents') draw('agents'); });
@@ -922,7 +1094,9 @@ async function writeCodexProvider(provider, row, host = settingsHost, view = cod
     const answer = await poly.post(hostAddress('/api/native-config', host), { operation: 'write', layer: user.id, version: user.version, provider });
     if (host === settingsHost) codexConfig = answer;
     if (provider.operation === 'select') await forgetLegacy('codex');
-    if (provider.operation === 'remove') { if (host === settingsHost) readModels(false, 'codex'); providerSaved('codex', host || null); }
+    // Selecting or removing one changes Codex's models: its list read again here, and the model menus told, once each.
+    if (host === settingsHost) readModels(false, 'codex');
+    providerSaved('codex', host || null);
     draw('agents');
     return true;
   } catch (error) { if (host === settingsHost) { rowOf(row)?.showError(error.message); readCodexConfig(); } else tell(error.message); return false; }
@@ -1000,7 +1174,8 @@ async function editCodexProvider(provider = null, maker = '', host = settingsHos
       if (!user) throw new Error('Codex’s user configuration could not be read.');
       const answer = await poly.post(hostAddress('/api/native-config', host), { operation: 'write', layer: user.id, version: user.version,
         provider: { operation: 'save', id: id.input.value.trim(), name: name.input.value.trim(), baseUrl: url.input.value.trim(), envKey: env.input.value.trim() } });
-      if (host === settingsHost) { codexConfig = answer; draw('agents'); }
+      if (host === settingsHost) { codexConfig = answer; readModels(false, 'codex'); draw('agents'); }
+      providerSaved('codex', host || null);
       return true;
     } });
 }
@@ -1173,13 +1348,31 @@ export async function setUpProvider(agent, maker, connection = null) {
 // "Delete agent history when a chat is deleted" (`settings.deleteAgentHistory`): off by default; enabling confirms
 // first, and the engine deletes each session through its own CLI.
 function historyRow(settings) {
-  return { id: 'delete-history-with-chat', title: 'Delete agent history when a chat is deleted', keywords: 'delete chat history sessions transcripts disk space claude codex antigravity',
+  return { id: 'delete-history-with-chat', title: 'Delete agent history when a chat is deleted', sharedKey: 'deleteAgentHistory', keywords: 'delete chat history sessions transcripts disk space claude codex antigravity',
     tip: 'Its Claude Code, Codex, and Antigravity sessions are deleted with it. They can’t be recovered.',
     controls: () => toggle(settings.deleteAgentHistory === true, 'Delete agent history when a chat is deleted', async (checked, node) => {
       if (checked && !await shell.dialog({ title: 'Delete agent history with deleted chats?', submit: 'Turn on', focusCancel: true,
         body: el('p', { class: 'dialog-body' }, 'Poly will delete the Claude Code, Codex, and Antigravity sessions of each chat you delete, through each CLI. Chats you keep keep theirs. Deleted sessions can’t be recovered.') })) { node.checked = false; return; }
       await saveEngine(rowOf('delete-history-with-chat'), { deleteAgentHistory: checked });
     }) };
+}
+// Compact scope callout at the top of Settings › Agents when editing All machines: clarifies which settings sync across
+// machines vs. which CLI/provider/key controls are per-machine, with 1-click machine chips.
+function agentsScopeCallout() {
+  if (!isAllMachinesScope()) return null;
+  const remotes = connectedHosts();
+  const chips = [
+    el('button', { type: 'button', class: 'btn btn-small settings-machine-chip', onclick: () => chooseScope('local') }, icon('monitor'), 'This Mac'),
+    ...remotes.map(item => el('button', { type: 'button', class: 'btn btn-small settings-machine-chip', onclick: () => chooseScope(item.id) }, connectionMark(item.id), item.name)),
+  ];
+  return {
+    className: 'settings-scope-callout-section',
+    rows: [],
+    note: el('div', { class: 'settings-scope-callout' },
+      el('p', { class: 'settings-scope-callout-text' },
+        'Default agent, failover order, menu visibility, model defaults, and custom harnesses sync to all machines. Installed CLIs, API keys, and sign-in are configured per machine:'),
+      el('div', { class: 'settings-machine-chips' }, ...chips)),
+  };
 }
 // Agents page layout: default new-chat agent first, then each detected/configured agent section with logo, status, and
 // per-agent settings, followed by installable agents and "Add an agent".
@@ -1192,7 +1385,7 @@ function agents() {
   const takers = all.filter(agent => canTakeOver(agent, hidden));
   // Default agent, model, and effort picker using the shared composer model control (`poly.models.control`).
   const start = {
-    id: 'start', title: 'Agent, model and effort', keywords: 'new chat start default agent model effort harness',
+    id: 'start', title: 'Agent, model and effort', sharedKey: 'start', keywords: 'new chat start default agent model effort harness',
     controls: () => {
       const host = el('span', { class: 'settings-models' });
       const control = hostModelControl(host, { value: settings.start, heading: 'New chats start with', acpOptions: true, onChange: value => saveEngine(rowOf('start'), { start: value }) });
@@ -1221,7 +1414,7 @@ function agents() {
       value => prefer('switch-defaults', value), 'When switching agents'),
   };
   const limit = {
-    id: 'at-limit', title: 'At a usage limit', tip: pair && !ordering ? 'Claude and Codex take over from each other' : '', keywords: 'limit rate quota switch automatic ask stop takeover',
+    id: 'at-limit', title: 'At a usage limit', sharedKey: 'atLimit', tip: pair && !ordering ? 'Claude and Codex take over from each other' : '', keywords: 'limit rate quota switch automatic ask stop takeover',
     controls: () => select([['ask', 'Offer to switch'], ['switch', 'Switch automatically'], ['stop', 'Stop']], settings.atLimit,
       value => saveEngine(rowOf('at-limit'), { atLimit: value }), 'At a usage limit'),
   };
@@ -1253,7 +1446,7 @@ function agents() {
     // Agents without direct usage probes report no usage proactively; Poly detects their limits from turn errors.
     const unreported = takers.some(agent => !hasModelCatalog(agent));
     switching.push({
-      id: 'agent-order', title: 'Takeover order', keywords: 'order agent priority switch takeover limit acp fallback',
+      id: 'agent-order', title: 'Takeover order', sharedKey: 'order', keywords: 'order agent priority switch takeover limit acp fallback',
       tip: unreported ? 'Agents other than Claude, Codex and Antigravity report no usage: Poly switches from one when its error says it hit a limit.' : '',
       controls: () => el('div', { class: 'order-list' }, ...enrolled.map((id, at) => item(id, at)), ...others.map(agent => item(agent.id, null))),
     });
@@ -1266,7 +1459,7 @@ function agents() {
     const added = (settings.agents || []).find(item => item.id === agent.id);
     const version = agent.installed && agent.version ? agent.version : '';
     const program = agent.custom ? {
-      id: `agent:${agent.id}`, title: 'Command', label: agent.name,
+      id: `agent:${agent.id}`, title: 'Command', label: agent.name, sharedKey: 'agents',
       hint: [[added?.command || agent.command || '', ...(added?.args || agent.args || [])].join(' ').trim(), version].filter(Boolean).join(' · '),
       warning: oldServerWords(agent),
       keywords: `agent acp custom ${agent.name} ${added?.command || ''} ${version}`,
@@ -1292,13 +1485,13 @@ function agents() {
     // or a read failed, said; while it is read, as it was. An agent that reports no model yet has none (its sign-in, above).
     const manageable = !agent.installed || !listed || listed.loading || listed.pending || listed.list?.length || listed.error || OWN_SWITCH.has(agent.id);
     const menu = !manageable ? null : {
-      id: `menu:${agent.id}`, title: 'Models',
-      hint: listed?.list?.length ? `${shownCount} on · ${offCount} off` : listed?.error ? el('span', { title: listed.detail || listed.error }, listed.error) : '',
+      id: `menu:${agent.id}`, title: 'Models', sharedKey: 'hiddenModels',
+      hint: listed?.list?.length ? `${shownCount} on · ${offCount} off` : listed?.error ? el('span', { title: listed.detail || listed.error }, listed.error) : listed?.pending ? 'Still loading…' : '',
       keywords: `agent model models menu picker hidden shown on off manage edit turn off ${agent.name}`,
       controls: () => agent.installed ? button('Manage models…', () => editModels(agent), { disabled: !listed?.list?.length && !OWN_SWITCH.has(agent.id) }) : null,
     };
     const shown = {
-      id: `shown:${agent.id}`, title: 'Show in the model menu', keywords: `agent model menu picker hidden shown ${agent.name}`,
+      id: `shown:${agent.id}`, title: 'Show in the model menu', sharedKey: 'hidden', keywords: `agent model menu picker hidden shown ${agent.name}`,
       controls: () => toggle(!hidden.includes(agent.id), `Show ${agent.name} in the model menu`, checked => saveEngine(rowOf(`shown:${agent.id}`),
         { hidden: checked ? hidden.filter(id => id !== agent.id) : [...hidden, agent.id] })),
     };
@@ -1308,7 +1501,7 @@ function agents() {
     const saved = settings.agentDefaults?.[agent.id];
     const named = !ownSettings(agent) || !listed || listed.loading || listed.pending || listed.list?.length || saved?.model || saved?.options;
     const fallback = named ? {
-      id: `default-model:${agent.id}`, title: 'Default model & effort', hint: 'For a new chat, a switch and a takeover',
+      id: `default-model:${agent.id}`, title: 'Default model & effort', sharedKey: 'agentDefaults', hint: 'For a new chat, a switch and a takeover',
       keywords: `agent default model effort takeover limit switch ${agent.name}`,
       controls: () => {
         const host = el('span', { class: 'settings-models' });
@@ -1353,10 +1546,11 @@ function agents() {
     })),
   }] : [];
   const add = {
-    id: 'add-agent', title: 'Add an agent…', tip: 'Another Agent Client Protocol agent, by its command', keywords: 'agent acp add custom harness command install',
+    id: 'add-agent', title: 'Add an agent…', sharedKey: 'agents', tip: 'Another Agent Client Protocol agent, by its command', keywords: 'agent acp add custom harness command install',
     controls: () => button('Add…', () => addAgent()),
   };
-  return [{ heading: 'New chats start with', rows: [start, ...natives] }, { rows: [...switching, ...composeAgentRows(all).rows, ...(settingsHost ? [] : [historyRow(settings)])] },
+  const callout = agentsScopeCallout();
+  return [...(callout ? [callout] : []), { heading: 'New chats start with', rows: [start, ...natives] }, { rows: [...switching, ...composeAgentRows(all).rows, historyRow(settings)] },
     ...groups, ...offered, { rows: [add] }];
 }
 
@@ -1452,7 +1646,7 @@ async function connectAgent(agent, host = '') {
 async function runSignIn(agent, line, host = '', title = `${agent.name} sign-in`) {
   try {
     await terminalDialog({ title, command: line });
-    if (agent.kind === 'acp' || agent.id === 'antigravity') await refreshAgent(agent, host);
+    if (agent.kind === 'acp' || agent.id === 'antigravity') await refreshAgent(agent, host, true, { watch: true });
   } catch (error) { tell(error.message); }
 }
 // An agent's own sign-in (`AgentInfo.signIn`: the terminal sign-in its `initialize` lists in `authMethods`, else its
@@ -1602,15 +1796,16 @@ function freeProviders(agent, view) {
 // (`changed`), the model menus are told (`provider`; the store reads its lists again, `model-picker.js`) and each ask of
 // its list reads it again (`refresh=1`) until it changes; at Refresh, the one refresh the model menu and the usage popup
 // run (`poly.models.refresh`), for this agent. Its providers list with either.
-async function refreshAgent(agent, host = settingsHost, changed = true) {
+async function refreshAgent(agent, host = settingsHost, changed = true, { force = false, skipKeys = false, watch = false } = {}) {
   const connection = host || null;
+  if (force) keyViewFreshAt.delete(`${host}:${agent.id}`);
   if (changed) {
-    rereadAfterConnect(agent.id, connection);
+    rereadAfterConnect(agent.id, connection, watch ? { watch: true } : { immediate: true });
     shell.emit('provider', { agent: agent.id, connection });
   }
   await Promise.all([
-    changed ? null : Promise.resolve(poly.models.refresh?.({ agent: agent.id, connection })).catch(() => {}),
-    KEY_AGENTS.has(agent.id) ? readAgentKeys(agent, host, true) : null,
+    changed ? null : Promise.resolve(poly.models.refresh?.({ agent: agent.id, connection, ...(force ? { force: true } : {}) })).catch(() => {}),
+    !skipKeys && KEY_AGENTS.has(agent.id) ? readAgentKeys(agent, host, true) : null,
   ]);
 }
 /** "Manage models…" from the model menu (`poly.settings.manageModels`): Settings › Agents at the agent's Models row, on
@@ -1652,7 +1847,7 @@ function refreshButton(agent) {
     onclick: () => {
       node.disabled = true;
       node.setAttribute('aria-busy', 'true');
-      refreshAgent(agent, settingsHost, false).catch(error => tell(error.message)).finally(() => { node.disabled = false; node.setAttribute('aria-busy', 'false'); });
+      refreshAgent(agent, settingsHost, false, { force: true }).catch(error => tell(error.message)).finally(() => { node.disabled = false; node.setAttribute('aria-busy', 'false'); });
     } }, icon('refresh'));
   return node;
 }
@@ -1681,11 +1876,17 @@ function providersRow(agent) {
 }
 async function removeProvider(agent, item, name, host = settingsHost) {
   if (!await poly.ui.confirm({ title: `Remove ${name} from ${agent.name}?`, body: `${agent.name} signs out of ${name} with its own logout. Keys Poly keeps for ${name} stay in Settings › Providers.`, confirm: 'Remove', danger: true })) return;
+  let removed = false;
   try {
     const answer = await poly.post(hostAddress('/api/agent-keys', host), { agent: agent.id, action: 'remove', provider: item.id || item.name });
     keyViews.set(`${host}:${agent.id}`, answer);
+    keyViewFreshAt.set(`${host}:${agent.id}`, Date.now());
+    if (host === settingsHost && Array.isArray(answer?.groups)) providerGroups = answer.groups;
+    removed = true;
+    draw('agents');
+    draw('providers');
   } catch (error) { tell(error.message); }
-  await refreshAgent(agent, host);
+  if (removed) await refreshAgent(agent, host, true, { skipKeys: true });
 }
 // A provider set up for an agent, as Add a provider… and Settings › Providers' Set up… do it: an account's through the
 // agent's own login in a terminal window (OpenCode 2.x's `auth login [<target>]` names it: `opencode auth login --help`),
@@ -1697,11 +1898,11 @@ async function connectProvider(agent, item, host = settingsHost) {
     try {
       await terminalDialog({ title: `${item.name} for ${agent.name}`, command: `${line} ${quoted(item.id)}`, under: `${agent.name}’s own sign-in. Done reads its providers again.` });
     } catch (error) { tell(error.message); }
-    await refreshAgent(agent, host);
+    await refreshAgent(agent, host, true, { watch: true });
     return;
   }
+  // `editAgentKeys` already reads the agent's keys again and tells the model menus once its key is saved.
   await editAgentKeys(agent, host, item.id);
-  await refreshAgent(agent, host);
 }
 // "Add a provider…": the agent's providers, searchable, those it has connected first with a check, then the rest,
 // OpenRouter first, a plan and its pay-as-you-go told apart; "Another provider…" last, its own whole login. A provider id
@@ -1767,13 +1968,20 @@ async function addProviderDialog(agent, host = settingsHost) {
 // from its own list, read again after each act; each is removed from its Providers row.
 const KEY_AGENTS = new Set(['opencode', 'kilo', 'pi-acp']);
 const keyViews = new Map();
+const keyReads = new Map();
+const keyViewFreshAt = new Map();
 const keyGroupOf = provider => (provider === 'openrouter' ? 'openrouter https://openrouter.ai/keys' : `provider:${provider}`);
 function readAgentKeys(agent, host = settingsHost, again = false) {
   const at = `${host}:${agent.id}`;
   if (!again && keyViews.has(at)) return Promise.resolve();
+  if (keyReads.has(at)) return keyReads.get(at);
   if (!keyViews.has(at)) keyViews.set(at, { loading: true });
   const done = view => { keyViews.set(at, view); draw('agents'); draw('providers'); };
-  return poly.get(hostAddress(`/api/agent-keys/${enc(agent.id)}`, host)).then(done, error => done({ error: error.message }));
+  const read = poly.get(hostAddress(`/api/agent-keys/${enc(agent.id)}`, host))
+    .then(done, error => done({ error: error.message }))
+    .finally(() => { if (keyReads.get(at) === read) keyReads.delete(at); });
+  keyReads.set(at, read);
+  return read;
 }
 async function editAgentKeys(agent, host = settingsHost, provider = 'openrouter') {
   const at = `${host}:${agent.id}`;
@@ -1793,6 +2001,8 @@ async function editAgentKeys(agent, host = settingsHost, provider = 'openrouter'
   // The provider's kept keys, with their order, Use now and Remove (`keysField`), where Poly keeps any; else the key field.
   const field = keysField(agent.id, { connection: host || null, input: key, under, keys: { rows: view.groups || [], error: null } });
   field.show(keyGroupOf(id));
+  let savedNewKey = false;
+  let updatedGroups = false;
   const ok = await shell.dialog({
     title: `${name} for ${agent.name}${onHost(host)}`, submit: 'Save', className: 'settings-dialog',
     body: [field.node, view.error ? el('p', { class: 'setting-error' }, view.error) : null].filter(Boolean),
@@ -1800,12 +2010,20 @@ async function editAgentKeys(agent, host = settingsHost, provider = 'openrouter'
       if (!key.value.trim()) return true;
       const answer = await poly.post(hostAddress('/api/agent-keys', host), { agent: agent.id, action: 'add', provider: id, key: key.value });
       keyViews.set(at, answer);
+      keyViewFreshAt.set(at, Date.now());
+      if (host === settingsHost && Array.isArray(answer?.groups)) {
+        providerGroups = answer.groups;
+        updatedGroups = true;
+      }
+      savedNewKey = true;
+      draw('agents');
+      draw('providers');
       return true;
     },
   });
-  // Its models and providers read again: a key added or one acted on in the list.
-  readAgentKeys(agent, host, true);
-  if (ok) { rereadAfterConnect(agent.id, host || null); shell.emit('provider', { agent: agent.id, connection: host || null }); }
+  // Keep Settings › Providers' key groups fresh (reusing `answer.groups` when returned, else re-reading).
+  if (!savedNewKey || !updatedGroups) readProviderGroups(host);
+  if (ok) { rereadAfterConnect(agent.id, host || null, { immediate: true }); shell.emit('provider', { agent: agent.id, connection: host || null }); }
 }
 
 // ---- Settings › Providers --------------------------------------------------------------------------------------------
@@ -1817,8 +2035,11 @@ async function editAgentKeys(agent, host = settingsHost, provider = 'openrouter'
 let providerGroups = null;
 // Providers chosen by Add a provider… here, listed with each agent's Set up… until Settings closes.
 const pickedProviders = new Map();
-function readProviderGroups() {
-  readKeys(settingsHost || null).then(rows => { providerGroups = rows; draw('providers'); }, error => { providerGroups = { error: error.message }; draw('providers'); });
+function readProviderGroups(host = settingsHost) {
+  readKeys(host || null).then(
+    rows => { if (host === settingsHost) { providerGroups = rows; draw('providers'); } },
+    error => { if (host === settingsHost) { providerGroups = { error: error.message }; draw('providers'); } },
+  );
 }
 const sameName = name => String(name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
 // A catalogue maker of Claude Code's or Codex's by a provider's one name: its own name, or one of its plans' names.
@@ -1948,18 +2169,28 @@ async function addAnyProvider() {
 
 // "Executable path for {agent}": custom binary override checked before `POLY_<AGENT>_BIN` and PATH lookup.
 function changeProgram(agent) {
-  const programs = selectedSettings()?.programs || {};
+  const host = settingsHost;
+  const scope = settingsScope;
+  const programs = (host ? remoteSettingsOf(host) : poly.state.settings)?.programs || {};
   const input = el('input', { class: 'input', value: programs[agent.id] || '', placeholder: agent.found || 'Full path to its program', autocomplete: 'off', 'aria-label': `Executable path for ${agent.name}` });
   input.spellcheck = false;
-  const without = () => Object.fromEntries(Object.entries(programs).filter(([id]) => id !== agent.id));
-  const done = () => (settingsHost ? readHostSettings() : shell.readAgents()).then(() => draw('agents')).catch(shell.fail);
+  const withoutOf = map => Object.fromEntries(Object.entries(map || {}).filter(([id]) => id !== agent.id));
+  const done = () => (host ? (host === settingsHost ? readHostSettings(host) : Promise.resolve()) : shell.readAgents()).then(() => draw('agents')).catch(shell.fail);
+  const remotes = connectedHosts();
+  const applyAllBox = remotes.length ? el('input', { type: 'checkbox', checked: isAllMachinesScope() }) : null;
+  const applyAllLabel = applyAllBox ? el('label', { class: 'settings-apply-all-check' }, applyAllBox,
+    `Apply to all connected machines (This Mac + ${remotes.length} remote${remotes.length === 1 ? '' : 's'})`) : null;
   // "Use the one found" clears the custom binary override and closes the dialog via `finish`.
   let finish = null;
   const found = button('Use the one found', async () => {
     try {
-      await saveSettings({ programs: without() });
+      if (applyAllBox?.checked) {
+        await applyPatchToAllMachines((_hostId, current) => ({ programs: withoutOf(current?.programs) }), `${agent.name} executable path`);
+      } else {
+        await saveSettings({ programs: withoutOf(programs) }, host, scope);
+        done();
+      }
       finish?.(true);
-      done();
     } catch (error) {
       // The engine's refusal, where the dialog shows its own (`shell.dialog`'s error line).
       const line = input.closest('form')?.querySelector('.dialog-error');
@@ -1970,11 +2201,15 @@ function changeProgram(agent) {
   const recipe = agent.kind === 'acp' && !agent.custom && agent.args?.length
     ? el('p', { class: 'setting-hint' }, 'Poly starts it with ', el('code', null, agent.args.join(' '))) : null;
   return shell.dialog({
-    title: `Executable path for ${agent.name}`, body: recipe ? [input, recipe] : input, submit: 'Save', className: 'settings-dialog', extra: programs[agent.id] ? found : null,
+    title: `Executable path for ${agent.name}${onHost(host)}`, body: [input, recipe, applyAllLabel].filter(Boolean), submit: 'Save', className: 'settings-dialog', extra: programs[agent.id] ? found : null,
     onOpen: (node, close) => { finish = close; },
     onSubmit: async () => {
       const path = input.value.trim();
-      await saveSettings({ programs: path ? { ...without(), [agent.id]: path } : without() });
+      if (applyAllBox?.checked) {
+        await applyPatchToAllMachines((_hostId, current) => ({ programs: path ? { ...withoutOf(current?.programs), [agent.id]: path } : withoutOf(current?.programs) }), `${agent.name} executable path`);
+        return true;
+      }
+      await saveSettings({ programs: path ? { ...withoutOf(programs), [agent.id]: path } : withoutOf(programs) }, host, scope);
       done();
       return true;
     },
@@ -1983,6 +2218,10 @@ function changeProgram(agent) {
 
 let managedWorktrees = null;
 let readingWorktrees = false;
+let cleaningWorktrees = false;
+const safeReviewWorktrees = () => (managedWorktrees || []).flatMap(group => (group.rows || [])
+  .filter(row => row.safeToDelete === true)
+  .map(row => ({ machine: group.machine, row })));
 async function readReviewWorktrees() {
   if (readingWorktrees) return;
   readingWorktrees = true; draw('git');
@@ -1993,6 +2232,40 @@ async function readReviewWorktrees() {
   }));
   readingWorktrees = false; draw('git');
 }
+async function cleanUpMergedWorktrees() {
+  if (cleaningWorktrees || readingWorktrees) return;
+  const targets = safeReviewWorktrees();
+  if (!targets.length) return;
+  if (poly.store.get('ask-delete-worktrees', true) !== false) {
+    const again = el('input', { type: 'checkbox' });
+    const count = targets.length;
+    const noun = count === 1 ? 'merged worktree' : 'merged worktrees';
+    const ok = await shell.dialog({
+      title: `Clean up ${count} ${noun}?`,
+      submit: `Clean up ${count} merged`,
+      danger: true,
+      focusCancel: true,
+      body: el('div', null,
+        el('p', null, `This moves ${count} clean, merged ${noun} to the Trash and archives chats using ${count === 1 ? 'it' : 'them'}. A recovery snapshot is saved for each first.`),
+        el('label', null, again, ' Don’t ask again')),
+    });
+    if (!ok) return;
+    if (again.checked) prefer('ask-delete-worktrees', false);
+  }
+  cleaningWorktrees = true; draw('git');
+  const errors = [];
+  try {
+    for (const { machine, row } of targets) {
+      const suffix = machine.id ? `?connection=${enc(machine.id)}` : '';
+      try { await poly.post(`/api/review/worktrees/delete${suffix}`, { id: row.id, safeOnly: true }); }
+      catch (error) { errors.push(`${row.name || row.branch || row.id}: ${error.message}`); }
+    }
+  } finally {
+    cleaningWorktrees = false;
+  }
+  await readReviewWorktrees();
+  if (errors.length) tell(errors.length === 1 ? errors[0] : `Couldn’t delete ${errors.length} worktrees: ${errors.join('; ')}`);
+}
 // Worktree deletion settings: "Ask before deleting" governs manual user deletions (from Managed worktrees or the
 // sidebar), while automatic cleanup silently trims older worktrees beyond the retention limit.
 const askRow = () => ({
@@ -2001,10 +2274,19 @@ const askRow = () => ({
 });
 function managedWorktreeRows() {
   return [{
-    id: 'managed-worktrees', title: 'Managed worktrees', keywords: 'worktree repository linked chats refresh delete new chat',
-    // Refresh is an icon, as Configuration's and MCP servers' are.
-    controls: () => el('button', { type: 'button', class: 'icon-btn', title: 'Refresh', 'aria-label': 'Read the worktrees again',
-      'aria-busy': String(readingWorktrees), disabled: readingWorktrees, onclick: readReviewWorktrees }, icon('refresh')),
+    id: 'managed-worktrees', title: 'Managed worktrees', keywords: 'worktree repository linked chats refresh delete new chat merged cleanup conflicts uncommitted',
+    // Refresh is an icon, as Configuration's and MCP servers' are; Clean up appears beside it when safe merged worktrees exist.
+    controls: () => {
+      const safe = safeReviewWorktrees();
+      const refresh = el('button', { type: 'button', class: 'icon-btn', title: 'Refresh', 'aria-label': 'Read the worktrees again',
+        'aria-busy': String(readingWorktrees), disabled: readingWorktrees || cleaningWorktrees, onclick: readReviewWorktrees }, icon('refresh'));
+      if (!safe.length) return refresh;
+      const clean = button(cleaningWorktrees ? 'Cleaning up…' : `Clean up ${safe.length} merged`, cleanUpMergedWorktrees, {
+        disabled: readingWorktrees || cleaningWorktrees,
+        title: 'Move clean, merged worktrees to the Trash (recovery snapshots saved first)',
+      });
+      return [clean, refresh];
+    },
     body: () => {
       const body = el('div');
       if (!managedWorktrees) { body.append(el('p', null, readingWorktrees ? 'Fetching worktree details…' : 'Refresh to list managed worktrees.')); return body; }
@@ -2021,19 +2303,36 @@ function managedWorktreeRows() {
           body.append(el('h4', { title: repository }, named));
           for (const row of rows) {
             const suffix = group.machine.id ? `?connection=${enc(group.machine.id)}` : '';
-            // Managed worktree row: primary chat title (click opens, extras under "N more chats"), branch and
-            // left-truncated path (full path on hover), plus New chat in this worktree and Delete controls.
+            // Managed worktree row: primary chat title (click opens, extras under "N more chats"), branch,
+            // left-truncated path (full path on hover), status/conflict pills, plus New chat and Delete controls.
             const title = chat => `${chat.title || 'New chat'}${chat.pinned ? ' · Pinned' : ''}${chat.archived ? ' · Archived' : ''}`;
             const open = chat => () => { close(); poly.openChat(chat.id, { reveal: true }); };
             const [first, ...others] = row.chats;
             const where = cutPath(row.path);
+            const badges = [];
+            if (row.merged) {
+              badges.push(el('span', { class: 'badge worktree-badge-merged', title: row.safeToDelete
+                ? 'Merged into the repository’s base branch; safe to clean up' : 'Merged into the repository’s base branch' }, 'Merged'));
+            }
+            if (row.uncommitted > 0) {
+              badges.push(el('span', { class: 'badge worktree-badge-dirty', title: `${row.uncommitted} uncommitted or untracked ${row.uncommitted === 1 ? 'file' : 'files'}` },
+                `${row.uncommitted} uncommitted`));
+            }
+            if (row.conflicts?.length) {
+              const firstConflict = row.conflicts[0];
+              const extra = row.conflicts.length > 1 ? ` +${row.conflicts.length - 1}` : '';
+              const conflictTip = row.conflicts.map(item => `${item.withName}: ${item.files.join(', ')}`).join('\n');
+              badges.push(el('span', { class: 'badge worktree-badge-conflict', title: conflictTip }, `Conflicts with ${firstConflict.withName}${extra}`));
+            }
             const name = el('span', { class: 'setting-name' }, first ? el('button', { type: 'button', class: 'settings-link', title: 'Open chat', onclick: open(first) }, title(first))
               : row.path.split('/').filter(Boolean).pop(),
               others.length ? el('button', { type: 'button', class: 'settings-link settings-more-chats', 'aria-haspopup': 'menu',
                 onclick: event => poly.ui.menu(event.currentTarget, others.map(chat => ({ label: title(chat), run: open(chat) }))) }, `${others.length} more chat${others.length === 1 ? '' : 's'}`) : null);
             const controls = el('div', { class: 'setting-control' });
-            const node = el('div', { class: 'setting' }, el('div', { class: 'setting-text' }, name,
-              el('span', { class: 'setting-hint settings-agent-line' }, el('span', { class: 'settings-runs-on' }, `${row.branch || 'Detached HEAD'} · `), where)), controls);
+            const metaLine = el('span', { class: 'setting-hint settings-worktree-line' },
+              el('span', { class: 'settings-worktree-where' }, el('span', { class: 'settings-runs-on' }, `${row.branch || 'Detached HEAD'} · `), where),
+              badges.length ? el('span', { class: 'settings-worktree-badges' }, ...badges) : null);
+            const node = el('div', { class: 'setting' }, el('div', { class: 'setting-text' }, name, metaLine), controls);
             if (row.error) { node.querySelector('.setting-text').append(el('p', { role: 'alert' }, row.error)); body.append(node); continue; }
             controls.append(el('button', { type: 'button', class: 'icon-btn', title: 'New chat in this worktree', 'aria-label': 'New chat in this worktree', onclick: async () => {
               try { const chat = await poly.post(`/api/review/worktrees/chat${suffix}`, { id: row.id }); close(); await poly.openChat(chat.id, { reveal: true }); }
@@ -2049,7 +2348,7 @@ function managedWorktreeRows() {
               }
               try { await poly.post(`/api/review/worktrees/delete${suffix}`, { id: row.id }); await readReviewWorktrees(); }
               catch (error) { tell(error.message); }
-            }, { disabled: row.chats.some(chat => chat.pinned), title: row.chats.some(chat => chat.pinned) ? 'Unpin its chats to delete this worktree' : 'Delete worktree' }));
+            }, { disabled: cleaningWorktrees || row.chats.some(chat => chat.pinned), title: row.chats.some(chat => chat.pinned) ? 'Unpin its chats to delete this worktree' : 'Delete worktree' }));
             body.append(node);
           }
         }
@@ -2070,8 +2369,8 @@ function reviewPreferences() {
     keywords: 'git review diff disable background',
     controls: () => toggle(poly.store.get('review-disabled', false), 'Turn off Git diffs', value => prefer('review-disabled', value)),
   }, {
-    id: 'force-push', title: 'Always force push', tip: 'With --force-with-lease', keywords: 'git push force lease',
-    controls: () => toggle(poly.state.settings?.forcePush === true, 'Always force push', value => saveEngine(rowOf('force-push'), { forcePush: value })),
+    id: 'force-push', title: 'Always force push', sharedKey: 'forcePush', tip: 'With --force-with-lease', keywords: 'git push force lease',
+    controls: () => toggle(selectedSettings()?.forcePush === true, 'Always force push', value => saveEngine(rowOf('force-push'), { forcePush: value })),
   }];
 }
 // An ACP agent's starting mode (OpenCode's and Kilo's agents), its settings list's, as "Starts in" in its own section,
@@ -2085,7 +2384,7 @@ function modeRow(agent, listed, saved) {
   const word = value => optionName(selector.options.find(option => option.value === value)?.name || value, selector.name);
   const what = String(selector.name || 'mode').trim().toLowerCase();
   return {
-    id, title: 'Starts in', hint: `${agent.name}’s own ${what} for a new chat`, keywords: `new chat start starts in default mode permissions agent build plan ${agent.name} mode`,
+    id, title: 'Starts in', sharedKey: 'agentDefaults', hint: `${agent.name}’s own ${what} for a new chat`, keywords: `new chat start starts in default mode permissions agent build plan ${agent.name} mode`,
     controls: () => {
       const picked = saved?.options?.[selector.id] || '';
       const choices = [['', selector.current ? `Default (${word(selector.current)})` : 'Default'], ...selector.options.map(option => [option.value, word(option.value)])];
@@ -2136,8 +2435,9 @@ async function saveOwnModels(agent, changes, host) {
 }
 async function editModels(agent) {
   const host = settingsHost;
+  const scope = settingsScope;
   const list = models.get(agent.id)?.list || [];
-  const unticked = new Set(selectedSettings()?.hiddenModels?.[agent.id] || []);
+  const unticked = new Set((host ? remoteSettingsOf(host) : poly.state.settings)?.hiddenModels?.[agent.id] || []);
   const own = OWN_SWITCH.has(agent.id) ? await readOwnOff(agent, host) : null;
   const switched = own && !own.error ? own : null;
   const listed = new Set(list.map(idOf));
@@ -2273,6 +2573,9 @@ async function editModels(agent) {
     body: [el('p', { class: 'setting-hint' }, said), own?.error ? el('p', { class: 'setting-hint' }, own.error) : null,
       search ? el('div', { class: 'settings-models-tools' }, search, modes) : null, scroll].filter(Boolean),
     onSubmit: async () => {
+      if (host && !connectedHosts().some(item => item.id === host)) {
+        throw new Error(`${hostNameOf(host)} is no longer connected.`);
+      }
       const changed = items.filter(item => item.box.checked !== item.on);
       let hidden;
       if (switched) {
@@ -2282,7 +2585,8 @@ async function editModels(agent) {
         hidden = [...unticked].filter(id => !items.some(item => item.id === id && item.box.checked));
       } else hidden = items.filter(item => !item.box.checked).map(item => item.id);
       if ([...hidden].sort().join('\n') !== [...unticked].sort().join('\n')) {
-        await saveSettings({ hiddenModels: { ...(selectedSettings()?.hiddenModels || {}), [agent.id]: hidden } });
+        const currentSettings = host ? remoteSettingsOf(host) : poly.state.settings;
+        await saveSettings({ hiddenModels: { ...(currentSettings?.hiddenModels || {}), [agent.id]: hidden } }, host, scope);
       }
       draw('agents');
       return true;
@@ -2293,6 +2597,8 @@ async function editModels(agent) {
 // "Add an agent" dialog: Name, Command, and shell-split Arguments (preserving quoted segments).
 const splitArgs = text => [...String(text).matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map(match => match[1] ?? match[2] ?? match[3]);
 function addAgent() {
+  const host = settingsHost;
+  const scope = settingsScope;
   const field = (label, placeholder) => {
     const input = el('input', { class: 'input', placeholder, autocomplete: 'off', 'aria-label': label });
     input.spellcheck = false;
@@ -2302,17 +2608,18 @@ function addAgent() {
   const command = field('Command', 'opencode');
   const args = field('Arguments', 'acp');
   return shell.dialog({
-    title: 'Add an agent', className: 'dialog-wide settings-dialog', body: [name.node, command.node, args.node], submit: 'Add',
+    title: `Add an agent${onHost(host)}`, className: 'dialog-wide settings-dialog', body: [name.node, command.node, args.node], submit: 'Add',
     onSubmit: async () => {
       const label = name.input.value.trim();
       const run = command.input.value.trim();
       if (!label || !run) throw new Error('An agent needs a name and a command.');
-      const taken = new Set([...hostAgentsList().map(agent => agent.id), ...(selectedSettings()?.agents || []).map(agent => agent.id)]);
+      const currentSettings = host ? remoteSettingsOf(host) : poly.state.settings;
+      const taken = new Set([...hostAgentsList(host).map(agent => agent.id), ...(currentSettings?.agents || []).map(agent => agent.id)]);
       const base = label.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'agent';
       let id = base;
       for (let n = 2; taken.has(id); n += 1) id = `${base}-${n}`;
-      await saveSettings({ agents: [...(selectedSettings()?.agents || []), { id, name: label, command: run, args: splitArgs(args.input.value) }] });
-      await shell.readAgents().catch(shell.fail);
+      await saveSettings({ agents: [...(currentSettings?.agents || []), { id, name: label, command: run, args: splitArgs(args.input.value) }] }, host, scope);
+      if (!host) await shell.readAgents().catch(shell.fail);
       return true;
     },
   });
@@ -2369,15 +2676,13 @@ function appearance() {
   };
   const font = {
     id: 'code-font', title: 'Code font', keywords: 'code font family monospace mono typeface editor diff',
-    controls: () => {
-      const input = el('input', { class: 'input settings-font', value: poly.store.get('code-font', '') || '', placeholder: 'System', autocomplete: 'off', 'aria-label': 'Code font' });
-      input.spellcheck = false;
-      input.addEventListener('change', () => {
-        document.dispatchEvent(new CustomEvent('poly-theme', { detail: { codeFont: input.value.trim() } }));
+    controls: () => fontControl({
+      value: poly.store.get('code-font', '') || '', placeholder: 'System', label: 'Code font', mono: true,
+      onChange: value => {
+        document.dispatchEvent(new CustomEvent('poly-theme', { detail: { codeFont: value } }));
         shell.emit('prefs', { key: 'code-font' });
-      });
-      return input;
-    },
+      },
+    }),
   };
   const size = {
     id: 'code-font-size', title: 'Code font size', keywords: 'code font size px editor diff text',
@@ -2385,6 +2690,13 @@ function appearance() {
       document.dispatchEvent(new CustomEvent('poly-theme', { detail: { codeFontSize: value } }));
       shell.emit('prefs', { key: 'code-font-size' });
     }, 0.5),
+  };
+  const chatStyle = {
+    id: 'chat-style', title: 'Chat style',
+    keywords: 'chat style bubbles plain terminal tui layout appearance messages',
+    controls: () => select([['bubbles', 'Bubbles'], ['plain', 'Plain'], ['terminal', 'Terminal']],
+      ['bubbles', 'plain', 'terminal'].includes(poly.store.get('chat-style', 'bubbles')) ? poly.store.get('chat-style', 'bubbles') : 'bubbles',
+      value => appearancePreference('chat-style', value), 'Chat style'),
   };
   const chatWidth = {
     id: 'chat-width', title: 'Chat content width', tip: 'Can also be overridden per chat from the chat menu',
@@ -2409,9 +2721,10 @@ function appearance() {
   const [colors, ...rest] = appearanceRows();
   const notifSections = notifications();
   return [
-    { heading: 'Theme & Display', rows: [theme, light, dark, contrast, colors, marks, chatWidth, jumpRail, diffMarkerPreference(), ...rest.filter(row => row.section !== 'fonts')] },
+    { heading: 'Theme & Display', rows: [theme, light, dark, contrast, colors, marks, chatStyle, chatWidth, jumpRail, diffMarkerPreference(), ...rest.filter(row => row.section !== 'fonts')] },
     { heading: 'Sidebar', className: 'settings-sidebar-section', rows: sidebarRows() },
     { heading: 'Fonts', rows: rest.filter(row => row.section === 'fonts').concat([font, size]) },
+    { heading: 'CSS snippets', className: 'settings-snippets-section', rows: [snippetsRow()] },
     ...notifSections.map(part => ({ ...part, heading: 'Notifications', className: 'settings-notifications-section' })),
     { heading: 'Keyboard shortcuts', className: 'settings-keys-container', rows: [], note: page ? keysSectionBody() : null },
   ];
@@ -2446,12 +2759,10 @@ function terminal() {
   // `terminals.js` to both open and new terminals.
   const family = {
     id: 'terminal-font-family', title: 'Font', keywords: 'terminal font family typeface monospace',
-    controls: () => {
-      const input = el('input', { class: 'input settings-font', value: poly.store.get('terminal-font-family', '') || '', placeholder: 'Code font', autocomplete: 'off', 'aria-label': 'Terminal font' });
-      input.spellcheck = false;
-      input.addEventListener('change', () => prefer('terminal-font-family', input.value.trim()));
-      return input;
-    },
+    controls: () => fontControl({
+      value: poly.store.get('terminal-font-family', '') || '', placeholder: 'Code font', label: 'Terminal font', mono: true,
+      onChange: value => prefer('terminal-font-family', value),
+    }),
   };
   const line = {
     id: 'terminal-line-height', title: 'Line height', keywords: 'terminal line height spacing',
@@ -2739,11 +3050,14 @@ function worktreesPage() {
           if (folder) { input.value = folder; await save(folder); }
         } catch (error) { rowOf('worktree-root')?.showError(error.message); }
       });
-      return [input, choose];
+      const applyAll = connectedHosts().length ? button('Apply to all', () => applyPatchToAllMachines({ worktreeRoot: input.value.trim() }, 'Worktree root'), {
+        class: 'btn btn-small', title: 'Apply this worktree root path to This Mac and all connected remote machines',
+      }) : null;
+      return [input, choose, applyAll].filter(Boolean);
     },
   };
   const auto = {
-    id: 'auto-delete-worktrees', title: 'Automatically delete old worktrees',
+    id: 'auto-delete-worktrees', title: 'Automatically delete old worktrees', sharedKey: 'autoDeleteWorktrees',
     tip: 'Without asking, beyond Worktrees to keep. A recovery snapshot is saved first: local commits and file changes, staged ones and untracked files Git doesn’t ignore among them, in the original repository so that Restore worktree brings them back. The folder, with the files Git ignores, goes to the Trash.',
     keywords: 'worktrees automatically delete old cleanup remove recovery snapshot restore',
     // Turning it off asks first, Cancel focused; Cancel leaves it on. Turning it on asks nothing.
@@ -2757,7 +3071,7 @@ function worktreesPage() {
   };
   // A whole number of 1 or more, with no upper bound, editable while the switch is off; the engine is the one judge of it.
   const keep = {
-    id: 'worktrees-to-keep', title: 'Worktrees to keep', tip: 'Older worktrees are deleted automatically. Pinned or active chats keep theirs.',
+    id: 'worktrees-to-keep', title: 'Worktrees to keep', sharedKey: 'worktreesToKeep', tip: 'Older worktrees are deleted automatically. Pinned or active chats keep theirs.',
     keywords: 'worktrees keep count limit number recent older deleted automatically pinned active',
     controls: () => {
       const input = el('input', { type: 'number', class: 'input', min: '1', step: '1', value: String(settings.worktreesToKeep), 'aria-label': 'Worktrees to keep' });
@@ -2769,6 +3083,7 @@ function worktreesPage() {
 }
 // Consolidated Git & Worktrees page.
 function gitPage() {
+  if (settingsHost && !selectedSettings()) return [{ rows: [], note: unreadable('git') }];
   const wt = worktreesPage();
   return [
     { heading: 'Git & Pull Requests', rows: [gitRows.review(), gitRows.instructions(), gitRows.draft(), gitRows.merge(), ...reviewPreferences()] },
@@ -3023,8 +3338,14 @@ function appearanceRows() {
   }, { id: 'reset-appearance', title: 'Reset appearance', keywords: 'appearance reset default',
     controls: () => button('Reset…', async () => {
       if (!await poly.ui.confirm({ title: 'Reset appearance?', body: 'Restore the default themes, fonts and appearance preferences.', confirm: 'Reset' })) return;
-      for (const key of [...SHARED_FONTS, 'theme-light', 'theme-dark', 'colors-light', 'colors-dark', 'reduce-motion', 'translucent-sidebar', 'increase-contrast', 'agent-marks']) prefer(key, undefined);
+      syncingAppearance = true;
+      try {
+        for (const key of [...SHARED_FONTS, 'theme-light', 'theme-dark', 'colors-light', 'colors-dark', 'reduce-motion', 'translucent-sidebar', 'increase-contrast', 'agent-marks', 'chat-style', 'css-snippets']) prefer(key, undefined);
+      } finally {
+        syncingAppearance = false;
+      }
       document.dispatchEvent(new CustomEvent('poly-theme', { detail: 'system' }));
+      document.dispatchEvent(new CustomEvent('poly-snippets'));
       shell.emit('prefs', { key: 'code-font' }); draw('appearance'); tell('Appearance reset');
     }),
   }, { id: 'ui-font-size', title: 'UI font size', section: 'fonts', keywords: 'appearance font size text',
@@ -3034,11 +3355,10 @@ function appearanceRows() {
     const title = kind === 'ui' ? 'UI font' : 'Content font';
     return {
       id: `${kind}-font`, title, section: 'fonts', keywords: 'appearance font family typeface',
-      controls: () => {
-        const input = el('input', { class: 'input settings-font', value: poly.store.get(`${kind}-font`, ''), placeholder: 'System', 'aria-label': title });
-        input.addEventListener('change', () => appearancePreference(`${kind}-font`, input.value.trim()));
-        return input;
-      },
+      controls: () => fontControl({
+        value: poly.store.get(`${kind}-font`, '') || '', placeholder: 'System', label: title, mono: false,
+        onChange: value => appearancePreference(`${kind}-font`, value),
+      }),
     };
   }), {
     id: 'chat-font-size', title: 'Chat font size', section: 'fonts', keywords: 'appearance font size chat message text conversation reply reading',
@@ -3046,6 +3366,200 @@ function appearanceRows() {
     hint: poly.store.get('chat-font-size') === null ? 'Same as UI font size' : '',
     controls: () => pixels(chatSize(), 12, 24, 'Chat font size', value => { appearancePreference('chat-font-size', value); draw('appearance'); }, 0.5),
   }];
+}
+// Fallback font presets for the browser backup where macOS `NSFontManager` is unavailable.
+const FALLBACK_UI_FONTS = ['SF Pro', 'Inter', 'Helvetica Neue', 'Avenir Next', 'Georgia', 'New York', 'Atkinson Hyperlegible', 'OpenDyslexic'];
+const FALLBACK_MONO_FONTS = ['SF Mono', 'JetBrains Mono', 'Fira Code', 'Berkeley Mono', 'Geist Mono', 'Cascadia Code', 'Menlo', 'Monaco', 'Courier New'];
+let installedFontsPromise = null;
+let syncingAppearance = false;
+let activeFontPicker = null;
+function closeFontPicker(restoreFocus = false) {
+  if (!activeFontPicker) return;
+  const current = activeFontPicker;
+  activeFontPicker = null;
+  current.close(restoreFocus);
+}
+function loadInstalledFonts(mono) {
+  const fallback = mono ? FALLBACK_MONO_FONTS : FALLBACK_UI_FONTS;
+  const handler = window.webkit?.messageHandlers?.appearance;
+  if (!handler) return Promise.resolve(fallback);
+  if (!installedFontsPromise) {
+    installedFontsPromise = handler.postMessage({ action: 'fonts' })
+      .then(result => (Array.isArray(result?.families) && result.families.length ? result.families : null))
+      .catch(() => { installedFontsPromise = null; return null; });
+  }
+  return installedFontsPromise.then(list => list || fallback);
+}
+// Free-text font family input paired with a searchable installed-font picker (`NSFontManager` in the Mac app).
+function fontControl({ value, placeholder, label, mono, onChange }) {
+  const input = el('input', { class: 'input settings-font-input', value, placeholder, autocomplete: 'off', 'aria-label': label });
+  input.spellcheck = false;
+  const commit = next => {
+    const trimmed = next.trim();
+    if (input.value !== trimmed) input.value = trimmed;
+    onChange(trimmed);
+  };
+  input.addEventListener('change', () => commit(input.value));
+  const trigger = el('button', {
+    type: 'button', class: 'btn settings-font-btn', 'aria-haspopup': 'listbox', 'aria-expanded': 'false',
+    'aria-label': `Choose ${label}`, title: 'Choose installed font',
+  }, icon('chevron-down'));
+  let openTicket = 0;
+  trigger.addEventListener('click', async () => {
+    if (activeFontPicker?.anchor === trigger) { closeFontPicker(true); return; }
+    closeFontPicker(false);
+    const ticket = ++openTicket;
+    const families = await loadInstalledFonts(mono);
+    if (ticket !== openTicket || !trigger.isConnected) return;
+    openFontPicker(trigger, { families, current: input.value.trim(), placeholder, mono, onPick: chosen => { commit(chosen); trigger.focus({ preventScroll: true }); } });
+  });
+  return el('div', { class: 'settings-font-pick' }, input, trigger);
+}
+function openFontPicker(anchor, { families, current, placeholder, mono, onPick }) {
+  closeFontPicker(false);
+  const pop = el('div', { class: 'menu settings-font-menu', role: 'dialog', 'aria-label': 'Installed fonts', popover: 'manual' });
+  const search = el('input', { type: 'search', class: 'input', placeholder: 'Filter fonts…', 'aria-label': 'Filter fonts', autocomplete: 'off' });
+  search.spellcheck = false;
+  const list = el('div', { class: 'settings-font-menu-list', role: 'listbox' });
+  pop.append(el('div', { class: 'settings-font-menu-head' }, search), list);
+  let closed = false;
+  const onOutside = event => {
+    if (pop.contains(event.target) || anchor.contains(event.target)) return;
+    close(false);
+  };
+  const onDismiss = event => {
+    if (event.key !== 'Escape') return;
+    event.preventDefault();
+    event.stopPropagation();
+    close(true);
+  };
+  const close = (restoreFocus = false) => {
+    if (closed) return;
+    closed = true;
+    if (activeFontPicker?.pop === pop) activeFontPicker = null;
+    document.removeEventListener('pointerdown', onOutside, true);
+    document.removeEventListener('keydown', onDismiss, true);
+    anchor.setAttribute('aria-expanded', 'false');
+    if (pop.matches(':popover-open')) pop.hidePopover();
+    pop.remove();
+    if (restoreFocus && anchor.isConnected) anchor.focus({ preventScroll: true });
+  };
+  activeFontPicker = { pop, anchor, close };
+  anchor.setAttribute('aria-expanded', 'true');
+  const pick = family => { close(false); onPick(family); };
+  const makeItem = (name, value) => {
+    const active = current.toLowerCase() === value.toLowerCase();
+    const check = el('span', { class: 'menu-check' }, active ? icon('check') : null);
+    const labelNode = el('span', { class: 'menu-name' }, name);
+    if (value) labelNode.style.setProperty('font-family', `${JSON.stringify(value)}, ${mono ? 'var(--mono)' : 'var(--font)'}`);
+    return el('button', { type: 'button', class: 'menu-item', role: 'option', 'aria-selected': String(active), onclick: () => pick(value) }, check, el('span', { class: 'menu-label' }, labelNode));
+  };
+  const defaultLabel = `${placeholder} (default)`;
+  const render = () => {
+    const q = search.value.trim().toLowerCase();
+    const matched = q ? families.filter(name => name.toLowerCase().includes(q)) : families;
+    const nodes = [];
+    if (!q || defaultLabel.toLowerCase().includes(q)) nodes.push(makeItem(defaultLabel, ''));
+    for (const family of matched) nodes.push(makeItem(family, family));
+    if (!nodes.length) list.replaceChildren(el('p', { class: 'settings-snippets-empty settings-font-menu-empty' }, 'No matching fonts'));
+    else list.replaceChildren(...nodes);
+  };
+  search.addEventListener('input', render);
+  pop.addEventListener('keydown', event => {
+    const buttons = [...list.querySelectorAll('.menu-item')];
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      if (document.activeElement === search) buttons[0]?.focus();
+      else { const i = buttons.indexOf(document.activeElement); buttons[Math.min(buttons.length - 1, i + 1)]?.focus(); }
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      const i = buttons.indexOf(document.activeElement);
+      if (i <= 0) search.focus();
+      else buttons[i - 1]?.focus();
+    } else if (event.key === 'Enter' && document.activeElement === search) {
+      event.preventDefault();
+      buttons[0]?.click();
+    }
+  });
+  pop.addEventListener('toggle', event => {
+    if (event.newState === 'closed') close(false);
+  });
+  render();
+  document.body.append(pop);
+  pop.showPopover();
+  poly.ui.place(pop, anchor);
+  document.addEventListener('pointerdown', onOutside, true);
+  document.addEventListener('keydown', onDismiss, true);
+  search.focus({ preventScroll: true });
+}
+// Obsidian-style CSS snippets manager: lists `.css` files in `<dataDir>/snippets/`, toggles each live, reloads without restart.
+function snippetsRow() {
+  let list = null;
+  let alive = false;
+  let seq = 0;
+  const readEnabled = () => {
+    const raw = poly.store.get('css-snippets', []);
+    return Array.isArray(raw) ? raw.filter(item => typeof item === 'string') : [];
+  };
+  const setEnabled = next => {
+    poly.store.set('css-snippets', next);
+    document.dispatchEvent(new CustomEvent('poly-snippets'));
+  };
+  const render = data => {
+    if (!alive || !list) return;
+    const hint = rowOf('css-snippets')?.querySelector('.setting-hint');
+    if (hint && data?.dir) hint.replaceChildren(cutPath(data.dir));
+    const files = Array.isArray(data?.snippets) ? data.snippets : [];
+    const enabled = new Set(readEnabled());
+    if (!files.length) {
+      list.replaceChildren(el('p', { class: 'settings-snippets-empty' }, 'Add .css files to the snippets folder, then click Reload.'));
+      return;
+    }
+    list.replaceChildren(...files.map(name => el('div', { class: 'settings-snippet-row' },
+      el('span', { class: 'settings-snippet-name', title: name }, name),
+      toggle(enabled.has(name), `Enable ${name}`, checked => {
+        const next = new Set(readEnabled());
+        if (checked) next.add(name); else next.delete(name);
+        setEnabled([...next]);
+      }))));
+  };
+  const refresh = async (reloadLinks = false) => {
+    const ticket = ++seq;
+    try {
+      const data = await poly.get('/api/appearance/snippets');
+      if (ticket !== seq) return;
+      render(data);
+      if (reloadLinks) {
+        document.dispatchEvent(new CustomEvent('poly-snippets', { detail: { reload: true } }));
+        tell('CSS snippets reloaded');
+      }
+    } catch (error) {
+      if (ticket === seq && alive && list) list.replaceChildren(el('p', { class: 'settings-snippets-empty' }, error.message));
+    }
+  };
+  return {
+    id: 'css-snippets', title: 'CSS snippets', hint: '~/.poly/snippets',
+    keywords: 'css snippets custom stylesheet appearance theme style overrides herdr obsidian',
+    controls: () => [
+      button('Reload', () => refresh(true)),
+      button('Open folder', async () => {
+        const ticket = ++seq;
+        try {
+          const data = await poly.post('/api/appearance/snippets/open', {});
+          if (ticket === seq) render(data);
+        } catch (error) {
+          shell.fail(error);
+        }
+      }),
+    ],
+    body: () => {
+      list = el('div', { class: 'settings-snippets-list' }, el('p', { class: 'settings-snippets-empty' }, 'Loading…'));
+      alive = true;
+      disposers.get('appearance')?.push(() => { alive = false; });
+      refresh(false);
+      return list;
+    },
+  };
 }
 // The chat font size shown: the person's, else the UI font size's, which the conversation's text takes until they choose one.
 const chatSize = () => Math.max(12, Number(poly.store.get('chat-font-size')) || Number(poly.store.get('ui-font-size', 14)) || 14);
@@ -3118,7 +3632,7 @@ function settingsNavigation() {
   }
   // When a remote machine is selected, filter the navigation list to pages that apply to that host.
   clearHost = el('p', { class: 'settings-host-clear' },
-    el('button', { type: 'button', onclick: () => chooseHost('') }, 'Clear filter'), ' to view all settings');
+    el('button', { type: 'button', onclick: () => chooseScope('all') }, 'All machines'), ' to view all settings');
   list.append(clearHost);
   filterHostPages();
   return el('div', { class: 'settings-navigation' }, list);
@@ -3128,7 +3642,7 @@ async function updateConnection(status, patch) {
   return updateMachine(status, patch, machineOptions(status));
 }
 const turnOff = status => disconnectMachine(status, machineOptions(status));
-import { readSettingsForHost, rememberHostSettings } from '../core.js';
+import { readSettingsForHost, rememberHostSettings, settingsForHost } from '../core.js';
 // MCP servers & Plugins panels built directly in Settings: `Claude | Codex | Antigravity` always (computer use's agents too,
 // `cuaRows`), then each other agent with MCP servers and plugins of its own, where it is installed (`OWN_TABS`), read from
 // its own configuration as it reads it (`src/final-machines/integrations.ts`, `ownMcp`, `ownPlugins`).
@@ -3658,57 +4172,197 @@ function extensionsPage() {
         : promptsPage();
   return [{ className: 'settings-ext-header', rows: [], note: page ? bar : null }, ...tabParts];
 }
+// Machine scope: 'all' (shared settings sync across This Mac + connected remotes), 'local' (This Mac only), or a remote
+// host's connection id. `settingsHost` stays '' for both 'all' and 'local', and equals the remote id for a specific host.
+let settingsScope = 'all';
 let settingsHost = '';
-const hostSettings = new Map(), hostAgents = new Map();
+const hostSettings = new Map(), hostAgents = new Map(), hostLoading = new Map();
+const isHostLoading = (host = settingsHost) => Boolean(host && (hostLoading.get(host) || 0) > 0);
 const hostAddress = (address, host = settingsHost) => host ? `${address}${address.includes('?') ? '&' : '?'}connection=${enc(host)}` : address;
 const selectedSettings = () => settingsHost ? hostSettings.get(settingsHost) : poly.state.settings;
 const hostAgentsList = (host = settingsHost) => host ? hostAgents.get(host) || [] : poly.state.agents;
+const hasRemoteMachines = () => connections().length > 0;
+const connectedHosts = () => connections().filter(item => item.state === 'connected');
+const hostNameOf = id => (!id ? 'This Mac' : connections().find(item => item.id === id)?.name || id);
+const isAllMachinesScope = () => settingsScope === 'all' && hasRemoteMachines();
+const remoteSettingsOf = hostId => (hostId ? hostSettings.get(hostId) || settingsForHost(hostId) || null : poly.state.settings);
+const hostLocalOverrides = hostId => {
+  const list = remoteSettingsOf(hostId)?.localOverrides;
+  return Array.isArray(list) ? list : [];
+};
+const remotesOverriding = key => connectedHosts().filter(item => hostLocalOverrides(item.id).includes(key));
+const isOverriddenOnSelected = key => Boolean(settingsHost && hostLocalOverrides(settingsHost).includes(key));
+function warmRemoteSettings() {
+  for (const item of connectedHosts()) {
+    if (hostSettings.has(item.id)) continue;
+    const cached = settingsForHost(item.id);
+    if (cached) { hostSettings.set(item.id, cached); continue; }
+    void readSettingsForHost(item.id).then(value => {
+      if (value) { hostSettings.set(item.id, value); if (page) draw(pageName); }
+    }).catch(() => {});
+  }
+}
 // A provider dialog's machine in its title, " on devbox", as Poly's "Add a folder on {machine}" and Orca's "Project on
 // {{hostName}}" name a remote; nothing for this Mac.
 const onHost = host => (host ? ` on ${connections().find(item => item.id === host)?.name || host}` : '');
-async function readHostSettings() {
-  const selected = settingsHost;
+async function readHostSettings(targetHost = settingsHost) {
+  const selected = targetHost;
   if (!selected) return shell.readSettings();
-  const [settings, agents] = await Promise.all([readSettingsForHost(selected, true), poly.get(hostAddress('/api/agents', selected))]);
-  hostSettings.set(selected, settings); hostAgents.set(selected, agents);
+  hostLoading.set(selected, (hostLoading.get(selected) || 0) + 1);
+  if (page && selected === settingsHost) draw(pageName);
+  try {
+    const [settings, agents] = await Promise.all([readSettingsForHost(selected, true), poly.get(hostAddress('/api/agents', selected))]);
+    hostSettings.set(selected, settings); hostAgents.set(selected, agents);
+  } finally {
+    const left = (hostLoading.get(selected) || 1) - 1;
+    if (left > 0) hostLoading.set(selected, left); else hostLoading.delete(selected);
+  }
 }
 const HOST_PAGES = new Set(['general', 'agents', 'providers', 'git', 'extensions']);
-let hostFilter = null, clearHost = null;
-const connectedHosts = () => connections().filter(item => item.state === 'connected');
+let scopeWrap = null, scopeTrigger = null, scopeBanner = null, clearHost = null;
+function openScopeMenu(anchor) {
+  const remotes = connectedHosts();
+  const allRemotes = connections();
+  const countDetail = remotes.length ? `This Mac + ${remotes.length} remote${remotes.length === 1 ? '' : 's'}` : 'This Mac · no remotes connected';
+  poly.ui.menu(anchor, [
+    { heading: 'Edit settings for' },
+    { label: 'All machines', detail: countDetail, mark: icon('globe'), checked: settingsScope === 'all', run: () => chooseScope('all') },
+    { label: 'This Mac', detail: 'This Mac only', mark: icon('monitor'), checked: settingsScope === 'local', run: () => chooseScope('local') },
+    ...(allRemotes.length ? ['-', { heading: 'Remote machines' }, ...allRemotes.map(item => {
+      const online = item.state === 'connected';
+      return {
+        label: item.name,
+        detail: online ? (item.host || 'Connected') : machineState(item).word,
+        mark: connectionMark(item.id),
+        checked: settingsScope === item.id,
+        disabled: !online,
+        run: () => chooseScope(item.id),
+      };
+    })] : []),
+  ]);
+}
 function hostPicker() {
-  hostFilter = el('button', { type: 'button', class: 'icon-btn settings-host-filter', title: 'Filter settings by host', 'aria-label': 'Filter settings by host',
-    'aria-haspopup': 'menu', onclick: () => poly.ui.menu(hostFilter, [{ heading: 'Host' },
-      { label: 'All settings', checked: !settingsHost, run: () => chooseHost('') },
-      ...connectedHosts().map(item => ({ label: item.name, checked: item.id === settingsHost, run: () => chooseHost(item.id) }))]) }, icon('filter'));
-  hostFilter.hidden = !connectedHosts().length;
-  return hostFilter;
+  scopeTrigger = el('button', { type: 'button', class: 'settings-scope-trigger', 'aria-haspopup': 'menu', 'aria-label': 'Machine scope',
+    onclick: () => openScopeMenu(scopeTrigger) });
+  scopeWrap = el('div', { class: 'settings-scope-wrap', hidden: true }, scopeTrigger);
+  updateScopeChrome();
+  return scopeWrap;
+}
+function updateScopeChrome() {
+  const visible = hasRemoteMachines();
+  const remotes = connectedHosts();
+  const host = settingsHost ? connections().find(item => item.id === settingsHost) || null : null;
+  if (scopeWrap) scopeWrap.hidden = !visible;
+  if (scopeTrigger && visible) {
+    const scopeKind = settingsHost ? 'remote' : settingsScope;
+    scopeTrigger.dataset.scope = scopeKind;
+    const mark = settingsHost ? connectionMark(settingsHost) : icon(settingsScope === 'local' ? 'monitor' : 'globe');
+    const name = settingsHost ? (host?.name || settingsHost) : settingsScope === 'local' ? 'This Mac' : 'All machines';
+    const meta = settingsHost ? '' : settingsScope === 'local' ? 'Only' : remotes.length ? `+${remotes.length}` : 'Offline';
+    scopeTrigger.replaceChildren(
+      el('span', { class: 'settings-scope-mark' }, mark),
+      el('span', { class: 'settings-scope-name' }, name),
+      meta ? el('span', { class: 'settings-scope-count' }, meta) : null,
+      icon('chevron-down'),
+    );
+  }
+  if (scopeBanner) {
+    scopeBanner.hidden = !visible;
+    if (visible) {
+      const scopeKind = settingsHost ? 'remote' : settingsScope;
+      scopeBanner.dataset.scope = scopeKind;
+      const color = host?.color && /^#[0-9a-f]{6}$/i.test(host.color) ? host.color : '';
+      if (settingsHost && color) scopeBanner.style.setProperty('--scope-accent', color);
+      else scopeBanner.style.removeProperty('--scope-accent');
+      if (settingsHost) {
+        scopeBanner.replaceChildren(
+          el('span', { class: 'settings-scope-banner-lead' },
+            connectionMark(settingsHost),
+            el('span', { class: 'settings-scope-banner-label' }, 'Editing: ', el('strong', null, host?.name || settingsHost))),
+          el('div', { class: 'settings-scope-banner-actions' },
+            button('All machines', () => chooseScope('all'), { class: 'btn btn-small' })));
+      } else if (settingsScope === 'local') {
+        scopeBanner.replaceChildren(
+          el('span', { class: 'settings-scope-banner-lead' },
+            icon('monitor'),
+            el('span', { class: 'settings-scope-banner-label' }, 'Editing: ', el('strong', null, 'This Mac only'))),
+          el('div', { class: 'settings-scope-banner-actions' },
+            button('All machines', () => chooseScope('all'), { class: 'btn btn-small' })));
+      } else {
+        const metaText = remotes.length
+          ? `This Mac + ${remotes.length} remote${remotes.length === 1 ? '' : 's'}`
+          : 'This Mac · no remotes connected';
+        const switchBtn = el('button', { type: 'button', class: 'btn btn-small', 'aria-haspopup': 'menu',
+          onclick: () => openScopeMenu(switchBtn) }, 'Switch…', icon('chevron-down'));
+        scopeBanner.replaceChildren(
+          el('span', { class: 'settings-scope-banner-lead' },
+            icon('globe'),
+            el('span', { class: 'settings-scope-banner-label' }, 'Editing: ', el('strong', null, 'All machines')),
+            el('span', { class: 'settings-scope-banner-meta' }, metaText)),
+          el('div', { class: 'settings-scope-banner-actions' }, switchBtn));
+      }
+    }
+  }
 }
 function filterHostPages() {
   for (const nav of navButtons) nav.hidden = Boolean(settingsHost) && !HOST_PAGES.has(nav.dataset.page);
   for (const group of clearHost?.parentElement?.querySelectorAll('section') || []) group.hidden = ![...group.querySelectorAll('.side-row')].some(nav => !nav.hidden);
   if (clearHost) clearHost.hidden = !settingsHost;
-  hostFilter?.classList.toggle('active', Boolean(settingsHost));
+  updateScopeChrome();
 }
-async function chooseHost(value) {
-  if (pending || value === settingsHost) return;
-  settingsHost = value; starts.clear(); subagentDefaults.clear(); hostSettings.delete(value); hostAgents.delete(value);
-  claudeProvider = null; codexConfig = null;
+async function chooseScope(nextScope) {
+  if (pending) return;
+  const normalized = nextScope === 'local' ? 'local' : (!nextScope || nextScope === 'all') ? 'all' : nextScope;
+  const nextHost = normalized === 'all' || normalized === 'local' ? '' : normalized;
+  if (normalized === settingsScope && nextHost === settingsHost) return;
+  const hostChanged = nextHost !== settingsHost;
+  settingsScope = normalized;
+  settingsHost = nextHost;
+  if (hostChanged) {
+    starts.clear(); subagentDefaults.clear();
+    hostSettings.delete(nextHost); hostAgents.delete(nextHost);
+    claudeProvider = null; codexConfig = null;
+    providerGroups = null; pickedProviders.clear();
+  }
   filterHostPages();
   if (page && settingsHost && !HOST_PAGES.has(pageName)) show('general');
+  const reading = hostChanged ? readHostSettings(settingsHost) : null;
   for (const [key] of PAGES) draw(key);
-  try { await readHostSettings(); readModels(); } catch (error) { tell(error.message); }
-  for (const [key] of PAGES) draw(key);
-  ON_SHOW[pageName]?.();
+  if (reading) {
+    const selected = settingsHost;
+    try { await reading; } catch (error) { tell(error.message); }
+    if (selected !== settingsHost) return;
+    readModels();
+    for (const [key] of PAGES) draw(key);
+    ON_SHOW[pageName]?.();
+  }
+  if (isAllMachinesScope()) warmRemoteSettings();
+}
+async function chooseHost(value) {
+  return chooseScope(value || 'all');
 }
 poly.on('connection', () => {
-  if (settingsHost && !connectedHosts().some(item => item.id === settingsHost)) chooseHost('');
-  if (hostFilter) hostFilter.hidden = !connectedHosts().length;
+  if (settingsHost && !connectedHosts().some(item => item.id === settingsHost)) void chooseScope('all');
+  else {
+    if (!hasRemoteMachines()) { settingsScope = 'all'; settingsHost = ''; }
+    updateScopeChrome();
+    if (page && pageName !== 'connections') draw(pageName);
+    if (isAllMachinesScope()) warmRemoteSettings();
+  }
 });
 function hostSections(name, parts) {
-  if (!settingsHost || name === 'extensions') return parts;
-  const ids = new Set(['keep-awake', 'worktree-root', 'auto-delete-worktrees', 'worktrees-to-keep']);
+  if (!settingsHost || name === 'extensions' || name === 'providers') return parts;
+  const ids = new Set([
+    'projectless-folder',
+    'worktree-root',
+    'upstream-refresh',
+    'auto-delete-worktrees',
+    'worktrees-to-keep',
+    'force-push',
+    'delete-history-with-chat',
+  ]);
   const kept = name === 'agents' ? () => true : name === 'general' || name === 'git' ? row => ids.has(row.id) : () => false;
-  return parts.map(part => ({ ...part, rows: part.rows.filter(kept) })).filter(part => part.rows.length);
+  return parts.map(part => ({ ...part, rows: part.rows.filter(kept) })).filter(part => part.rows.length || part.note);
 }
 // Settings' model control is the message box's own picker (`model-picker.js` `createModelControl`), on this Mac or on the
 // machine Settings shows (`connection`), its models and efforts what that machine's agent lists, an ACP agent's own effort
@@ -3891,16 +4545,23 @@ function hostRow(status) {
   const [word, ...lines] = stateWords(status);
   const { tone, problem, busy } = machineState(status);
   const address = [status.host, status.port ? `:${status.port}` : '', status.identityFile ? ` · ${status.identityFile.split('/').pop()}` : ''].join('');
+  const lingerOff = status.state === 'connected' && status.linger?.keepsRunning === false;
+  const lingerUser = status.linger?.user
+    ? (/^[A-Za-z0-9_.-]+$/.test(status.linger.user) ? status.linger.user : `'${status.linger.user.replace(/'/g, `'\\''`)}'`)
+    : '$USER';
+  const lingerCmd = lingerOff ? `sudo loginctl enable-linger -- ${lingerUser}` : null;
   return {
     id: `connection:${status.id}`, label: status.name,
     title: el('span', { class: 'settings-host-name' }, connectionColorControl(status), status.name, el('span', { class: 'settings-host' }, address)),
-    hint: problem ? lines.filter(Boolean).join(' ') || null : null,
-    keywords: `connection ssh remote machine host server ${status.name} ${status.host} ${word}`,
+    hint: problem ? lines.filter(Boolean).join(' ') || null
+      : lingerOff ? `Background sessions may stop after SSH logout. Run: ${lingerCmd}` : null,
+    keywords: `connection ssh remote machine host server ${status.name} ${status.host} ${word}${lingerOff ? ' linger background' : ''}`,
     body: problem && status.details ? () => el('details', { class: 'settings-details' }, el('summary', null, 'Details'), el('pre', null, status.details)) : null,
     controls: () => {
       const more = el('button', { type: 'button', class: 'icon-btn', title: 'More', 'aria-label': `More for ${status.name}`, 'aria-haspopup': 'menu', onclick: () => connectionMenu(status, more) }, icon('more'));
       const state = status.state === 'off' ? null : el('span', { class: `settings-host-state ${tone === 'off' ? '' : tone}` }, busy ? el('span', { class: 'spinner' }) : el('i'), word);
-      const act = status.state === 'connected' ? button('Disconnect', event => turnOff(status, event.currentTarget))
+      const copyLinger = lingerCmd ? button('Copy command', () => navigator.clipboard.writeText(lingerCmd).then(() => tell('Copied'), error => tell(error.message))) : null;
+      const act = status.state === 'connected' ? [copyLinger, button('Disconnect', event => turnOff(status, event.currentTarget))]
         : busy ? button('Connecting', null, { disabled: true })
         : status.state === 'off' ? button('Connect', () => updateConnection(status, { on: true }))
         : [status.state === 'sign-in' ? button('Copy sign-in command', () => copySignIn(status)) : null, button('Retry', () => connectNow(status))];
@@ -4358,6 +5019,7 @@ function sectionNode(part) {
 // A page drawn again keeps the focus on the same row's control.
 function draw(name) {
   if (!page || !DRAW[name]) return;
+  closeFontPicker(false);
   const old = sections.get(name);
   const focused = old?.contains(document.activeElement) ? document.activeElement.closest('.setting')?.dataset.row : null;
   for (const dispose of disposers.get(name) || []) dispose();
@@ -4490,7 +5152,7 @@ function focusIn(line) {
   (control || search).focus({ preventScroll: true });
 }
 function onEscape(event) {
-  if (event.key !== 'Escape' || event.defaultPrevented || !page || capturing || document.querySelector('dialog[open], :popover-open')) return;
+  if (event.key !== 'Escape' || event.defaultPrevented || !page || capturing || document.querySelector('dialog[open], :popover-open:not(#toasts)')) return;
   event.preventDefault();
   const field = document.activeElement;
   if (field?.matches?.('.settings-keys-bar input') && field.value) { field.value = ''; field.dispatchEvent(new Event('input')); return; }
@@ -4498,16 +5160,25 @@ function onEscape(event) {
 }
 function close() {
   if (!page || pending > 0) return;
+  closeFontPicker(false);
   document.removeEventListener('keydown', onEscape, true);
   for (const list of disposers.values()) for (const dispose of list) dispose();
   disposers.clear();
   page.remove();
   page = null;
   notice = null;
+  scopeWrap = null;
+  scopeTrigger = null;
+  scopeBanner = null;
   capturing = null;
   sections.clear();
   runsOnNodes.clear();
   pickedProviders.clear();
+  // Never leave a disconnected remote host pinned across close/reopen.
+  if (settingsHost && !connectedHosts().some(item => item.id === settingsHost)) {
+    settingsScope = 'all';
+    settingsHost = '';
+  }
   const app = document.getElementById('shell');
   if (app) app.inert = false;
   shell.returnFocus(focusBack);
@@ -4518,18 +5189,25 @@ function close() {
 function open(name = '', row = null, back = undefined) {
   const target = typeof name === 'string' ? name : '';
   if (page) { focusIn(show(target, row)); return true; }
+  // Ensure reopening Settings never lands on a disconnected remote host (or keeps a stale remote when none exist).
+  if (!hasRemoteMachines() || (settingsHost && !connectedHosts().some(item => item.id === settingsHost))) {
+    settingsScope = 'all';
+    settingsHost = '';
+  }
   focusBack = back === undefined ? shell.focusBefore() : back;
   search = el('input', { class: 'input settings-search', type: 'search', placeholder: 'Search settings', autocomplete: 'off', 'aria-label': 'Search settings' });
   navButtons = PAGES.map(([key, label]) => el('button', { type: 'button', class: 'side-row', dataset: { page: key }, onclick: () => show(key) }, el('span', { class: 'side-label' }, label)));
   title = el('h1', { class: 'settings-title' });
   empty = el('p', { class: 'settings-empty', hidden: true }, 'No settings match');
   notice = el('div', { class: 'settings-notice', 'aria-live': 'polite' });
-  content = el('div', { class: 'settings-inner' }, title, empty);
+  scopeBanner = el('div', { class: 'settings-scope-banner', hidden: true });
+  content = el('div', { class: 'settings-inner' }, scopeBanner, title, empty);
   page = el('div', { class: `settings-page${poly.app.native ? ' native' : ''}`, role: 'region', 'aria-label': 'Settings' },
     el('nav', { class: 'settings-nav', 'aria-label': 'Settings pages' },
       el('div', { class: 'sidebar-top settings-top', 'data-drag': '' },
         el('button', { type: 'button', class: 'side-row back-row', onclick: close }, icon('chevron-left'), el('span', { class: 'side-label' }, 'Back to app'))),
-      el('div', { class: 'settings-search-row' }, search, hostPicker()), settingsNavigation()),
+      hostPicker(),
+      el('div', { class: 'settings-search-row' }, search), settingsNavigation()),
     el('div', { class: 'settings-main' }, el('div', { class: 'settings-main-top', 'data-drag': '' }), notice, el('div', { class: 'settings-content' }, content)));
   search.addEventListener('input', () => { unmark(); filter(); });
   // Pressing Enter or ArrowDown in Settings search picks the first visible matching row and focuses its control.
@@ -4562,7 +5240,10 @@ function open(name = '', row = null, back = undefined) {
   // The app behind is out of reach until Settings closes: no key or click reaches its box or its rows.
   const app = document.getElementById('shell');
   if (app) app.inert = true;
+  const readingHost = settingsHost ? readHostSettings(settingsHost) : null;
   for (const [key] of PAGES) draw(key);
+  if (readingHost) void readingHost.then(() => { if (page) { for (const [key] of PAGES) draw(key); readModels(); } }).catch(() => { if (page) for (const [key] of PAGES) draw(key); });
+  else if (isAllMachinesScope()) warmRemoteSettings();
   focusIn(show(target, row));
   return true;
 }
@@ -4656,7 +5337,10 @@ poly.on('agents', () => { if (page && pageName === 'agents') readModels(); draw(
 // refresh): its providers list read again where Settings has read it.
 poly.on('agent-lists', event => {
   const host = event?.connection || '';
-  if (!event?.agent || !KEY_AGENTS.has(event.agent) || !keyViews.has(`${host}:${event.agent}`)) return;
+  const at = `${host}:${event?.agent || ''}`;
+  if (!event?.agent || !KEY_AGENTS.has(event.agent) || !keyViews.has(at)) return;
+  // Skip immediate echo from a `POST /api/agent-keys` whose fresh response we just stored.
+  if (Date.now() - (keyViewFreshAt.get(at) || 0) < 2_000) return;
   const agent = (host === settingsHost ? hostAgentsList() : []).find(item => item.id === event.agent) || { id: event.agent };
   readAgentKeys(agent, host, true);
 });
@@ -4676,7 +5360,7 @@ poly.on('keys', () => { if (!capturing) draw('appearance'); });
 poly.on('notification-outcome', () => draw('appearance'));
 poly.on('prefs', ({ key } = {}) => {
   if (capturing) return;
-  if (key === 'send-shortcut') draw('appearance');
+  if (key === 'send-shortcut' || (!syncingAppearance && (key === 'chat-style' || key === 'css-snippets'))) draw('appearance');
   if (!syncingStatusBar && (key === 'status-bar' || key === 'status-bar.items')) draw('appearance');
   if (!syncingSidebarPref && SIDEBAR_PREF_KEYS.has(key)) draw('appearance');
 });

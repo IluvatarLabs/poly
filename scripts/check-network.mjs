@@ -60,6 +60,14 @@ const ALLOWLIST = {
     patterns: ['createServer', 'net-import'],
     reason: 'Loopback-only (127.0.0.1) backup HTTP server for `npm start`',
   },
+  'server/remote-holder.ts': {
+    patterns: ['createServer', 'net-import'],
+    reason: 'Local mode-0600 AF_UNIX socket server (zero TCP/UDP ports) for persistent remote engine holder',
+  },
+  'server/remote-bridge.ts': {
+    patterns: ['net.createConnection', 'net-import'],
+    reason: 'Local AF_UNIX socket client (zero TCP/UDP ports) from SSH stdio bridge to persistent remote engine holder',
+  },
   'src/providers.ts': {
     patterns: ['fetch('],
     reason: 'Keyless HTTPS read of OpenRouter model catalog when OpenRouter is configured for Codex',

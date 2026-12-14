@@ -11,6 +11,7 @@
 import { poly, settingsForHost, shell } from './core.js';
 import { agentMark } from './marks.js';
 import { makersOf } from './final-settings/provider-catalogue.js';
+import { chosenWord, getCliPermissions, isCliFull, isNativePermissionAgent, modeRow, onCliPermissions, permissionItems } from './final-compose/permissions.js';
 
 // Display labels for reasoning effort levels.
 export const EFFORT_WORD = { none: 'None', minimal: 'Minimal', low: 'Light', medium: 'Medium', high: 'High', xhigh: 'Extra High', max: 'Max', ultra: 'Ultra' };
@@ -28,16 +29,23 @@ export const optionName = (name, selector) => {
 // machine's (`@acp:<connection>:<agent>`, its own lists hold no project), Claude's and Codex's their project's or control's
 // scope (`<scope>:<agent>`, `scopeKey`). A list read again anywhere redraws every picker in place (`watchers`).
 const lists = new Map();
-// Per list: how to ask for it, when it last answered, the read under way, and what failed.
+// Per list: how to ask for it, when it last answered, the read under way (with when it started and whether it re-reads
+// the agent), when one last answered a re-read, and what failed.
 const listAsks = new Map();
 const listAt = new Map();
 const listReads = new Map();
+const listStarted = new Map();
+const listRefreshed = new Map();
 const listFailures = new Map();
 const watchers = new Set();
 // A list this old is read again (`refresh=1`) when a menu shows it and when the window comes back to the front, as the
 // agent's own providers and enabled models may have changed meanwhile.
 const STALE_MS = 30_000;
 const stale = key => Date.now() - (listAt.get(key) || 0) > STALE_MS;
+// A refresh within this of one under way joins it, and one within this of a refresh that answered is read as an `after`:
+// a provider connect asks twice, and the second ask must not re-run a reading the first just finished. Two seconds covers
+// that burst and stays far under `STALE_MS`, so a later refresh still reads the agent again.
+const RECENT_MS = 2_000;
 
 // ---- Makers: one naming for every surface (the model menu, its search, Settings' Manage models) -------------------------
 // A maker's slug in a gateway's model ids (OpenRouter's, as OpenCode and Kilo list them without the gateway's
@@ -109,21 +117,33 @@ const MAKER_ROWS = 10;
 const LEADING_MAKERS = new Set(['anthropic', 'deepseek', 'google', 'meta', 'mistral', 'moonshotai', 'openai', 'qwen', 'xai', 'zai']);
 const bareWord = text => String(text || '').toLowerCase().replace(/[^a-z0-9]/g, '');
 // Reads a list (`ask`: `{ agent, address, own, connection, machine }`), showing what it held meanwhile; with `refresh`, the engine
-// reads it again from the agent itself. Asks made while one is under way wait on it, but for a refresh or one `after` a
-// change the engine told of, which follow it.
-function readList(key, ask, { refresh = false, after = false } = {}) {
+// reads it again from the agent itself, unless one answered it a moment ago (then that answer); with `force` (explicit
+// user Refresh click), bypasses `RECENT_MS` deduplication both here and on the engine (`force=1`). Asks made while one is
+// under way wait on it, but for a refresh or one `after` a change the engine told of, which follow it (a non-forced
+// refresh joins one started a moment ago instead).
+function readList(key, ask, { refresh = false, after = false, force = false } = {}) {
   listAsks.set(key, ask);
   const running = listReads.get(key);
-  if (running && !refresh && !after) return running;
+  const started = listStarted.get(key);
+  const wantRefresh = refresh || force;
+  // The same connect's second refresh joins the first: one under way that itself re-reads and started just now, or one
+  // that answered just now (then as an `after`, taking the answer the engine just computed, no new reading of the agent).
+  const joining = !force && wantRefresh && Boolean(started?.refresh) && Date.now() - started.at < RECENT_MS;
+  const settled = !force && wantRefresh && !joining && Date.now() - (listRefreshed.get(key) || 0) < RECENT_MS;
+  if (running && !after && !force && (!wantRefresh || joining)) return running;
+  const willRefresh = force || (wantRefresh && !settled) || (ask.own && rereadWanted(ask.agent, ask.connection));
   const read = (async () => {
     if (running) await running.catch(() => {});
     const before = JSON.stringify(lists.get(key) ?? null);
     const hadFailure = listFailures.get(key) || null;
     try {
       // Just connected to a provider: read again (`rereadAfterConnect`); its slow second ask waits on the same reading.
-      const again = refresh || (ask.own && rereadWanted(ask.agent, ask.connection));
+      const again = force || (wantRefresh && !settled) || (ask.own && rereadWanted(ask.agent, ask.connection));
       const join = ask.address.includes('?') ? '&' : '?';
-      let data = await poly.get(again ? `${ask.address}${join}refresh=1` : ask.address);
+      const params = [];
+      if (again) params.push('refresh=1');
+      if (force) params.push('force=1');
+      let data = await poly.get(params.length ? `${ask.address}${join}${params.join('&')}` : ask.address);
       // An ACP agent's list still read (Kilo's takes 13 s): what is known now, then the list once it is read.
       const keep = answer => {
         lists.set(key, { models: Array.isArray(answer?.models) ? answer.models : [], effort: answer?.effort || null, selectors: Array.isArray(answer?.selectors) ? answer.selectors : [],
@@ -135,19 +155,28 @@ function readList(key, ask, { refresh = false, after = false } = {}) {
         data = await poly.get(`${ask.address}${join}wait=1`);
       }
       keep(data);
-      listAt.set(key, Date.now());
-      if (ask.own) rereadAnswered(ask.agent, ask.connection, data);
+      if (data?.pending) {
+        // Still reading in the engine past `WAIT_LONG_MS`: leave `listAt` stale so reopening re-checks immediately, and
+        // never stamp `listRefreshed`; `agent-lists` SSE arrives when the background read finishes.
+        listAt.delete(key);
+      } else {
+        listAt.set(key, Date.now());
+        // A successful refresh that answered: the next automatic one within `RECENT_MS` reads this answer instead.
+        if (again && !data?.error) listRefreshed.set(key, Date.now());
+      }
+      if (ask.own) rereadAnswered(ask.agent, ask.connection, data, again);
       // What failed where an ACP agent's settings list names nothing, as for a list that could not be read.
       if (data?.error && !data.models?.length) listFailures.set(key, data.error);
       else listFailures.delete(key);
     } catch (error) {
       listFailures.set(key, error.message);
     } finally {
-      if (listReads.get(key) === read) listReads.delete(key);
+      if (listReads.get(key) === read) { listReads.delete(key); listStarted.delete(key); }
       tell(key, ask.agent, JSON.stringify(lists.get(key) ?? null) !== before || (listFailures.get(key) || null) !== hadFailure);
     }
   })();
   listReads.set(key, read);
+  listStarted.set(key, { at: Date.now(), refresh: willRefresh });
   tell(key, ask.agent, false);
   return read;
 }
@@ -163,10 +192,10 @@ function tell(key, agent, changed) {
  * or those of `agent` and/or the machine `connection` names (null: this Mac), read again from the agents themselves, and
  * every agent's plan usage with them (`poly.usage.refreshEverything`, `usage.js`). Resolves once every list answered.
  */
-export function refreshLists({ agent = null, connection, usage = true } = {}) {
+export function refreshLists({ agent = null, connection, usage = true, force = usage } = {}) {
   const asked = [...listAsks].filter(([, ask]) => (!agent || ask.agent === agent) && (connection === undefined || ask.machine === (connection || null)));
   if (usage) poly.usage?.refreshEverything?.();
-  return Promise.all(asked.map(([key, ask]) => readList(key, ask, { refresh: true })));
+  return Promise.all(asked.map(([key, ask]) => readList(key, ask, { refresh: true, force })));
 }
 // Whether a list of `agent` is being read again; any agent's, without one.
 export const listsBusy = (agent = null) => [...listReads.keys()].some(key => !agent || key.endsWith(`:${agent}`));
@@ -226,37 +255,58 @@ function machineList(agent, { connection = null, own = false } = {}) {
 Object.assign(poly.models, {
   refresh: options => refreshLists(options), busy: listsBusy, provider: providerFacts, providers: providerList,
   list: (agent, where) => lists.get(machineList(agent, where).key) ?? null,
-  read: (agent, where = {}) => { const { key, ask } = machineList(agent, where); return readList(key, ask, { refresh: Boolean(where.refresh) }); },
+  read: (agent, where = {}) => { const { key, ask } = machineList(agent, where); return readList(key, ask, { refresh: Boolean(where.refresh), force: Boolean(where.force) }); },
   failure: (agent, where) => listFailures.get(machineList(agent, where).key) || null,
 });
 // A provider saved in Settings › Agents (`final-settings/provider-catalogue.js`), or connected through the agent's own
 // login: its lists read again from it, once for the page, showing what they held meanwhile.
-poly.on('provider', event => { if (event?.agent) refreshLists({ agent: event.agent, connection: event.connection ?? undefined, usage: false }); });
+poly.on('provider', event => { if (event?.agent) refreshLists({ agent: event.agent, connection: event.connection ?? undefined, usage: false, force: false }); });
 // The engine's word that an agent's lists changed on a machine (`EngineEvent` `agent-lists`: its own sign-in or
 // configuration files, a refresh, a session reporting models): each list of it read, as the engine now holds it.
 poly.on('agent-lists', event => {
   if (!event?.agent) return;
   for (const [key, ask] of listAsks) if (ask.agent === event.agent && ask.machine === (event.connection || null)) readList(key, ask, { after: true });
 });
-// Agents a provider was just connected to through their own CLI in a terminal tab (Settings' "Set up…"), whose end Poly
-// does not see: each ask of their list reads it again (`refresh=1`) until the list changes or ten minutes pass.
+// Agents a provider was just connected to or removed from: snapshot the previously cached list immediately so the first
+// refreshed read clears the entry right away instead of forcing `refresh=1` for minutes. Synchronous key saves/removes
+// (`immediate: true`, or default when `watch` is false) clear after one non-pending refreshed read; asynchronous
+// terminal/OAuth logins (`watch: true`) keep a bounded 2-minute window that clears on the first change.
 const rereads = new Map();
-export function rereadAfterConnect(agent, connection = null) {
-  rereads.set(`${connection || ''}:${agent}`, { until: Date.now() + 10 * 60_000, seen: null });
+const REREAD_WATCH_MS = 2 * 60_000;
+function listSnapshot(agent, connection = null) {
+  const current = lists.get(`@acp:${connection || ''}:${agent}`);
+  return current && !current.pending ? JSON.stringify(current.models ?? []) : null;
 }
-// Whether an ask of an agent's list reads it again; told each answer, which ends the re-reading once the list changes.
+export function rereadAfterConnect(agent, connection = null, { immediate = false, watch = false } = {}) {
+  const key = `${connection || ''}:${agent}`;
+  const seen = listSnapshot(agent, connection);
+  rereads.set(key, {
+    until: Date.now() + (watch ? REREAD_WATCH_MS : 60_000),
+    seen,
+    immediate: immediate || !watch,
+    watch: Boolean(watch),
+  });
+}
+// Whether an ask of an agent's list reads it again; told each answer, which ends the re-reading once a refreshed read
+// completes (for synchronous saves) or once the list changes (for asynchronous terminal/OAuth watches).
 export function rereadWanted(agent, connection = null) {
-  const entry = rereads.get(`${connection || ''}:${agent}`);
-  if (entry && Date.now() > entry.until) rereads.delete(`${connection || ''}:${agent}`);
-  return Boolean(entry) && Date.now() <= entry.until;
+  const key = `${connection || ''}:${agent}`;
+  const entry = rereads.get(key);
+  if (!entry) return false;
+  if (Date.now() > entry.until) { rereads.delete(key); return false; }
+  return true;
 }
-export function rereadAnswered(agent, connection, answer) {
+export function rereadAnswered(agent, connection, answer, refreshed = false) {
   const key = `${connection || ''}:${agent}`;
   const entry = rereads.get(key);
   if (!entry || answer?.pending) return;
   const words = JSON.stringify(answer?.models ?? []);
+  if (entry.seen !== null && entry.seen !== words) { rereads.delete(key); return; }
+  if (entry.immediate) {
+    if (refreshed) rereads.delete(key);
+    return;
+  }
   if (entry.seen === null) entry.seen = words;
-  else if (entry.seen !== words) rereads.delete(key);
 }
 
 // `composer` provides `selection()`, `selectModel`, `setEffort`, `setOption`, `locked()`, `off()` (e.g. disconnected
@@ -361,7 +411,7 @@ export function createPicker(view, composer, { heading = null, project: inProjec
   rail.setAttribute('aria-label', 'Agents');
   // Beside the search, the one refresh (`refreshLists`): every agent's providers and models read again from the agents
   // themselves, and every plan's usage with them; it turns while they are read, and every picker redraws in place.
-  const refreshButton = button('icon-btn picker-refresh', '', () => { refreshLists().catch(() => {}); draw(); });
+  const refreshButton = button('icon-btn picker-refresh', '', () => { refreshLists({ force: true }).catch(() => {}); draw(); });
   refreshButton.append(svg('refresh'));
   refreshButton.title = 'Refresh models and providers';
   refreshButton.setAttribute('aria-label', 'Refresh models and providers');
@@ -1109,6 +1159,7 @@ export function createPicker(view, composer, { heading = null, project: inProjec
       else {
         // What failed in its own words in the tooltip.
         if (failures.has(agent.id)) { note.textContent = 'Couldn’t load models'; note.title = failures.get(agent.id); }
+        else if (listed?.pending) note.textContent = 'Still loading…';
         if (listed?.signedIn === false) {
           // Not signed in (Antigravity's `agy models`): its own words, and its own sign-in (`poly.settings.signIn`).
           if (query) continue;
@@ -1120,10 +1171,17 @@ export function createPicker(view, composer, { heading = null, project: inProjec
         const all = rowsOf(agent).filter(row => matches(agent, row));
         rows = agentRows(agent, all);
         if (!query && all.length === 1 && !failures.has(agent.id)) {
-          // An agent without Poly's key window that has reported no model yet (each of these refuses a session signed out,
-          // so reports its models only once signed in): its own sign-in under its Default, as Antigravity's signed out.
-          if (signsIn(agent) && !reportsModels(agent.id)) rows.push(signInRow(agent));
-          else note.textContent = 'No models reported';
+          // A background probe still running in the engine past `wait=1`: show "Still loading…" with Refresh instead of
+          // falsely claiming "No models reported".
+          if (listed?.pending) {
+            const retry = button('picker-row', 'Refresh', () => { fetchModels(agent.id, { refresh: true, force: true }).catch(() => {}); draw(); });
+            retry.dataset.nav = 'true';
+            rows.push(retry);
+          } else if (signsIn(agent) && !reportsModels(agent.id)) {
+            // An agent without Poly's key window that has reported no model yet (each of these refuses a session signed out,
+            // so reports its models only once signed in): its own sign-in under its Default, as Antigravity's signed out.
+            rows.push(signInRow(agent));
+          } else note.textContent = 'No models reported';
         }
       }
       if (query && !rows.length) continue;
@@ -1433,8 +1491,16 @@ export function createPicker(view, composer, { heading = null, project: inProjec
 // scheduled tasks carry it); without, it is not.
 export function createModelControl(view) {
   const { poly, make, svg } = view;
-  return function control(host, { value, heading = null, onChange, agent: only = null, cliDefaults = null, connection = null, projectId = null, acpOptions = false, modes = false, full = false } = {}) {
+  return function control(host, { value, heading = null, onChange, agent: only = null, cliDefaults = null, connection = null, projectId = null, acpOptions = false, modes = false, nativeModes = false, speed = false, full = false, readOnly = false } = {}) {
     const conn = connection || (projectId ? shell.projectById?.(projectId)?.connection || null : null);
+    const hasSpeed = Boolean(speed);
+    const hasNativeModes = Boolean(modes && nativeModes);
+    let lockedReadOnly = Boolean(readOnly);
+    const resolveCli = typeof cliDefaults === 'function'
+      ? cliDefaults
+      : hasNativeModes
+        ? agent => getCliPermissions(poly, agent, { connection: conn, projectId })
+        : null;
     const agentsFor = () => {
       if (projectId && typeof poly.agentsOf === 'function') {
         const list = poly.agentsOf(projectId);
@@ -1459,7 +1525,15 @@ export function createModelControl(view) {
     own.isAcp = id => own.agents().find(agent => agent.id === id)?.kind === 'acp';
     own.mark = id => agentMark(id, own.agentName(id));
     const hostOrder = (conn ? settingsForHost(conn)?.order : poly.state.settings?.order) || [];
-    const normal = next => ({ agent: next?.agent || hostOrder[0] || 'claude', model: next?.model ?? null, effort: next?.effort ?? null, ...(next?.options ? { options: { ...next.options } } : {}), ...(full && next?.approval === 'full' ? { approval: 'full' } : {}) });
+    const normal = next => ({
+      agent: next?.agent || hostOrder[0] || 'claude',
+      model: next?.model ?? null,
+      effort: next?.effort ?? null,
+      ...(hasSpeed ? { speed: next?.speed ?? null } : {}),
+      ...(next?.options ? { options: { ...next.options } } : {}),
+      ...(hasNativeModes && next?.approval !== undefined ? { approval: next.approval } : full && next?.approval === 'full' ? { approval: 'full' } : {}),
+      ...(hasNativeModes && next?.plan ? { plan: true } : {}),
+    });
     const fixed = next => normal(only ? { ...next, agent: only } : next);
     let current = fixed(value);
     const node = make('div', 'model-control');
@@ -1473,13 +1547,15 @@ export function createModelControl(view) {
     const self = {
       node,
       selection: () => current,
-      ...(typeof cliDefaults === 'function' ? { cliDefaults } : {}),
+      ...(resolveCli ? { cliDefaults: resolveCli } : {}),
       acpOptions,
       locked: () => false,
       off: () => false,
       // Another agent starts on its own model and effort; another model of the same agent keeps the effort, as in a chat.
       selectModel(agent, model) {
-        current = agent === current.agent ? { ...current, model: model || null, ...(only && !model ? { effort: null } : {}) } : { agent, model: model || null, effort: null };
+        current = agent === current.agent
+          ? { ...current, model: model || null, ...(only && !model ? { effort: null } : {}) }
+          : { agent, model: model || null, effort: null, ...(hasSpeed ? { speed: null } : {}) };
         const allowed = picker.supportedEfforts(current.agent, current.model);
         if (current.effort && Array.isArray(allowed) && !allowed.includes(current.effort)) current.effort = null;
         const key = acpKey();
@@ -1496,16 +1572,20 @@ export function createModelControl(view) {
         picker.update();
         return Promise.resolve(onChange?.({ ...current }));
       },
+      ...(hasSpeed ? {
+        setSpeed(nextSpeed) {
+          current = { ...current, speed: nextSpeed || null };
+          picker.update();
+          return Promise.resolve(onChange?.({ ...current }));
+        },
+      } : {}),
       setOption: () => Promise.resolve(),
       focus: () => picker.trigger.focus(),
     };
     const picker = createPicker(own, self, { heading, project: false, only, projectId });
-    // `modes`: an ACP agent's own mode beside (OpenCode's Build or Plan), as the message box's permissions control shows it
-    // (`composer.js` `drawMode`): "Default (<its own>)" or the pick, those that run without asking in Full access's colour,
-    // picked into `options` under its selector's id; its menu the agent's modes, a divider, then Full access where the
-    // caller carries it (`full`: Compare's and a scheduled task's `approval`) and the agent's Full access is its launch setting
-    // (`AgentInfo.fullLaunch`), off in its own plan or read-only mode. Full access and a mode that runs without asking are
-    // asked once (`confirmFull`). Hidden for an agent with no modes (Claude's, Codex's and Antigravity's are the caller's).
+    // `modes`: permission/mode chip beside effort. Supports generic ACP agents' own modes (plus launch Full access when
+    // `full` is set), native agents' CLI permission/Plan modes when `nativeModes` is set, and a locked disabled `Read only`
+    // state (`readOnly` / `setReadOnly`) for Shared-folder Compare slots.
     const modeChip = modes ? make('button', 'composer-chip permissions model-control-mode') : null;
     const infoOf = () => own.agents().find(agent => agent.id === current.agent) || null;
     const fullModes = () => infoOf()?.fullModes || [];
@@ -1517,10 +1597,47 @@ export function createModelControl(view) {
     };
     const launchOn = () => launchFull() && current.approval === 'full' && !launchBarred();
     const modeWord = make('span', 'permission-word');
+    let modeChipShape = null;
     function drawModeChip() {
       if (!modeChip) return;
+      if (lockedReadOnly) {
+        modeChip.hidden = false;
+        modeChip.disabled = true;
+        modeChip.classList.add('is-locked');
+        modeChip.classList.remove('full', 'plan');
+        if (modeChipShape !== 'locked') {
+          modeChipShape = 'locked';
+          modeChip.replaceChildren(svg('lock'), modeWord);
+        }
+        if (modeWord.textContent !== 'Read only') modeWord.textContent = 'Read only';
+        modeChip.title = 'Shared folder locks every agent to its read-only mode';
+        modeChip.setAttribute('aria-label', modeChip.title);
+        return;
+      }
+      modeChip.disabled = false;
+      modeChip.classList.remove('is-locked');
+      if (modeChipShape !== 'normal') {
+        modeChipShape = 'normal';
+        modeChip.replaceChildren(svg('approval'), modeWord, svg('chevron-down'));
+      }
+      if (hasNativeModes && isNativePermissionAgent(current.agent)) {
+        const cli = resolveCli ? resolveCli(current.agent) : null;
+        const selForMode = { approval: current.approval || 'cli', plan: Boolean(current.plan) };
+        const chosenRow = modeRow(current.agent, selForMode, cli);
+        const word = chosenWord(current.agent, selForMode, cli);
+        const label = current.agent === 'codex' && selForMode.plan ? `${word} · Plan` : word;
+        const shownFull = chosenRow?.value === 'full' || (!chosenRow && selForMode.approval === 'cli' && isCliFull(cli));
+        modeChip.hidden = false;
+        if (modeWord.textContent !== label) modeWord.textContent = label;
+        modeChip.classList.toggle('full', shownFull);
+        modeChip.classList.toggle('plan', chosenRow?.value === 'plan' || (current.agent === 'codex' && Boolean(selForMode.plan)));
+        modeChip.title = `Permissions: ${label}`;
+        modeChip.setAttribute('aria-label', modeChip.title);
+        return;
+      }
       const mode = acpOptions ? picker.acpMode(current.agent, []) : null;
       modeChip.hidden = !mode;
+      modeChip.classList.remove('plan');
       if (!mode) return;
       const picked = current.options?.[mode.selector.id] || null;
       const words = `${mode.words(picked).chosen}${launchOn() ? ' · Full access' : ''}`;
@@ -1533,8 +1650,29 @@ export function createModelControl(view) {
     if (modeChip) {
       modeChip.type = 'button';
       modeChip.setAttribute('aria-haspopup', 'menu');
-      modeChip.append(svg('approval'), modeWord, svg('chevron-down'));
       modeChip.addEventListener('click', () => {
+        if (lockedReadOnly) return;
+        if (hasNativeModes && isNativePermissionAgent(current.agent)) {
+          const agent = current.agent;
+          const cli = resolveCli ? resolveCli(agent) : null;
+          const selForMode = { approval: current.approval || 'cli', plan: Boolean(current.plan) };
+          const autoModel = agent === 'claude' ? picker.autoMode(agent, current.model) : null;
+          poly.ui.menu(modeChip, permissionItems(agent, selForMode, {
+            cli,
+            agentName: own.agentName(agent),
+            fullShown: true,
+            autoModel,
+            pick: async patch => {
+              if (patch.approval === 'full' && current.approval !== 'full' && !(await confirmFull(own.agentName(agent)))) return;
+              if (current.agent !== agent) return;
+              const next = { ...current, ...patch };
+              if (!next.plan) delete next.plan;
+              current = next;
+              changed();
+            },
+          }));
+          return;
+        }
         const mode = picker.acpMode(current.agent, []);
         if (!mode) return;
         const picked = current.options?.[mode.selector.id] || null;
@@ -1564,14 +1702,21 @@ export function createModelControl(view) {
     }
     const update = picker.update;
     picker.update = () => { update(); drawModeChip(); };
-    // Its modes arrive with the agent's list (`lists`).
+    // Its modes arrive with the agent's list (`lists`) or CLI default-permissions read (`onCliPermissions`).
     const offLists = modeChip ? poly.on('lists', drawModeChip) : null;
+    const offCli = hasNativeModes ? onCliPermissions(() => picker.update()) : null;
     node.append(picker.trigger, picker.effort, ...(modeChip ? [modeChip] : []));
     host.append(node);
     picker.update();
     return {
       set(next) { current = fixed(next); picker.update(); },
-      dispose() { offLists?.(); picker.dispose(); node.remove(); },
+      setReadOnly(next) {
+        const flag = Boolean(next);
+        if (flag === lockedReadOnly) return;
+        lockedReadOnly = flag;
+        drawModeChip();
+      },
+      dispose() { offLists?.(); offCli?.(); picker.dispose(); node.remove(); },
     };
   };
 }

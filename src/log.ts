@@ -1,4 +1,4 @@
-// The files Poly keeps: each chat's log, one JSON record per line, appended whole and synced; and the small
+// The files Poly keeps: each chat's log, one JSON record per line, appended whole and synced in groups; and the small
 // JSON files of the data folder, replaced atomically.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -10,6 +10,7 @@ const CHUNK = 64 * 1024;
 const gzipped = (bytes: Buffer) => bytes[0] === 0x1f && bytes[1] === 0x8b;
 export const decodeLog = (bytes: Buffer): Buffer => gzipped(bytes) ? gunzipSync(bytes) : bytes;
 function compressed(file: string): boolean {
+  flushLog(file);
   let fd: number;
   try { fd = fs.openSync(file, 'r'); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; }
   try { const head = Buffer.alloc(2); fs.readSync(fd, head, 0, 2, 0); return gzipped(head); }
@@ -21,12 +22,114 @@ function replaceLog(file: string, bytes: Buffer): void {
   try { fs.writeFileSync(fd, bytes); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
   fs.renameSync(temporary, file);
 }
+
+// ---- Group commit ------------------------------------------------------------------------------------------------
+// A record is written as it comes, so the OS holds it even if the process dies, but it is synced in groups: one fsync
+// per log every `SYNC_DELAY`, and one at once before any read of the log or the end of the process.
+
+/** How long a written record may wait for its fsync: a power loss can lose this much, a process crash nothing. */
+const SYNC_DELAY = 100;
+
+/** One log's open append file: the fd kept between records, and whether written bytes still wait for their fsync. */
+interface Appending { fd: number; unsynced: boolean; timer: NodeJS.Timeout | null; closed: boolean }
+const appending = new Map<string, Appending>();
+const keyOf = (file: string): string => path.resolve(file);
+
+function opened(file: string): Appending {
+  const entry: Appending = { fd: fs.openSync(file, 'a', 0o600), unsynced: false, timer: null, closed: false };
+  appending.set(keyOf(file), entry);
+  return entry;
+}
+
+/** Forgets a log and closes its fd: nothing is kept for it any more (so hundreds of chats hold no hundreds of fds). */
+function closed(file: string, entry: Appending): void {
+  if (entry.closed) return;
+  entry.closed = true;
+  if (entry.timer) { clearTimeout(entry.timer); entry.timer = null; }
+  if (appending.get(keyOf(file)) === entry) appending.delete(keyOf(file));
+  try { fs.closeSync(entry.fd); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EBADF') {
+      console.error(`Poly could not close the chat log ${file}: ${(error as Error).message}`);
+    }
+  }
+}
+
+/** Syncs written bytes; transient failures retry on the next tick, while invalid/missing fds stop retrying and close. */
+function syncOut(file: string, entry: Appending): Error | null {
+  if (!entry.unsynced) return null;
+  try { fs.fsyncSync(entry.fd); entry.unsynced = false; return null; }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    console.error(`Poly could not sync the chat log ${file}: ${(error as Error).message}`);
+    if (code === 'EBADF' || code === 'ENOENT') {
+      entry.unsynced = false;
+      closed(file, entry);
+    }
+    return error as Error;
+  }
+}
+
+/** The next try, `SYNC_DELAY` on, for bytes that still wait to be synced; it does not hold the process. */
+function retryLater(file: string, entry: Appending): void {
+  if (entry.timer || entry.closed) return;
+  entry.timer = setTimeout(() => {
+    entry.timer = null;
+    syncOut(file, entry);
+    if (entry.unsynced && !entry.closed) retryLater(file, entry);
+    else closed(file, entry);
+  }, SYNC_DELAY);
+  entry.timer.unref();
+}
+
+/**
+ * Syncs everything written for a log and closes its fd once synced: a failed fsync is reported and retried unless
+ * the fd is invalid or gone, the bytes being readable from the OS page cache all the same.
+ */
+export function flushLog(file: string): void {
+  const entry = appending.get(keyOf(file));
+  if (!entry) return;
+  syncOut(file, entry);
+  if (entry.unsynced && !entry.closed) retryLater(file, entry);
+  else closed(file, entry);
+}
+
+/** Syncs and unconditionally closes a log's open fd (before renaming, deleting, or rewriting the file). */
+export function closeLog(file: string): void {
+  const entry = appending.get(keyOf(file));
+  if (!entry) return;
+  syncOut(file, entry);
+  closed(file, entry);
+}
+
+/** Syncs and closes every open chat log fd (on engine shutdown). */
+export function flushAllLogs(): void {
+  for (const [file, entry] of [...appending]) {
+    syncOut(file, entry);
+    closed(file, entry);
+  }
+}
+
+// What waits when Poly ends: each open log synced and closed, a failed one reported and left to the OS.
+process.on('exit', () => {
+  flushAllLogs();
+});
+
 /**
  * Decompress a legacy compressed log back into plain JSONL lines before appending or handing its path to an external
- * reader (`@` chat mention, Copy chat log path). New logs are always stored uncompressed; legacy compressed logs remain
- * readable (`decodeLog`, `scanLog`) and are expanded on demand here.
+ * reader (`@` chat mention, Copy chat log path). What waits to be written for it is written first. New logs are always
+ * stored uncompressed; legacy compressed logs remain readable (`decodeLog`, `scanLog`) and are expanded on demand here.
  */
 export function expandLog(file: string): void {
+  flushLog(file);
+  expand(file);
+}
+
+/**
+ * `expandLog`'s work, for a caller that has just flushed: a log with records kept for it is already plain, since only
+ * plain lines are kept and a compressed log is expanded before its first one (`appendRecord`).
+ */
+function expand(file: string): void {
+  if (appending.has(keyOf(file))) return;
   if (compressed(file)) replaceLog(file, decodeLog(fs.readFileSync(file)));
 }
 
@@ -35,6 +138,7 @@ export function expandLog(file: string): void {
  * is a complete record and is removed when it is not.
  */
 function repair(file: string): void {
+  flushLog(file);
   if (compressed(file)) return;
   const fd = fs.openSync(file, 'r+');
   try {
@@ -67,6 +171,7 @@ function repair(file: string): void {
 
 /** Reads a chat's log whole, its torn last line repaired first. */
 export function readLog(file: string): LogRecord[] {
+  flushLog(file);
   repair(file);
   const lines = decodeLog(fs.readFileSync(file)).toString('utf8').split('\n').filter(Boolean);
   return lines.map((line, index) => {
@@ -97,6 +202,7 @@ export function parseLine(file: string, line: Buffer): LogRecord {
  * rest of the file is not read. The torn last line is repaired first. Returns the file's size.
  */
 export function scanLog(file: string, from: 'start' | 'end', visit: (line: Buffer, end: number) => boolean): number {
+  flushLog(file);
   repair(file);
   if (compressed(file)) {
     if (from === 'start') {
@@ -173,30 +279,37 @@ export function scanLog(file: string, from: 'start' | 'end', visit: (line: Buffe
 }
 
 /**
- * Appends one record: all its bytes or none, then fsync. A failed write is cut back off, so the next one starts clean.
- * Returns the log's size after it.
+ * Appends one record: its bytes written synchronously as it comes, its fsync batched in a group (see Group commit),
+ * so a power loss can lose the last records while a process crash loses none. A failed write truncates any partial
+ * bytes back to `start` and throws immediately without buffering or retrying the rejected record. Returns the log's
+ * size after the append.
  */
 export function appendRecord(file: string, record: LogRecord): number {
-  expandLog(file);
+  expand(file);
   expandMentioned(file, record);
-  const fd = fs.openSync(file, 'a', 0o600);
+  const entry = appending.get(keyOf(file)) ?? opened(file);
+  const line = Buffer.from(`${JSON.stringify(record)}\n`);
+  let start = -1;
+  let written = 0;
   try {
-    const start = fs.fstatSync(fd).size;
-    try {
-      const bytes = Buffer.from(`${JSON.stringify(record)}\n`);
-      for (let offset = 0; offset < bytes.length;) {
-        const written = fs.writeSync(fd, bytes, offset, bytes.length - offset);
-        if (!written) throw new Error('The chat log write made no progress.');
-        offset += written;
-      }
-      fs.fsyncSync(fd);
-      return start + bytes.length;
-    } catch (error) {
-      try { fs.truncateSync(file, start); } catch { /* The original error is the one to report. */ }
-      throw error;
+    start = fs.fstatSync(entry.fd).size;
+    while (written < line.length) {
+      const count = fs.writeSync(entry.fd, line, written, line.length - written);
+      if (!count) throw new Error('The chat log write made no progress.');
+      written += count;
     }
-  } finally {
-    fs.closeSync(fd);
+    entry.unsynced = true;
+    retryLater(file, entry);
+    return start + line.length;
+  } catch (error) {
+    if (start >= 0 && written > 0) {
+      try { fs.ftruncateSync(entry.fd, start); } catch { /* The original error is the one to report. */ }
+    }
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'EBADF' || code === 'ENOENT' || !entry.unsynced) closed(file, entry);
+    else retryLater(file, entry);
+    console.error(`Poly could not write the chat log ${file}: ${(error as Error).message}`);
+    throw error;
   }
 }
 
@@ -218,7 +331,8 @@ export function expandMentioned(file: string, record: LogRecord): void {
  * them or none, written in pieces of a few MiB, then one fsync. Returns the log's size after them.
  */
 export function appendLines(file: string, lines: readonly string[]): number {
-  expandLog(file);
+  closeLog(file);
+  expand(file);
   const fd = fs.openSync(file, 'a', 0o600);
   try {
     const start = fs.fstatSync(fd).size;

@@ -328,6 +328,7 @@ const AGENT_ALIASES: Record<string, string> = {
   omp: 'omp', 'oh-my-pi': 'omp',
   'gitlab-duo': 'gitlab-duo',
   cortex: 'cortex-code', 'cortex-code': 'cortex-code',
+  freehand: 'freehand',
   gemini: 'gemini',
   amp: 'amp',
 };
@@ -796,6 +797,10 @@ class ShellTerminals implements Terminals {
 
   busy(chatId?: string): number {
     return [...this.shells.values()].filter(shell => (chatId === undefined || shell.chat === chatId) && this.running(shell) !== null).length;
+  }
+
+  liveCount(): number {
+    return [...this.shells.values()].filter(shell => shell.pty !== null && shell.exited === null).length;
   }
 
   // Ends each of the chat's shells, and waits for those whose tabs were closed earlier, as `endAll` waits.

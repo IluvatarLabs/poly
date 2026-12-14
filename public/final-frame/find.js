@@ -96,9 +96,29 @@ export function createFind(view) {
       if (node.tagName === 'DETAILS' && !node.open) node.open = true;
       if (node.hidden) node.hidden = false;
     }
-    const box = range.getBoundingClientRect();
-    const frame = view.scroller.getBoundingClientRect();
-    if (box.top < frame.top || box.bottom > frame.bottom) view.scroller.scrollTop += box.top - frame.top - (frame.height - box.height) / 2;
+    // Walk scrollable ancestors from innermost to `view.scroller`, centering vertically and horizontally through any
+    // nested scrollports (code blocks, wide tables, bounded tool output) as well as the main conversation scroller.
+    const start = range.startContainer.nodeType === Node.ELEMENT_NODE ? range.startContainer : range.startContainer.parentElement;
+    for (let node = start; node; node = node.parentElement) {
+      const style = getComputedStyle(node);
+      const canY = (node === view.scroller || /auto|scroll/.test(style.overflowY)) && node.scrollHeight > node.clientHeight + 1;
+      const canX = (node === view.scroller || /auto|scroll/.test(style.overflowX)) && node.scrollWidth > node.clientWidth + 1;
+      if (canY || canX) {
+        const box = range.getClientRects()[0] || range.getBoundingClientRect();
+        const frame = node.getBoundingClientRect();
+        if (canY) {
+          const top = frame.top + node.clientTop;
+          const bottom = top + node.clientHeight;
+          if (box.top < top || box.bottom > bottom) node.scrollTop += box.top - top - (node.clientHeight - box.height) / 2;
+        }
+        if (canX) {
+          const left = frame.left + node.clientLeft;
+          const right = left + node.clientWidth;
+          if (box.left < left || box.right > right) node.scrollLeft += box.left - left - (node.clientWidth - box.width) / 2;
+        }
+      }
+      if (node === view.scroller) break;
+    }
   }
   function nearestToView() {
     const top = view.scroller.getBoundingClientRect().top;

@@ -3,6 +3,30 @@
 All notable changes to Poly are documented in this file.
 Poly follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+## [0.3.8] - 2026-12-14
+
+### Added
+- **Chat style (`Bubbles`, `Plain`, `Terminal`).** Settings › Appearance & Keys › Chat style (and `⌘K` `Chat Style: …`) switches conversation rendering between the default right-aligned bubbles, a bubble-free full-width stream with turn hairlines (`Plain`), and a monospace TUI-inspired layout with a tinted `❯` prompt band and square composer (`Terminal`) without changing theme colour tokens.
+- **CSS snippets (`~/.poly/snippets/`).** Settings › Appearance & Keys › CSS snippets follows Obsidian's snippets convention with **Open folder** (creating the folder and seeding an `AGENTS.md` contract of stable tokens and selectors), per-file live toggles, **Reload** without restarting, and `⌘K` **Disable CSS Snippets** / **Reload CSS Snippets** (plus `?no-snippets=1` safe mode).
+- **Searchable installed font pickers.** UI, Content, Code, and Terminal font fields keep free-text stack entry and add a searchable picker populated from macOS installed font families (`NSFontManager`) with live typeface previews (falling back to curated presets in the browser backup).
+- **Settings machine scope and multi-machine sync.** When SSH machines are configured, Settings adds a sidebar scope selector (**All machines**, **This Mac**, or any connected host) and a persistent **Editing:** header banner. Shared settings (agent order, start defaults, hidden agents/models, custom harnesses, tags, limit handling, worktree retention, and history cleanup) sync automatically to connected remotes while respecting per-machine overrides (**Reset to shared** / **Push to all**), machine-local paths gain **Apply to all**, and Settings › Providers now renders cleanly for remote hosts.
+- **Compare v2.** Multi-agent Compare adds default-on broadcast follow-ups (`⇧⌘⏎` one-shot invert), a composer-parity setup dialog with image and remote file uploads, **Compare from here** on completed replies, and clean diff refresh on save.
+- **Durable remote SSH engine.** Remote machines run a detached holder process over a local Unix socket (`systemd-run --user` on Linux where available) so running turns survive SSH drops, laptop sleep, and app quit, with wake-watch reconnection, numbered event replay, and idempotent send recovery.
+- **Managed worktree cleanup, JSON Tree viewer, and Freehand agent.** Settings › Git & Worktrees detects merged, squash-merged, and conflicted managed worktrees with 1-click **Clean up N merged**; `.json`, `.jsonl`, and `.ndjson` files open in a lazy collapsible Tree viewer (`⇧⌘V`, configurable in Settings › General › File viewers); blocking approval cards guard against accidental clicks during arrival or card shifts; and Freehand joins the built-in ACP roster.
+
+### Changed
+- **Deprecate Cursor CLI harness in favor of Grok Build.** Removed the deprecated Cursor CLI entry from the agent roster (keeping Cursor IDE "Open in" integration and historical chat marks intact) and surfaced Grok Build in onboarding.
+- **Faster ACP streaming, model refresh, and OpenCode/Pi reliability.** Chat logs write immediately with 100 ms grouped `fsync` (flushed before reads, delete/discard, and exit), ACP tool diffs defer Myers diffing to call completion with per-path caching and O(N) whole-file patches for Undo/Reapply, worker IPC coalesces rapid text/thought chunks (16 ms), live chat polling caches log derivation by sequence number, OpenCode 2.x key reads reuse a single temporary server instead of booting two, explicit Refresh clicks bypass burst deduplication (`force=1`), slow `wait=1` model reads cap at 30 s and push `agent-lists` SSE when settled, and Pi surfaces empty-model stderr notices cleanly.
+- **OpenCode 2.5+ and cross-harness sub-agent parity.** Handles OpenCode 2.5.1's `opencode/session/child_update` lifecycle and streaming updates, reports live `'waiting'` state when a child holds a permission request, preserves sub-agent tabs across pending-to-session ID promotion, supports offline OpenCode/Kilo sub-agent transcript reading and **Open in terminal**, and includes Antigravity in batch **Stop all sub-agents**.
+- **Broken CLI shim fallback.** Skips broken `asdf`/`mise` shims automatically when a working binary exists elsewhere on `PATH`.
+
+### Fixed
+- **Computer Use stale stop-flag lock across turns.** Stopping Computer Use (`Stopped by user` or Esc kill switch) no longer permanently blocks subsequent user turns: sending a new human message in Poly atomically clears a stale `killed` lock while preserving manual Pause/Takeover states and keeping the `LOCAL_PEERPID` guard so agents can never un-kill themselves.
+- **Computer Use Open/Save panel regression.** Powerbox Open/Save dialogs are no longer globally denied while retaining per-host deny-list enforcement and the global Secure Event Input guard.
+- **File paths with whitespace, `.html/` trailing slashes, and remote PDF links.** Dropped, picked, and SSH-uploaded paths containing spaces or parentheses are backtick-quoted on insert (including in Compare), plain-text/quoted/percent-encoded links render as single clickable file links without splitting at spaces or swallowing surrounding prose, trailing slashes or subpaths after `.html`/`.htm` open as HTML files instead of broken directories across chat/files/terminals, and `Browser.swift` canonicalizes local and remote `.html/` URLs cleanly without directory redirect loops.
+
 ## [0.3.7] - 2026-12-14
 
 ### Added

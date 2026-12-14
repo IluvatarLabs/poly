@@ -21,6 +21,8 @@ export interface GitResult { status: number | null; stdout: Buffer; stderr: stri
 type Run = (args: string[], extra?: string[]) => Promise<GitResult>;
 
 const SAFE = ['--no-pager', '--literal-pathspecs', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false'];
+// Same read-only Git flags without `--literal-pathspecs` so callers may pass pathspec magic such as `:(exclude,literal)`.
+const SAFE_MAGIC = SAFE.filter(flag => flag !== '--literal-pathspecs');
 // Nothing a read runs waits for a terminal either: no credential prompt, pager or editor.
 const ISOLATED = { GIT_OPTIONAL_LOCKS: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_PAGER: 'cat', GIT_TERMINAL_PROMPT: '0', GIT_EDITOR: 'true' };
 // How much of a refusal's output reaches the user, from its end.
@@ -116,7 +118,7 @@ async function repository(run: Run): Promise<string | null> {
 }
 
 // Status and diff can run configured attribute filters; each one found is switched off for this read.
-async function filterOverrides(run: Run): Promise<{ overrides: string[]; error?: undefined } | { error: string; overrides?: undefined }> {
+export async function filterOverrides(run: Run): Promise<{ overrides: string[]; error?: undefined } | { error: string; overrides?: undefined }> {
   const listed = await run(['config', '--null', '--name-only', '--get-regexp', '^filter\\..*\\.(clean|smudge|process|required)$']);
   if (listed.failed || ![0, 1].includes(listed.status ?? -1)) return { error: 'Could not inspect Git filter settings safely.' };
   const overrides: string[] = [];
@@ -230,14 +232,28 @@ async function treeOf(folderPath: string): Promise<string | null> {
       fs.copyFileSync(own, index);
       fs.utimesSync(index, time, time);
     }
+    const root = path.resolve(folderPath);
     const env = { ...process.env, ...ISOLATED, GIT_INDEX_FILE: index };
     const config = ['-c', 'core.splitIndex=false', '-c', 'splitIndex.sharedIndexExpire=never', ...filters.overrides];
-    for (const args of [['add', '-A'], ['write-tree']]) {
-      const result = await exec(gitExecutable(), path.resolve(folderPath), [...SAFE, ...config, ...args], env, { timeout: 60_000 });
-      if (result.status !== 0) throw refusal(result);
-      if (args[0] === 'write-tree') return text(result).trim() || null;
+    // An untracked nested Git repo with no commits yet cannot be added as a gitlink and makes `git add -A` fail;
+    // detect any such unborn nested repos (`ls-files --others` lists nested repos with a trailing `/`) and exclude them.
+    const listed = await exec(gitExecutable(), root, [...SAFE, ...config, 'ls-files', '--others', '--exclude-standard', '-z'], env, { timeout: 60_000, maxBuffer: 8 * 1024 * 1024 });
+    const nested = listed.status === 0 ? text(listed).split('\0').filter(entry => entry.endsWith('/')) : [];
+    const unborn: string[] = [];
+    if (nested.length) {
+      const nestedEnv: NodeJS.ProcessEnv = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))), ...ISOLATED };
+      for (const entry of nested) {
+        const head = await exec(gitExecutable(), path.join(root, entry), [...SAFE, 'rev-parse', '--verify', '-q', 'HEAD'], nestedEnv, { timeout: 10_000 });
+        if (head.status !== 0) unborn.push(entry);
+      }
     }
-    return null;
+    const add = unborn.length
+      ? await exec(gitExecutable(), root, [...SAFE_MAGIC, ...config, 'add', '-A', '--', '.', ...unborn.map(entry => `:(exclude,literal)${entry.replace(/\/+$/, '')}`)], { ...env, GIT_LITERAL_PATHSPECS: '0' }, { timeout: 60_000 })
+      : await exec(gitExecutable(), root, [...SAFE, ...config, 'add', '-A', '--', '.'], env, { timeout: 60_000 });
+    if (add.status !== 0) throw refusal(add);
+    const written = await exec(gitExecutable(), root, [...SAFE, ...config, 'write-tree'], env, { timeout: 60_000 });
+    if (written.status !== 0) throw refusal(written);
+    return text(written).trim() || null;
   } finally {
     fs.rmSync(scratch, { recursive: true, force: true });
   }

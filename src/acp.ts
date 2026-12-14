@@ -753,11 +753,13 @@ interface PermissionOption { optionId: string; name: string; kind: string; _meta
  * What Poly sends in `initialize`, and as whom (`initialization.mdx`). It can run an agent's own sign-in in a terminal tab
  * (`AgentInfo.signIn`): the protocol's `auth.terminal` (`authentication.mdx`, "Terminal authentication"), and Zed's
  * `_meta["terminal-auth"]`, for which OpenCode, Kilo and pi-acp name their login command (OpenCode 1.19.6
- * `acp/service.ts:102-110`; pi-acp `src/acp/agent.ts:300-302`).
+ * `acp/service.ts:102-110`; pi-acp `src/acp/agent.ts:300-302`). `_meta["opencode/child-session-updates"]` is the opt-in
+ * OpenCode 2.5.1's ACP server checks before it emits child-session lifecycle and streaming updates on
+ * `opencode/session/child_update` notifications instead of `session/update` (verified in OpenCode 2.5.1).
  */
 const ACP_INIT_PARAMS = {
   protocolVersion: 1,
-  clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false, auth: { terminal: true }, _meta: { 'terminal-auth': true } },
+  clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false, auth: { terminal: true }, _meta: { 'terminal-auth': true, 'opencode/child-session-updates': true } },
   clientInfo: CLIENT_INFO,
 };
 
@@ -902,19 +904,24 @@ class AcpClient extends EventEmitter {
         failOversized();
         return;
       }
-      this.buffered += chunk;
+      const buf = this.buffered + chunk;
+      this.buffered = '';
+      let start = 0;
       let newline: number;
-      while (!this.closed && current() && (newline = this.buffered.indexOf('\n')) !== -1) {
-        const line = this.buffered.slice(0, newline);
-        this.buffered = this.buffered.slice(newline + 1);
+      while (!this.closed && current() && (newline = buf.indexOf('\n', start)) !== -1) {
+        const line = buf.slice(start, newline);
+        start = newline + 1;
         if (line.length * 3 > MAX_FRAME_BYTES && Buffer.byteLength(line, 'utf8') > MAX_FRAME_BYTES) {
           failOversized();
           return;
         }
         receive(line);
       }
-      bufferedBytes = this.buffered ? Buffer.byteLength(this.buffered, 'utf8') : 0;
-      if (!this.closed && current() && bufferedBytes > MAX_FRAME_BYTES) failOversized();
+      if (!this.closed && current()) {
+        this.buffered = start < buf.length ? buf.slice(start) : '';
+        bufferedBytes = this.buffered ? Buffer.byteLength(this.buffered, 'utf8') : 0;
+        if (bufferedBytes > MAX_FRAME_BYTES) failOversized();
+      }
     });
     child.stdout.on('end', () => {
       if (!current()) return;
@@ -1455,6 +1462,10 @@ const noBackgroundWork = async (): Promise<never> => {
 
 /** Idle settle window for autonomous ACP turns (e.g. plugin continuations or background wakes with no client `session/prompt`). */
 const AUTONOMOUS_SETTLE_MS = 2_500;
+/** Stale silence threshold for suppressed meta-tools (`todowrite`, `task`, `background_task`) blocking autonomous settle with no active child or permission. */
+const AUTONOMOUS_META_STALE_MS = 15_000;
+/** Conservative stale silence threshold (5 min) so an autonomous turn whose tool or foreground sub-agent lost its terminal event cannot wedge forever. */
+const AUTONOMOUS_STALE_MS = 300_000;
 /** Brief suppression window after user-cancelling an autonomous turn so late in-flight frames do not spawn a second turn. */
 const AUTONOMOUS_CANCEL_QUIET_MS = 1_500;
 /** Substantive ACP session updates that signal an autonomous turn is active when no client `session/prompt` is running. */
@@ -1465,9 +1476,21 @@ const OC_SUBAGENT_TOOLS = new Set(['task', 'delegate_task', 'background_task']);
 const OC_SUBAGENT_FOLLOWUP_TOOLS = new Set(['background_output', 'task_output', 'background_cancel']);
 /** Minimum interval between `session/load` polls for a running OpenCode / Kilo child session without live child updates. */
 const OC_CHILD_READ_THROTTLE_MS = 4_000;
+/** How long a `subagent` ask waits on a child-session read before it falls back; the read itself keeps going and fills the cache. */
+const OC_CHILD_READ_WAIT_MS = 10_000;
 
 function isOpenCodeSubagentAgent(agent: string): boolean {
   return agent === 'opencode' || agent === 'kilo';
+}
+
+function formatOcChildError(error: unknown): string | null {
+  if (typeof error === 'string' && error.trim()) return error.trim();
+  if (!error || typeof error !== 'object') return null;
+  const obj = error as { message?: unknown; name?: unknown; data?: { message?: unknown } | null; error?: { message?: unknown } | null };
+  for (const candidate of [obj.message, obj.data?.message, obj.error?.message, obj.name]) {
+    if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
+  }
+  return null;
 }
 
 function sanitizeChildSessionId(raw: unknown, parentSessionId: string | null): string | null {
@@ -1673,8 +1696,11 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
   let handover: Promise<void> | null = null;
   let pendingPermissions = 0;
   let steerSerial: Promise<void> = Promise.resolve();
-  /** Parent-session tool calls that are currently pending or in progress (pauses autonomous turn settle). */
-  const openTools = new Set<string>();
+  /** Parent-session tool calls currently pending or in progress, keyed by toolCallId -> last update timestamp (pauses autonomous turn settle). */
+  const openTools = new Map<string, number>();
+  /** Active pending permission request count per child session ID (drives live `'waiting'` state). */
+  const waitingSubIds = new Map<string, number>();
+  const subWaiting = (id: string): boolean => (waitingSubIds.get(id) ?? 0) > 0;
   /** Set once `initialize` answers, used by `readOcSubagent` to know whether `session/load` or `session/resume` is offered. */
   let sessionCanLoadOrResume = false;
   // Text chunks streamed in the current segment of the turn, so Antigravity fatal notice lines are detected on `end_turn`.
@@ -1802,7 +1828,7 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
       .filter(sub => !sub.reportedEnd)
       .map(sub => ({
         id: sub.id, kind: 'agent', title: sub.role || sub.typeName || sub.id.slice(0, 8),
-        cwd: sub.workspace ?? config.workspace, sub: null, state: 'running',
+        cwd: sub.workspace ?? config.workspace, sub: null, state: subWaiting(sub.id) ? 'waiting' : 'running',
         stoppable: true, output: false,
         type: sub.typeName, task: sub.task, startedAt: sub.startedAt,
         tools: sub.tools, tokens: sub.tokens, latest: sub.latest, canMessage: true,
@@ -1822,7 +1848,7 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     }
   };
 
-  // Live OpenCode / Kilo sub-agent tracking (`task`, `delegate_task`, `background_task` + optional child-session updates).
+  // Live OpenCode / Kilo sub-agent tracking (`task`, `delegate_task`, `background_task` + `opencode/session/child_update` / child-session updates).
   interface PendingOcSpawn {
     toolCallId: string;
     toolName: string;
@@ -1832,10 +1858,12 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     model: string | null;
     background: boolean;
     startedAt: string;
+    updatedAt: number;
   }
   interface TrackedOcSub {
     id: string;
     toolCallId: string | null;
+    pendingId: string | null;
     title: string;
     typeName: string | null;
     task: string | null;
@@ -1843,6 +1871,7 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     background: boolean;
     startedAt: string;
     endedAt: string | null;
+    lastActivityAt: number;
     state: TaskInfo['state'];
     tools: number | null;
     tokens: number | null;
@@ -1857,27 +1886,73 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     cachedRead: { at: number; final: boolean; records: SubagentRecord[] } | null;
   }
   const ocTaskCalls = new Map<string, string>();
+  const ocBackgroundCalls = new Set<string>();
   const ocFollowupCalls = new Map<string, string>();
   const ocPending = new Map<string, PendingOcSpawn>();
   const ocSubs = new Map<string, TrackedOcSub>();
   const ocCallToSub = new Map<string, string>();
+  const ocAliases = new Map<string, string>();
+  const resolveOcSubId = (id: string): string => ocAliases.get(id) ?? ocCallToSub.get(id) ?? id;
   let lastOcTasksJson = '[]';
   let ocUserChunkBuf = '';
 
-  // Autonomous turn settlement only waits on foreground OpenCode/Kilo sub-agents (and pending spawns); background
-  // sub-agents remain tracked in `ocSubs` / `callbacks.tasks` so `holdsWork(proc)` still protects them from reaping.
-  const hasRunningOcSubagents = (): boolean => {
+  const isSuppressedMetaTool = (id: string): boolean => todoCalls.has(id) || agySteps.has(id) || ocTaskCalls.has(id);
+  const hasActiveOpenTools = (now = Date.now()): boolean => {
+    if (openTools.size === 0) return false;
+    let allMeta = true;
+    let newest = 0;
+    for (const [id, at] of openTools) {
+      if (!isSuppressedMetaTool(id)) allMeta = false;
+      if (at > newest) newest = at;
+    }
+    return now - newest < (allMeta ? AUTONOMOUS_META_STALE_MS : AUTONOMOUS_STALE_MS);
+  };
+  // Autonomous turn settlement only waits on foreground OpenCode/Kilo sub-agents (and non-background pending spawns);
+  // background sub-agents remain tracked in `ocSubs` / `callbacks.tasks` so `holdsWork(proc)` still protects them from reaping.
+  const hasRunningOcSubagents = (now = Date.now()): boolean => {
     if (!isOpenCodeLike) return false;
-    if (ocPending.size > 0) return true;
-    for (const sub of ocSubs.values()) if (!sub.background && !sub.reportedEnd) return true;
+    for (const pending of ocPending.values()) {
+      if (!pending.background && now - pending.updatedAt < AUTONOMOUS_STALE_MS) return true;
+    }
+    for (const sub of ocSubs.values()) {
+      if (!sub.background && !sub.reportedEnd && (subWaiting(sub.id) || now - sub.lastActivityAt < AUTONOMOUS_STALE_MS)) return true;
+    }
     return false;
   };
   let steerInFlight = 0;
   const clearAutonomousSettle = () => {
     if (autonomousSettleTimer) { clearTimeout(autonomousSettleTimer); autonomousSettleTimer = null; }
   };
-  const canSettleAutonomous = (): boolean =>
-    autonomous && steerInFlight === 0 && openTools.size === 0 && pendingPermissions === 0 && !hasRunningOcSubagents();
+  const canSettleAutonomous = (now = Date.now()): boolean =>
+    autonomous && steerInFlight === 0 && pendingPermissions === 0 && waitingSubIds.size === 0
+    && !hasActiveOpenTools(now) && !hasRunningOcSubagents(now);
+  const nextAutonomousSettleDelay = (now = Date.now()): number | null => {
+    if (!autonomous || steerInFlight > 0 || pendingPermissions > 0 || waitingSubIds.size > 0) return null;
+    let staleAt = 0;
+    if (openTools.size > 0) {
+      let allMeta = true;
+      let newest = 0;
+      for (const [id, at] of openTools) {
+        if (!isSuppressedMetaTool(id)) allMeta = false;
+        if (at > newest) newest = at;
+      }
+      const deadline = newest + (allMeta ? AUTONOMOUS_META_STALE_MS : AUTONOMOUS_STALE_MS);
+      if (deadline > now && deadline > staleAt) staleAt = deadline;
+    }
+    if (isOpenCodeLike) {
+      for (const pending of ocPending.values()) {
+        if (pending.background) continue;
+        const deadline = pending.updatedAt + AUTONOMOUS_STALE_MS;
+        if (deadline > now && deadline > staleAt) staleAt = deadline;
+      }
+      for (const sub of ocSubs.values()) {
+        if (sub.background || sub.reportedEnd) continue;
+        const deadline = sub.lastActivityAt + AUTONOMOUS_STALE_MS;
+        if (deadline > now && deadline > staleAt) staleAt = deadline;
+      }
+    }
+    return staleAt > now ? Math.max(AUTONOMOUS_SETTLE_MS, staleAt - now) : AUTONOMOUS_SETTLE_MS;
+  };
 
   const launchPrompt = (prompt: Record<string, unknown>[]): ActivePrompt => {
     const request = client.request<PromptResult>('session/prompt', { sessionId: sessionId!, prompt }, null);
@@ -1894,11 +1969,13 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
   let endAutonomous!: (failure: Error | null, reason?: string) => void;
   const scheduleAutonomousSettle = () => {
     clearAutonomousSettle();
-    if (!canSettleAutonomous()) return;
+    const delay = nextAutonomousSettleDelay();
+    if (delay === null) return;
     autonomousSettleTimer = setTimeout(() => {
       autonomousSettleTimer = null;
       if (canSettleAutonomous()) endAutonomous(null, 'end_turn');
-    }, AUTONOMOUS_SETTLE_MS);
+      else if (autonomous) scheduleAutonomousSettle();
+    }, delay);
     autonomousSettleTimer.unref?.();
   };
   endAutonomous = (failure: Error | null, reason = 'end_turn') => {
@@ -1943,10 +2020,11 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
         .filter(sub => !sub.reportedEnd)
         .map((sub): TaskInfo => ({
           id: sub.id, kind: 'agent', title: sub.title,
-          cwd: config.workspace, sub: null, state: 'running',
+          cwd: config.workspace, sub: null, state: subWaiting(sub.id) ? 'waiting' : 'running',
           stoppable: true, output: false,
           type: sub.typeName, task: sub.task, startedAt: sub.startedAt,
           tools: sub.tools, tokens: sub.tokens, latest: sub.latest, canMessage: false,
+          ...(sub.pendingId && sub.pendingId !== sub.id ? { pendingId: sub.pendingId } : {}),
         })),
       ...[...ocPending.values()].map((pending): TaskInfo => ({
         id: pending.toolCallId, kind: 'agent', title: pending.title,
@@ -1974,14 +2052,36 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
       } as unknown as EventItem,
     });
   };
+  const flushOcChildText = (sub: TrackedOcSub) => {
+    if (sub.pendingRole === 'thought' && sub.pendingText.trim()) {
+      sub.liveRecords.push({ type: 'step', kind: 'reasoning', title: 'thinking', input: null, output: sub.pendingText, status: 'ok', exitCode: null, files: [] });
+    } else if (sub.pendingRole && sub.pendingRole !== 'thought' && sub.pendingText.trim()) {
+      sub.liveRecords.push({ type: 'message', role: sub.pendingRole, text: sub.pendingText, at: new Date().toISOString() });
+    }
+    sub.pendingRole = null;
+    sub.pendingText = '';
+  };
   const finishOcSub = (sub: TrackedOcSub, state: 'done' | 'failed' | 'stopped', output: string | null) => {
     if (sub.reportedEnd || !sessionId) return;
     emitOcSubStart(sub);
+    flushOcChildText(sub);
     sub.state = state;
     sub.endedAt = new Date().toISOString();
-    if (output !== null && output.trim()) sub.output = output;
+    sub.lastActivityAt = Date.now();
+    if (output !== null && output.trim()) {
+      sub.output = output;
+    } else if (!sub.output) {
+      for (let i = sub.liveRecords.length - 1; i >= 0; i -= 1) {
+        const rec = sub.liveRecords[i];
+        if (rec.type === 'message' && rec.role === 'assistant' && rec.text.trim()) {
+          sub.output = rec.text;
+          break;
+        }
+      }
+    }
     sub.reportedEnd = true;
     sub.cachedRead = null;
+    ocChildReadMisses.delete(sub.id);
     // Emit the sub-agent's end event BEFORE publishing the updated task list without it (`src/worker-types.ts`, `tasks`).
     event({
       type: 'acp', session_id: sessionId, sub: sub.id,
@@ -2003,15 +2103,18 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     }
     if (hadPending) publishOcTasks();
   };
-  const promoteOcPending = (toolCallId: string, childId: string): TrackedOcSub => {
+  const promoteOcPending = (toolCallId: string, childId: string, allowReopen = true): TrackedOcSub => {
     const pending = ocPending.get(toolCallId);
     if (pending) ocPending.delete(toolCallId);
     ocCallToSub.set(toolCallId, childId);
+    if (toolCallId !== childId) ocAliases.set(toolCallId, childId);
+    const now = Date.now();
     let sub = ocSubs.get(childId);
     if (!sub) {
       sub = {
         id: childId,
         toolCallId,
+        pendingId: toolCallId !== childId ? toolCallId : null,
         title: pending?.title || childId.slice(0, 8),
         typeName: pending?.typeName ?? null,
         task: pending?.prompt ?? null,
@@ -2019,6 +2122,7 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
         background: pending?.background ?? false,
         startedAt: pending?.startedAt ?? new Date().toISOString(),
         endedAt: null,
+        lastActivityAt: now,
         state: 'running',
         tools: null,
         tokens: null,
@@ -2034,49 +2138,59 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
       };
       ocSubs.set(childId, sub);
     } else {
+      const priorCall = sub.toolCallId;
       sub.toolCallId = toolCallId;
-      if (pending?.title && sub.title === childId.slice(0, 8)) sub.title = pending.title;
+      if (toolCallId !== childId && !sub.pendingId) sub.pendingId = toolCallId;
+      sub.lastActivityAt = now;
+      if (pending?.title && (sub.title === childId.slice(0, 8) || sub.title === 'Sub-agent')) sub.title = pending.title;
       if (pending?.typeName && !sub.typeName) sub.typeName = pending.typeName;
       if (pending?.prompt && !sub.task) sub.task = pending.prompt;
       if (pending?.model && !sub.model) sub.model = pending.model;
       if (pending?.background) sub.background = true;
-      if (sub.reportedEnd) {
+      // Only reopen an already-ended sub-agent when a *new* tool call resumes that child session; if the same
+      // tool call (or a previously unlinked child) completes after `opencode/session/child_update` already ended it,
+      // keep it finished.
+      if (allowReopen && sub.reportedEnd && priorCall !== null && priorCall !== toolCallId) {
+        sub.reportedStart = false;
         sub.reportedEnd = false;
         sub.state = 'running';
         sub.endedAt = null;
         sub.cachedRead = null;
       }
     }
-    emitOcSubStart(sub);
-    publishOcTasks();
+    if (!sub.reportedEnd) {
+      emitOcSubStart(sub);
+      publishOcTasks();
+    }
     return sub;
   };
-  const flushOcChildText = (sub: TrackedOcSub) => {
-    if (sub.pendingRole === 'thought' && sub.pendingText.trim()) {
-      sub.liveRecords.push({ type: 'step', kind: 'reasoning', title: 'thinking', input: null, output: sub.pendingText, status: 'ok', exitCode: null, files: [] });
-    } else if (sub.pendingRole && sub.pendingRole !== 'thought' && sub.pendingText.trim()) {
-      sub.liveRecords.push({ type: 'message', role: sub.pendingRole, text: sub.pendingText, at: new Date().toISOString() });
+  const matchOcPendingForChild = (linkedCall: string | null, title: string | null): string | null => {
+    if (linkedCall && ocPending.has(linkedCall)) return linkedCall;
+    if (title) {
+      const lower = title.toLowerCase();
+      const matches = [...ocPending.values()].filter(pending =>
+        pending.title.toLowerCase() === lower
+        || (pending.title !== 'Sub-agent' && pending.title !== pending.typeName && lower.startsWith(pending.title.toLowerCase())));
+      if (matches.length === 1) return matches[0].toolCallId;
     }
-    sub.pendingRole = null;
-    sub.pendingText = '';
+    if (ocPending.size === 1) return [...ocPending.keys()][0];
+    return null;
   };
-  const handleOcChildUpdate = (childId: string, params: Record<string, unknown>, update: Record<string, unknown>) => {
+  const ensureOcChild = (
+    childId: string,
+    opts: { title?: string | null; linkedCall?: string | null; background?: boolean; createIfMissing?: boolean },
+  ): TrackedOcSub | null => {
+    const title = opts.title?.trim() || null;
     let sub = ocSubs.get(childId);
     if (!sub) {
-      const pMeta = params._meta && typeof params._meta === 'object' ? params._meta as Record<string, unknown> : null;
-      const uMeta = update._meta && typeof update._meta === 'object' ? update._meta as Record<string, unknown> : null;
-      const linkedCall = typeof uMeta?.toolCallId === 'string' ? uMeta.toolCallId
-        : typeof pMeta?.toolCallId === 'string' ? pMeta.toolCallId : '';
-      const parentMatch = uMeta?.parentSessionId === sessionId || pMeta?.parentSessionId === sessionId;
-      if (linkedCall && ocPending.has(linkedCall)) {
-        sub = promoteOcPending(linkedCall, childId);
-      } else if (ocPending.size === 1) {
-        const only = [...ocPending.keys()][0];
-        sub = promoteOcPending(only, childId);
-      } else if (parentMatch) {
+      const matchedCall = matchOcPendingForChild(opts.linkedCall ?? null, title);
+      if (matchedCall) {
+        sub = promoteOcPending(matchedCall, childId);
+      } else if (opts.createIfMissing) {
         sub = {
-          id: childId, toolCallId: null, title: childId.slice(0, 8), typeName: null, task: null, model: null,
-          background: true, startedAt: new Date().toISOString(), endedAt: null, state: 'running',
+          id: childId, toolCallId: null, pendingId: null, title: title || childId.slice(0, 8), typeName: null,
+          task: null, model: null, background: opts.background ?? false,
+          startedAt: new Date().toISOString(), endedAt: null, lastActivityAt: Date.now(), state: 'running',
           tools: null, tokens: null, latest: null, output: null, reportedStart: false, reportedEnd: false,
           liveRecords: [], liveSteps: new Map(), pendingRole: null, pendingText: '', cachedRead: null,
         };
@@ -2084,9 +2198,35 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
         emitOcSubStart(sub);
         publishOcTasks();
       } else {
-        return;
+        return null;
       }
     }
+    sub.lastActivityAt = Date.now();
+    if (title && (sub.title === childId.slice(0, 8) || sub.title === 'Sub-agent')) {
+      sub.title = title;
+      publishOcTasks();
+    }
+    return sub;
+  };
+  const handleOcChildUpdate = (childId: string, params: Record<string, unknown>, update: Record<string, unknown>) => {
+    const pMeta = params._meta && typeof params._meta === 'object' ? params._meta as Record<string, unknown> : null;
+    const uMeta = update._meta && typeof update._meta === 'object' ? update._meta as Record<string, unknown> : null;
+    const uChildMeta = uMeta?.['opencode/child-session'] && typeof uMeta['opencode/child-session'] === 'object'
+      ? uMeta['opencode/child-session'] as Record<string, unknown> : null;
+    const pChildMeta = pMeta?.['opencode/child-session'] && typeof pMeta['opencode/child-session'] === 'object'
+      ? pMeta['opencode/child-session'] as Record<string, unknown> : null;
+    const linkedCall = typeof uChildMeta?.toolCallId === 'string' ? uChildMeta.toolCallId
+      : typeof pChildMeta?.toolCallId === 'string' ? pChildMeta.toolCallId
+        : typeof uMeta?.toolCallId === 'string' ? uMeta.toolCallId
+          : typeof pMeta?.toolCallId === 'string' ? pMeta.toolCallId : null;
+    const parentMatch = uMeta?.parentSessionId === sessionId || pMeta?.parentSessionId === sessionId
+      || uChildMeta?.parentSessionId === sessionId || uChildMeta?.rootSessionId === sessionId
+      || pChildMeta?.parentSessionId === sessionId || pChildMeta?.rootSessionId === sessionId;
+    const title = typeof params.title === 'string' && params.title.trim() ? params.title.trim()
+      : typeof uChildMeta?.title === 'string' && uChildMeta.title.trim() ? uChildMeta.title.trim() : null;
+    const sub = ensureOcChild(childId, { title, linkedCall, background: !inTurn && !autonomous, createIfMissing: parentMatch });
+    if (!sub) return;
+    sub.lastActivityAt = Date.now();
     if (update.sessionUpdate === 'session_info_update' && typeof update.title === 'string' && update.title.trim()) {
       sub.title = update.title.trim();
       publishOcTasks();
@@ -2098,6 +2238,7 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
       if (content?.type !== 'text' || typeof content.text !== 'string') return;
       if (sub.pendingRole !== role) { flushOcChildText(sub); sub.pendingRole = role; }
       sub.pendingText += content.text;
+      if (autonomous) scheduleAutonomousSettle();
       return;
     }
     if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
@@ -2132,43 +2273,123 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
       publishOcTasks();
     }
   };
+  const handleOcChildNotification = (params: Record<string, unknown>, update: Record<string, unknown> | null) => {
+    const childId = sanitizeChildSessionId(params.childSessionId, sessionId);
+    if (!childId) return;
+    const title = typeof params.title === 'string' && params.title.trim() ? params.title.trim() : null;
+    const uMeta = update?._meta && typeof update._meta === 'object' ? update._meta as Record<string, unknown> : null;
+    const uChildMeta = uMeta?.['opencode/child-session'] && typeof uMeta['opencode/child-session'] === 'object'
+      ? uMeta['opencode/child-session'] as Record<string, unknown> : null;
+    const linkedCall = typeof params.toolCallId === 'string' ? params.toolCallId
+      : typeof uChildMeta?.toolCallId === 'string' ? uChildMeta.toolCallId
+        : typeof uMeta?.toolCallId === 'string' ? uMeta.toolCallId : null;
+    if (params.type === 'status') {
+      const status = typeof params.status === 'string' ? params.status.toLowerCase() : '';
+      if (status === 'created' || status === 'running') {
+        const sub = ensureOcChild(childId, { title, linkedCall, background: !inTurn && !autonomous, createIfMissing: true });
+        if (!sub) return;
+        if (sub.reportedEnd) {
+          sub.reportedStart = false;
+          sub.reportedEnd = false;
+          sub.state = 'running';
+          sub.endedAt = null;
+          sub.cachedRead = null;
+        }
+        emitOcSubStart(sub);
+        publishOcTasks();
+      } else if (status === 'completed' || status === 'interrupted' || status === 'failed') {
+        const sub = ensureOcChild(childId, { title, linkedCall, background: !inTurn && !autonomous, createIfMissing: false });
+        if (!sub || sub.reportedEnd) return;
+        const finalState: 'done' | 'failed' | 'stopped' = status === 'completed' ? 'done' : status === 'interrupted' ? 'stopped' : 'failed';
+        finishOcSub(sub, finalState, status === 'failed' ? formatOcChildError(params.error) : null);
+      }
+      return;
+    }
+    if (params.type === 'update' && update) {
+      const sub = ensureOcChild(childId, { title, linkedCall, background: !inTurn && !autonomous, createIfMissing: true });
+      if (sub) handleOcChildUpdate(childId, params, update);
+    }
+  };
+  const ocSubLiveSnapshot = (sub: TrackedOcSub): SubagentRecord[] => {
+    const snapshot: SubagentRecord[] = [...sub.liveRecords];
+    if (sub.pendingRole === 'thought' && sub.pendingText.trim()) {
+      snapshot.push({ type: 'step', kind: 'reasoning', title: 'thinking', input: null, output: sub.pendingText, status: 'ok', exitCode: null, files: [] });
+    } else if (sub.pendingRole && sub.pendingRole !== 'thought' && sub.pendingText.trim()) {
+      snapshot.push({ type: 'message', role: sub.pendingRole, text: sub.pendingText, at: new Date().toISOString() });
+    }
+    if (sub.task && !snapshot.some(item => item.type === 'message' && item.role === 'user')) {
+      snapshot.unshift({ type: 'message', role: 'user', text: sub.task, at: sub.startedAt });
+    }
+    return snapshot;
+  };
   const ocSubFallbackRecords = (sub: TrackedOcSub | undefined): SubagentRecord[] => {
     if (!sub) return [];
+    if (sub.liveRecords.length > 0 || sub.pendingText.trim()) {
+      const snapshot = ocSubLiveSnapshot(sub);
+      if (sub.output && !snapshot.some(item => item.type === 'message' && item.role === 'assistant')) {
+        snapshot.push({ type: 'message', role: 'assistant', text: sub.output, at: sub.endedAt });
+      }
+      return snapshot;
+    }
     const records: SubagentRecord[] = [];
     if (sub.task) records.push({ type: 'message', role: 'user', text: sub.task, at: sub.startedAt });
     if (sub.output) records.push({ type: 'message', role: 'assistant', text: sub.output, at: sub.endedAt });
     return records;
   };
+  // One child-session read per sub id: a second ask joins the read already running instead of starting another ACP
+  // process, and a failed or empty read is remembered for the throttle window as a good one is.
+  const ocChildReads = new Map<string, Promise<SubagentRecord[]>>();
+  const ocChildReadMisses = new Map<string, number>();
   const readOcSubagent = async (id: string): Promise<SubagentRecord[]> => {
     const pending = ocPending.get(id);
     if (pending) return pending.prompt ? [{ type: 'message', role: 'user', text: pending.prompt, at: pending.startedAt }] : [];
-    const resolvedId = ocCallToSub.get(id) ?? id;
+    const resolvedId = resolveOcSubId(id);
     const sub = ocSubs.get(resolvedId);
     if (sub && !sub.reportedEnd && (sub.liveRecords.length > 0 || sub.pendingText.trim())) {
-      const snapshot: SubagentRecord[] = [...sub.liveRecords];
-      if (sub.pendingRole === 'thought' && sub.pendingText.trim()) {
-        snapshot.push({ type: 'step', kind: 'reasoning', title: 'thinking', input: null, output: sub.pendingText, status: 'ok', exitCode: null, files: [] });
-      } else if (sub.pendingRole && sub.pendingRole !== 'thought' && sub.pendingText.trim()) {
-        snapshot.push({ type: 'message', role: sub.pendingRole, text: sub.pendingText, at: new Date().toISOString() });
-      }
-      if (sub.task && !snapshot.some(item => item.type === 'message' && item.role === 'user')) {
-        snapshot.unshift({ type: 'message', role: 'user', text: sub.task, at: sub.startedAt });
-      }
-      return snapshot;
+      return ocSubLiveSnapshot(sub);
     }
     if (sub?.cachedRead && (sub.cachedRead.final || Date.now() - sub.cachedRead.at < OC_CHILD_READ_THROTTLE_MS)) {
       return sub.cachedRead.records;
     }
-    if (sessionCanLoadOrResume && sanitizeChildSessionId(resolvedId, sessionId)) {
-      try {
-        const loaded = await readAcpSession(config.provider, config.bin, launchArgs, resolvedId, config.workspace);
-        if (loaded.records.length > 0) {
-          if (sub) sub.cachedRead = { at: Date.now(), final: sub.reportedEnd, records: loaded.records };
-          return loaded.records;
-        }
-      } catch { /* Fall back to tracked prompt/output when child session cannot be loaded yet. */ }
+    const missedAt = ocChildReadMisses.get(resolvedId);
+    if (missedAt !== undefined && Date.now() - missedAt < OC_CHILD_READ_THROTTLE_MS) return ocSubFallbackRecords(sub);
+    if (!sessionCanLoadOrResume || !sanitizeChildSessionId(resolvedId, sessionId)) return ocSubFallbackRecords(sub);
+    let read = ocChildReads.get(resolvedId);
+    if (!read) {
+      const startedEnded = Boolean(sub?.reportedEnd);
+      read = (async () => {
+        try {
+          const loaded = await readAcpSession(config.provider, config.bin, launchArgs, resolvedId, config.workspace);
+          if (loaded.records.length > 0) {
+            ocChildReadMisses.delete(resolvedId);
+            if (sub) {
+              // Only mark the read `final` if the sub-agent was already finished before `readAcpSession` started.
+              // If `reportedEnd` flipped while this read was in flight, leave `cachedRead` unset so the next poll
+              // fetches the complete final transcript immediately instead of freezing mid-run records.
+              if (startedEnded || !sub.reportedEnd) {
+                sub.cachedRead = { at: Date.now(), final: startedEnded && sub.reportedEnd, records: loaded.records };
+              }
+            }
+            return loaded.records;
+          }
+        } catch { /* Fall back to tracked prompt/output when child session cannot be loaded yet. */ }
+        ocChildReadMisses.set(resolvedId, Date.now());
+        return ocSubFallbackRecords(sub);
+      })().finally(() => { ocChildReads.delete(resolvedId); });
+      ocChildReads.set(resolvedId, read);
     }
-    return ocSubFallbackRecords(sub);
+    // A read that outlives the ask keeps running and fills the cache; this caller shows the tracked prompt/output now.
+    let timer: NodeJS.Timeout | undefined;
+    const timedOut = new Promise<null>(resolve => {
+      timer = setTimeout(() => resolve(null), OC_CHILD_READ_WAIT_MS);
+      timer.unref?.();
+    });
+    try {
+      const records = await Promise.race([read, timedOut]);
+      return records ?? ocSubFallbackRecords(sub);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   };
   const scanOcBackgroundCompletion = (chunkText: string) => {
     if (!isOpenCodeLike || !ocSubs.size) return;
@@ -2191,7 +2412,17 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
   const handleNotification = (message: RpcMessage) => {
     const params = message.params;
     const session = sessionId;
-    if (message.method !== 'session/update' || !params || !session) return;
+    if (!params || !session) return;
+    if (isOpenCodeLike && (message.method === 'opencode/session/child_update' || message.method === '_opencode/session/child_update')) {
+      const rootId = typeof params.rootSessionId === 'string' && params.rootSessionId ? params.rootSessionId : null;
+      if (rootId && rootId !== session) return;
+      const childUpdate = params.update && typeof params.update === 'object' ? params.update as Record<string, unknown> : null;
+      const replayed = (params._meta as { isReplay?: unknown } | undefined)?.isReplay === true
+        || (childUpdate?._meta as { isReplay?: unknown } | undefined)?.isReplay === true;
+      if (!replaying && !replayed) handleOcChildNotification(params, childUpdate);
+      return;
+    }
+    if (message.method !== 'session/update') return;
     const update = params.update as Record<string, unknown> | undefined;
     if (!update || typeof update !== 'object') return;
     if (params.sessionId !== session) {
@@ -2201,6 +2432,18 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
         if (!replaying && !replayed) handleOcChildUpdate(params.sessionId, params, update);
       }
       return;
+    }
+    if (isOpenCodeLike) {
+      const uMeta = update._meta && typeof update._meta === 'object' ? update._meta as Record<string, unknown> : null;
+      const uChildMeta = uMeta?.['opencode/child-session'] && typeof uMeta['opencode/child-session'] === 'object'
+        ? uMeta['opencode/child-session'] as Record<string, unknown> : null;
+      const metaChildId = sanitizeChildSessionId(uChildMeta?.childSessionId ?? uChildMeta?.sessionId, session);
+      if (metaChildId) {
+        const replayed = (params._meta as { isReplay?: unknown } | undefined)?.isReplay === true
+          || (uMeta as { isReplay?: unknown } | null)?.isReplay === true;
+        if (!replaying && !replayed) handleOcChildUpdate(metaChildId, params, update);
+        return;
+      }
     }
     // What the session runs with is the agent's state, also while it replays (`session-config-options.mdx:379-458`;
     // `session-modes.mdx:106-122`).
@@ -2248,8 +2491,8 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
       const mergedStatus = calls.get(update.toolCallId)?.status;
       if (mergedStatus === 'completed' || mergedStatus === 'failed' || mergedStatus === 'cancelled' || mergedStatus === 'canceled') {
         openTools.delete(update.toolCallId);
-      } else if (mergedStatus === 'pending' || mergedStatus === 'in_progress' || updateKind === 'tool_call') {
-        openTools.add(update.toolCallId);
+      } else if (mergedStatus === 'pending' || mergedStatus === 'in_progress' || updateKind === 'tool_call' || openTools.has(update.toolCallId)) {
+        openTools.set(update.toolCallId, Date.now());
       }
     }
     if (AUTONOMOUS_UPDATES.has(updateKind)) answered = true;
@@ -2374,6 +2617,9 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
       const prompt = typeof rawIn?.prompt === 'string' && rawIn.prompt.trim() ? rawIn.prompt.trim() : (desc || null);
       const model = extractOcModel(merged.rawOutput, merged.rawInput);
       const background = isOcBackgroundTask(ocToolName, rawIn, rawOut, outputText);
+      if (background) ocBackgroundCalls.add(toolCallId);
+      const isBg = background || ocBackgroundCalls.has(toolCallId);
+      const explicitForeground = !isBg && (update.status === 'completed' || rawOut !== null || Boolean(rawIn && Object.keys(rawIn).length));
       const childId = extractOcSessionId(update, merged, outputText, session) ?? ocCallToSub.get(toolCallId) ?? null;
 
       if (update.status === 'failed') {
@@ -2390,17 +2636,20 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
         }
       } else if (update.status === 'completed') {
         const targetId = childId ?? toolCallId;
-        const sub = promoteOcPending(toolCallId, targetId);
+        const sub = promoteOcPending(toolCallId, targetId, false);
         sub.title = title;
         if (typeName) sub.typeName = typeName;
         if (prompt && !sub.task) sub.task = prompt;
         if (model) sub.model = model;
-        sub.background = sub.background || background;
-        if (sub.background) {
-          // Background sub-agent launched: keep it running in `ocSubs` and `callbacks.tasks` so `holdsWork` stays true.
-          publishOcTasks();
-        } else {
-          finishOcSub(sub, 'done', outputText);
+        if (isBg) sub.background = true;
+        else if (explicitForeground) sub.background = false;
+        if (!sub.reportedEnd) {
+          if (sub.background) {
+            // Background sub-agent launched: keep it running in `ocSubs` and `callbacks.tasks` so `holdsWork` stays true.
+            publishOcTasks();
+          } else {
+            finishOcSub(sub, 'done', outputText);
+          }
         }
       } else if (childId) {
         const sub = promoteOcPending(toolCallId, childId);
@@ -2408,8 +2657,9 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
         if (typeName) sub.typeName = typeName;
         if (prompt && !sub.task) sub.task = prompt;
         if (model) sub.model = model;
-        sub.background = sub.background || background;
-        publishOcTasks();
+        if (isBg) sub.background = true;
+        else if (explicitForeground) sub.background = false;
+        if (!sub.reportedEnd) publishOcTasks();
       } else {
         const existingPending = ocPending.get(toolCallId);
         ocPending.set(toolCallId, {
@@ -2417,8 +2667,9 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
           typeName: typeName ?? existingPending?.typeName ?? null,
           prompt: prompt ?? existingPending?.prompt ?? null,
           model: model ?? existingPending?.model ?? null,
-          background: background || (existingPending?.background ?? false),
+          background: isBg || (existingPending?.background ?? false),
           startedAt: existingPending?.startedAt ?? new Date().toISOString(),
+          updatedAt: Date.now(),
         });
         publishOcTasks();
       }
@@ -2500,6 +2751,14 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
       pendingPermissions += 1;
       clearAutonomousSettle();
       updateSteerable();
+    } else {
+      const prev = waitingSubIds.get(subTarget.id) ?? 0;
+      waitingSubIds.set(subTarget.id, prev + 1);
+      clearAutonomousSettle();
+      if (prev === 0) {
+        if (isAntigravity) syncAgySubagents(false);
+        else if (isOpenCodeLike) publishOcTasks();
+      }
     }
     try {
       const answer = await approval(permissionAsk(id, params, call, options, subTarget));
@@ -2509,6 +2768,16 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
         pendingPermissions = Math.max(0, pendingPermissions - 1);
         updateSteerable();
         if (autonomous) scheduleAutonomousSettle();
+      } else {
+        const next = Math.max(0, (waitingSubIds.get(subTarget.id) ?? 1) - 1);
+        if (next === 0) {
+          waitingSubIds.delete(subTarget.id);
+          if (isAntigravity) syncAgySubagents(false);
+          else if (isOpenCodeLike) publishOcTasks();
+          if (autonomous) scheduleAutonomousSettle();
+        } else {
+          waitingSubIds.set(subTarget.id, next);
+        }
       }
     }
   };
@@ -2535,7 +2804,7 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
   client.on('request', (message: RpcMessage) => {
     const id = message.id as number | string;
     const reqSession = typeof message.params?.sessionId === 'string' ? message.params.sessionId : null;
-    if (message.method === 'session/request_permission' && reqSession) {
+    if (message.method === 'session/request_permission') {
       if (reqSession === sessionId) {
         if (betweenTurns && !inTurn && !autonomous) startAutonomous();
         if (!inTurn && !autonomous) {
@@ -2545,17 +2814,21 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
         permit(id, message.params!).catch(error => die(error as Error));
         return;
       }
-      if (isAntigravity && loadedSubs.has(reqSession)) {
+      if (reqSession && isAntigravity && (loadedSubs.has(reqSession) || agySubs.has(reqSession))) {
         const sub = agySubs.get(reqSession);
         const name = sub?.role || sub?.typeName || reqSession.slice(0, 8);
         permit(id, message.params!, { id: reqSession, name }).catch(error => die(error as Error));
         return;
       }
-      if (isOpenCodeLike && ocSubs.has(reqSession)) {
+      if (reqSession && isOpenCodeLike && ocSubs.has(reqSession)) {
         const sub = ocSubs.get(reqSession)!;
         permit(id, message.params!, { id: reqSession, name: sub.title }).catch(error => die(error as Error));
         return;
       }
+      // A permission asked by a session Poly does not track as this chat's child is never answered for the user: it is
+      // cancelled in the protocol's own shape, never answered as an unknown method.
+      client.send({ id, result: { outcome: { outcome: 'cancelled' } } });
+      return;
     }
     if (message.method === 'cursor/ask_question' && (!reqSession || reqSession === sessionId)) {
       askCursorQuestion(id, (message.params ?? {}) as CursorAskQuestionParams).catch(error => die(error as Error));
@@ -2733,7 +3006,7 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
         }
         : isOpenCodeLike
           ? async (id: string) => {
-            const sub = ocSubs.get(id);
+            const sub = ocSubs.get(resolveOcSubId(id));
             if (!sub || sub.reportedEnd) throw new Error('There is no such running sub-agent in this session.');
             client.send({ method: 'session/cancel', params: { sessionId: sub.id } });
             finishOcSub(sub, 'stopped', null);
@@ -2758,7 +3031,7 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
         : isOpenCodeLike
           ? async (options: { sub?: string; agents?: boolean }) => {
             if (options.sub) {
-              const sub = ocSubs.get(options.sub);
+              const sub = ocSubs.get(resolveOcSubId(options.sub));
               if (sub && !sub.reportedEnd) {
                 client.send({ method: 'session/cancel', params: { sessionId: sub.id } });
                 finishOcSub(sub, 'stopped', null);

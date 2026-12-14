@@ -503,7 +503,7 @@ async function pi(acp: string, env: NodeJS.ProcessEnv, folder: string): Promise<
   const beside = path.join(path.dirname(acp), 'pi');
   const bin = env.PI_ACP_PI_COMMAND || (fs.existsSync(beside) ? beside : findCommand('pi'));
   if (!bin) throw new Error('Pi\'s own program, `pi`, was not found.');
-  const answers = await rpc(bin, ['--mode', 'rpc', '--no-session', '--no-themes'], env, ['get_state', 'get_available_models'], 20_000, folder);
+  const { answers, stderr } = await rpc(bin, ['--mode', 'rpc', '--no-session', '--no-themes'], env, ['get_state', 'get_available_models'], 20_000, folder);
   const state = answers.get('get_state') as { model?: { provider?: unknown; id?: unknown }; thinkingLevel?: unknown } | undefined;
   const listed = (answers.get('get_available_models') as { models?: unknown } | undefined)?.models;
   const first = state?.model && typeof state.model.provider === 'string' && state.model.provider !== 'unknown' && typeof state.model.id === 'string'
@@ -526,6 +526,8 @@ async function pi(acp: string, env: NodeJS.ProcessEnv, folder: string): Promise<
       supportedEffortLevels: levels, ...(id === first ? { isDefault: true as const, ...(runs ? { defaultReasoningEffort: runs } : {}) } : {}),
     }];
   });
+  const warning = stderr.replace(/\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\r/g, '').trim();
+  if (!models.length && warning) throw new Error(warning);
   return {
     from: 'list', models, effort: { id: 'thought_level', name: 'Thinking', labels }, selectors: [],
     providers: [...new Map(models.map(row => [row.provider!.id, row.provider!])).values()],
@@ -534,9 +536,9 @@ async function pi(acp: string, env: NodeJS.ProcessEnv, folder: string): Promise<
 
 /**
  * Commands to a program speaking Pi's RPC (one JSON object a line, its answers `{ type: 'response', id, data }`), each
- * answer by its command; the program and everything under it ended once all are answered or at `timeout`.
+ * answer by its command plus collected stderr; the program and everything under it ended once all are answered or at `timeout`.
  */
-function rpc(bin: string, args: string[], env: NodeJS.ProcessEnv, commands: string[], timeout: number, folder = os.homedir()): Promise<Map<string, unknown>> {
+function rpc(bin: string, args: string[], env: NodeJS.ProcessEnv, commands: string[], timeout: number, folder = os.homedir()): Promise<{ answers: Map<string, unknown>; stderr: string }> {
   return new Promise((resolve, reject) => {
     const child = spawn(bin, args, { cwd: folder, env, stdio: ['pipe', 'pipe', 'pipe'] });
     const answers = new Map<string, unknown>();
@@ -549,7 +551,7 @@ function rpc(bin: string, args: string[], env: NodeJS.ProcessEnv, commands: stri
       clearTimeout(timer);
       const below = child.pid ? await childProcesses(child.pid).catch(() => [] as number[]) : [];
       for (const pid of [...below, child.pid]) if (pid) { try { process.kill(pid, 'SIGKILL'); } catch { /* Already gone. */ } }
-      if (error) reject(error); else resolve(answers);
+      if (error) reject(error); else resolve({ answers, stderr: said });
     };
     const timer = setTimeout(() => { void finish(new Error(said.trim() || `\`${path.basename(bin)}\` did not answer in ${Math.round(timeout / 1000)} s.`)); }, timeout);
     child.stdout.setEncoding('utf8');
@@ -661,7 +663,12 @@ async function readSources(info: AgentInfo, folder: string): Promise<{ value: Ac
   if (first?.from === 'probe') return { value: fromSelectors(first.selectors, 'probe', null), error: null };
   if (list && own?.probe) {
     const probed = await readAcpSettings(info.id, bin, info.args, home, { probe: true }).catch(said);
-    if (probed?.from === 'options' || probed?.from === 'probe') return { value: fromSelectors(probed.selectors, probed.from, null), error: null };
+    if (probed?.from === 'options' || probed?.from === 'probe') {
+      const settings = fromSelectors(probed.selectors, probed.from, null);
+      // Only treat an empty probe as a clean success when the primary list command did not report an actionable error.
+      if (settings.models.length || !failed.length) return { value: settings, error: null };
+      listed ??= settings;
+    }
   }
   // Each failure once: the same words from two sources (its ACP process and its list command print one stack trace) kept
   // where they are fullest.
@@ -678,7 +685,12 @@ const noOptions = new Set<string>();
  * ended (`stampOf`), so the reading's own writes are not taken for a change.
  */
 type Read = { value: AcpSettings | null; error: string | null; at: number };
-interface Reading { at: number; stamp: string; read: Promise<Read>; done?: Read; last?: Read }
+interface Reading {
+  at: number; stamp: string; read: Promise<Read>; done?: Read; last?: Read;
+  /** True once at least one caller hit its deadline and received `pending: true`; fires `onSettled` when `read` finishes. */
+  sawPending: boolean;
+  onSettled: Set<() => void>;
+}
 const readings = new Map<string, Reading>();
 
 // ---- The agents' own files, by modification time only ---------------------------------------------------------------
@@ -753,6 +765,18 @@ const filesFor = (agent: string, folder: string | null): string[] => {
 const FRESH_MS = 5 * 60_000;
 /** How long a request waits for a reading under way before it answers with what is known, marked `pending`. */
 const WAIT_MS = 1500;
+/**
+ * How long the page's second ask (`wait`) waits for a reading under way: 20 times the first, enough for a slow agent's own
+ * list (Kilo's 13 s), short enough that the page stops waiting in half a minute at most; what is known answers after it,
+ * marked `pending`, and the reading goes on in the engine for the next ask.
+ */
+const WAIT_LONG_MS = 30_000;
+/**
+ * A reading that finished this recently answers a `refresh` too: one provider connect asks twice (the page's own read and
+ * `refreshLists`), the second right after the first, and it must not throw away the reading the first just finished. Two
+ * seconds covers that burst and stays far under `FRESH_MS`, so a later refresh still reads again.
+ */
+const RECENT_MS = 2_000;
 
 /** Forgets the readings, an agent's or all: a program or an added agent changed in Settings (`invalidateAgentProbes`). */
 export function forgetAcpSettings(agent?: string): void {
@@ -782,36 +806,62 @@ function apart(row: AcpModel, split: string | null, agent: string): AcpModel {
 /**
  * An ACP agent's settings for the model menu, the message box and Settings (`GET /api/providers/:agent/models`): read
  * again where none was, at `refresh`, once 5 minutes old, or once one of its own files changed since (`agentFiles`, by
- * modification time), the last answering meanwhile; a request waits for a reading under way 1.5 s at most (`wait`: until
- * it ends), then answers with what is known, `pending` (Kilo's `models` takes 13 s), and the page asks once more with
+ * modification time), the last answering meanwhile; a request waits for a reading under way 1.5 s at most (`wait`: half
+ * a minute), then answers with what is known, `pending` (Kilo's `models` takes 13 s), and the page asks once more with
  * `wait`. Read in the home folder, or in `workspace`'s project where that holds the agent's own configuration
  * (`projectFolder`). Its models carry each one's provider, effort values and price; `effort` names the selector a pick of
  * effort goes under; `selectors`, the mode and other choices; `providers`, those it has connected. `error`: what failed,
  * where nothing was found.
  */
 export async function acpModels(info: AgentInfo, memory: RememberedSettings | undefined,
-  { refresh = false, wait = false, workspace }: { refresh?: boolean; wait?: boolean; workspace?: string } = {}): Promise<Record<string, unknown>> {
+  { refresh = false, wait = false, force = false, workspace, onSettled }: {
+    refresh?: boolean; wait?: boolean; force?: boolean; workspace?: string; onSettled?: () => void;
+  } = {}): Promise<Record<string, unknown>> {
   const project = projectFolder(info.id, workspace);
   const folder = project ?? os.homedir();
   const key = `${info.id}\0${folder}`;
   const stamp = stampOf(filesFor(info.id, project));
   let reading = readings.get(key);
-  if (info.command && (!reading || (refresh && reading.done) || Date.now() - reading.at > FRESH_MS || (reading.done && reading.stamp !== stamp))) {
+  // A successful reading that finished a moment ago answers an automatic `refresh` too (`RECENT_MS`), while an explicit
+  // `force` (user Refresh click) or a failed reading (`done.error`) always re-reads.
+  const recent = Boolean(reading?.done && !reading.done.error && Date.now() - reading.done.at <= RECENT_MS);
+  if (info.command && (!reading || ((refresh || force) && reading.done && (force || !recent)) || Date.now() - reading.at > FRESH_MS || (reading.done && reading.stamp !== stamp))) {
     const last = reading ? reading.done ?? reading.last : undefined;
     const read = readSources(info, folder).catch(error => ({ value: null, error: (error as Error).message }))
       .then((done): Read => ({ ...done, at: Date.now() }));
-    const next: Reading = { at: Date.now(), stamp, read, ...(last ? { last } : {}) };
+    const next: Reading = { at: Date.now(), stamp, read, sawPending: false, onSettled: new Set(), ...(last ? { last } : {}) };
     // Its files' times are taken again once the reading is done: reading starts the agent's own server, which writes its
     // own files (OpenCode 2.x's `opencode.db` at every start), and that is no change of the user's to read again for.
-    next.read.then(done => { next.stamp = stampOf(filesFor(info.id, project)); next.done = done; });
+    next.read.then(done => {
+      next.stamp = stampOf(filesFor(info.id, project));
+      next.done = done;
+      if (readings.get(key) === next && next.sawPending) {
+        const callbacks = [...next.onSettled];
+        next.onSettled.clear();
+        for (const callback of callbacks) {
+          try { callback(); } catch { /* Listener failure must not break settlement. */ }
+        }
+      }
+    });
     readings.set(key, next);
     reading = next;
   }
   const later = Symbol('later');
+  // Its second ask (`wait`) waits longer, but never without a deadline: what is known answers when it passes, marked
+  // `pending`, as the first ask does, and the reading goes on in the engine, notifying `onSettled` once it finishes.
+  let timer: NodeJS.Timeout | undefined;
   const settled = !reading ? null
-    : wait ? await reading.read
-      : await Promise.race([reading.read, new Promise<typeof later>(resolve => { setTimeout(() => resolve(later), WAIT_MS).unref(); })]);
+    : await Promise.race([reading.read, new Promise<typeof later>(resolve => { timer = setTimeout(() => resolve(later), wait ? WAIT_LONG_MS : WAIT_MS).unref(); })]);
+  if (timer) clearTimeout(timer);
   const pending = settled === later;
+  if (pending && reading) {
+    if (reading.done) {
+      if (onSettled) queueMicrotask(onSettled);
+    } else {
+      reading.sawPending = true;
+      if (onSettled) reading.onSettled.add(onSettled);
+    }
+  }
   const got = pending ? reading?.last ?? null : settled as Read | null;
   const answer = settingsAnswer(got?.value ?? null, memory, got?.at ?? 0);
   const split = info.custom ? null : splitOf(info.id);

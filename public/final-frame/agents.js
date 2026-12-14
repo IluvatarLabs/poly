@@ -116,7 +116,7 @@ export function agents(poly, host) {
   }
   // What stops together: Codex's background terminals (of the chat, or of one sub-agent) and Codex's sub-agents, its
   // `/stop` and its app's "Stop all subagents in this chat"; Claude's sub-agents, as Claude Code's Ctrl+X Ctrl+K stops
-  // its running sub-agents.
+  // its running sub-agents; and Antigravity's, OpenCode's, and Kilo's running sub-agents.
   function together(live) {
     const groups = [];
     const commands = live.filter(task => task.kind === 'command' && !task.stoppable && !stopped.has(task.id));
@@ -124,7 +124,7 @@ export function agents(poly, host) {
       const members = commands.filter(task => (task.sub || null) === sub);
       groups.push({ label: sub ? `Stop background terminals of ${nameOf(live.find(task => task.id === sub) || { title: 'the sub-agent' })}` : 'Stop background terminals', run: () => stopAll(sub ? { sub } : {}, members), members });
     }
-    for (const agent of ['codex', 'claude', 'opencode', 'kilo']) {
+    for (const agent of ['codex', 'claude', 'antigravity', 'opencode', 'kilo']) {
       const agents = live.filter(task => task.kind === 'agent' && task.agent === agent && !stopped.has(task.id));
       if (agents.length > 1) groups.push({ label: 'Stop all sub-agents', run: () => stopAll({ agents: true, agent }, agents), members: agents });
     }

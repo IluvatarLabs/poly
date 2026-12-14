@@ -320,7 +320,7 @@ const editableMessage = (records, chat = null) => {
 };
 // Whether a menu, popover, or dialog is open and should consume Esc first (`:popover-open` guarded for older engines).
 const covered = () => {
-  try { return Boolean(document.querySelector('dialog[open], :popover-open')); } catch { return Boolean(document.querySelector('dialog[open]')); }
+  try { return Boolean(document.querySelector('dialog[open], :popover-open:not(#toasts)')); } catch { return Boolean(document.querySelector('dialog[open]')); }
 };
 
 // ---- Text: safe Markdown subset built directly as DOM nodes --------------------------------------------------------
@@ -391,12 +391,85 @@ function codeElement(text, language) {
 const FILE_EXTENSIONS = new Set('js mjs cjs jsx ts tsx json jsonc jsonl ndjson md mdx markdown txt csv tsv css scss less html htm xml svg vue svelte py rb go rs java c h cc cpp hpp cs swift kt dart php sh bash zsh yml yaml toml ini cfg conf plist sql graphql prisma proto lock png jpg jpeg gif webp ico bmp avif pdf wasm mp3 wav ogg oga ogv mp4 m4v m4a mov webm'.split(' '));
 // Additional file extensions recognized only on explicit OS absolute (`/...`) or `~/` paths (never on bare words like `console.log` or `arr.map`).
 const PLAIN_FILE_EXT = new Set('log diff patch zip gz tar tgz bz2 xz 7z rar dmg pkg sqlite db parquet map pem crt key pub p12 rtf heic tiff tif ttf otf woff woff2 doc docx xls xlsx ppt pptx'.split(' '));
+// Dot-suffixed directories (macOS bundles, Xcode projects, dotfolders) that must never be treated as plain files.
+const DIR_DOT_SUFFIXES = new Set('app xcodeproj xcworkspace framework bundle kext plugin appex xpc d git poly claude codex opencode next nuxt venv cache local config'.split(' '));
 const FILE_NAMES = new Set(['dockerfile', 'makefile', '.gitignore', '.env']);
 const ABS_FILE_NAMES = new Set(['hosts', 'passwd', 'fstab', 'license', 'readme', 'gemfile', 'rakefile', 'procfile', 'justfile']);
 const OS_ABS_ROOT = /^\/(?:Users|Volumes|tmp|var|opt|etc|home|mnt|private|Applications)(?:\/|$)/;
-const PLAIN_PATH_RE = /(?:\/(?:Users|Volumes|tmp|var|opt|etc|home|mnt|private|Applications)\/[^\s<>"'`()[\]{}]*|~\/[^\s<>"'`()[\]{}]+)/g;
+// CLI flags like ` -m`, ` --force`, ` -rf`; distinct from filename separators like `Paper - Final.pdf`.
+const HAS_CLI_FLAG = /\s--?[A-Za-z0-9]/;
+// Common shell commands / prose lead words that start a command snippet rather than a spaced relative filename.
+const NON_PATH_LEAD = /^(?:node|python3?|ruby|perl|php|bash|sh|zsh|fish|env|sudo|git|npm|npx|pnpm|yarn|bun|deno|cargo|rustc|go|swift|swiftc|xcodebuild|make|cmake|gcc|clang|java|javac|tsc|tsx|eslint|prettier|vitest|jest|pytest|playwright|docker|kubectl|ssh|scp|rsync|curl|wget|cat|head|tail|less|more|grep|rg|sed|awk|find|fd|ls|cd|cp|mv|rm|mkdir|rmdir|touch|chmod|chown|ln|tar|zip|unzip|open|code|vim|vi|nano|emacs|diff|patch|wc|sort|uniq|cut|tr|xargs|echo|printf|export|source|import|from|require|include|run|exec|eval|test|build|start|stop|kill|ps|lsof|killall|pkill|see|check|read|edit|view|load|save|delete|remove|create|update|fix|add|use|with|in|on|at|to|for|of|the|a|an)\s/i;
+// Plain-text path matcher: Claude `@"..."` mentions, quoted OS/`~/` paths, or unquoted OS/`~/` paths (balanced parens trimmed afterward).
+const PLAIN_PATH_RE = /@"([^"\n]+)"|"((?:\/(?:Users|Volumes|tmp|var|opt|etc|home|mnt|private|Applications)\/|~\/)[^"\n]+)"|(?:\/(?:Users|Volumes|tmp|var|opt|etc|home|mnt|private|Applications)\/[^\s<>"'`[\]{}]*|~\/[^\s<>"'`[\]{}]+)/g;
 const PATH_BOUNDARY_BEFORE = /[\s(\[{"'<:=,;]/;
 const PATH_TRAILING_PUNCT = /[.,;:!?'")\]}>]+$/;
+const SPACED_PATH_STOP = /[\r\n"'`<>[\]{};,?!]|  |: |\. |\s+(?:\/|~\/|https?:\/\/)|\s--?[A-Za-z0-9]/i;
+const SPACED_PATH_PROSE_STOP = /\s(?:for|to|in|on|at|by|as|or|vs|and|is|are|was|were|be|has|have|had|will|would|should|can|could|may|might|must|contains|holds|includes|shows|returns|opens|reads|writes|creates|runs|uses|with|without|from|about|through|between|that|this|the|a|an|see|open|check|read|edit|view|find|call|run|use|set|like|into|onto|under|over|before|after|because|since|until|then|not|but|if|when|where|which|while|via|of)\s/;
+
+function safeDecodePath(value) {
+  const text = String(value || '');
+  if (!text.includes('%')) return text;
+  try { return decodeURIComponent(text); }
+  catch {
+    return text.replace(/(?:%[0-9A-Fa-f]{2})+/g, seq => {
+      try { return decodeURIComponent(seq); } catch { return seq; }
+    });
+  }
+}
+function fileExtOf(segment) {
+  const base = String(segment || '').toLowerCase();
+  const dot = base.lastIndexOf('.');
+  if (dot <= 0) return '';
+  const ext = base.slice(dot + 1);
+  return DIR_DOT_SUFFIXES.has(ext) ? '' : ext;
+}
+function isKnownFileExt(ext, allowPlain = false) {
+  return Boolean(ext) && (FILE_EXTENSIONS.has(ext) || (allowPlain && PLAIN_FILE_EXT.has(ext)));
+}
+function isHtmlSegment(segment) {
+  const s = String(segment || '');
+  return Boolean(s) && !s.startsWith('.') && /\.html?$/i.test(s);
+}
+function hasEarlierHtmlSegment(path) {
+  const parts = trimSlashes(path).split('/');
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    if (isHtmlSegment(parts[i])) return true;
+  }
+  return false;
+}
+function stripHtmlTrailingSlash(path) {
+  return String(path || '').replace(/(\.html?)\/+$/i, '$1');
+}
+// If a path contains an `.html`/`.htm` file followed by `/` (trailing slash or subpath), return the prefix through `.html`/`.htm`.
+function htmlFilePrefix(path) {
+  const value = String(path || '');
+  const match = /^(.*?\.html?)(?:\/.*)$/i.exec(value);
+  if (!match) return null;
+  const head = match[1];
+  const base = head.slice(head.lastIndexOf('/') + 1);
+  if (!base || base.startsWith('.')) return null;
+  return head;
+}
+function hasBalancedParens(text) {
+  let depth = 0;
+  for (const ch of text) {
+    if (ch === '(') depth += 1;
+    else if (ch === ')') { depth -= 1; if (depth < 0) return false; }
+  }
+  return depth === 0;
+}
+function trimPathTrailingPunct(raw) {
+  let value = String(raw || '');
+  const count = (str, ch) => str.split(ch).length - 1;
+  while (value.length) {
+    const last = value.at(-1);
+    if (/[.,;:!?'"\]}>]/.test(last)) value = value.slice(0, -1);
+    else if (last === ')' && count(value, ')') > count(value, '(')) value = value.slice(0, -1);
+    else break;
+  }
+  return value;
+}
 function withLines(input) {
   let path = String(input || '').trim();
   let line = null;
@@ -415,29 +488,33 @@ function parseTarget(raw) {
   if (/^file:/i.test(text)) {
     let url;
     try { url = new URL(text); } catch { return { kind: 'invalid' }; }
-    const path = decodeURIComponent(url.pathname || '');
+    const path = stripHtmlTrailingSlash(safeDecodePath(url.pathname || ''));
     const lines = /^#L?(\d+)(?:-(?:L)?(\d+))?(?:C\d+)?$/i.exec(url.hash || '');
     return lines ? { kind: 'file', path, line: Number(lines[1]) } : withLines(path) || { kind: 'invalid' };
   }
   const conv = /^conversation:\/\/([A-Za-z0-9_-]+)$/i.exec(text);
   if (conv) return { kind: 'conversation', id: conv[1] };
   if (/^[a-zA-Z][a-zA-Z0-9+.-]{1,31}:/.test(text) && !/^[^:/\\]+:\d+(?::\d+|-\d+)?$/.test(text)) return { kind: 'unsupported' };
-  return withLines(text);
+  const parsed = withLines(text);
+  if (parsed?.kind === 'file' && parsed.path) parsed.path = stripHtmlTrailingSlash(safeDecodePath(parsed.path));
+  return parsed;
 }
 function looksLikeFile(value) {
   const parsed = parseTarget(value);
   if (parsed?.kind !== 'file' || !parsed.path || parsed.path.endsWith('/')) return false;
   const path = parsed.path;
-  const odd = /[<>"'`|?*;$&()[\]{}=]/.test(path) || path.startsWith('-') || path.includes('..') || path.includes('//');
-  if (odd || (/\s/.test(path) && !path.includes('/') && !/^file:/i.test(String(value)))) return false;
+  const withoutLeadingUp = path.replace(/^(?:\.\.\/)+/, '');
+  const odd = /[<>"'`|?*;$&[\]{}=]/.test(path) || path.startsWith('-') || withoutLeadingUp.includes('..') || path.includes('//');
+  if (odd || hasEarlierHtmlSegment(path)) return false;
   const isAbsOrHome = OS_ABS_ROOT.test(path) || path.startsWith('~/');
-  if (/\s/.test(path) && /\s-/.test(path)) return false;
+  const isExplicitRel = path.startsWith('./') || path.startsWith('../');
+  if (/\s/.test(path)) {
+    if (HAS_CLI_FLAG.test(path) || /\s{2,}/.test(path)) return false;
+    if (!isAbsOrHome && !isExplicitRel && !/^file:/i.test(String(value)) && NON_PATH_LEAD.test(path)) return false;
+  }
   const base = (path.split('/').pop() || '').toLowerCase();
   if (FILE_NAMES.has(base) || (isAbsOrHome && ABS_FILE_NAMES.has(base))) return true;
-  const dot = base.lastIndexOf('.');
-  if (dot <= 0) return false;
-  const ext = base.slice(dot + 1);
-  return FILE_EXTENSIONS.has(ext) || (isAbsOrHome && PLAIN_FILE_EXT.has(ext));
+  return isKnownFileExt(fileExtOf(base), isAbsOrHome || isExplicitRel);
 }
 function looksLikeFolder(value) {
   const text = String(value || '').trim();
@@ -445,29 +522,205 @@ function looksLikeFolder(value) {
   const parsed = parseTarget(text);
   if (parsed?.kind !== 'file' || !parsed.path || parsed.line !== null) return false;
   const p = parsed.path;
-  if (/[<>"'`|?*;$&()[\]{}=]/.test(p) || p.startsWith('-') || p.includes('..') || p.includes('//')) return false;
+  if (/[<>"'`|?*;$&[\]{}=]/.test(p) || p.startsWith('-') || p.includes('..') || p.includes('//')) return false;
   if (p === '/' || p === '.' || p === './' || p === '~') return false;
+  if (hasEarlierHtmlSegment(p)) return false;
   const isAbsOs = OS_ABS_ROOT.test(p);
   const isHome = p.startsWith('~/');
-  if (/\s/.test(p) && (!(isAbsOs || isHome) || /\s-/.test(p))) return false;
+  if (/\s/.test(p) && HAS_CLI_FLAG.test(p)) return false;
   const clean = trimSlashes(p);
   if (!clean) return false;
+  const base = (clean.split('/').pop() || '').toLowerCase();
+  if (!base || base === '~') return false;
   if (p.endsWith('/')) {
+    if (FILE_NAMES.has(base) || ((isAbsOs || isHome) && ABS_FILE_NAMES.has(base)) || isKnownFileExt(fileExtOf(base), isAbsOs || isHome)) return false;
     if (isAbsOs || isHome) return true;
     // Ignore non-OS leading-slash strings (e.g. regex `/foo/` or API paths `/api/files/`).
     if (p.startsWith('/')) return false;
     const rel = clean.replace(/^(?:\.\/)+/, '');
-    return Boolean(rel) && /[A-Za-z]/.test(rel) && rel.split('/').every(part => /^[A-Za-z0-9._@+-]+$/.test(part) && part !== '.' && part !== '..');
+    if (!rel || !/[A-Za-z]/.test(rel) || /\s{2,}/.test(rel)) return false;
+    return rel.split('/').every(part => part === part.trim() && /^[\p{L}\p{N}._@+() -]+$/u.test(part) && part !== '.' && part !== '..');
   }
   if (!isAbsOs && !isHome) return false;
-  const base = (clean.split('/').pop() || '').toLowerCase();
-  if (!base || base === '~' || FILE_NAMES.has(base) || ABS_FILE_NAMES.has(base)) return false;
-  const dot = base.lastIndexOf('.');
-  if (dot > 0) {
-    const ext = base.slice(dot + 1);
-    if (FILE_EXTENSIONS.has(ext) || PLAIN_FILE_EXT.has(ext)) return false;
-  }
+  if (FILE_NAMES.has(base) || ABS_FILE_NAMES.has(base)) return false;
+  if (isKnownFileExt(fileExtOf(base), true)) return false;
   return true;
+}
+// When an unquoted OS absolute or `~/` path does not yet end in a file extension, extend across spaces within a bounded
+// single-line lookahead up to the first valid recognized file extension (e.g. `~/drops/id/My Report (1).pdf`).
+function extendSpacedPath(text, baseRaw, baseEnd) {
+  if (text[baseEnd] !== ' ' || baseRaw.endsWith('/')) return baseRaw;
+  const baseParsed = parseTarget(baseRaw);
+  if (!baseParsed || baseParsed.kind !== 'file' || baseParsed.line !== null) return baseRaw;
+  const baseSeg = (trimSlashes(baseParsed.path).split('/').pop() || '').toLowerCase();
+  if (FILE_NAMES.has(baseSeg) || ABS_FILE_NAMES.has(baseSeg) || isKnownFileExt(fileExtOf(baseSeg), true)) return baseRaw;
+  let slice = text.slice(baseEnd, baseEnd + 160);
+  const stop = SPACED_PATH_STOP.exec(slice);
+  if (stop) slice = slice.slice(0, stop.index);
+  const proseStop = SPACED_PATH_PROSE_STOP.exec(slice);
+  if (proseStop) slice = slice.slice(0, proseStop.index);
+  if (!slice) return baseRaw;
+  const extRe = /\.([A-Za-z0-9]{1,10})(?=$|[\s.,;:!?'")\]}/]|:\d|#L?\d)/g;
+  let m;
+  while ((m = extRe.exec(slice)) !== null) {
+    const ext = m[1].toLowerCase();
+    if (!isKnownFileExt(ext, true)) continue;
+    const beforeDot = m.index > 0 ? slice[m.index - 1] : baseRaw.at(-1);
+    if (!beforeDot || beforeDot === '/' || /\s/.test(beforeDot)) continue;
+    let endIdx = m.index + m[0].length;
+    // Consume immediately attached compound extensions (e.g. `.tar.gz`, `.d.ts`).
+    for (;;) {
+      const next = /^\.([A-Za-z0-9]{1,10})(?=$|[\s.,;:!?'")\]}/]|:\d|#L?\d)/.exec(slice.slice(endIdx));
+      if (!next || !isKnownFileExt(next[1].toLowerCase(), true)) break;
+      endIdx += next[0].length;
+    }
+    const lineTail = /^(?::\d+(?::\d+|-\d+)?|#L?\d+(?:-L?\d+)?(?:C\d+)?)/i.exec(slice.slice(endIdx));
+    if (lineTail) endIdx += lineTail[0].length;
+    const candidate = baseRaw + slice.slice(0, endIdx);
+    if (candidate.includes('..') || candidate.includes('//') || !hasBalancedParens(candidate)) continue;
+    if (hasEarlierHtmlSegment(candidate)) continue;
+    return candidate;
+  }
+  return baseRaw;
+}
+function looksLikeSpacedLinkDest(dest) {
+  if (!dest || !dest.includes(' ') || HAS_CLI_FLAG.test(dest)) return false;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(dest) && !/^file:/i.test(dest)) return false;
+  if (/^(?:\/|~\/|\.\/|\.\.\/|file:)/i.test(dest)) return true;
+  if (dest.endsWith('/')) return !/\s{2,}/.test(dest);
+  const parsed = withLines(dest);
+  if (!parsed?.path) return false;
+  const base = (parsed.path.split('/').pop() || '').toLowerCase();
+  return FILE_NAMES.has(base) || isKnownFileExt(fileExtOf(base), dest.includes('/'));
+}
+// Wrap unencoded file/folder Markdown link destinations containing spaces in `<...>` outside fenced code blocks,
+// 4-space indented code blocks, and inline code spans so Marked parses `[My Doc](docs/My Doc (1).pdf)` and
+// `![Alt](my pic.png)` as real links/images.
+function encodeSpacedLinkTargets(source) {
+  if (!source || !source.includes('](')) return source;
+  let out = '';
+  let i = 0;
+  let fence = null;
+  let lineStart = true;
+  let prevBlank = true;
+  let inIndentedCode = false;
+  const n = source.length;
+  while (i < n) {
+    if (lineStart) {
+      const eol = source.indexOf('\n', i);
+      const lineEnd = eol < 0 ? n : eol + 1;
+      const line = source.slice(i, eol < 0 ? n : eol);
+      if (fence) {
+        let j = 0;
+        while (j < line.length && j < 3 && line[j] === ' ') j += 1;
+        const ch = line[j];
+        if (ch === fence.ch) {
+          let k = j;
+          while (k < line.length && line[k] === ch) k += 1;
+          if (k - j >= fence.len && /^[ \t\r]*$/.test(line.slice(k))) fence = null;
+        }
+        out += source.slice(i, lineEnd);
+        i = lineEnd;
+        lineStart = true;
+        prevBlank = false;
+        continue;
+      }
+      if (/^[ \t\r]*$/.test(line)) {
+        out += source.slice(i, lineEnd);
+        i = lineEnd;
+        lineStart = true;
+        prevBlank = true;
+        continue;
+      }
+      let col = 0;
+      let firstNonWs = 0;
+      while (firstNonWs < line.length) {
+        const c = line[firstNonWs];
+        if (c === ' ') { col += 1; firstNonWs += 1; }
+        else if (c === '\t') { col += 4 - (col % 4); firstNonWs += 1; }
+        else break;
+      }
+      if ((prevBlank || inIndentedCode) && col >= 4) {
+        inIndentedCode = true;
+        prevBlank = false;
+        out += source.slice(i, lineEnd);
+        i = lineEnd;
+        lineStart = true;
+        continue;
+      }
+      inIndentedCode = false;
+      prevBlank = false;
+      if (col < 4) {
+        const ch = line[firstNonWs];
+        if (ch === '`' || ch === '~') {
+          let k = firstNonWs;
+          while (k < line.length && line[k] === ch) k += 1;
+          const len = k - firstNonWs;
+          const rest = line.slice(k);
+          if (len >= 3 && !(ch === '`' && rest.includes('`'))) {
+            fence = { ch, len };
+            out += source.slice(i, lineEnd);
+            i = lineEnd;
+            lineStart = true;
+            continue;
+          }
+        }
+      }
+    }
+    const ch = source[i];
+    if (ch === '\n') { out += ch; i += 1; lineStart = true; continue; }
+    lineStart = false;
+    if (ch === '`') {
+      let k = i;
+      while (k < n && source[k] === '`') k += 1;
+      const ticks = source.slice(i, k);
+      let close = k;
+      while (close < n) {
+        const hit = source.indexOf(ticks, close);
+        if (hit < 0) { close = -1; break; }
+        if ((hit === k || source[hit - 1] !== '`') && source[hit + ticks.length] !== '`') { close = hit; break; }
+        close = hit + 1;
+      }
+      if (close >= 0) { out += source.slice(i, close + ticks.length); i = close + ticks.length; }
+      else { out += ticks; i = k; }
+      continue;
+    }
+    if (ch === ']' && i + 1 < n && source[i + 1] === '(') {
+      let slashes = 0;
+      for (let b = i - 1; b >= 0 && source[b] === '\\'; b -= 1) slashes += 1;
+      if (slashes % 2 === 0) {
+        let p = i + 2;
+        let depth = 0;
+        let close = -1;
+        while (p < n && source[p] !== '\n' && source[p] !== '\r') {
+          if (source[p] === '\\' && p + 1 < n) { p += 2; continue; }
+          if (source[p] === '(') depth += 1;
+          else if (source[p] === ')') {
+            if (depth === 0) { close = p; break; }
+            depth -= 1;
+          }
+          p += 1;
+        }
+        if (close > i + 2) {
+          const inner = source.slice(i + 2, close);
+          const trimmed = inner.trim();
+          if (trimmed && !trimmed.startsWith('<') && !/[<>]/.test(trimmed) && trimmed.includes(' ')) {
+            const titleMatch = /^(.*?)\s+("[^"\n]*"|'[^'\n]*')$/.exec(trimmed);
+            const dest = (titleMatch ? titleMatch[1] : trimmed).trim();
+            const titlePart = titleMatch ? ` ${titleMatch[2]}` : '';
+            if (looksLikeSpacedLinkDest(dest)) {
+              out += `](<${dest}>${titlePart})`;
+              i = close + 1;
+              continue;
+            }
+          }
+        }
+      }
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
 }
 const trimSlashes = value => String(value || '').replace(/\/+$/, '');
 // The pictures the raw-file route serves as images (`files.js`, `IMAGE`).
@@ -730,7 +983,7 @@ function createText(view, base = '', place = null) {
     const empty = !clean;
     const folder = !empty && !web && parsed?.kind === 'file' && isFolderLink(clean);
     const node = empty ? make('span') : make(web ? 'a' : 'span', web ? 'md-link' : folder ? 'md-link md-folder' : 'md-link md-file');
-    node.title = clean;
+    node.title = parsed?.kind === 'file' ? (parsed.line ? `${parsed.path}:${parsed.line}` : parsed.path) : clean;
     // Style file and folder links distinctly with their leading icon, accent color, and hover feedback.
     if (!web && !empty) node.append(folder ? inlineFolderIcon() : poly.ui.icon('file'));
     if (web) {
@@ -742,38 +995,72 @@ function createText(view, base = '', place = null) {
     appendInline(node, label, true);
     parent.append(node);
   }
-  // Scan plain-text prose for explicit OS absolute paths (home folders, mounted volumes, `/tmp/...`, etc.) and `~/...` paths,
-  // turning folder paths into `md-link md-folder` links and file paths into `md-link md-file` links without false positives.
+  // Scan plain-text prose for explicit OS absolute paths (home folders, mounted volumes, `/tmp/...`, etc.), `~/...`
+  // paths, and quoted paths / Claude `@"..."` mentions, turning folder paths into `md-link md-folder` links and file
+  // paths into `md-link md-file` links without false positives.
   function appendPlainText(parent, text, insideLink) {
-    if (insideLink || !text || !text.includes('/')) { parent.append(text); return; }
+    if (insideLink || !text || (!text.includes('/') && !text.includes('@"'))) { parent.append(text); return; }
     PLAIN_PATH_RE.lastIndex = 0;
     let last = 0;
     let match;
     while ((match = PLAIN_PATH_RE.exec(text)) !== null) {
+      if (match.index < last) continue;
       if (match.index > 0 && !PATH_BOUNDARY_BEFORE.test(text[match.index - 1])) continue;
-      const raw = match[0].replace(PATH_TRAILING_PUNCT, '');
-      if (!raw || raw === '~/' || raw.includes('..') || raw.includes('//')) continue;
+      const quotedMention = match[1];
+      const quotedAbs = match[2];
+      let raw;
+      let linkStart = match.index;
+      if (quotedMention !== undefined) {
+        const leadWs = quotedMention.length - quotedMention.trimStart().length;
+        raw = quotedMention.trim();
+        linkStart = match.index + 2 + leadWs; // after @"
+        if (!raw || raw.includes('..') || raw.includes('//')) continue;
+        const cut = htmlFilePrefix(raw);
+        if (cut) raw = cut;
+        const parsedCheck = parseTarget(raw);
+        if (!parsedCheck || parsedCheck.kind !== 'file' || !parsedCheck.path) continue;
+        // Require a recognizable file/folder shape for quoted `@"..."` mentions.
+        const isFileMention = looksLikeFile(raw) || (!raw.includes('/') && !raw.endsWith('/') && isKnownFileExt(fileExtOf(parsedCheck.path), true) && !HAS_CLI_FLAG.test(raw));
+        const isFolderMention = !isFileMention && looksLikeFolder(raw);
+        if (!isFileMention && !isFolderMention) continue;
+      } else if (quotedAbs !== undefined) {
+        const leadWs = quotedAbs.length - quotedAbs.trimStart().length;
+        raw = quotedAbs.trim();
+        linkStart = match.index + 1 + leadWs; // after "
+        if (!raw || raw === '~/' || raw.includes('..') || raw.includes('//') || HAS_CLI_FLAG.test(raw)) continue;
+        const cut = htmlFilePrefix(raw);
+        if (cut) raw = cut;
+      } else {
+        raw = trimPathTrailingPunct(match[0]);
+        if (!raw || raw === '~/' || raw.includes('..') || raw.includes('//')) continue;
+        const cut = htmlFilePrefix(raw);
+        if (cut) raw = cut;
+        else raw = extendSpacedPath(text, raw, match.index + raw.length);
+      }
       const parsed = parseTarget(raw);
       if (!parsed || parsed.kind !== 'file' || !parsed.path) continue;
-      if (match.index > last) parent.append(text.slice(last, match.index));
+      if (linkStart > last) parent.append(text.slice(last, linkStart));
       const p = parsed.path;
       let isFolder = false;
       if (parsed.line === null) {
-        if (p.endsWith('/')) isFolder = true;
-        else {
+        if (p.endsWith('/')) {
           const base = (trimSlashes(p).split('/').pop() || '').toLowerCase();
-          const dot = base.lastIndexOf('.');
-          const ext = dot > 0 ? base.slice(dot + 1) : '';
-          isFolder = !(FILE_NAMES.has(base) || ABS_FILE_NAMES.has(base) || (ext && (FILE_EXTENSIONS.has(ext) || PLAIN_FILE_EXT.has(ext))));
+          isFolder = !hasEarlierHtmlSegment(p) && !(FILE_NAMES.has(base) || ABS_FILE_NAMES.has(base) || isKnownFileExt(fileExtOf(base), true));
+        } else if (quotedMention !== undefined) {
+          isFolder = !looksLikeFile(raw) && looksLikeFolder(raw);
+        } else {
+          const base = (trimSlashes(p).split('/').pop() || '').toLowerCase();
+          isFolder = !hasEarlierHtmlSegment(p) && !(FILE_NAMES.has(base) || ABS_FILE_NAMES.has(base) || isKnownFileExt(fileExtOf(base), true));
         }
       }
       const node = make('span', isFolder ? 'md-link md-folder' : 'md-link md-file');
-      node.title = raw;
+      node.title = parsed.line ? `${parsed.path}:${parsed.line}` : parsed.path;
       node.append(isFolder ? inlineFolderIcon() : poly.ui.icon('file'), raw);
       clickable(node, () => (isFolder ? openFolderReference(raw) : openReference(raw)));
       node.addEventListener('contextmenu', event => linkMenu(event, raw, { folder: isFolder }));
       parent.append(node);
-      last = match.index + raw.length;
+      last = linkStart + raw.length;
+      if (PLAIN_PATH_RE.lastIndex < last) PLAIN_PATH_RE.lastIndex = last;
     }
     if (last < text.length) parent.append(text.slice(last));
   }
@@ -795,7 +1082,8 @@ function createText(view, base = '', place = null) {
   }
   function appendImage(parent, alt, destination, insideLink) {
     const given = String(destination || '').trim();
-    const source = /^<(.+)>$/.exec(given)?.[1] || given.split(/\s+/)[0];
+    const source = /^<(.+)>$/.exec(given)?.[1]
+      || given.replace(/\s+(?:"[^"]*"|'[^']*')\s*$/, '').trim();
     const address = insideLink || writing ? null : imageAddress(source);
     if (!address) {
       if (insideLink) parent.append(alt);
@@ -830,7 +1118,7 @@ function createText(view, base = '', place = null) {
   };
   function appendInline(parent, text, insideLink = false) {
     if (!globalThis.marked) { deferMarkdown(parent, text, node => appendInline(node, text, insideLink)); return; }
-    inlineTokens(parent, globalThis.marked.Lexer.lexInline(text, getLexer().defaults), insideLink);
+    inlineTokens(parent, globalThis.marked.Lexer.lexInline(encodeSpacedLinkTargets(text), getLexer().defaults), insideLink);
   }
   function inlineTokens(parent, tokens, insideLink = false) {
     for (const token of tokens || []) {
@@ -867,9 +1155,22 @@ function createText(view, base = '', place = null) {
   function codeBlock(parent, text, language = '') {
     const block = make('div', 'code-block');
     const head = make('div', 'code-head');
-    head.append(make('span', 'code-language', language || 'code'), view.copyButton('Copy code', text));
     const pre = make('pre');
     pre.append(codeElement(text, language));
+    const wrap = button('copy-btn wrap-btn', '', () => {
+      const wrapped = pre.classList.toggle('wrapped');
+      wrap.setAttribute('aria-pressed', String(wrapped));
+      const label = wrapped ? 'Unwrap lines' : 'Wrap lines';
+      wrap.title = label;
+      wrap.setAttribute('aria-label', label);
+    });
+    wrap.setAttribute('aria-pressed', 'false');
+    wrap.title = 'Wrap lines';
+    wrap.setAttribute('aria-label', 'Wrap lines');
+    wrap.append((view.svg || page.ui.icon)('wrap'));
+    const actions = make('div', 'code-actions');
+    actions.append(wrap, view.copyButton('Copy code', text));
+    head.append(make('span', 'code-language', language || 'code'), actions);
     block.append(head, pre); parent.append(block);
   }
   // `loose`: a list item's text is its paragraphs, as CommonMark draws a loose list's items (marked's `listitem`).
@@ -934,7 +1235,7 @@ function createText(view, base = '', place = null) {
   // With `firstLine` (the file's line `text` starts on), each top-level block carries the line it starts on
   // (`data-line`), as VS Code's preview marks its blocks for scroll sync (`markdown-it` `token.map`).
   function markdown(body, text, _plain = false, live = false, firstLine = null) {
-    const source = String(text || '');
+    const source = encodeSpacedLinkTargets(String(text || ''));
     if (!globalThis.marked) { deferMarkdown(body, source, node => markdown(node, source, false, live, firstLine)); return; }
     if (!rich && /[$\\]|(?:^|\n)\s*(?:`{3,}|~{3,})(?:mermaid|math|latex)\b/i.test(source)) {
       deferMarkdown(body, source, node => markdown(node, source, false, live, firstLine), loadRich); return;
@@ -959,7 +1260,7 @@ function createText(view, base = '', place = null) {
   const FREEZABLE_BLOCKS = new Set(['paragraph', 'heading', 'code', 'hr', 'table']);
   const isFreezableToken = token => FREEZABLE_BLOCKS.has(token.type) && (token.type !== 'code' || /^[ \t]*(?:`{3,}|~{3,})/.test(token.raw || ''));
   function patchLiveMarkdown(body, cache, text) {
-    const source = String(text || '').replace(/\r\n|\r/g, '\n');
+    const source = encodeSpacedLinkTargets(String(text || '').replace(/\r\n|\r/g, '\n'));
     if (cache.rendered && cache.text === source) return { changed: false, addedNodes: [], prefixChars: cache.totalChars };
     if (!globalThis.marked || (!rich && /[$\\]|(?:^|\n)\s*(?:`{3,}|~{3,})(?:mermaid|math|latex)\b/i.test(source))) {
       cache.text = source;
@@ -1093,7 +1394,7 @@ export function renderMarkdown(text, { cwd = '', document: whole = false } = {})
   const poly = mounted ? mounted.poly.root || mounted.poly : page;
   const copyButton = mounted ? mounted.copyButton : copyButtonOf(page.ui.icon, () => {});
   const fail = error => poly.ui.toast(typeof error === 'string' ? error : error?.message || String(error));
-  const preview = { poly, copyButton, fail, away: () => null, document: whole };
+  const preview = { poly, svg: page.ui.icon, copyButton, fail, away: () => null, document: whole };
   const node = make('div', 'md-preview');
   const body = make('div', 'markdown');
   // Optional `{ imageAddress }` resolver passed from `files.js` (`markdownOptions`) for local preview images.
@@ -2099,10 +2400,46 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
   }
   // What follows the running turn's steps, out of its fold: the reply as it is written. Reuses the reply node and
   // already-finalized Markdown blocks across stream ticks so only the changing tail block(s) re-render and fade in.
+  // Defers DOM patching while the user holds a non-collapsed text selection inside the streaming reply, flushing on
+  // `selectionchange` as soon as the selection collapses or leaves it.
   let liveTailState = null;
+  const hasSelectionIn = body => {
+    const sel = window.getSelection?.();
+    if (!sel || sel.isCollapsed) return false;
+    return Boolean((sel.anchorNode && body.contains(sel.anchorNode))
+      || (sel.focusNode && body.contains(sel.focusNode))
+      || sel.containsNode?.(body, true));
+  };
+  function detachSelectionFlush(state) {
+    if (!state?.onSelectionChange) return;
+    document.removeEventListener('selectionchange', state.onSelectionChange);
+    state.onSelectionChange = null;
+  }
   function clearLiveTail() {
     if (liveTailState?.timer) clearTimeout(liveTailState.timer);
+    detachSelectionFlush(liveTailState);
     liveTailState = null;
+  }
+  function applyLiveTail(state, text, phase) {
+    const { node, body, md, id } = state;
+    if (view.patchLiveMarkdown) {
+      const patched = view.patchLiveMarkdown(body, md, text);
+      if (patched.changed) arriveNodes(patched.addedNodes, id, patched.prefixChars);
+      else {
+        const now = performance.now();
+        arriving.runs = arriving.runs.filter(run => now - run.at < FADE_MS);
+      }
+    } else {
+      body.replaceChildren();
+      view.markdown(body, text, false, true);
+      arriveNodes([...body.childNodes], id, 0);
+    }
+    // Show the typing cursor (`.message.writing`) only while chunks arrived within `FADE_MS` so it disappears when the
+    // agent pauses or runs a tool.
+    const arrivingNow = phase === 'responding' && arriving.runs.length > 0;
+    node.classList.toggle('writing', arrivingNow);
+    if (state.timer) { clearTimeout(state.timer); state.timer = 0; }
+    if (arrivingNow) state.timer = setTimeout(() => { if (liveTailState?.node === node) { liveTailState.timer = 0; node.classList.remove('writing'); } }, FADE_MS);
   }
   function liveTail(live) {
     if (!live.text) { clearLiveTail(); return []; }
@@ -2114,28 +2451,38 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
       row.setAttribute('aria-label', `${view.agentName(live.agent)} response`);
       const body = make('div', 'message-text markdown');
       row.append(body);
-      liveTailState = { id: live.text.id, agent: live.agent, node: row, body, timer: 0, md: { text: '', rendered: false, frozenRaw: '', frozenGroups: [], frozenChars: 0, tokens: [], groups: [], totalChars: 0 } };
+      liveTailState = {
+        id: live.text.id, agent: live.agent, node: row, body, timer: 0,
+        deferredText: null, deferredPhase: null, onSelectionChange: null,
+        md: { text: '', rendered: false, frozenRaw: '', frozenGroups: [], frozenChars: 0, tokens: [], groups: [], totalChars: 0 },
+      };
     }
-    const { node, body, md } = liveTailState;
-    if (view.patchLiveMarkdown) {
-      const patched = view.patchLiveMarkdown(body, md, text);
-      if (patched.changed) arriveNodes(patched.addedNodes, live.text.id, patched.prefixChars);
-      else {
-        const now = performance.now();
-        arriving.runs = arriving.runs.filter(run => now - run.at < FADE_MS);
+    const state = liveTailState;
+    if (hasSelectionIn(state.body)) {
+      state.deferredText = text;
+      state.deferredPhase = live.phase;
+      if (!state.onSelectionChange) {
+        state.onSelectionChange = () => {
+          if (liveTailState !== state || !state.body.isConnected) { detachSelectionFlush(state); return; }
+          if (hasSelectionIn(state.body)) return;
+          detachSelectionFlush(state);
+          if (state.deferredText !== null) {
+            const nextText = state.deferredText;
+            const nextPhase = state.deferredPhase;
+            state.deferredText = null;
+            state.deferredPhase = null;
+            applyLiveTail(state, nextText, nextPhase);
+          }
+        };
+        document.addEventListener('selectionchange', state.onSelectionChange);
       }
-    } else {
-      body.replaceChildren();
-      view.markdown(body, text, false, true);
-      arriveNodes([...body.childNodes], live.text.id, 0);
+      return [state.node];
     }
-    // Show the typing cursor (`.message.writing`) only while chunks arrived within `FADE_MS` so it disappears when the
-    // agent pauses or runs a tool.
-    const arrivingNow = live.phase === 'responding' && arriving.runs.length > 0;
-    node.classList.toggle('writing', arrivingNow);
-    if (liveTailState.timer) { clearTimeout(liveTailState.timer); liveTailState.timer = 0; }
-    if (arrivingNow) liveTailState.timer = setTimeout(() => { if (liveTailState?.node === node) { liveTailState.timer = 0; node.classList.remove('writing'); } }, FADE_MS);
-    return [node];
+    state.deferredText = null;
+    state.deferredPhase = null;
+    detachSelectionFlush(state);
+    applyLiveTail(state, text, live.phase);
+    return [state.node];
   }
   // Keyed turn fold element (`<details>`) preserving DOM identity, hover, and user-chosen open state across redraws and
   // chat switches (`opened`). Wraps content in `.fold-body` so vertical spacing matches the turn inside `::details-content`.
@@ -2598,6 +2945,29 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
         fork.setAttribute('aria-label', 'Fork chat from here');
         replyActions.append(fork);
       }
+      // Offer "Compare agents from here" beside Fork on completed non-archived main-chat replies, toggling `.hidden`
+      // on cached message nodes if archive state changes.
+      if (replyActions) {
+        const canCompareFrom = !session && !chat?.archived && !shell.chatSummary(chat.id)?.sideParent;
+        let compareBtn = replyActions.querySelector('.compare-from-btn');
+        if (!compareBtn && canCompareFrom) {
+          compareBtn = button('copy-btn compare-from-btn', '', () => {
+            poly.commands.run('chat.compare', { chatId: chat.id, turn: turn.id });
+          });
+          const iconSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+          iconSvg.setAttribute('viewBox', '0 0 24 24');
+          iconSvg.setAttribute('class', 'icon');
+          iconSvg.setAttribute('aria-hidden', 'true');
+          const iconPath = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+          iconPath.setAttribute('d', 'M4 5.5A1.5 1.5 0 0 1 5.5 4h13A1.5 1.5 0 0 1 20 5.5v13a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 18.5zM12 4v16M7 9h2.5M14.5 9H17M7 13h2.5M14.5 13H17');
+          iconSvg.append(iconPath);
+          compareBtn.append(iconSvg);
+          compareBtn.title = 'Compare agents from here';
+          compareBtn.setAttribute('aria-label', 'Compare agents from here');
+          replyActions.append(compareBtn);
+        }
+        if (compareBtn) compareBtn.hidden = !canCompareFrom;
+      }
       parts.push(...drawItems(shownAfter, null, actionAt, actions, diagnosed));
       // The words being written, after all the turn has given, and what the person sent while they are (`trailing`).
       if (running) parts.push(...liveTail(live), ...drawItems(trailing, null, null, []));
@@ -2630,6 +3000,7 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
       for (const record of turn.generated) if (!record.images?.length && record.text) parts.push(noteNode({ role: 'error', text: record.text }));
     }
     setChildren(node, parts);
+    if (!running && liveTailState && !liveTailState.node.isConnected) clearLiveTail();
     // Offer Rewind on user messages of ended turns while idle (`final-conversation/rewind.js`).
     const own = node.querySelector(':scope > .prompt-pin > .message > .message-actions');
     own?.querySelector('.rewind-btn')?.remove();
@@ -4337,7 +4708,21 @@ export function mount(poly) {
     },
   });
   poly.commands.register('model.pick', { title: 'Select Model', key: '⌃⇧M', run: () => (here() ? composer.picker.open() : false) });
-  poly.composer = { insert: text => composer.insert(text), fill: text => composer.fill(text), comment: note => composer.comment(note), focus: () => composer.focus(), take: moving => composer.take(moving), holds: chatId => composer.holds(chatId), picker: composer.picker, memories: chatId => composer.memories(chatId) };
+  poly.composer = {
+    insert: text => composer.insert(text),
+    fill: text => composer.fill(text),
+    comment: note => composer.comment(note),
+    focus: () => composer.focus(),
+    take: moving => composer.take(moving),
+    holds: chatId => composer.holds(chatId),
+    exportDraft: () => composer.exportDraft(),
+    clearDraftIfMatches: snapshot => composer.clearDraftIfMatches(snapshot),
+    setCompareFooter: node => composer.setCompareFooter(node),
+    setBroadcastHandler: handler => composer.setBroadcastHandler(handler),
+    refreshBroadcast: () => composer.refreshBroadcast(),
+    picker: composer.picker,
+    memories: chatId => composer.memories(chatId),
+  };
 
   // Export shared page controls (model/effort pickers used in Settings, and `poly.usage` from the composer).
   Object.assign(poly.models, { control: createModelControl(view) });

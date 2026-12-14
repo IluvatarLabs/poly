@@ -666,6 +666,28 @@ function registerCommands() {
     setGlobalChatWidth(order[(order.indexOf(validChatWidth(current)) + 1) % order.length]);
     return true;
   } });
+  const setChatStyle = style => {
+    poly.store.set('chat-style', style);
+    document.dispatchEvent(new CustomEvent('poly-theme', { detail: {} }));
+    shell.emit('prefs', { key: 'chat-style', value: style });
+    return true;
+  };
+  commands.register('chat.style-bubbles', { title: 'Chat Style: Bubbles', run: () => setChatStyle('bubbles') });
+  commands.register('chat.style-plain', { title: 'Chat Style: Plain', run: () => setChatStyle('plain') });
+  commands.register('chat.style-terminal', { title: 'Chat Style: Terminal', run: () => setChatStyle('terminal') });
+  commands.register('appearance.reloadSnippets', { title: 'Reload CSS Snippets', run: () => {
+    document.dispatchEvent(new CustomEvent('poly-snippets', { detail: { reload: true } }));
+    shell.emit('prefs', { key: 'css-snippets' });
+    poly.ui.toast('CSS snippets reloaded');
+    return true;
+  } });
+  commands.register('appearance.disableSnippets', { title: 'Disable CSS Snippets', run: () => {
+    poly.store.set('css-snippets', []);
+    document.dispatchEvent(new CustomEvent('poly-snippets'));
+    shell.emit('prefs', { key: 'css-snippets', value: [] });
+    poly.ui.toast('CSS snippets disabled');
+    return true;
+  } });
   commands.register('view.right', { title: 'Toggle Right Panel', run: () => { shell.panelParts.right.api.toggle(); return true; } });
   commands.register('view.chat-tabs', { title: 'Switch Between Chat and Tabs', key: '⌥⌘B', run: () => shell.tabs.toggleContent() });
   // ⌘J toggles the terminal beside the chat without stealing focus (command id kept as `view.bottom` for the menu bar).
@@ -704,14 +726,14 @@ applyJumpRail();
 registerCommands();
 // Esc closes the narrow window's drawer (`setDrawer`), where no menu or dialog holds it.
 document.addEventListener('keydown', event => {
-  if (event.key !== 'Escape' || !drawer || !drawerOpen || event.defaultPrevented || document.querySelector('dialog[open], [popover]:popover-open')) return;
+  if (event.key !== 'Escape' || !drawer || !drawerOpen || event.defaultPrevented || document.querySelector('dialog[open], [popover]:popover-open:not(#toasts)')) return;
   event.preventDefault();
   setDrawer(false);
 });
 // Before the chat's Esc handler: menus/dialogs keep Esc, otherwise leave full view without stopping a turn.
 document.addEventListener('keydown', event => {
   if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.shiftKey || event.metaKey || event.ctrlKey || event.altKey
-    || document.querySelector('dialog[open], [popover]:popover-open') || shell.tabs.view() !== 'full') return;
+    || document.querySelector('dialog[open], [popover]:popover-open:not(#toasts)') || shell.tabs.view() !== 'full') return;
   event.preventDefault();
   shell.tabs.setView('split');
 });

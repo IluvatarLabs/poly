@@ -6,15 +6,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   PolyError, type Access, type Agent, type Approval, type BranchChatInput, type BranchPoint, type ChatSummary,
-  type CompareCreateInput, type CompareCreateResult, type CompareGroupStatus, type CompareMeta, type CompareMode,
-  type ComparePeerStatus, type CompareResolveInput, type CompareResolveResult, type CompareTarget,
-  type CreateChatOptions, type LogRecord, type RecordBody, type Selection, type SendInput,
+  type CompareCreateInput, type CompareCreateResult, type CompareGroupStatus, type CompareImageInput, type CompareMeta,
+  type CompareMode, type ComparePeerStatus, type CompareResolveInput, type CompareResolveResult, type CompareSendInput,
+  type CompareSendPeerResult, type CompareSendResult, type CompareTarget, type CreateChatOptions, type FollowUp,
+  type FollowUpInput, type LogRecord, type RecordBody, type Selection, type SendInput,
 } from './contract.ts';
-import { gitIn, workspaceGit } from './git.ts';
+import { gitIn, turnTrees, workspaceGit } from './git.ts';
 import { isApproval } from './permission-modes.ts';
 import { worktreeStartOf } from './worktree.ts';
 import {
-  EFFORTS, IMAGE_NAME, invalid, isDirectory, type ChatEntry, type Meta, type Of, type SendAnswer,
+  EFFORTS, IMAGE_NAME, IMAGE_TYPES, invalid, isDirectory, type ChatEntry, type Meta, type Of, type SendAnswer,
 } from './services/engine-types.ts';
 import { derive, shown, withdrawnOf, type Derived } from './services/log-derive.ts';
 import type { SettingsService } from './services/settings-service.ts';
@@ -43,7 +44,11 @@ export interface CompareHost {
   touched: (entry: ChatEntry) => void;
   index: () => void;
   chatWork: (entry: ChatEntry) => boolean;
+  isRunning: (entry: ChatEntry) => boolean;
+  isPaused: (entry: ChatEntry) => boolean;
+  isAtLimit: (entry: ChatEntry) => boolean;
   attachments: (entry: ChatEntry) => string;
+  saveImage: (chatId: string, image: { name?: string; type?: string; data?: string; path?: string }) => Promise<{ file: string; name?: string }>;
   audio: (chatId: string, file: string) => { type: string; data: Buffer };
   branchPoints: (chatId: string) => BranchPoint[];
   branchDestination: (source: ChatEntry, worktree: boolean) => Promise<ChatEntry>;
@@ -52,6 +57,8 @@ export interface CompareHost {
   forkChat: (chatId: string, input: BranchChatInput) => Promise<ChatSummary>;
   select: (chatId: string, input: Partial<Selection>) => Promise<unknown>;
   send: (chatId: string, input: SendInput) => Promise<SendAnswer>;
+  sendWait: (chatId: string, input: SendInput) => Promise<SendAnswer>;
+  addFollowUp: (chatId: string, input: FollowUpInput) => Promise<FollowUp>;
   updateChat: (
     chatId: string,
     patch: { title?: string; pinned?: boolean; archived?: boolean; tags?: string[]; stop?: boolean },
@@ -117,6 +124,32 @@ async function countAheadCommits(folder: string, baseCommit: string | null | und
   }
 }
 
+async function captureTree(folder: string): Promise<string | null> {
+  if (!isDirectory(folder)) return null;
+  try {
+    const [[, tree]] = await turnTrees([folder]);
+    return typeof tree === 'string' && /^[0-9a-f]{40,64}$/i.test(tree) ? tree : null;
+  } catch {
+    return null;
+  }
+}
+
+async function diffFromCarryTree(folder: string, carryTree: string): Promise<{ totalChanges: number; paths: string[] } | null> {
+  const liveTree = await captureTree(folder);
+  if (!liveTree) return null;
+  if (liveTree === carryTree) return { totalChanges: 0, paths: [] };
+  try {
+    const out = await gitIn(folder, { timeout: 5000, maxBuffer: 8 * 1024 * 1024 })([
+      'diff', '--relative', '-z', '--no-ext-diff', '--no-textconv', '--no-color', '--name-only', carryTree, liveTree, '--',
+    ]);
+    if (out.status !== 0 || out.failed || out.overflow) return null;
+    const paths = out.stdout.toString('utf8').split('\0').filter(Boolean);
+    return { totalChanges: paths.length, paths: paths.slice(0, 10) };
+  } catch {
+    return null;
+  }
+}
+
 export function normalizeCompareMeta(raw: unknown): CompareMeta | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
@@ -127,6 +160,7 @@ export function normalizeCompareMeta(raw: unknown): CompareMeta | null {
   const source = typeof obj.source === 'string' && obj.source ? obj.source : null;
   const label = typeof obj.label === 'string' && obj.label.trim() ? obj.label.trim().slice(0, 120) : undefined;
   const baseCommit = typeof obj.baseCommit === 'string' && /^[0-9a-f]{7,64}$/i.test(obj.baseCommit) ? obj.baseCommit : null;
+  const carryTree = typeof obj.carryTree === 'string' && /^[0-9a-f]{40,64}$/i.test(obj.carryTree) ? obj.carryTree : null;
   return {
     group: obj.group,
     source,
@@ -134,6 +168,7 @@ export function normalizeCompareMeta(raw: unknown): CompareMeta | null {
     peers,
     ...(label ? { label } : {}),
     ...(baseCommit ? { baseCommit } : {}),
+    ...(carryTree ? { carryTree } : {}),
   };
 }
 
@@ -206,7 +241,7 @@ export class CompareService {
       const model = typeof target.model === 'string' && target.model.trim() ? target.model.trim() : null;
       const speed = typeof target.speed === 'string' && target.speed.trim() ? target.speed.trim() : null;
       const approval = validApproval(target.approval);
-      const safeApproval = mode === 'shared' && approval === 'full' ? undefined : approval;
+      const safeApproval = mode === 'shared' ? undefined : approval;
       return {
         agent: target.agent,
         model,
@@ -267,12 +302,105 @@ export class CompareService {
     });
   }
 
+  private validateImages(raw: unknown): CompareImageInput[] {
+    if (raw === undefined || raw === null) return [];
+    if (!Array.isArray(raw)) throw invalid('Images are a list.');
+    const allowedMimes = new Set(Object.values(IMAGE_TYPES));
+    return raw.map(item => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) throw invalid('Send an image.');
+      const entry = item as CompareImageInput;
+      if (entry.name !== undefined && entry.name !== null && (typeof entry.name !== 'string' || entry.name.length > 1000)) {
+        throw invalid('Give each image a valid name.');
+      }
+      const name = typeof entry.name === 'string' && entry.name.trim() ? entry.name.trim() : undefined;
+      const chatId = typeof entry.chatId === 'string' ? entry.chatId.trim() : '';
+      const file = typeof entry.file === 'string' ? entry.file.trim() : '';
+      if (chatId && file) {
+        if (!IMAGE_NAME.test(file)) throw new PolyError('not-found', 'There is no such image in this chat.');
+        const src = this.host.entry(chatId);
+        if (!fs.existsSync(path.join(this.host.attachments(src), file))) {
+          throw new PolyError('not-found', 'There is no such image in this chat.');
+        }
+        return { chatId, file, ...(name ? { name } : {}) };
+      }
+      const localPath = typeof entry.path === 'string' ? entry.path.trim() : '';
+      if (localPath) return { path: localPath, ...(name ? { name } : {}) };
+      const rawData = typeof entry.data === 'string' ? entry.data.trim() : '';
+      if (rawData) {
+        let type = typeof entry.type === 'string' ? entry.type.trim().toLowerCase() : '';
+        let data = rawData;
+        if (data.startsWith('data:')) {
+          const match = /^data:([^;,]+);base64,([\s\S]+)$/i.exec(data);
+          if (!match) throw invalid('Send a valid base64 image.');
+          if (!type) type = match[1].trim().toLowerCase();
+          data = match[2];
+        }
+        if (!allowedMimes.has(type)) throw invalid('An image is a PNG, JPEG, GIF or WebP.');
+        if (!data.trim()) throw invalid('The image is empty.');
+        return { type, data, ...(name ? { name } : {}) };
+      }
+      throw invalid('Send an image.');
+    });
+  }
+
+  private async copySavedImage(target: ChatEntry, sourceChatId: string, file: string, name?: string): Promise<{ file: string; name: string }> {
+    const src = this.host.entry(sourceChatId);
+    if (!IMAGE_NAME.test(file)) throw new PolyError('not-found', 'There is no such image in this chat.');
+    const srcPath = path.join(this.host.attachments(src), file);
+    if (!fs.existsSync(srcPath)) throw new PolyError('not-found', 'There is no such image in this chat.');
+    const folder = this.host.attachments(target);
+    fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
+    const nextFile = `${randomUUID()}${path.extname(file)}`;
+    const dstPath = path.join(folder, nextFile);
+    await fs.promises.copyFile(srcPath, dstPath);
+    await fs.promises.chmod(dstPath, 0o600);
+    return { file: nextFile, name: (name?.trim() || file).slice(0, 1000) };
+  }
+
+  private cleanupAttachments(target: ChatEntry, files: string[]): void {
+    if (!files.length) return;
+    const folder = this.host.attachments(target);
+    for (const file of files) {
+      if (!IMAGE_NAME.test(file)) continue;
+      try { fs.unlinkSync(path.join(folder, file)); } catch { /* best-effort cleanup */ }
+    }
+  }
+
+  private async materializeImages(target: ChatEntry, images: CompareImageInput[]): Promise<{ images: string[]; imageNames: string[] }> {
+    const files: string[] = [];
+    const names: string[] = [];
+    try {
+      for (const image of images) {
+        if (image.chatId && image.file) {
+          const copied = await this.copySavedImage(target, image.chatId, image.file, image.name);
+          files.push(copied.file);
+          names.push(copied.name);
+        } else {
+          const saved = await this.host.saveImage(target.id, {
+            ...(image.name ? { name: image.name } : {}),
+            ...(image.type ? { type: image.type } : {}),
+            ...(image.data ? { data: image.data } : {}),
+            ...(image.path ? { path: image.path } : {}),
+          });
+          files.push(saved.file);
+          const fallback = image.path ? path.basename(image.path) : 'image';
+          names.push((saved.name || image.name || fallback).slice(0, 1000));
+        }
+      }
+    } catch (error) {
+      this.cleanupAttachments(target, files);
+      throw error;
+    }
+    return { images: files, imageNames: names };
+  }
+
   async create(input: CompareCreateInput): Promise<CompareCreateResult> {
     if (!input || typeof input !== 'object') throw invalid('Provide compare parameters.');
     const mode: CompareMode = input.mode === 'worktree' ? 'worktree' : input.mode === 'shared' ? 'shared' : (() => {
       throw invalid('Choose worktree or shared compare mode.');
     })();
     const targets = this.validateTargets(input.targets, mode);
+    const images = this.validateImages(input.images);
     const prompt = typeof input.prompt === 'string' ? input.prompt.trim() : '';
     const sourceEntry = typeof input.sourceChatId === 'string' && input.sourceChatId.trim()
       ? this.host.entry(input.sourceChatId.trim())
@@ -314,7 +442,14 @@ export class CompareService {
     }
 
     const group = randomUUID();
-    const created: { entry: ChatEntry; target: CompareTarget; label: string; baseCommit: string | null; selectionPatch: Partial<Selection> }[] = [];
+    const created: {
+      entry: ChatEntry;
+      target: CompareTarget;
+      label: string;
+      baseCommit: string | null;
+      carryTree: string | null;
+      selectionPatch: Partial<Selection>;
+    }[] = [];
     const baseTitle = forkPoint && sourceEntry
       ? this.host.title(sourceEntry).slice(0, 120)
       : shortPromptTitle(prompt);
@@ -322,6 +457,7 @@ export class CompareService {
     try {
       for (const target of targets) {
         let summary: ChatSummary;
+        const freshWorktree = !(forkPoint && sourceEntry);
         if (forkPoint && sourceEntry) {
           if (target.agent !== forkPoint.agent || forkPoint.native) {
             summary = await this.host.forkChat(sourceEntry.id, {
@@ -345,9 +481,11 @@ export class CompareService {
         const disambiguateEffort = (modelCounts.get(key) ?? 0) > 1 && modelHasEffort.has(key);
         const label = this.slotLabel(target, disambiguateEffort);
         const baseCommit = mode === 'worktree' ? await readHeadCommit(this.host.cwd(entry)) : null;
-        const inherited = derive(this.host.load(entry)).selection;
+        const carryTree = mode === 'worktree' && input.carry === true && freshWorktree
+          ? await captureTree(this.host.cwd(entry))
+          : null;
         let options = target.options ? { ...target.options } : undefined;
-        let approval = target.approval;
+        const approval = target.approval;
         if (mode === 'shared') {
           const readMode = available.get(target.agent)?.modes?.read;
           if (target.agent !== 'claude' && target.agent !== 'codex' && target.agent !== 'antigravity') {
@@ -359,19 +497,18 @@ export class CompareService {
               }
             }
           }
-          if (!approval && inherited?.approval === 'full') approval = 'manual';
         }
         const selectionPatch: Partial<Selection> = {
           agent: target.agent,
           model: target.model ?? null,
           effort: target.effort ?? null,
           access: mode === 'shared' ? 'read' : (target.access ?? 'edit'),
-          ...(approval ? { approval } : {}),
+          approval: approval ?? (mode === 'shared' ? 'manual' : 'cli'),
           speed: target.speed ?? null,
-          ...(target.plan !== undefined ? { plan: target.plan } : {}),
+          plan: mode === 'shared' ? false : (target.plan ?? false),
           ...(options ? { options: options as Record<string, string> } : {}),
         };
-        created.push({ entry, target, label, baseCommit, selectionPatch });
+        created.push({ entry, target, label, baseCommit, carryTree, selectionPatch });
       }
 
       const peerIds = created.map(item => item.entry.id);
@@ -385,6 +522,7 @@ export class CompareService {
           peers: peerIds,
           label: item.label,
           ...(item.baseCommit ? { baseCommit: item.baseCommit } : {}),
+          ...(item.carryTree ? { carryTree: item.carryTree } : {}),
         };
         this.host.setMeta(item.entry, {
           title: { text: titleText, by: 'owner' },
@@ -401,17 +539,21 @@ export class CompareService {
       throw error;
     }
 
-    // Fan out the exact user prompt simultaneously across all targets with zero injected text.
+    // Fan out the exact user prompt and attachments simultaneously across all targets with zero injected text.
     const sends: CompareCreateResult['sends'] = {};
-    if (prompt) {
+    if (prompt || images.length) {
       await Promise.all(created.map(async item => {
+        let materialized: { images: string[]; imageNames: string[] } | null = null;
         try {
+          materialized = images.length ? await this.materializeImages(item.entry, images) : null;
           const answer = await this.host.send(item.entry.id, {
-            text: prompt,
+            ...(prompt ? { text: prompt } : {}),
+            ...(materialized ? { images: materialized.images, imageNames: materialized.imageNames } : {}),
             ...item.selectionPatch,
           });
           sends[item.entry.id] = { ok: true, turn: answer.turn };
         } catch (error) {
+          if (materialized) this.cleanupAttachments(item.entry, materialized.images);
           sends[item.entry.id] = { ok: false, error: (error as Error).message };
         }
       }));
@@ -480,7 +622,16 @@ export class CompareService {
       const aheadCommits = isolatedWorktree && git.available
         ? await countAheadCommits(cwd, entry.meta.compare?.baseCommit)
         : null;
-      const dirtyFiles = git.available ? git.totalChanges : null;
+      let dirtyFiles = git.available ? git.totalChanges : null;
+      let changedPaths = git.paths;
+      const carryTree = isolatedWorktree ? entry.meta.compare?.carryTree ?? null : null;
+      if (carryTree && git.available) {
+        const diffed = await diffFromCarryTree(cwd, carryTree);
+        if (diffed) {
+          dirtyFiles = diffed.totalChanges;
+          changedPaths = diffed.paths;
+        }
+      }
       // Fail closed when an isolated worktree exists on disk and Git status or ahead-commit count cannot be verified.
       const hasUnreviewedWork = isolatedWorktree && isDirectory(cwd)
         && (!git.available || aheadCommits === null || (dirtyFiles ?? 0) > 0 || aheadCommits > 0);
@@ -497,7 +648,7 @@ export class CompareService {
         branch: summary.checkout.branch ?? git.branch ?? null,
         running: this.host.chatWork(entry),
         dirtyFiles,
-        changedPaths: git.paths,
+        changedPaths,
         aheadCommits,
         hasUnreviewedWork,
         archived: entry.meta.archived,
@@ -505,6 +656,61 @@ export class CompareService {
     }));
 
     return { group: group.trim(), mode, source, peers };
+  }
+
+  async send(group: string, input: CompareSendInput): Promise<CompareSendResult> {
+    if (typeof group !== 'string' || !group.trim()) throw invalid('Name the compare group.');
+    if (!input || typeof input !== 'object') throw invalid('Provide a message to send.');
+    if (input.text !== undefined && input.text !== null && typeof input.text !== 'string') throw invalid('A message is text.');
+    const text = typeof input.text === 'string' ? input.text : '';
+    const images = this.validateImages(input.images);
+    if (!text.trim() && !images.length) throw invalid('Write a message, or add an image.');
+
+    const groupId = group.trim();
+    const peers = this.groupEntries(groupId).filter(entry => !entry.meta.archived);
+    if (!peers.length) throw new PolyError('not-found', 'Compare group has no active chats.');
+
+    const results: Record<string, CompareSendPeerResult> = {};
+    await Promise.all(peers.map(async entry => {
+      let materialized: { images: string[]; imageNames: string[] } | null = null;
+      try {
+        if (this.host.isAtLimit(entry) && !this.host.isRunning(entry)) {
+          results[entry.id] = { ok: false, skipped: true, reason: 'limit', error: 'At usage limit' };
+          return;
+        }
+        materialized = images.length ? await this.materializeImages(entry, images) : null;
+        const payload = {
+          ...(text ? { text } : {}),
+          ...(materialized ? { images: materialized.images, imageNames: materialized.imageNames } : {}),
+        };
+        if (this.host.isRunning(entry)) {
+          await this.host.addFollowUp(entry.id, payload);
+          results[entry.id] = { ok: true, queued: true, reason: 'running' };
+          return;
+        }
+        if (this.host.isPaused(entry)) {
+          await this.host.addFollowUp(entry.id, payload);
+          results[entry.id] = { ok: true, queued: true, reason: 'paused' };
+          return;
+        }
+        try {
+          const answer = await this.host.sendWait(entry.id, payload);
+          results[entry.id] = { ok: true, turn: answer.turn };
+        } catch (error) {
+          if (error instanceof PolyError && error.code === 'running') {
+            await this.host.addFollowUp(entry.id, payload);
+            results[entry.id] = { ok: true, queued: true, reason: 'running' };
+            return;
+          }
+          throw error;
+        }
+      } catch (error) {
+        if (materialized) this.cleanupAttachments(entry, materialized.images);
+        results[entry.id] = { ok: false, error: (error as Error).message };
+      }
+    }));
+
+    return { group: groupId, results };
   }
 
   async resolve(group: string, input: CompareResolveInput): Promise<CompareResolveResult> {

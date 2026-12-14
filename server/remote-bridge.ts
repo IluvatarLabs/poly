@@ -1,0 +1,402 @@
+// Thin SSH stdio bridge (`server/remote-bridge.ts`) attaching to the persistent `server/remote-holder.ts` daemon
+// over a mode-0600 AF_UNIX socket. Opens zero TCP/UDP ports.
+// On stdin EOF, stdout EPIPE, socket error, or 60 s idle watchdog expiry, ONLY this bridge exits — the persistent
+// holder and its running turns/terminals remain alive on the remote host.
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { eachLine } from '../src/final-machines/lines.ts';
+import { spawnDetachedHolder } from './remote-linger.ts';
+import { BRIDGE_IDLE_MS, PROTOCOL_VERSION, remoteSocketPaths } from './remote-paths.ts';
+
+// stdout carries protocol lines only; redirect all diagnostic writes to stderr.
+const stdout = process.stdout;
+const protocol = stdout.write.bind(stdout);
+stdout.write = process.stderr.write.bind(process.stderr);
+
+const HELLO_TIMEOUT_MS = 10_000;
+const CONNECT_TIMEOUT_MS = 15_000;
+const CONNECT_POLL_MS = 50;
+const TOKEN_TIMEOUT_MS = 2_000;
+const REPLACE_WAIT_MS = 5_000;
+
+interface ClientHello {
+  lastBootId: string | null;
+  lastEventId: number | null;
+}
+
+function argValue(flag: string): string | undefined {
+  const index = process.argv.indexOf(flag);
+  return index >= 0 ? process.argv[index + 1] : undefined;
+}
+
+const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+function tryConnect(sockPath: string): Promise<net.Socket> {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection(sockPath);
+    const onError = (error: NodeJS.ErrnoException) => {
+      socket.removeListener('connect', onConnect);
+      socket.destroy();
+      reject(error);
+    };
+    const onConnect = () => {
+      socket.removeListener('error', onError);
+      resolve(socket);
+    };
+    socket.once('error', onError);
+    socket.once('connect', onConnect);
+  });
+}
+
+async function readToken(tokenPath: string): Promise<string> {
+  const deadline = Date.now() + TOKEN_TIMEOUT_MS;
+  for (;;) {
+    try {
+      const value = fs.readFileSync(tokenPath, 'utf8').trim();
+      if (value) return value;
+    } catch { /* holder may still be renaming token into place */ }
+    if (Date.now() >= deadline) throw new Error(`Remote holder token at ${tokenPath} could not be read.`);
+    await wait(CONNECT_POLL_MS);
+  }
+}
+
+function fileSize(filePath: string): number {
+  try { return fs.statSync(filePath).size; } catch { return 0; }
+}
+
+function readNewLogTail(logPath: string, fromOffset: number): string {
+  try {
+    const size = fs.statSync(logPath).size;
+    if (size <= fromOffset) return '';
+    const start = Math.max(fromOffset, size - 16_384);
+    const fd = fs.openSync(logPath, 'r');
+    try {
+      const buf = Buffer.alloc(size - start);
+      const read = fs.readSync(fd, buf, 0, buf.length, start);
+      return buf.subarray(0, read).toString('utf8').trim();
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return '';
+  }
+}
+
+async function waitForHolderReplace(sockPath: string): Promise<void> {
+  const deadline = Date.now() + REPLACE_WAIT_MS;
+  while (Date.now() < deadline) {
+    if (!fs.existsSync(sockPath)) return;
+    try {
+      const probe = await tryConnect(sockPath);
+      probe.destroy();
+    } catch {
+      return;
+    }
+    await wait(CONNECT_POLL_MS);
+  }
+}
+
+async function main(): Promise<void> {
+  const connectionId = argValue('--remote');
+  if (!connectionId) {
+    console.error('--remote takes the id of the connection this bridge runs for.');
+    process.exit(2);
+  }
+  const engineVersion = argValue('--version') ?? '';
+  const dataDir = process.env.POLY_DATA || path.join(os.homedir(), '.poly');
+  fs.mkdirSync(path.resolve(dataDir), { recursive: true, mode: 0o700 });
+  const paths = remoteSocketPaths(dataDir);
+  const holderScript = path.join(path.dirname(fileURLToPath(import.meta.url)), 'remote-holder.ts');
+  const logPath = path.join(path.resolve(dataDir), 'holder.log');
+
+  let exiting = false;
+  let activeSocket: net.Socket | null = null;
+  let idleTimer: NodeJS.Timeout | null = null;
+  let received = 0;
+  let stdinPaused = false;
+  let socketPaused = false;
+
+  function exitBridge(code: number): never {
+    if (exiting) process.exit(code);
+    exiting = true;
+    if (idleTimer) clearTimeout(idleTimer);
+    if (activeSocket && !activeSocket.destroyed) activeSocket.destroy();
+    process.exit(code);
+  }
+
+  function writeProtocol(sock: net.Socket, text: string): void {
+    if (!protocol(text) && !socketPaused && !sock.destroyed) {
+      socketPaused = true;
+      sock.pause();
+      const resume = () => {
+        stdout.off('drain', resume);
+        sock.off('close', resume);
+        sock.off('error', resume);
+        socketPaused = false;
+        if (!sock.destroyed && !exiting) sock.resume();
+      };
+      stdout.once('drain', resume);
+      sock.once('close', resume);
+      sock.once('error', resume);
+    }
+  }
+
+  function writeSocket(sock: net.Socket, text: string): void {
+    if (sock.destroyed || !sock.writable) { exitBridge(0); return; }
+    try {
+      if (!sock.write(text) && !stdinPaused) {
+        stdinPaused = true;
+        process.stdin.pause();
+        const resume = () => {
+          sock.off('drain', resume);
+          sock.off('close', resume);
+          sock.off('error', resume);
+          stdinPaused = false;
+          if (!exiting) process.stdin.resume();
+        };
+        sock.once('drain', resume);
+        sock.once('close', resume);
+        sock.once('error', resume);
+      }
+    } catch {
+      exitBridge(0);
+    }
+  }
+
+  function resetIdle(): void {
+    received += 1;
+    if (idleTimer) idleTimer.refresh();
+  }
+
+  function armIdle(): void {
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      const before = received;
+      setImmediate(() => {
+        if (received === before) exitBridge(0);
+      });
+    }, BRIDGE_IDLE_MS);
+  }
+
+  stdout.on('error', () => exitBridge(0));
+  process.stdin.on('end', () => {
+    if (exiting) return;
+    if (attached && activeSocket && !activeSocket.destroyed) {
+      exiting = true;
+      if (idleTimer) clearTimeout(idleTimer);
+      const sock = activeSocket;
+      const done = () => process.exit(0);
+      sock.once('finish', done);
+      sock.once('close', done);
+      setTimeout(done, 250).unref();
+      try { sock.end(); } catch { done(); }
+      return;
+    }
+    exitBridge(0);
+  });
+  process.stdin.on('error', () => exitBridge(0));
+  process.once('SIGINT', () => exitBridge(0));
+  process.on('SIGTERM', () => exitBridge(0));
+
+  // Read initial hello line from Mac client; buffer any subsequent stdin lines until socket attach completes.
+  let helloReceived = false;
+  let attached = false;
+  const queuedStdin: string[] = [];
+  let resolveHello!: (hello: ClientHello) => void;
+  let rejectHello!: (error: Error) => void;
+  const helloPromise = new Promise<ClientHello>((resolve, reject) => {
+    resolveHello = resolve;
+    rejectHello = reject;
+  });
+
+  const helloTimer = setTimeout(() => {
+    if (!helloReceived) rejectHello(new Error('Timed out waiting for bridge hello on stdin.'));
+  }, HELLO_TIMEOUT_MS);
+
+  eachLine(process.stdin, line => {
+    resetIdle();
+    if (!helloReceived) {
+      helloReceived = true;
+      clearTimeout(helloTimer);
+      try {
+        const parsed = JSON.parse(line) as Record<string, unknown>;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || parsed.hello !== 1) {
+          throw new Error('Expected {"hello":1,...} as the first line.');
+        }
+        resolveHello({
+          lastBootId: typeof parsed.lastBootId === 'string' && parsed.lastBootId ? parsed.lastBootId : null,
+          lastEventId: typeof parsed.lastEventId === 'number' && Number.isInteger(parsed.lastEventId) ? parsed.lastEventId : null,
+        });
+      } catch (error) {
+        rejectHello(error instanceof Error ? error : new Error(String(error)));
+      }
+      return;
+    }
+    if (attached && activeSocket) {
+      writeSocket(activeSocket, `${line}\n`);
+    } else {
+      queuedStdin.push(line);
+    }
+  });
+
+  let hello: ClientHello;
+  try {
+    hello = await helloPromise;
+  } catch (error) {
+    console.error((error as Error).message);
+    exitBridge(1);
+  }
+  armIdle();
+
+  async function connectOrSpawn(): Promise<net.Socket> {
+    try {
+      return await tryConnect(paths.sock);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ECONNREFUSED') throw error;
+    }
+
+    const logOffset = fileSize(logPath);
+    await spawnDetachedHolder(
+      process.execPath,
+      holderScript,
+      ['--remote', connectionId!, '--version', engineVersion],
+      logPath,
+      process.env,
+    );
+
+    const started = Date.now();
+    const deadline = started + CONNECT_TIMEOUT_MS;
+    let lastError: Error | null = null;
+    while (Date.now() < deadline) {
+      try {
+        return await tryConnect(paths.sock);
+      } catch (error) {
+        lastError = error as Error;
+        // Surface an immediate lock refusal (e.g. a local Poly running on this host) instead of waiting 15 s.
+        if (Date.now() - started >= 1_500 && !fs.existsSync(paths.sock)) {
+          const freshLog = readNewLogTail(logPath, logOffset);
+          if (freshLog.includes('Another Poly is using')) {
+            console.error(freshLog);
+            throw new Error('Remote holder could not acquire data folder lock.');
+          }
+        }
+        await wait(CONNECT_POLL_MS);
+      }
+    }
+    const freshLog = readNewLogTail(logPath, logOffset);
+    if (freshLog) console.error(freshLog);
+    throw lastError ?? new Error(`Timed out connecting to remote holder at ${paths.sock}.`);
+  }
+
+  // Attach loop: allows one clean `replace` cycle when the idle holder is running an older engine version.
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    let socket: net.Socket;
+    try {
+      socket = await connectOrSpawn();
+    } catch (error) {
+      console.error((error as Error).message);
+      exitBridge(1);
+    }
+    activeSocket = socket;
+    socketPaused = false;
+
+    let token: string;
+    try {
+      token = await readToken(paths.token);
+    } catch (error) {
+      console.error((error as Error).message);
+      exitBridge(1);
+    }
+
+    const handshake = await new Promise<'attached' | 'replace'>((resolve, reject) => {
+      let firstLine = true;
+      const fail = (error: Error) => {
+        if (firstLine) {
+          firstLine = false;
+          reject(error);
+        } else {
+          exitBridge(0);
+        }
+      };
+      socket.on('error', error => fail(error));
+      socket.on('close', () => {
+        if (firstLine) {
+          firstLine = false;
+          reject(new Error('Remote holder closed connection during handshake.'));
+        } else {
+          exitBridge(0);
+        }
+      });
+
+      eachLine(socket, line => {
+        if (firstLine) {
+          firstLine = false;
+          let msg: Record<string, unknown>;
+          try {
+            msg = JSON.parse(line);
+            if (!msg || typeof msg !== 'object' || Array.isArray(msg)) throw new Error('invalid json');
+          } catch {
+            reject(new Error(`Unexpected response from remote holder: ${line.slice(0, 200)}`));
+            return;
+          }
+          if (msg.bridgeAction === 'replace') {
+            resolve('replace');
+            return;
+          }
+          if (typeof msg.error === 'string') {
+            reject(new Error(`Remote holder refused bridge: ${msg.error}`));
+            return;
+          }
+          if (msg.event === 'refused') {
+            protocol(`${line}\n`);
+            try {
+              const detail = JSON.parse(String(msg.data ?? '{}')) as { message?: unknown };
+              if (typeof detail.message === 'string') console.error(detail.message);
+            } catch { /* ignore */ }
+            setTimeout(() => exitBridge(1), 500).unref();
+            stdout.end(() => exitBridge(1));
+            return;
+          }
+          writeProtocol(socket, `${line}\n`);
+          attached = true;
+          while (queuedStdin.length > 0) {
+            const next = queuedStdin.shift()!;
+            writeSocket(socket, `${next}\n`);
+          }
+          resolve('attached');
+          return;
+        }
+        writeProtocol(socket, `${line}\n`);
+      });
+
+      socket.write(`${JSON.stringify({
+        bridgeHello: 1,
+        protocolVersion: PROTOCOL_VERSION,
+        connectionId,
+        engineVersion,
+        token,
+        lastBootId: hello.lastBootId,
+        lastEventId: hello.lastEventId,
+      })}\n`);
+    }).catch(error => {
+      console.error((error as Error).message);
+      exitBridge(1);
+    });
+
+    if (handshake === 'attached') return;
+    // Holder is shutting down for version replacement: wait for it to release the socket, then spawn our version.
+    activeSocket = null;
+    socket.removeAllListeners();
+    socket.destroy();
+    await waitForHolderReplace(paths.sock);
+  }
+
+  console.error('Remote holder replacement did not complete.');
+  exitBridge(1);
+}
+
+await main();

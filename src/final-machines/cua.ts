@@ -142,6 +142,7 @@ export type CuaControlAction = 'pause' | 'resume' | 'takeover' | 'kill' | 'open-
 export interface CuaControlOptions {
   reason?: string;
   kind?: 'accessibility' | 'screenRecording';
+  onlyIfKilled?: boolean;
 }
 
 const EMPTY_FRAME: CuaHostFrame = {
@@ -332,7 +333,7 @@ export async function cuaHostControl(action: CuaControlAction, opts: CuaControlO
   try {
     raw = await callCuaSocket<Record<string, unknown>>(
       'control',
-      { action, ...(opts.reason ? { reason: opts.reason } : {}) },
+      { action, ...(opts.reason ? { reason: opts.reason } : {}), ...(opts.onlyIfKilled ? { onlyIfKilled: true } : {}) },
       CONTROL_TIMEOUT_MS,
     );
   } catch (error) {

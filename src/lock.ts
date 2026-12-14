@@ -37,6 +37,9 @@ interface Holder {
   remote: string | null;
   started: string;
   closing?: boolean;
+  mode?: 'holder';
+  socket?: string;
+  version?: string;
 }
 
 function writeHolder(folder: string, holder: Holder): void {
@@ -78,7 +81,10 @@ function free(folder: string): boolean {
  * connection that is garbage-collected (`src/node_sqlite.cc`: `MakeWeak()`, and `sqlite3_close_v2` in the destructor),
  * so the holder keeps the release for as long as it uses the folder.
  */
-export function lockDataFolder(folder: string, { remote = null }: { remote?: string | null } = {}): () => void {
+export function lockDataFolder(
+  folder: string,
+  { remote = null, mode, socket, version }: { remote?: string | null; mode?: 'holder'; socket?: string; version?: string } = {},
+): () => void {
   const lockPath = path.join(folder, 'engine.lock');
   const deadline = performance.now() + WAIT;
   let lock: DatabaseSync | null = null;
@@ -98,7 +104,15 @@ export function lockDataFolder(folder: string, { remote = null }: { remote?: str
     }
   }
   try {
-    writeHolder(folder, { pid: process.pid, parent: process.ppid, remote, started: new Date().toISOString() });
+    writeHolder(folder, {
+      pid: process.pid,
+      parent: process.ppid,
+      remote,
+      started: new Date().toISOString(),
+      ...(mode ? { mode } : {}),
+      ...(socket ? { socket } : {}),
+      ...(version ? { version } : {}),
+    });
   } catch (error) {
     console.error(`Poly could not write ${path.join(folder, HOLDER)}:`, (error as Error).message);
   }
@@ -119,7 +133,16 @@ export function closing(folder: string): void {
   const holder = readHolder(folder);
   if (holder?.pid !== process.pid) return;
   try {
-    writeHolder(folder, { pid: holder.pid, parent: holder.parent, remote: holder.remote, started: holder.started, closing: true });
+    writeHolder(folder, {
+      pid: holder.pid,
+      parent: holder.parent,
+      remote: holder.remote,
+      started: holder.started,
+      ...(holder.mode ? { mode: holder.mode } : {}),
+      ...(holder.socket ? { socket: holder.socket } : {}),
+      ...(holder.version ? { version: holder.version } : {}),
+      closing: true,
+    });
   } catch { /* It ends all the same. */ }
 }
 
@@ -167,8 +190,17 @@ async function lockOpeners(folder: string): Promise<number[]> {
   });
 }
 
-const ENGINE = /\bserver\/(stdio|main)\.ts\b/;
+const ENGINE = /\bserver\/(stdio|main|remote-holder)\.ts\b/;
+const HOLDER_ENGINE = /\bserver\/remote-holder\.ts\b/;
 const REMOTE = /\s--remote\s+(\S+)/;
+
+/** Whether `folder` is currently held by a live persistent remote holder that is not shutting down. */
+export async function isLiveHolder(folder: string): Promise<boolean> {
+  const written = readHolder(folder);
+  if (!written || written.mode !== 'holder' || written.closing === true || written.pid === process.pid) return false;
+  const now = await processInfo(written.pid);
+  return Boolean(now && HOLDER_ENGINE.test(now.command));
+}
 
 async function until(done: () => boolean, ms: number): Promise<boolean> {
   const end = performance.now() + ms;
@@ -200,24 +232,29 @@ async function until(done: () => boolean, ms: number): Promise<boolean> {
 export async function endStaleHolder(folder: string, remote: string, { ownMs = 20_000, termMs = 15_000, killMs = 5_000 } = {}): Promise<{ freed: boolean; words: string }> {
   const busy = `Another Poly is using ${folder}`;
   const written = readHolder(folder);
-  let found: { pid: number; command: string; orphaned: boolean; silent: number | null; closing: boolean; own: boolean } | null = null;
+  let found: { pid: number; command: string; orphaned: boolean; silent: number | null; closing: boolean; own: boolean; persistent: boolean } | null = null;
   // The process the file names, while it is Poly's engine: an engine that takes the lock rewrites the file, so its pid is
   // the holder's. (Asking `lsof` as well was tried: on a loaded Mac it took over its 5 s, and the holder went unnamed.)
   if (written && written.pid !== process.pid) {
     const now = await processInfo(written.pid);
     if (now && ENGINE.test(now.command)) {
+      const persistent = written.mode === 'holder' || HOLDER_ENGINE.test(now.command);
       let parentAlive = true;
       try { process.kill(written.parent, 0); } catch (error) { parentAlive = (error as NodeJS.ErrnoException).code !== 'ESRCH'; }
       found = {
-        pid: written.pid, command: now.command, orphaned: now.ppid !== written.parent && !parentAlive,
-        silent: Date.now() - written.heard, closing: written.closing === true, own: written.remote === remote,
+        pid: written.pid, command: now.command, orphaned: !persistent && now.ppid !== written.parent && !parentAlive,
+        silent: Date.now() - written.heard, closing: written.closing === true, own: written.remote === remote, persistent,
       };
     }
   }
   if (!found) {
     for (const pid of await lockOpeners(folder).catch(() => [] as number[])) {
       const now = await processInfo(pid);
-      if (now && ENGINE.test(now.command)) { found = { pid, command: now.command, orphaned: now.ppid === 1, silent: null, closing: false, own: false }; break; }
+      if (now && ENGINE.test(now.command)) {
+        const persistent = HOLDER_ENGINE.test(now.command);
+        found = { pid, command: now.command, orphaned: !persistent && now.ppid === 1, silent: null, closing: false, own: false, persistent };
+        break;
+      }
     }
   }
   if (!found) {
@@ -225,7 +262,7 @@ export async function endStaleHolder(folder: string, remote: string, { ownMs = 2
     return { freed, words: freed ? `The engine that held ${folder} has let it go; this one takes its place.` : `${busy}, and Poly could not tell which process holds it.` };
   }
   if (!REMOTE.test(found.command)) return { freed: false, words: `${busy}: Poly is running on this machine itself (process ${found.pid}). Quit that Poly to connect from here.` };
-  const stale = found.closing || found.orphaned || (found.own && found.silent !== null && found.silent > ownMs);
+  const stale = found.persistent ? found.closing : (found.closing || found.orphaned || (found.own && found.silent !== null && found.silent > ownMs));
   if (!stale) {
     const ago = found.silent === null ? '' : ` (its last line came ${Math.round(found.silent / 1000)} s ago)`;
     return { freed: false, words: `${busy}: Poly on another computer is connected to it${ago}. This one connects once that one lets go.` };

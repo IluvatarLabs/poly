@@ -263,7 +263,7 @@ export function CuaViewer({ api, host }: CuaViewerProps) {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
       if (!isVisible()) return;
-      if (document.querySelector('dialog[open], [popover]:popover-open')) return;
+      if (document.querySelector('dialog[open], [popover]:popover-open:not(#toasts)')) return;
       event.preventDefault();
       event.stopPropagation();
       void sendControl({ action: 'kill', reason: 'Stopped via Esc kill switch' });

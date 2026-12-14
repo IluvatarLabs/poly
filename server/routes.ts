@@ -78,11 +78,13 @@ for (const file of ['final-sidebar/palette.js', 'final-sidebar/history.js', 'fin
 STATIC['/final-files/pane.js'] = ['final-files/pane.js', TYPES['.js']];
 STATIC['/final-files/folder-tab.js'] = ['final-files/folder-tab.js', TYPES['.js']];
 STATIC['/final-files/markdown-preview.js'] = ['final-files/markdown-preview.js', TYPES['.js']];
+STATIC['/final-files/json-tree.js'] = ['final-files/json-tree.js', TYPES['.js']];
 STATIC['/final-files/files.css'] = ['final-files/files.css', TYPES['.css']];
 STATIC['/final-review/pane.js'] = ['final-review/pane.js', TYPES['.js']];
 STATIC['/final-files/terminal-find.js'] = ['final-files/terminal-find.js', TYPES['.js']];
 STATIC['/final-projects/dialogs.js'] = ['final-projects/dialogs.js', TYPES['.js']];
 for (const file of ['final-compose/mention.js', 'final-compose/dialogs.js', 'final-compose/picker.js']) STATIC[`/${file}`] = [file, TYPES[path.extname(file)]];
+STATIC['/final-compose/permissions.js'] = ['final-compose/permissions.js', TYPES['.js']];
 const THEMES = path.join(PUBLIC, 'final-settings', 'themes');
 for (const name of fs.existsSync(THEMES) ? fs.readdirSync(THEMES) : []) {
   if (name.endsWith('.css')) STATIC[`/final-settings/themes/${name}`] = [`final-settings/themes/${name}`, TYPES['.css']];
@@ -107,6 +109,7 @@ STATIC['/final-conversation/later.css'] = ['final-conversation/later.css', TYPES
 STATIC['/final-conversation/compare.js'] = ['final-conversation/compare.js', TYPES['.js']];
 STATIC['/final-conversation/compare.css'] = ['final-conversation/compare.css', TYPES['.css']];
 STATIC['/final-conversation/session.css'] = ['final-conversation/session.css', TYPES['.css']];
+STATIC['/final-conversation/chat-style.css'] = ['final-conversation/chat-style.css', TYPES['.css']];
 STATIC['/final-conversation/diagram-frame.html'] = ['final-conversation/diagram-frame.html', 'text/html; charset=utf-8'];
 STATIC['/final-conversation/diagram-frame.js'] = ['final-conversation/diagram-frame.js', TYPES['.js']];
 const DIAGRAM_HEADERS = { 'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'self'; base-uri 'none'; form-action 'none'" };
@@ -167,14 +170,14 @@ const ASSET_HEADERS = { 'Content-Security-Policy': "default-src 'none'; frame-an
 // A refused action's code as an HTTP status: a malformed request, a missing thing, or a state that does not allow it.
 const STATUS: Record<ErrorCode, number> = {
   invalid: 400, 'not-found': 404, running: 409, idle: 409, 'not-steerable': 409, 'reused-id': 409, unavailable: 409, 'not-installed': 409,
-  conflict: 409, cancelled: 409,
+  conflict: 409, cancelled: 409, uncertain: 503,
 };
 // The fields each route forwards; nothing else in a body reaches the engine.
 // Selection fields `speed` and `plan` are accepted on send, edit, and select.
 const SEND_FIELDS = ['text', 'continue', 'requestId', 'agent', 'model', 'effort', 'access', 'approval', 'options', 'speed', 'plan', 'images', 'imageNames', 'clearContext'];
 // `POST /api/settings`: fields editable in Settings; `connections` is managed via `/api/connections`, and
 // `worktreeRootDefault` is read-only.
-const SETTINGS_FIELDS = ['order', 'atLimit', 'keepAwake', 'agents', 'start', 'programs', 'hidden', 'hiddenModels', 'tags', 'autoDeleteWorktrees', 'worktreesToKeep', 'agentDefaults', 'worktreeRoot', 'upstreamRefresh', 'deleteAgentHistory', 'provider', 'sitrep', 'claudeChrome'];
+const SETTINGS_FIELDS = ['order', 'atLimit', 'keepAwake', 'agents', 'start', 'programs', 'hidden', 'hiddenModels', 'tags', 'autoDeleteWorktrees', 'worktreesToKeep', 'agentDefaults', 'worktreeRoot', 'upstreamRefresh', 'deleteAgentHistory', 'provider', 'sitrep', 'claudeChrome', 'localOverrides', '_sharedSync', '_localOnly', '_markOverride', '_clearOverride'];
 const SELECTION_FIELDS = ['agent', 'model', 'effort', 'access', 'approval', 'options', 'speed', 'plan'];
 
 export function fail(message: string, status: number): never {
@@ -563,6 +566,32 @@ async function carried(poly: Engine, machine: string, url: URL, body?: Body, ask
   return { status: reply.status, type: reply.type, body: reply.pieces ?? reply.body, ...(Object.keys(headers).length ? { headers } : {}) };
 }
 
+/** Resolves local Mac `{ path }` entries in `body.images` to base64 payloads before forwarding a compare request over SSH. */
+async function resolveCompareImages(poly: Engine, remote: string, body: Body): Promise<Body> {
+  if (!Array.isArray(body.images) || !body.images.length) return body;
+  const images = await Promise.all(body.images.map(async item => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+    const entry = item as Record<string, unknown>;
+    const hasSavedOnRemote = typeof entry.chatId === 'string' && entry.chatId.trim()
+      && typeof entry.file === 'string' && entry.file.trim()
+      && poly.remotes.machineOf({ chat: entry.chatId.trim() }) === remote;
+    if (hasSavedOnRemote) {
+      const { path: _ignored, ...rest } = entry;
+      return rest;
+    }
+    if (typeof entry.path === 'string' && entry.path.trim()) {
+      const read = await readImageFile(entry.path);
+      return {
+        name: typeof entry.name === 'string' && entry.name.trim() ? entry.name.trim() : read.name,
+        type: read.type,
+        data: read.data,
+      };
+    }
+    return entry;
+  }));
+  return { ...body, images };
+}
+
 /** A carried answer's JSON, or its refusal raised again with the code and the words that machine's engine gave it. */
 function answerOf<T>(reply: Reply | RelayReply): T {
   if (!(typeof reply.body === 'string' || Buffer.isBuffer(reply.body))) return fail(`Another machine's engine answered ${reply.status} with no reply Poly can read.`, 502);
@@ -651,13 +680,9 @@ function listReply(listed: Listed[], unless: string | null): Reply {
   return { status: 200, type: 'application/json; charset=utf-8', body, headers };
 }
 
-/** Totals active chats, background tasks, and terminals across this Mac and all connected remote machines. */
-async function running(poly: Engine): Promise<{ chats: number; background: number; terminals: number }> {
-  type Count = { chats: number; background: number; terminals: number };
-  const theirs = await Promise.all(connected(poly).map(machine => ask<Count>(poly, machine, '/api/running').catch(unlessGone<Count | null>(null))));
-  return theirs.reduce<Count>((sum, count) => (count ? {
-    chats: sum.chats + count.chats, background: sum.background + count.background, terminals: sum.terminals + count.terminals,
-  } : sum), poly.running());
+/** Active local chats, background tasks, and terminals (remote work survives Mac Quit). */
+function running(poly: Engine): { chats: number; background: number; terminals: number } {
+  return poly.running();
 }
 
 /**
@@ -988,6 +1013,90 @@ function sessionOf(poly: Engine, value: { agent: unknown; id: unknown; folder: u
   return { agent: value.agent, id: value.id, folder: value.folder };
 }
 
+const SNIPPET_NAME = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}\.css$/;
+const SNIPPET_MAX_BYTES = 1024 * 1024;
+const SNIPPETS_GUIDE = `# Poly CSS Snippets
+
+Place \`.css\` files in this folder, then enable them under **Settings › Appearance & Keys › CSS snippets** (click **Reload** to pick up new or edited files live).
+
+## Stable hooks (safe to style across releases)
+
+### Root attributes (\`:root\`)
+- \`data-theme\`: \`dark\` | \`light\`
+- \`data-palette\`: active theme id (e.g. \`poly-dark\`, \`minimax-dark\`, \`catppuccin-mocha\`)
+- \`data-contrast\`: \`more\` when Increase contrast is active
+- \`data-chat-width\`: \`standard\` | \`wide\` | \`full\`
+- \`data-chat-style\`: \`bubbles\` | \`plain\` | \`terminal\`
+- \`data-agent-marks\`: \`logo\` | \`color\`
+
+### Core CSS custom properties
+Use \`:root\` for radii, spacing, and typography; use \`:root:root[data-palette]\` (or \`:root:root[data-theme="dark"][data-palette]\`) for colour overrides so they match theme-sheet specificity:
+- Surfaces: \`--bg\`, \`--sidebar\`, \`--panel-bg\`, \`--overlay-bg\`, \`--surface-raised\`, \`--surface-input\`, \`--surface-strong\`, \`--bubble-bg\`, \`--code-bg\`
+- Text & accents: \`--fg\`, \`--fg-strong\`, \`--fg-muted\`, \`--fg-faint\`, \`--accent\`, \`--accent-strong\`, \`--on-accent\`, \`--link\`, \`--focus\`
+- Borders: \`--border\`, \`--border-strong\`, \`--input-border\`
+- Radii: \`--radius-xs\`, \`--radius-sm\`, \`--radius-md\`, \`--radius-lg\`, \`--radius-xl\`, \`--radius-2xl\`
+- Typography: \`--font\`, \`--content-font\`, \`--mono\`, \`--text-xs\`, \`--text-sm\`, \`--text-base\`, \`--text-md\`, \`--text-lg\`, \`--text-heading\`, \`--text-reading\`, \`--code-size\`
+
+### Conversation & composer selectors
+- \`.conversation\`, \`.chat-column\`, \`.chat-log\`, \`.turn\`, \`.prompt-pin\`, \`.pin-bar\`
+- \`.message\`, \`.message-user\`, \`.message-bubble\`, \`.message-reply\`, \`.message-text\`, \`.message-actions\`
+- \`.turn-fold\`, \`.step-line\`, \`.step-file\`, \`.step-detail\`
+- \`.composer-place\`, \`.composer\`, \`.composer-box\`, \`.composer-rich\`, \`.composer-input\`
+
+## Not stable
+Sidebar, tab-bar, and panel internals change between releases. If a snippet breaks Settings, run **Disable CSS Snippets** from \`⌘K\` or remove the \`.css\` file from this folder.
+`;
+
+function snippetsFolder(poly: Engine): string {
+  return path.join(poly.dataDir, 'snippets');
+}
+function listSnippets(poly: Engine): { dir: string; snippets: string[] } {
+  const dir = snippetsFolder(poly);
+  if (!fs.existsSync(dir)) return { dir, snippets: [] };
+  let dirReal: string;
+  try {
+    dirReal = fs.realpathSync(dir);
+    if (!fs.statSync(dirReal).isDirectory()) return { dir, snippets: [] };
+  } catch { return { dir, snippets: [] }; }
+  const snippets: string[] = [];
+  for (const entry of fs.readdirSync(dirReal)) {
+    if (!SNIPPET_NAME.test(entry)) continue;
+    try {
+      const target = fs.realpathSync(path.join(dirReal, entry));
+      if (!target.startsWith(`${dirReal}${path.sep}`)) continue;
+      const stat = fs.statSync(target);
+      if (stat.isFile() && stat.size <= SNIPPET_MAX_BYTES) snippets.push(entry);
+    } catch { /* skip unreadable or broken links */ }
+  }
+  snippets.sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
+  return { dir, snippets };
+}
+function readSnippet(poly: Engine, rawName: string): Reply {
+  let name: string;
+  try { name = decodeURIComponent(rawName); } catch { return json(400, { error: 'Invalid snippet name.' }); }
+  if (!SNIPPET_NAME.test(name)) return json(404, { error: 'Not found.' });
+  const dir = snippetsFolder(poly);
+  let dirReal: string;
+  let fileReal: string;
+  try {
+    dirReal = fs.realpathSync(dir);
+    fileReal = fs.realpathSync(path.join(dirReal, name));
+    if (!fileReal.startsWith(`${dirReal}${path.sep}`)) return json(404, { error: 'Not found.' });
+    const stat = fs.statSync(fileReal);
+    if (!stat.isFile()) return json(404, { error: 'Not found.' });
+    if (stat.size > SNIPPET_MAX_BYTES) return json(413, { error: 'CSS snippet exceeds 1 MiB limit.' });
+  } catch { return json(404, { error: 'Not found.' }); }
+  return { status: 200, type: TYPES['.css'], body: fs.readFileSync(fileReal, 'utf8'), headers: { 'Cache-Control': 'no-store' } };
+}
+async function openSnippetsFolder(poly: Engine): Promise<{ dir: string; snippets: string[] }> {
+  const dir = snippetsFolder(poly);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const guide = path.join(dir, 'AGENTS.md');
+  try { fs.writeFileSync(guide, SNIPPETS_GUIDE, { encoding: 'utf8', flag: 'wx' }); } catch { /* keep existing guide */ }
+  await openExternal(dir);
+  return listSnippets(poly);
+}
+
 /** Every GET but the event stream. */
 export async function get(poly: Engine, url: URL, asked: Asked = {}): Promise<Reply> {
   if (url.pathname === '/api/schedules') return json(200, poly.schedules());
@@ -1024,6 +1133,8 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}): Promise<Re
   if (where.startsWith('/api/agent-models/')) return query.get('connection') ? carried(poly, query.get('connection')!, url) : json(200, await poly.agentModels({ agent: decodeURIComponent(where.slice('/api/agent-models/'.length)) }));
   if (where.startsWith('/api/agent-keys/')) return query.get('connection') ? carried(poly, query.get('connection')!, url) : json(200, await poly.agentKeys(decodeURIComponent(where.slice('/api/agent-keys/'.length))));
   if (where === '/api/settings') return query.get('connection') ? carried(poly, query.get('connection')!, url) : json(200, poly.settings());
+  if (where === '/api/appearance/snippets') return json(200, listSnippets(poly));
+  if (where.startsWith('/api/appearance/snippets/')) return readSnippet(poly, where.slice('/api/appearance/snippets/'.length));
   if (where === '/api/frame/storage') return url.searchParams.get('connection') ? carried(poly, url.searchParams.get('connection')!, url) : json(200, await poly.storageUsage());
   // `?connection=<id>` forwards machine-scoped reads (agents, running counts, History, import sources) to that remote
   // machine's engine.
@@ -1042,8 +1153,8 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}): Promise<Re
     return json(200, { ...sources, remoteProjects: remote.map(item => ({ ...item, connection: connections.find(connection => connection.host === item.host)?.id ?? null })) });
   }
   if (where === '/api/agents') return machine ? carried(poly, machine, url) : json(200, poly.agents());
-  // Totals across local and connected remote machines, or for a single `?connection=<id>` (zero when disconnected).
-  if (where === '/api/running') return machine ? carried(poly, machine, url).catch(unlessGone(json(200, { chats: 0, background: 0, terminals: 0 }))) : json(200, await running(poly));
+  // Local running counts (remote work survives Mac Quit), or a single host's live count with `?connection=<id>`.
+  if (where === '/api/running') return machine ? carried(poly, machine, url).catch(unlessGone(json(200, { chats: 0, background: 0, terminals: 0 }))) : json(200, running(poly));
   // Merges search hits across local and connected remote machines; `projectId` queries only its owning machine.
   if (where === '/api/search') return search(poly, url);
   // `Editor[]`: installed editors and terminals on this machine.
@@ -1117,7 +1228,7 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}): Promise<Re
   const agentSetting = /^\/api\/agents\/([^/]+)\/default-permissions$/.exec(where);
   if (agentSetting) {
     const agent = segment(agentSetting[1]);
-    const host = machineFor(poly, url);
+    const host = machine || machineFor(poly, url);
     if (host) return carried(poly, host, url);
     const folder = query.get('chatId') ? folderOf(poly, url).where.path : null;
     const projectId = query.get('projectId') || (folder ? poly.projects().find(item => item.path === folder || (item.folders ?? []).some(entry => entry.path === folder))?.id : undefined) || undefined;
@@ -1279,7 +1390,11 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}): Promise<Re
   // Models and usage probes; an ACP agent's models are its settings list (`acpModels`: `wait=1` waits for a slow list
   // under way). `first=1` skips re-reading if already cached this run.
   const compareGet = /^\/api\/compare\/([^/]+)$/.exec(where);
-  if (compareGet) return machine ? carried(poly, machine, url) : json(200, await poly.compareStatus(segment(compareGet[1])));
+  if (compareGet) {
+    const group = segment(compareGet[1]);
+    const remote = machine || poly.remotes.machineOf({ group });
+    return remote ? carried(poly, remote, url) : json(200, await poly.compareStatus(group));
+  }
   const navigation = /^\/api\/chats\/([^/]+)\/navigation$/.exec(where);
   if (navigation) return json(200, poly.conversationNavigation(segment(navigation[1])));
   async function conversationUsage(agent: Agent, options: Parameters<typeof providerUsage>[1]) {
@@ -1296,7 +1411,8 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}): Promise<Re
       refresh: query.get('refresh') === '1', first: query.get('first') === '1',
     };
     if (probe[2] === 'models' && agent !== 'antigravity' && poly.agents().some(item => item.id === agent && item.kind === 'acp')) {
-      return json(200, await poly.acpModels(agent, { refresh: options.refresh, wait: query.get('wait') === '1', workspace: options.workspace }));
+      const acpOptions = { refresh: options.refresh, wait: query.get('wait') === '1', force: query.get('force') === '1', workspace: options.workspace };
+      return json(200, await poly.acpModels(agent, acpOptions));
     }
     return json(200, probe[2] === 'models' ? await listModels(agent, options) : await conversationUsage(agent, options));
   }
@@ -1356,6 +1472,7 @@ export async function post(poly: Engine, url: URL, body: Body): Promise<Reply> {
     if (machine) return carried(poly, machine, url, body);
     return json(200, await poly.moveChatProject(segment(moveProject[1]), body.project as string | null, body.folders as string[] | undefined));
   }
+  if (where === '/api/appearance/snippets/open') return json(200, await openSnippetsFolder(poly));
   if (where === '/api/standalone-chat') return json(201, poly.createStandaloneChat());
   // Internal local-only mailbox delivery endpoint used over SSH for cross-machine `send_to_chat`.
   if (where === '/api/mailbox/deliver') {
@@ -1402,18 +1519,35 @@ export async function post(poly: Engine, url: URL, body: Body): Promise<Reply> {
       || machineFor(poly, url);
     if (remote) {
       const setup = project?.setup;
-      return carried(poly, remote, url, setup && body.setup === undefined ? { ...body, setup } : body);
+      const resolved = await resolveCompareImages(poly, remote, body);
+      return carried(poly, remote, url, setup && resolved.setup === undefined ? { ...resolved, setup } : resolved);
     }
     return json(201, await poly.createCompare(body as unknown as Parameters<Engine['createCompare']>[0]));
   }
+  const compareSend = /^\/api\/compare\/([^/]+)\/send$/.exec(where);
+  if (compareSend) {
+    const group = segment(compareSend[1]);
+    const sourceChatId = typeof body.sourceChatId === 'string' ? body.sourceChatId.trim() : '';
+    const remote = url.searchParams.get('connection')
+      || (sourceChatId ? poly.remotes.machineOf({ chat: sourceChatId }) : null)
+      || poly.remotes.machineOf({ group })
+      || machineFor(poly, url);
+    if (remote) {
+      const resolved = await resolveCompareImages(poly, remote, body);
+      return carried(poly, remote, url, resolved);
+    }
+    return json(200, await poly.sendCompare(group, body as unknown as Parameters<Engine['sendCompare']>[1]));
+  }
   const compareResolve = /^\/api\/compare\/([^/]+)\/resolve$/.exec(where);
   if (compareResolve) {
+    const group = segment(compareResolve[1]);
     const winnerId = typeof body.winnerId === 'string' ? body.winnerId.trim() : '';
     const remote = url.searchParams.get('connection')
       || machineFor(poly, url)
-      || (winnerId ? poly.remotes.machineOf({ chat: winnerId }) : null);
+      || (winnerId ? poly.remotes.machineOf({ chat: winnerId }) : null)
+      || poly.remotes.machineOf({ group });
     if (remote) return carried(poly, remote, url, body);
-    return json(200, await poly.resolveCompare(segment(compareResolve[1]), body as unknown as Parameters<Engine['resolveCompare']>[1]));
+    return json(200, await poly.resolveCompare(group, body as unknown as Parameters<Engine['resolveCompare']>[1]));
   }
   const branch = /^\/api\/chats\/([^/]+)\/(fork|branch-points|continue-chat)$/.exec(where);
   if (branch) {
@@ -1602,7 +1736,9 @@ export async function post(poly: Engine, url: URL, body: Body): Promise<Reply> {
     const machine = url.searchParams.get('connection');
     if (machine) return carried(poly, machine, url, body);
     if (typeof body.id !== 'string') throw invalid('Choose a managed worktree.');
-    return where.endsWith('/chat') ? json(201, await poly.createReviewWorktreeChat(body.id)) : json(200, await done(poly.deleteReviewWorktree(body.id)));
+    return where.endsWith('/chat')
+      ? json(201, await poly.createReviewWorktreeChat(body.id))
+      : json(200, await done(poly.deleteReviewWorktree(body.id, body.safeOnly === true ? { safeOnly: true } : undefined)));
   }
   if (where === '/api/git/init') return json(200, await poly.writeIn(url.searchParams.get('chatId'), () => {
     idleIn(poly, url);

@@ -248,8 +248,8 @@ body.tab-dragging .poly-tooltip { visibility: hidden; }
 /* ---- Notices in the lower right corner: unobtrusive cards over the page, newest nearest the corner, each with its
    words, its actions and ×; nothing pushed, nothing under them caught but the cards themselves (360 px max width). ---- */
 .toasts {
-  position: fixed; right: var(--space-4); bottom: var(--space-4); z-index: 90; display: flex; flex-direction: column; gap: var(--space-2);
-  width: min(360px, calc(100vw - 2 * var(--space-4))); pointer-events: none;
+  position: fixed; inset: auto var(--space-4) var(--space-4) auto; z-index: 90; display: flex; flex-direction: column; gap: var(--space-2);
+  width: min(360px, calc(100vw - 2 * var(--space-4))); margin: 0; padding: 0; border: 0; background: transparent; overflow: visible; pointer-events: none;
 }
 .toasts:empty { display: none; }
 .toast { pointer-events: auto; animation: toast-in 160ms ease-out; }

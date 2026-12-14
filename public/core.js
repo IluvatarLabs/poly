@@ -288,6 +288,7 @@ const ICONS = {
   terminal: 'm5 7 5 5-5 5M12 18h7',
   cli: 'M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM7.5 9.5 10.5 12l-3 2.5M12.5 14.5h4',
   copy: 'M10 8h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-8a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2zM16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2',
+  wrap: 'M4 6h16M4 11h12a4 4 0 0 1 0 8h-4m3-3-3 3 3 3M4 16h3',
   file: 'M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5',
   // Step icons: new file, and a plain dot for an untyped tool call.
   'file-plus': 'M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5M12 11.5v6M9 14.5h6',
@@ -399,17 +400,54 @@ function holdToasts(held) {
   }
 }
 let toastHost = null;
+let toastObserver = null;
+let toastInside = false;
+const syncToastHold = () => holdToasts(toastInside || document.visibilityState !== 'visible');
+const reconcileToastHold = () => {
+  toastInside = Boolean(toastHost && toasts.length && (toastHost.matches(':hover') || toastHost.contains(document.activeElement)));
+  syncToastHold();
+};
+// Promote `#toasts` into the top layer as a manual popover and mount it inside the topmost open modal `<dialog>`
+// while any toast is visible, so toasts render above modal backdrops and their action/dismiss buttons are not inert.
+function syncToastLayer(restack = false) {
+  if (!toastHost) return;
+  const dialogs = [...document.querySelectorAll('dialog[open]')];
+  const modal = dialogs.findLast(node => { try { return node.matches(':modal'); } catch { return true; } }) || dialogs.at(-1) || null;
+  const parent = toasts.length && modal ? modal : document.body;
+  const canPopover = typeof toastHost.showPopover === 'function';
+  const moved = toastHost.parentElement !== parent;
+  if (moved || !toasts.length) {
+    if (canPopover && toastHost.matches(':popover-open')) {
+      try { toastHost.hidePopover(); } catch { /* not open */ }
+    }
+    if (moved) parent.append(toastHost);
+  }
+  if (canPopover && toasts.length) {
+    try {
+      if (restack && toastHost.matches(':popover-open')) toastHost.hidePopover();
+      if (!toastHost.matches(':popover-open')) toastHost.showPopover();
+    } catch { /* unsupported or detached */ }
+  }
+  if (moved || !toasts.length) reconcileToastHold();
+}
 function toastPlace() {
   if (toastHost) return toastHost;
   toastHost = document.getElementById('toasts');
   if (!toastHost) return null;
-  let inside = false;
-  const hold = () => holdToasts(inside || document.visibilityState !== 'visible');
-  toastHost.addEventListener('pointerenter', () => { inside = true; hold(); });
-  toastHost.addEventListener('pointerleave', () => { inside = toastHost.contains(document.activeElement); hold(); });
-  toastHost.addEventListener('focusin', () => { inside = true; hold(); });
-  toastHost.addEventListener('focusout', event => { inside = toastHost.contains(event.relatedTarget) || toastHost.matches(':hover'); hold(); });
-  document.addEventListener('visibilitychange', hold);
+  toastHost.addEventListener('pointerenter', () => { toastInside = true; syncToastHold(); });
+  toastHost.addEventListener('pointerleave', () => { toastInside = toastHost.contains(document.activeElement); syncToastHold(); });
+  toastHost.addEventListener('focusin', () => { toastInside = true; syncToastHold(); });
+  toastHost.addEventListener('focusout', event => { toastInside = toastHost.contains(event.relatedTarget) || toastHost.matches(':hover'); syncToastHold(); });
+  document.addEventListener('visibilitychange', syncToastHold);
+  if (!toastObserver) {
+    toastObserver = new MutationObserver(records => {
+      if (records.some(record => (record.type === 'attributes' && record.target instanceof HTMLDialogElement)
+        || (record.type === 'childList' && [...record.addedNodes, ...record.removedNodes].some(node => node instanceof HTMLDialogElement)))) {
+        syncToastLayer(true);
+      }
+    });
+    toastObserver.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['open'] });
+  }
   placeToasts();
   return toastHost;
 }
@@ -441,10 +479,12 @@ function toast(text, { action = null, run = null, error = false, actions = null,
     slot.remove();
     const at = toasts.indexOf(entry);
     if (at >= 0) toasts.splice(at, 1);
+    syncToastLayer();
     placeToasts();
   } });
   toasts.push(entry);
   while (toasts.length > TOAST_MOST) (toasts.find(item => !item.sticky) || toasts[0]).dismiss();
+  syncToastLayer();
   placeToasts();
   armToast(entry);
   return entry.dismiss;
@@ -552,8 +592,10 @@ function menu(anchor, items, options = {}) {
 // opens closes every other menu or popover that is open. The browser closes auto popovers for an auto popover or a modal
 // dialog, but never a manual one, and a manual one closes none; every one of them fires `beforetoggle` (WebKit 27.2).
 document.addEventListener('beforetoggle', event => {
-  if (event.newState !== 'open') return;
-  for (const other of document.querySelectorAll(':popover-open')) if (other !== event.target) other.hidePopover();
+  if (event.newState !== 'open' || event.target === toastHost || event.target?.id === 'toasts') return;
+  for (const other of document.querySelectorAll(':popover-open')) {
+    if (other !== event.target && other !== toastHost && other.id !== 'toasts') other.hidePopover();
+  }
 }, true);
 // Below the anchor (or at the point), clamped inside the window and flipping above if needed. Exposed as `poly.ui.place`.
 function place(node, anchor) {

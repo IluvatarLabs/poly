@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { findCommand, resolveBinary, setPrograms } from '../binaries.ts';
 import {
-  AGENTS, PolyError, type Agent, type AgentInfo, type AgentKeysView, type AgentSelector, type ChatSession, type ChatSitrep, type Connection, type CustomAgent,
+  AGENTS, PolyError, SHARED_SETTINGS_KEYS, type Agent, type AgentInfo, type AgentKeysView, type AgentSelector, type ChatSession, type ChatSitrep, type Connection, type CustomAgent,
   type AgentCommand, type HostAgent, type NativeConfigAction, type NativeConfigResult, type ServerAuth, type Settings, type SettingsAnswer,
   type SettingsPatch, type SitrepStatus, type SitrepTrace, type Tag,
 } from '../contract.ts';
@@ -24,7 +24,7 @@ import { acpModels, agentFiles, forgetAcpSettings, modelLabel, modelProvider, re
 import type { AcpFacts } from '../acp.ts';
 import { agentInfos, archivedAs, fixedSignIn, harnessModes, invalidateAgentProbes, listModels, othersProgram, providerUsage } from '../providers.ts';
 import { agentModels, setModels, type AgentModelsView, type ModelChange } from '../final-machines/agent-models.ts';
-import { agentOffers, isKeyAgent, listedCredentials, loginKey, logoutKey, offeredProviders, providerId, providerTitle, type AgentProgram, type KeyAgent } from '../final-machines/agent-keys.ts';
+import { agentOffers, isKeyAgent, loginKey, logoutKey, offeredProviders, providerId, providerTitle, readAgentCredentialsAndOffers, type AgentProgram, type KeyAgent } from '../final-machines/agent-keys.ts';
 import { refusedPaths } from '../../server/explorer.ts';
 import { NAMES } from '../turn.ts';
 import {
@@ -33,6 +33,8 @@ import {
 } from './engine-types.ts';
 import { codexSaved, providerKey } from './log-derive.ts';
 import { ReaderPool, type DiskCacheOptions } from './reader-pool.ts';
+
+const SHARED_KEYS = new Set<string>(SHARED_SETTINGS_KEYS);
 
 /** Validates `settings.json`; with `known`, also checks that `order` only names runnable agents. */
 export function checkSettings(settings: Settings, known: Set<Agent> | null): void {
@@ -96,6 +98,12 @@ export function checkSettings(settings: Settings, known: Set<Agent> | null): voi
   if (sitrep !== undefined && (!plain(sitrep) || typeof sitrep.on !== 'boolean' || typeof sitrep.url !== 'string' || sitrep.url.length > 1000
     || (sitrep.url !== '' && !/^https?:\/\/[^\s/]+/.test(sitrep.url)))) {
     throw invalid('SITREP is on or off, at an http or https address.');
+  }
+  const localOverrides = settings.localOverrides;
+  if (localOverrides !== undefined) {
+    if (!Array.isArray(localOverrides) || !localOverrides.every(item => typeof item === 'string' && SHARED_KEYS.has(item)) || new Set(localOverrides).size !== localOverrides.length) {
+      throw invalid('Local overrides are a list of shared setting names.');
+    }
   }
 }
 
@@ -282,6 +290,8 @@ export class SettingsService {
   private chromeRead: { stamp: string; on: boolean } | null = null;
   /** Timestamp of the last best-effort expired plugin disk cache prune. */
   private lastCachePrune = 0;
+  /** Stable per-agent callbacks fired when a slow background ACP model probe settles after returning `pending: true`. */
+  private readonly acpSettled = new Map<Agent, () => void>();
 
   /** A provider's several keys, kept in the data folder (`final-machines/keys.ts`); Codex's written by its own API. */
   readonly keys: ProviderKeys;
@@ -295,7 +305,21 @@ export class SettingsService {
     const saved = readJson(this.settingsFile) ?? {};
     if (typeof saved !== 'object' || Array.isArray(saved)) throw new Error(`Poly could not read ${this.settingsFile}: it is not an object.`);
     const own = saved as Partial<Settings>;
-    this.currentValue = { ...DEFAULT_SETTINGS, ...own, start: own.start ?? { agent: (own.order ?? DEFAULT_SETTINGS.order)[0], model: null, effort: null } };
+    const rawOverrides = own.localOverrides;
+    const cleanedOverrides = Array.isArray(rawOverrides) && rawOverrides.every(item => typeof item === 'string')
+      ? [...new Set(rawOverrides.filter(key => SHARED_KEYS.has(key)))]
+      : rawOverrides;
+    const loaded: Settings = {
+      ...DEFAULT_SETTINGS, ...own,
+      start: own.start ?? { agent: (own.order ?? DEFAULT_SETTINGS.order)[0], model: null, effort: null },
+    };
+    if (Array.isArray(cleanedOverrides)) {
+      if (cleanedOverrides.length) loaded.localOverrides = cleanedOverrides;
+      else delete loaded.localOverrides;
+    } else if (cleanedOverrides !== undefined) {
+      loaded.localOverrides = cleanedOverrides as unknown as string[];
+    }
+    this.currentValue = loaded;
     checkSettings(this.currentValue, null);
     setPrograms(this.currentValue.programs);
     this.infosValue = agentInfos(this.currentValue.agents);
@@ -357,7 +381,7 @@ export class SettingsService {
     forgetAcpSettings(agent);
     await Promise.all(all.map(async info => {
       const listed = info.kind === 'acp' && info.id !== 'antigravity'
-        ? this.acpModels(info.id, { refresh: true, wait: true }) : listModels(info.id, { refresh: true });
+        ? this.acpModels(info.id, { refresh: true, wait: true, force: true }) : listModels(info.id, { refresh: true });
       const usage = providerUsage(info.id, { refresh: true }).then(answer => { if (answer.reading) onUsage(info.id, answer.reading); });
       await Promise.allSettled([listed, usage]);
       this.host?.onLists(info.id);
@@ -514,18 +538,20 @@ export class SettingsService {
     if (!isKeyAgent(agent)) throw new PolyError('not-found', 'This agent takes no key from Poly.');
     const program = this.keyAgent(agent);
     let connected: AgentKeysView['connected'] = [];
+    let offered = offeredProviders(agent).map(item => ({ ...item, name: providerTitle(agent, item.id) }));
     let error: string | null = null;
     try {
       if (agent === 'pi-acp') {
         const listed = await this.acpModels(agent, { wait: true });
         const models = Array.isArray(listed.models) ? listed.models as { value: string }[] : [];
         connected = [...new Set(models.map(row => row.value.slice(0, row.value.indexOf('/'))).filter(Boolean))].map(id => ({ id, name: providerTitle(agent, id), kind: null }));
+        offered = await agentOffers(program);
       } else {
-        connected = (await listedCredentials(program)).map(item => ({ id: item.id ?? offeredProviders(agent).find(one => one.name === item.name)?.id ?? null, name: item.name, kind: item.kind }));
+        const read = await readAgentCredentialsAndOffers(program);
+        connected = read.connected.map(item => ({ id: item.id ?? offeredProviders(agent).find(one => one.name === item.name)?.id ?? null, name: item.name, kind: item.kind }));
+        offered = read.offered;
       }
     } catch (failed) { error = (failed as Error).message; }
-    let offered = offeredProviders(agent);
-    try { offered = await agentOffers(program); } catch (failed) { error = [error, (failed as Error).message].filter(Boolean).join('\n'); }
     let groups: AgentKeysView['groups'] = [];
     try { groups = this.keys.rows(); } catch (failed) { error = [error, (failed as Error).message].filter(Boolean).join('\n'); }
     return { agent, offered, connected, groups, error };
@@ -591,10 +617,15 @@ export class SettingsService {
   }
 
   /** An ACP agent's settings list (`GET /api/providers/:agent/models`, `src/acp-settings.ts` `acpModels`), in `workspace`'s project where it configures the agent. */
-  acpModels(agent: Agent, options: { refresh?: boolean; wait?: boolean; workspace?: string }): Promise<Record<string, unknown>> {
+  acpModels(agent: Agent, options: { refresh?: boolean; wait?: boolean; force?: boolean; workspace?: string }): Promise<Record<string, unknown>> {
     const info = this.agents().find(item => item.id === agent);
     if (!info || info.kind !== 'acp') throw new PolyError('not-found', 'No such agent.');
-    return acpModels(info, this.memory()[agent], options);
+    let onSettled = this.acpSettled.get(agent);
+    if (!onSettled) {
+      onSettled = () => this.host?.onLists(agent);
+      this.acpSettled.set(agent, onSettled);
+    }
+    return acpModels(info, this.memory()[agent], { ...options, onSettled });
   }
 
   hostAgents(): Promise<HostAgent[]> {
@@ -752,37 +783,71 @@ export class SettingsService {
   }
 
   private saveSettings(patch: SettingsPatch, locked: boolean): SettingsAnswer {
-    this.checkProjectSettings(patch);
-    const given = <K extends keyof SettingsPatch>(field: K) => patch[field] !== undefined;
-    if (given('programs') && (typeof patch.programs !== 'object' || patch.programs === null || Array.isArray(patch.programs))) throw invalid('Name each agent\'s program by the agent\'s id.');
-    if (given('tags') && !Array.isArray(patch.tags)) throw invalid('The tags are a list.');
-    const claudeChrome = (patch as SettingsPatch & { claudeChrome?: unknown }).claudeChrome;
+    const raw = patch as Record<string, unknown>;
+    const sharedSync = raw._sharedSync === true;
+    const markOverride = raw._markOverride === true;
+    const clearOverride = typeof raw._clearOverride === 'string' ? raw._clearOverride : undefined;
+    const currentOverrides = new Set((this.currentValue.localOverrides ?? []).filter(key => SHARED_KEYS.has(key)));
+    const effectiveRaw: Record<string, unknown> = { ...raw };
+    delete effectiveRaw._sharedSync;
+    delete effectiveRaw._localOnly;
+    delete effectiveRaw._markOverride;
+    delete effectiveRaw._clearOverride;
+    if (sharedSync) {
+      delete effectiveRaw.localOverrides;
+      for (const key of currentOverrides) delete effectiveRaw[key];
+    }
+    let overrideSet: Set<string>;
+    if (effectiveRaw.localOverrides !== undefined) {
+      const list = effectiveRaw.localOverrides;
+      if (!Array.isArray(list) || !list.every(item => typeof item === 'string')) {
+        throw invalid('Local overrides are a list of shared setting names.');
+      }
+      overrideSet = new Set(list.filter(key => SHARED_KEYS.has(key)));
+    } else {
+      overrideSet = new Set(currentOverrides);
+    }
+    if (markOverride && !sharedSync) {
+      for (const key of Object.keys(effectiveRaw)) {
+        if (effectiveRaw[key] !== undefined && SHARED_KEYS.has(key)) overrideSet.add(key);
+      }
+    }
+    if (clearOverride !== undefined && !sharedSync) overrideSet.delete(clearOverride);
+    const effective = effectiveRaw as SettingsPatch;
+    this.checkProjectSettings(effective);
+    const given = <K extends keyof SettingsPatch>(field: K) => effective[field] !== undefined;
+    if (given('programs') && (typeof effective.programs !== 'object' || effective.programs === null || Array.isArray(effective.programs))) throw invalid('Name each agent\'s program by the agent\'s id.');
+    if (given('tags') && !Array.isArray(effective.tags)) throw invalid('The tags are a list.');
+    const claudeChrome = (effective as SettingsPatch & { claudeChrome?: unknown }).claudeChrome;
     if (claudeChrome !== undefined && typeof claudeChrome !== 'boolean') throw invalid('Claude in Chrome is on or off.');
+    const nextOverrides = [...overrideSet];
     const next: EngineSettings = {
-      ...this.currentValue, ...this.reviewSettings(patch),
-      order: given('order') ? patch.order as Agent[] : this.currentValue.order,
-      atLimit: given('atLimit') ? patch.atLimit as Settings['atLimit'] : this.currentValue.atLimit,
-      keepAwake: given('keepAwake') ? patch.keepAwake as boolean : this.currentValue.keepAwake,
-      agents: given('agents') ? patch.agents as CustomAgent[] : this.currentValue.agents,
-      start: given('start') ? patch.start as Settings['start'] : this.currentValue.start,
-      programs: given('programs') ? Object.fromEntries(Object.entries(patch.programs as Record<string, unknown>).filter(([, file]) => file !== '')) as Record<Agent, string> : this.currentValue.programs,
-      hidden: given('hidden') ? patch.hidden as Agent[] : this.currentValue.hidden,
-      hiddenModels: given('hiddenModels') ? patch.hiddenModels as Settings['hiddenModels'] : this.currentValue.hiddenModels,
-      tags: given('tags') ? (patch.tags as unknown[]).map(item => {
+      ...this.currentValue, ...this.reviewSettings(effective),
+      order: given('order') ? effective.order as Agent[] : this.currentValue.order,
+      atLimit: given('atLimit') ? effective.atLimit as Settings['atLimit'] : this.currentValue.atLimit,
+      keepAwake: given('keepAwake') ? effective.keepAwake as boolean : this.currentValue.keepAwake,
+      agents: given('agents') ? effective.agents as CustomAgent[] : this.currentValue.agents,
+      start: given('start') ? effective.start as Settings['start'] : this.currentValue.start,
+      programs: given('programs') ? Object.fromEntries(Object.entries(effective.programs as Record<string, unknown>).filter(([, file]) => file !== '')) as Record<Agent, string> : this.currentValue.programs,
+      hidden: given('hidden') ? effective.hidden as Agent[] : this.currentValue.hidden,
+      hiddenModels: given('hiddenModels') ? effective.hiddenModels as Settings['hiddenModels'] : this.currentValue.hiddenModels,
+      tags: given('tags') ? (effective.tags as unknown[]).map(item => {
         const tag = (item && typeof item === 'object' ? item : {}) as Partial<Tag>;
         return { id: tag.id === undefined ? randomUUID() : tag.id, name: typeof tag.name === 'string' ? tag.name.trim() : tag.name, color: tag.color } as Tag;
       }) : this.currentValue.tags,
       connections: this.currentValue.connections,
-      autoDeleteWorktrees: given('autoDeleteWorktrees') ? patch.autoDeleteWorktrees as boolean : this.currentValue.autoDeleteWorktrees,
-      worktreesToKeep: given('worktreesToKeep') ? patch.worktreesToKeep as number : this.currentValue.worktreesToKeep,
-      agentDefaults: given('agentDefaults') ? patch.agentDefaults as Settings['agentDefaults'] : this.currentValue.agentDefaults,
-      worktreeRoot: given('worktreeRoot') ? this.rootAt(patch.worktreeRoot) : this.currentValue.worktreeRoot,
-      upstreamRefresh: patch.upstreamRefresh ?? this.currentValue.upstreamRefresh ?? false,
-      projectlessFolder: patch.projectlessFolder ?? this.currentValue.projectlessFolder ?? '',
-      ...(given('deleteAgentHistory') ? { deleteAgentHistory: patch.deleteAgentHistory } : {}),
-      ...(given('provider') ? { provider: patch.provider } : {}),
-      ...(given('sitrep') ? { sitrep: patch.sitrep && typeof patch.sitrep === 'object' ? { on: patch.sitrep.on, url: typeof patch.sitrep.url === 'string' ? patch.sitrep.url.trim() : patch.sitrep.url } : patch.sitrep } : {}),
+      autoDeleteWorktrees: given('autoDeleteWorktrees') ? effective.autoDeleteWorktrees as boolean : this.currentValue.autoDeleteWorktrees,
+      worktreesToKeep: given('worktreesToKeep') ? effective.worktreesToKeep as number : this.currentValue.worktreesToKeep,
+      agentDefaults: given('agentDefaults') ? effective.agentDefaults as Settings['agentDefaults'] : this.currentValue.agentDefaults,
+      worktreeRoot: given('worktreeRoot') ? this.rootAt(effective.worktreeRoot) : this.currentValue.worktreeRoot,
+      upstreamRefresh: effective.upstreamRefresh ?? this.currentValue.upstreamRefresh ?? false,
+      projectlessFolder: effective.projectlessFolder ?? this.currentValue.projectlessFolder ?? '',
+      ...(given('deleteAgentHistory') ? { deleteAgentHistory: effective.deleteAgentHistory } : {}),
+      ...(given('provider') ? { provider: effective.provider } : {}),
+      ...(given('sitrep') ? { sitrep: effective.sitrep && typeof effective.sitrep === 'object' ? { on: effective.sitrep.on, url: typeof effective.sitrep.url === 'string' ? effective.sitrep.url.trim() : effective.sitrep.url } : effective.sitrep } : {}),
     };
+    if (nextOverrides.length) next.localOverrides = nextOverrides;
+    else delete next.localOverrides;
     delete next.claudeChrome;
     checkSettings(next, null);
     if (given('programs')) for (const file of Object.values(next.programs)) if (findCommand(file) === null) throw invalid(`No program runs at ${file}`);

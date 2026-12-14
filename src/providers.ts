@@ -59,9 +59,8 @@ const antigravityBinary = (override?: string | null): string | null => {
  * The other agents offered, each run by its own installed command with the ACP Registry's arguments for it, under the
  * registry's id (each agent's `agent.json`). Antigravity CLI (`agy acp`) is offered first as a first-class ACP harness.
  * Hermes Agent is not in the registry and runs by its own documented `hermes acp`. Pi runs through its registry adapter,
- * `pi-acp`. Cursor's documentation names its command `agent`, and `cursor-agent` is the registry's binary: `cursor-agent`
- * is looked for first, because `agent` is a name other programs have too. `freeAllowance` marks, for Settings › Agents'
- * search, each agent whose own documentation offers a free allowance.
+ * `pi-acp`. `freeAllowance` marks, for Settings › Agents' search, each agent whose own documentation offers a free
+ * allowance.
  *
  * `install`: the agent's own installer, one shell line, which Settings runs in a terminal tab at the user's click
  * (following Orca's setup terminal flow).
@@ -73,13 +72,11 @@ const antigravityBinary = (override?: string | null): string | null => {
  * agent's documentation names no command for connecting a provider (GitHub Copilot CLI uses `providers.json`,
  * `COPILOT_PROVIDER_*`, or `/model` inside a session; Junie uses `/account` inside a session, `--auth`, or environment
  * variables; siGit uses environment variables or `providers.toml` and ACP `authenticate`), and omitted for agents that
- * carry no providers of their own (Antigravity, Cursor, Kiro, Devin).
+ * carry no providers of their own (Antigravity, Grok Build, Kiro, Devin).
  *
  * `freeModels`: the agent carries free models of its own: OpenCode's free models on its Zen list
- * (https://opencode.ai/docs/console/models) and Kilo's Auto Free through Kilo Gateway (https://kilo.ai/pricing). Not
- * Cursor, whose Free plan is limited usage without third-party models (https://cursor.com/docs/models-and-pricing), a
- * free allowance like Antigravity's and Codex's plans which are not marked either. Shown on the empty-agent onboarding
- * view (`public/final-conversation/no-agent.js`).
+ * (https://opencode.ai/docs/console/models) and Kilo's Auto Free through Kilo Gateway (https://kilo.ai/pricing).
+ * Shown on the empty-agent onboarding view (`public/final-conversation/no-agent.js`).
  *
  * `settings`: where the agent's settings list (models, each model's effort values, its modes) is read before any of its
  * sessions runs (`src/acp-settings.ts`), after the protocol's `session/options`, which any agent advertising it gets:
@@ -151,12 +148,9 @@ const HARNESSES: Harness[] = [
     // Its ACP sessions are in its session history (`github/copilot-cli` changelog 1.0.107), which `--resume` opens
     // (docs.github.com, "Work with multiple sessions").
     resume: 'copilot --resume {session}' },
-  { id: 'cursor', name: 'Cursor', commands: ['cursor-agent', 'agent'], args: ['acp'], install: 'curl https://cursor.com/install -fsS | bash', freeAllowance: true,
-    // Its ACP extension `cursor/list_available_models`, answered before any session (Orca `cursor-model-catalog.ts`).
-    settings: { list: 'cursor' } },
-  // xAI's Grok Build: its installer (https://docs.x.ai/build/overview), `grok agent stdio` ("Run the
-  // agent over stdio", the ACP Registry's `grok-build`, answered `initialize` 2026-12-09), `grok login` ("Sign in",
-  // https://docs.x.ai/build/cli/reference). Its settings: its last session's (no list command of its own known).
+  // xAI's Grok Build (supersedes deprecated Cursor): its installer (https://docs.x.ai/build/overview), `grok agent stdio`
+  // ("Run the agent over stdio", the ACP Registry's `grok-build`, answered `initialize` 2026-12-09), `grok login` ("Sign in",
+  // https://docs.x.ai/build/cli/reference). Its settings: its last session's (no list command of its own verified yet).
   { id: 'grok', name: 'Grok Build', commands: ['grok'], args: ['agent', 'stdio'], install: 'curl -fsSL https://x.ai/cli/unified/install.sh | bash',
     // Sessions "work the same in the TUI, headless mode, and over ACP" (docs.grok.com/build/features/sessions).
     signIn: { line: 'grok login' }, resume: 'grok --resume {session}' },
@@ -281,6 +275,12 @@ const HARNESSES: Harness[] = [
   // login`; ACP sessions kept where the CLI's are, by the same id, which `cortex --resume` opens; `bypass` is Full access.
   { id: 'cortex-code', name: 'Cortex Code', commands: ['cortex'], args: ['acp', 'serve'], install: 'curl -LsS https://ai.snowflake.com/static/cc-scripts/install.sh | sh',
     signIn: { line: 'cortex auth login' }, modes: { read: 'plan', plan: 'plan', full: 'bypass' }, fullModes: ['bypass'], resume: 'cortex --resume {session}' },
+  // Microsoft's Freehand (github.com/microsoft/FreeHand, MIT): its installer (`install.sh`, uv + Python 3.12),
+  // `freehand acp` (docs/acp.md), `freehand login` (multi-provider). ACP sessions are normal `~/.freehand/sessions/<id>`
+  // dirs opened by `--resume`. Exposes no ACP modes/models/configOptions and runs bash directly with no sandbox or approval prompt.
+  { id: 'freehand', name: 'Freehand', commands: ['freehand'], args: ['acp'],
+    install: 'curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh',
+    connect: { line: 'freehand login' }, resume: 'freehand --resume {session}' },
 ];
 /** Where an offered agent's settings list is read before its sessions run (`Harness.settings`); none for any other. */
 export function harnessSettings(id: string): HarnessSettings | null {
@@ -403,15 +403,19 @@ export function agentInfos(custom: CustomAgent[]): AgentInfo[] {
   return [...natives, ...offered, ...own];
 }
 
+// Freehand's ACP server (`acp.py`) collapses every non-cancelled turn failure into this single generic sentence; strip
+// it before matching quota/rate-limit rules so ordinary Freehand errors do not trigger bogus limit takeovers.
+const FREEHAND_COLLAPSED_ERROR = /The Freehand turn failed or reached a usage limit\.?/gi;
+
 // The first category whose words appear in the error decides; anything else is an execution error.
 const ERROR_CATEGORIES: [string, RegExp][] = [
   // The CLI's own words that its session is gone, archived, or open in another client (following T3 Code and the Codex
   // TUI's `unarchive_prompt.rs`), read before "not found" names a missing install. Poly's own refusal to ask an ACP agent
   // that offers neither `session/load` nor `session/resume` to open an earlier session (`acp.ts` `runAcp`) is gone too:
   // reached only for a session recorded before that was noted on it, or a live process `give` ended (`unresumable`).
-  ['session-gone', /No conversation found with session ID|no rollout found for thread id|thread not found|Session not found:|Failed to rebuild agent:|session is not resumable:|cannot resume its earlier session/i],
+  ['session-gone', /No conversation found with session ID|no rollout found for thread id|thread not found|Session not found[:.]|Failed to rebuild agent:|session is not resumable:|cannot resume its earlier session/i],
   ['session-archived', /session [^\n]{0,120}is archived|thread [^\n]{0,120}is archived/i],
-  ['session-busy', /already has an active writer/i],
+  ['session-busy', /already has an active writer|Session is running in another Freehand process/i],
   // An empty pay-per-token balance is a limit too, matching each catalogue maker's documented error messages as well as
   // Anthropic's and OpenAI's (`provider-catalogue.json`): DeepSeek's and MiniMax's "insufficient balance", MiniMax's
   // "insufficient credit", Kimi's "balance is insufficient", Anthropic's "credit balance is too low", HTTP "402 Payment
@@ -436,7 +440,8 @@ export function classifyError(error: unknown): string {
     const shape = error as { code?: unknown; message?: unknown; data?: unknown } | null;
     text = [shape?.code || '', shape?.message || '', JSON.stringify(shape?.data || error || {})].join(' ');
   }
-  return ERROR_CATEGORIES.find(([, words]) => words.test(text))?.[0] ?? 'execution';
+  const normalized = text.replace(FREEHAND_COLLAPSED_ERROR, ' ');
+  return ERROR_CATEGORIES.find(([, words]) => words.test(normalized))?.[0] ?? 'execution';
 }
 
 /**
@@ -473,7 +478,7 @@ const DIAGNOSES: [Diagnosis, [RegExp, number][]][] = [
   ]],
 ];
 export function diagnose(message: string, details: string | null = null): Diagnosis {
-  const text = [message, details ?? ''].map(part => part.slice(0, 32_768)).join('\n');
+  const text = [message, details ?? ''].map(part => part.slice(0, 32_768)).join('\n').replace(FREEHAND_COLLAPSED_ERROR, ' ');
   let found: { category: Diagnosis; specificity: number } | null = null;
   for (const [category, signals] of DIAGNOSES) {
     for (const [pattern, specificity] of signals) if (pattern.test(text) && (!found || specificity > found.specificity)) found = { category, specificity };

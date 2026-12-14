@@ -30,11 +30,12 @@ export function mentionParts({ view, textBeforeCaret, selection, poly, mention, 
     const dollar = before === null || slash || selection().agent !== 'codex' ? null : /(^|\s)\$([A-Za-z0-9_:-]*)$/.exec(before);
     const skill = dollar && !MONEY.test(dollar[2]) ? dollar : null;
     const ref = before === null || slash || skill ? null : /(^|\s)([#!])(\d{0,10})$/.exec(before);
-    const found = before === null || slash || skill || ref ? null : /(^|\s)@([^\s@]*)$/.exec(before);
+    const foundQuoted = before === null || slash || skill || ref ? null : /(^|\s)@"([^"@\n]*)$/.exec(before);
+    const found = foundQuoted || (before === null || slash || skill || ref ? null : /(^|\s)@([^\s@]*)$/.exec(before));
     if ((!slash && !skill && !ref && !found) || !poly.state.project) { if (mention.open) closeMention(); return; }
     const kind = slash ? 'command' : skill ? 'skill' : ref ? 'reference' : 'at';
     const query = slash ? slash[1] : skill ? skill[2] : ref ? ref[3] : found[2];
-    const start = caret - query.length - 1;
+    const start = caret - query.length - (foundQuoted ? 2 : 1);
     if (start !== mention.start || kind !== mention.kind) { closeMention(); mention.start = start; mention.kind = kind; }
     mention.open = true;
     mention.query = query.toLowerCase();

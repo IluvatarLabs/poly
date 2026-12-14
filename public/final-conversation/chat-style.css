@@ -1,0 +1,63 @@
+/*
+ * Conversation display styles (Settings › Appearance & Keys › Chat style, `data-chat-style` on `:root`):
+ *   - `bubbles` (default): `chat.css` as-is (rounded right-aligned user bubbles).
+ *   - `plain`: bubble-free stream; user messages sit flush with the column under a hairline per turn.
+ *   - `terminal`: monospace conversation and composer; user messages sit on a flat tinted band behind an accent `❯`,
+ *     separated by hairlines, with a compact square composer box.
+ * Loaded after `chat.css` without changing any theme colour token so every palette's contrast floor holds.
+ */
+
+/* ---- Plain: flush full-width stream, hairline between turns ------------------------------------------------------- */
+:root[data-chat-style="plain"] {
+  & .conversation .prompt-pin { justify-content: flex-start; padding-top: 0; }
+  & .conversation .turn + .turn { padding-top: 12px; border-top: 1px solid var(--border); }
+  & .conversation .message-user { max-width: 100%; width: 100%; margin-left: 0; align-items: stretch; color: var(--fg-strong); }
+  & .conversation .message-user > .message-bubble { padding: 0; border-radius: 0; background: none; }
+  & .conversation :is(.message-user, .message-sent) > .message-from { padding: 0; }
+  & .conversation .message-user > .message-actions { justify-content: flex-start; }
+  & .conversation .turn-fold .message-user.message-steer > .message-actions { right: auto; left: 0; padding: 0 var(--space-2) 0 0; }
+  & .conversation .message-sent { max-width: 100%; width: 100%; }
+  & .conversation .message-sent > .message-bubble { padding: 0; border-radius: 0; background: none; }
+  & .conversation .pin-bar { border-bottom: 1px solid var(--border); }
+  & .conversation .pin-bar-column { justify-content: flex-start; }
+  & .conversation .pin-bar-column > .message-bubble { max-width: 100%; padding: 0; border-radius: 0; background: none; }
+}
+
+/* ---- Terminal: TUI-inspired monospace stream, `❯` prompt band, square composer ------------------------------------ */
+:root[data-chat-style="terminal"] {
+  & :is(.conversation, .composer-place) { --content-font: var(--mono); }
+  & .conversation :is(.message-text, .pin-bar-text, .question-text) { font-family: var(--mono); font-size: var(--text-reading); line-height: 1.6; }
+  & .conversation :is(.turn-fold > summary, .step-line, .step-file, .step-detail, .message-actions, .reply-head, .turn-metrics, .note, .link-btn) { font-family: var(--mono); }
+  & .conversation .chat-log { gap: 20px; }
+  & .conversation .turn + .turn { margin-top: 4px; padding-top: 16px; border-top: 1px solid var(--border); }
+  & .conversation .prompt-pin { justify-content: flex-start; padding-top: 0; }
+  & .conversation .message-user { max-width: 100%; width: 100%; margin-left: 0; align-items: stretch; color: var(--fg); }
+  & .conversation .message-user > .message-bubble {
+    display: grid; grid-template-columns: 1.5em minmax(0, 1fr); column-gap: 4px;
+    padding: 6px 10px 6px 8px; border-radius: var(--radius-sm);
+    background: color-mix(in srgb, var(--fg) 6%, transparent);
+  }
+  & .conversation .message-user > .message-bubble::before { content: '❯'; color: var(--accent); font-family: var(--mono); font-weight: 500; line-height: 1.6; -webkit-user-select: none; user-select: none; }
+  & .conversation .message-user > .message-bubble > * { grid-column: 2; min-width: 0; }
+  & .conversation .message-user > .message-bubble > .link-btn { justify-self: start; }
+  & .conversation :is(.message-user, .message-sent) > .message-from { padding: 0; }
+  & .conversation .message-user > .message-actions { justify-content: flex-start; }
+  & .conversation .turn-fold .message-user.message-steer > .message-actions { right: auto; left: 0; padding: 0 var(--space-2) 0 0; }
+  & .conversation .message-sent { max-width: 100%; width: 100%; }
+  & .conversation .message-sent > .message-bubble { padding: 6px 10px; border-radius: var(--radius-sm); background: color-mix(in srgb, var(--fg) 6%, transparent); }
+  & .conversation .pin-bar { border-bottom: 1px solid var(--border); }
+  & .conversation .pin-bar-column { justify-content: flex-start; }
+  & .conversation .pin-bar-column > .message-bubble {
+    display: flex; align-items: baseline; gap: 6px; max-width: 100%;
+    padding: 0; border-radius: 0; background: none;
+  }
+  & .conversation .pin-bar-column > .message-bubble::before { content: '❯'; flex: none; color: var(--accent); font-family: var(--mono); font-weight: 500; }
+  & .composer-place .composer-box { border-radius: var(--radius-sm); }
+  & .composer-place .drop-hint { border-radius: var(--radius-sm); }
+  & .composer-place .composer-box > .trust-bar .notice { border-radius: var(--radius-sm) var(--radius-sm) 0 0; }
+  & .composer-place :is(.composer-rich, .composer-input) { font-family: var(--mono); }
+}
+
+:root[data-chat-style="terminal"][data-contrast="more"] {
+  & .conversation :is(.message-user, .message-sent) > .message-bubble { box-shadow: inset 0 0 0 1px var(--border); }
+}

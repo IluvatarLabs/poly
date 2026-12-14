@@ -27,6 +27,7 @@ export const DEFAULT_SETTINGS: Settings = {
   order: ['claude', 'codex'], atLimit: 'ask', keepAwake: false, agents: [],
   start: { agent: 'claude', model: null, effort: null }, programs: {}, hidden: [], hiddenModels: {}, tags: [], connections: [],
   autoDeleteWorktrees: true, worktreesToKeep: 15, agentDefaults: {}, worktreeRoot: '',
+  upstreamRefresh: false, forcePush: false, deleteAgentHistory: false,
 };
 
 export const IMAGE_TYPES: Record<string, string> = { png: 'image/png', jpg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' };

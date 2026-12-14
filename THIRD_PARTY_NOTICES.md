@@ -801,3 +801,34 @@ MIT, Copyright (c) Microsoft Corporation.
 task-box widgets, list indentation and the `ListMark` and `TaskMarker` cases of `src/inline-preview.ts`, and the list
 rules of `src/styles/inline-preview.css`, at commit `b6ed65f` (v0.6.2). Source: https://github.com/kenforthewin/atomic-editor.
 MIT License, Copyright (c) 2026 Kenny Bergquist; the full notice is in the copied section's header comment.
+
+## Microsoft FreeHand (Freehand mark and adapted UI patterns)
+
+The Freehand monochrome SVG mark in `public/marks.js` is extracted from `src/freehand/web/favicon.svg` in Microsoft
+FreeHand (https://github.com/microsoft/FreeHand), and Poly adapts several UI and Git snapshot patterns from it (top-layer
+toast promotion, multi-scrollport find centering, selection-safe streaming Markdown patching, command-palette pointer
+redraw locking, per-code-block line wrapping, and unborn nested Git repo exclusion). Its licence:
+
+```
+MIT License
+
+Copyright (c) Microsoft Corporation.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

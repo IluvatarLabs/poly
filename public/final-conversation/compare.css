@@ -1,4 +1,4 @@
-/* Side-by-side agent compare banner, dialog, and header control.
+/* Side-by-side agent compare banner, dialog, broadcast footer, and header control.
    Uses Poly's filled-surface palette tokens and >= 12 px caption / >= 13 px secondary typography scale. */
 
 /* Quiet, borderless filled header strip mounted at the top of each active compare chat pane. */
@@ -73,6 +73,9 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.compare-status-danger { color: var(--danger); }
+.compare-status-warn { color: var(--warn); }
+
 .compare-status-btn {
   display: inline-block;
   max-width: 100%;
@@ -144,7 +147,80 @@
 
 .compare-keep-short { display: none; }
 
-/* Compact wrap behavior inside narrow 3-way split panes so the agent/model name and Keep stay fully legible. */
+/* Reply action bar button ("Compare agents from here") must respect [hidden] over `.copy-btn`'s `display: grid`. */
+.compare-from-btn[hidden] { display: none; }
+
+/* ---- Broadcast footer toggle & active broadcast composer styling ---------------------------------------------------- */
+.compare-broadcast-wrap {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.compare-broadcast-wrap[hidden] { display: none; }
+
+.compare-broadcast-chip {
+  gap: 5px;
+  padding: 0 9px;
+  height: 24px;
+  border-radius: var(--radius-md);
+  border: 1px solid transparent;
+  font-size: var(--text-sm);
+  color: var(--fg-muted);
+  background: transparent;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+.compare-broadcast-chip:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--fg-strong);
+}
+.compare-broadcast-chip.is-on {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  color: var(--fg-strong);
+  font-weight: var(--weight-medium);
+}
+.compare-broadcast-chip.is-on .icon { color: var(--accent); }
+.compare-broadcast-chip.is-on:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+}
+.compare-broadcast-chip.is-local-only {
+  opacity: .68;
+  color: var(--fg-muted);
+}
+.compare-broadcast-chip:disabled {
+  opacity: .5;
+  cursor: not-allowed;
+}
+.compare-broadcast-chip .icon { width: 13px; height: 13px; flex: none; }
+.compare-broadcast-short { display: none; }
+
+.compare-imageless-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-md);
+  border: 1px solid color-mix(in srgb, var(--warn) 42%, transparent);
+  background: color-mix(in srgb, var(--warn) 12%, transparent);
+  color: var(--warn);
+  font-size: var(--text-sm);
+  white-space: nowrap;
+}
+.compare-imageless-pill[hidden] { display: none; }
+
+.composer-box.broadcast-on,
+.composer-box.broadcast-on:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 62%, var(--border-strong));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent), var(--shadow-sm);
+}
+.composer-box.broadcast-on .round-btn[data-mode="send"]:not(:disabled) {
+  background: var(--accent);
+  color: var(--on-accent, var(--on-primary));
+}
+
+/* Compact wrap behavior inside narrow 3-way split panes so the agent/model name, Keep, and All N stay legible. */
 .pane-body-narrow .compare-banner {
   flex-wrap: wrap;
   row-gap: var(--space-1);
@@ -159,8 +235,10 @@
 }
 .pane-body-narrow .compare-badge,
 .pane-body-narrow .compare-banner-prefix,
-.pane-body-narrow .compare-keep-full { display: none; }
-.pane-body-narrow .compare-keep-short { display: inline; }
+.pane-body-narrow .compare-keep-full,
+.pane-body-narrow .compare-broadcast-full { display: none; }
+.pane-body-narrow .compare-keep-short,
+.pane-body-narrow .compare-broadcast-short { display: inline; }
 
 /* ---- Compare setup dialog ------------------------------------------------------------------------------------------- */
 .dialog.compare-dialog {
@@ -226,8 +304,12 @@
   flex-wrap: wrap;
   gap: var(--space-1);
 }
-.compare-mode-shared .model-control-mode {
-  display: none;
+.compare-slot-picker .model-control-mode.is-locked {
+  border: 1px dashed var(--border-strong);
+  background: transparent;
+  color: var(--fg-muted);
+  opacity: .85;
+  cursor: default;
 }
 
 .compare-slot-remove {
@@ -293,13 +375,173 @@
   font-size: var(--text-sm);
 }
 
+.compare-notice {
+  margin-top: var(--space-1);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-lg);
+  border: 1px solid color-mix(in srgb, var(--warn) 42%, transparent);
+  background: color-mix(in srgb, var(--warn) 10%, transparent);
+  color: var(--warn);
+  font-size: var(--text-sm);
+  line-height: 18px;
+}
+.compare-notice[hidden] { display: none; }
+
+.compare-prompt-box {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--input-border, var(--border-strong));
+  border-radius: var(--radius-xl);
+  background: var(--input-bg);
+  transition: border-color 140ms ease;
+}
+.compare-prompt-box:focus-within { border-color: var(--focus); }
+.compare-prompt-box.dropping {
+  border-color: var(--focus);
+  border-style: dashed;
+}
+
+.compare-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+.compare-attachments[hidden] { display: none; }
+
+.compare-attach-thumb {
+  position: relative;
+  width: 48px;
+  height: 48px;
+  border-radius: var(--radius-md);
+  background: var(--surface-raised);
+  border: 1px solid var(--border-strong);
+  display: grid;
+  place-items: center;
+  overflow: visible;
+  flex: none;
+}
+.compare-attach-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: calc(var(--radius-md) - 1px);
+  display: block;
+}
+.compare-attach-fallback {
+  font-size: var(--text-sm);
+  color: var(--fg-muted);
+  padding: 0 4px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.compare-attach-thumb .compare-attach-remove {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  width: 18px;
+  height: 18px;
+  border-radius: 9999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-raised);
+  color: var(--fg);
+  display: grid;
+  place-items: center;
+  padding: 0;
+  cursor: pointer;
+}
+.compare-attach-thumb .compare-attach-remove:hover { background: var(--hover); }
+.compare-attach-thumb .compare-attach-remove .icon { width: 10px; height: 10px; }
+
+.compare-attach-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  max-width: 200px;
+  padding: 0 6px 0 10px;
+  border-radius: var(--radius-md);
+  background: var(--chip-bg);
+  color: var(--fg-strong);
+  font-size: var(--text-sm);
+}
+.compare-attach-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.compare-attach-pill .compare-attach-remove {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  border: 0;
+  border-radius: 9999px;
+  background: transparent;
+  color: var(--fg-muted);
+  display: grid;
+  place-items: center;
+  padding: 0;
+  cursor: pointer;
+}
+.compare-attach-pill .compare-attach-remove:hover {
+  background: var(--hover);
+  color: var(--fg-strong);
+}
+.compare-attach-pill .compare-attach-remove .icon { width: 11px; height: 11px; }
+
 .compare-prompt {
   width: 100%;
-  min-height: 76px;
+  min-height: 70px;
+  padding: 2px 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--fg-strong);
   resize: vertical;
   font-family: var(--font);
   font-size: var(--text-base);
   line-height: 21px;
+}
+.compare-prompt::placeholder { color: var(--fg-muted); }
+
+.compare-prompt-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding-top: var(--space-1);
+  border-top: 1px solid var(--border);
+}
+
+.compare-attach-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 var(--space-2);
+  border: 0;
+  border-radius: var(--radius-md);
+  background: var(--chip-bg);
+  color: var(--fg-strong);
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+.compare-attach-btn:hover { background: var(--hover); }
+.compare-attach-btn .icon { width: 13px; height: 13px; }
+
+.compare-prompt-hint {
+  color: var(--fg-muted);
+  font-size: var(--text-sm);
+  text-align: right;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .compare-carry-row {

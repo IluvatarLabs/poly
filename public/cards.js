@@ -10,17 +10,26 @@ export function createCards(view) {
   const { poly, make, button } = view;
   const node = make('div', 'cards');
   let built = new Map();
-  // Every card that takes the keys answers no ⏎ or digit for its first 150 ms, so a key already on its way as it appears
-  // (a message's first character typed into the empty box, a Return) answers nothing. 150 ms is Claude Code's own hold
-  // (2.1.318 `OO=150`, as the 0.3.4 review read it), which it keeps only for a dialog that replaces or follows close on
-  // another, changes, or shows as typing stops, and for Esc too; Poly holds every arriving card, never Esc. Esc denies at
-  // once, and ⏎ on a Deny that has the focus (`defaultDeny`) still denies; a digit typed into a field, or on a card no
-  // digit answers (`defaultDeny`: `digits`), goes where it went before.
+  // Every card that takes the keys answers no ⏎, digit, or affirmative/choice pointer click for its first 150 ms, so a
+  // key or click already on its way as it appears (a message's first character typed into the empty box, a Return, or a
+  // click where the card just landed) answers nothing. 150 ms is Claude Code's own hold (2.1.318 `OO=150`, as the 0.3.4
+  // review read it), which it keeps only for a dialog that replaces or follows close on another, changes, or shows as
+  // typing stops, and for Esc too; Poly holds every arriving card, never Esc or Deny. Esc denies at once, ⏎ on a Deny
+  // that has the focus (`defaultDeny`) still denies, clicks on Deny/Note/<summary>/non-action elements always pass, and a
+  // digit typed into a field, or on a card no digit answers (`defaultDeny`: `digits`), goes where it went before.
   const HOLD_MS = 150;
   // Longer safety hold when a stacked blocking card vanishes externally and another card shifts into its slot.
   const SHIFT_HOLD_MS = 350;
   const SHIFT_NOTICE_MS = 5000;
-  let held = null;
+  // Affirmative and option controls guarded against accidental clicks during arrival/shift holds.
+  const GUARDED_CLICK = '.card-allow, .card-choice, .btn-primary, .question-send-anyway, .question-option';
+  let heldUntil = new WeakMap();
+  const armHold = (card, ms, now = performance.now()) => {
+    const prev = heldUntil.get(card.node);
+    const prevUntil = prev ? prev.at + prev.ms : 0;
+    if (now + ms > prevUntil) heldUntil.set(card.node, { at: now, ms, card });
+  };
+  let focusSeq = 0;
   // Request IDs resolved directly from this page (clicking Allow/Deny/Submit/Cancel/Implement) so external resolutions
   // (e.g. Claude `/rc` on another device, terminal, or sub-agent cancel) can be told apart when cards shift.
   const resolvedLocally = new Set();
@@ -47,17 +56,30 @@ export function createCards(view) {
     shiftNoticeTimer = setTimeout(() => clearShiftNotice(true), SHIFT_NOTICE_MS);
   }
   node.addEventListener('keydown', event => {
-    if (held && performance.now() - held.at < (held.ms ?? HOLD_MS) && held.card.node.contains(event.target)) {
+    const cardEl = event.target?.closest?.('.card');
+    const entry = cardEl ? heldUntil.get(cardEl) : null;
+    if (entry && performance.now() - entry.at < entry.ms) {
       if (event.shiftKey || event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return;
       const digit = /^[1-9]$/.test(event.key);
       if (event.key !== 'Enter' && !digit) return;
       if (event.key === 'Enter' && event.target.closest?.('.card-deny')) return;
-      if (digit && (held.card.digits === false || event.target.closest?.('textarea, input[type="text"], input[type="password"]'))) return;
+      if (digit && (entry.card.digits === false || event.target.closest?.('textarea, input[type="text"], input[type="password"]'))) return;
       event.preventDefault();
       event.stopPropagation();
       return;
     }
-    if (shiftNoticeShown && event.target.closest?.('.card')) clearShiftNotice(true);
+    if (shiftNoticeShown && cardEl) clearShiftNotice(true);
+  }, true);
+  // Capture-phase click guard during arrival/shift holds: block accidental affirmative/choice clicks while never blocking
+  // Deny, Note, <summary>, or non-action elements.
+  node.addEventListener('click', event => {
+    const cardEl = event.target?.closest?.('.card');
+    const entry = cardEl ? heldUntil.get(cardEl) : null;
+    if (!entry || performance.now() - entry.at >= entry.ms) return;
+    const action = event.target?.closest?.(GUARDED_CLICK);
+    if (!action || action.closest?.('.card-deny, .card-note-open, summary')) return;
+    event.preventDefault();
+    event.stopPropagation();
   }, true);
   // Clear on bubble-phase click (never capture pointerdown, which would shift the card upward under the pointer mid-click).
   node.addEventListener('click', event => {
@@ -161,7 +183,8 @@ export function createCards(view) {
     opening = true;
     clearShiftNotice(false);
     resolvedLocally.clear();
-    held = null;
+    heldUntil = new WeakMap();
+    focusSeq += 1;
   }
   // Label an asking sub-agent using its canonical `subagentName` from the chat's list so it matches its sidebar row and
   // tab header, falling back to the name on the request.
@@ -197,7 +220,8 @@ export function createCards(view) {
     if (!sameChat) {
       clearShiftNotice(false);
       resolvedLocally.clear();
-      held = null;
+      heldUntil = new WeakMap();
+      focusSeq += 1;
       lastChatId = chatId;
     }
     latest = chat;
@@ -205,7 +229,9 @@ export function createCards(view) {
     const { hooksCard, approvalCard, questionCard, autoReviewCard, implementCard } = builders || {};
     const prevBlocking = sameChat ? [...built.values()].filter(card => !idle(card.request)) : [];
     const prevTop = prevBlocking.find(card => card.node.contains(document.activeElement)) || prevBlocking[0] || null;
+    const now = performance.now();
     const next = new Map();
+    const freshBlocking = [];
     let fresh = null;
     for (const request of wanted) {
       let card = built.get(request.id);
@@ -215,36 +241,59 @@ export function createCards(view) {
         else if (request === hooks) card = hooksCard(request);
         else card = request.kind === 'approval' || request.kind === 'plan' ? approvalCard(asked(request)) : questionCard(asked(request), request === reply);
         card.request = request;
-        if (!fresh && !idle(request)) fresh = card;
+        if (!idle(request)) {
+          if (!fresh) fresh = card;
+          freshBlocking.push(card);
+        }
       }
       next.set(request.id, card);
     }
+    // Arm the arrival hold synchronously on every newly inserted blocking card so multi-card arrivals are all guarded.
+    for (const card of freshBlocking) armHold(card, HOLD_MS, now);
     const nextBlocking = [...next.values()].filter(card => !idle(card.request));
-    // External vanish while stacked: the previously top/focused blocking card disappeared without being answered from
-    // this page, promoting another blocking card into its slot. Re-arm the safety hold for 350 ms and show a brief notice.
-    const shifted = sameChat && prevBlocking.length > 1 && prevTop && !next.has(prevTop.request.id)
-      && !resolvedLocally.has(prevTop.request.id) && nextBlocking.length > 0;
+    // External vanish while stacked: if any blocking card preceding a surviving blocking card vanished without being
+    // resolved from this page, every surviving blocking card at or below it shifted upward — arm a 350 ms hold on each
+    // (keeping the max remaining hold) and show a brief notice.
+    let earliestVanished = -1;
+    if (sameChat) {
+      for (let i = 0; i < prevBlocking.length; i += 1) {
+        const id = prevBlocking[i].request.id;
+        if (!next.has(id) && !resolvedLocally.has(id)) {
+          earliestVanished = i;
+          break;
+        }
+      }
+    }
+    const shiftedCards = earliestVanished >= 0
+      ? prevBlocking.slice(earliestVanished + 1).filter(card => next.has(card.request.id))
+      : [];
+    const shifted = shiftedCards.length > 0;
     for (const id of [...resolvedLocally]) if (!next.has(id)) resolvedLocally.delete(id);
-    if (shifted) showShiftNotice();
-    else if (!nextBlocking.length) clearShiftNotice(false);
+    if (shifted) {
+      for (const card of shiftedCards) armHold(card, SHIFT_HOLD_MS, now);
+      showShiftNotice();
+    } else if (!nextBlocking.length) clearShiftNotice(false);
     built = next;
     view.setChildren(node, [...(shiftNoticeShown ? [shiftNotice] : []), ...[...next.values()].map(card => card.node)]);
-    // Focus a newly appearing blocking card (or a newly promoted one after an external resolution) unless the user is
-    // typing, or when switching to a chat with an already-waiting card once its records load.
-    const promoted = shifted ? nextBlocking[0] : null;
+    // Focus a newly appearing blocking card (or a newly promoted one when the top/focused card vanished externally)
+    // unless the user is typing, or when switching to a chat with an already-waiting card once its records load.
+    const promoted = shifted && (!prevTop || !next.has(prevTop.request.id)) ? (shiftedCards[0] || nextBlocking[0]) : null;
     const target = promoted || fresh || (opening && chat ? nextBlocking[0] || null : null);
     if (chat) opening = false;
-    const holdMs = shifted ? SHIFT_HOLD_MS : HOLD_MS;
-    if (shifted && promoted) held = { card: promoted, at: performance.now(), ms: SHIFT_HOLD_MS };
-    // Scroll any newly arriving prompt card into view even while typing so it cannot stay hidden below follow-ups or a
-    // tall composer (`conversation.js` `reveal`).
-    if (target) requestAnimationFrame(() => {
-      if (!target.node.isConnected) return;
-      if (target === fresh || shifted) view.reveal?.(target.node);
-      if (typing()) return;
-      target.focus();
-      held = { card: target, at: performance.now(), ms: holdMs };
-    });
+    const holdMs = promoted ? SHIFT_HOLD_MS : HOLD_MS;
+    if (target) {
+      armHold(target, holdMs, now);
+      const seq = ++focusSeq;
+      // Scroll any newly arriving prompt card into view even while typing so it cannot stay hidden below follow-ups or a
+      // tall composer (`conversation.js` `reveal`).
+      requestAnimationFrame(() => {
+        if (seq !== focusSeq || !target.node.isConnected) return;
+        if (target === fresh || shifted) view.reveal?.(target.node);
+        if (typing()) return;
+        target.focus();
+        armHold(target, holdMs);
+      });
+    }
   }
   // Esc denies a waiting approval regardless of focus: the focused card if any, otherwise the first waiting approval.
   function deny() {

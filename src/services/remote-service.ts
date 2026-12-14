@@ -41,9 +41,9 @@ export class RemoteService {
     return found;
   }
 
-  private connect(connections: Connection[]): void {
+  private connect(connections: Connection[], options?: { stop?: ReadonlySet<string> }): void {
     this.host.settings.saveConnections(connections);
-    this.remotes.update(connections.map(item => ({ ...item })));
+    this.remotes.update(connections.map(item => ({ ...item })), options);
   }
 
   private async turnsOn(id: string): Promise<number> {
@@ -93,16 +93,14 @@ export class RemoteService {
       : null;
     if (patch.name !== undefined && (typeof patch.name !== 'string' || patch.name.length > 200)) throw invalid('A connection\'s name is at most 200 characters.');
     if (patch.on !== undefined && typeof patch.on !== 'boolean') throw invalid('A connection is on or off.');
-    if (patch.on === false && before.on && patch.stop !== true && await this.turnsOn(id) > 0) {
-      throw new PolyError('running', `Stop the turn on ${before.name} before turning it off.`);
-    }
     const current = this.connection(id);
     const { port: _port, identityFile: _identity, ...rest } = current;
     const next: Connection = {
       ...(options ? { ...rest, ...options } : current), ...(host !== undefined ? { host } : {}),
       ...(patch.name !== undefined ? { name: patch.name.trim() || host || current.host } : {}), ...(patch.on !== undefined ? { on: patch.on } : {}),
     };
-    this.connect(this.host.settings.current.connections.map(item => (item.id === id ? next : item)));
+    const stop = patch.on === false && before.on && patch.stop === true ? new Set([id]) : undefined;
+    this.connect(this.host.settings.current.connections.map(item => (item.id === id ? next : item)), stop ? { stop } : undefined);
     return this.status(id);
   }
 
@@ -110,7 +108,8 @@ export class RemoteService {
     const before = this.connection(id);
     if (options?.stop !== true && await this.turnsOn(id) > 0) throw new PolyError('running', `Stop the turn on ${before.name} before removing it.`);
     this.connection(id);
-    this.connect(this.host.settings.current.connections.filter(item => item.id !== id));
+    const stop = options?.stop === true ? new Set([id]) : undefined;
+    this.connect(this.host.settings.current.connections.filter(item => item.id !== id), stop ? { stop } : undefined);
     this.host.onIndex();
   }
 

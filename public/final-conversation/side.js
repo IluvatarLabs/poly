@@ -1810,6 +1810,7 @@ function asLog(records, { sub, agent, model = null, effort = null, startedAt = n
 export function mountSubagent(context, host) {
   const { view, task, id: tabId, chatId, nameOf, stopped, stopTask, tabs, opened, follow, STATE_WORD } = context;
   const { poly, make, button, enc } = view;
+  let activeId = task.id;
   let last = task;
   let shown = null;
   let changedAt = Date.now();
@@ -1841,21 +1842,63 @@ export function mountSubagent(context, host) {
   const ownRunning = () => Boolean(own) && ownLiveRunning;
   // Once an item disappears from the active background list it has ended and no longer offers Stop: keep its last ended
   // state, otherwise mark it "stopped" if the user stopped it from the page, or "done". Completed records in
-  // `ChatState.subagents` provide the final state.
+  // `ChatState.subagents` provide the final state. When a pending OpenCode/Kilo spawn promotes from its initial
+  // `toolCallId` to its real child session ID (`pendingId`), rebind `activeId` seamlessly so the tab stays live.
+  const agentOf = now => now.agent || view.chat()?.turn?.agent || view.chat()?.last?.agent || null;
   const current = () => {
     const parentChat = poly.state.chatId === chatId ? view.chat() : null;
-    const listed = (parentChat?.background || []).find(item => item.id === task.id);
-    if (listed) return (last = { ...last, ...listed });
-    const ended = (parentChat?.subagents || []).find(item => item.id === task.id);
-    const state = ['done', 'failed', 'stopped'].includes(ended?.state) ? ended.state : ['done', 'failed', 'stopped'].includes(last.state) ? last.state : stopped.has(task.id) ? 'stopped' : 'done';
+    const listed = (parentChat?.background || []).find(item => item.id === activeId || item.pendingId === activeId);
+    if (listed) {
+      if (listed.id !== activeId) activeId = listed.id;
+      return (last = { ...last, ...listed });
+    }
+    const subagents = parentChat?.subagents || [];
+    let ended = subagents.find(item => item.id === activeId || item.pendingId === activeId);
+    if (ended && ended.id !== activeId) activeId = ended.id;
+    if (!ended && last.stoppable === false && last.startedAt) {
+      const agent = agentOf(last);
+      if (agent === 'opencode' || agent === 'kilo') {
+        const lastMs = Date.parse(last.startedAt);
+        if (Number.isFinite(lastMs)) {
+          const lastLabel = String(last.title || last.name || '').trim();
+          let best = null;
+          let bestSameLabel = false;
+          let bestDiff = Infinity;
+          for (const item of subagents) {
+            if (item.agent !== agent || !item.startedAt) continue;
+            const itemMs = Date.parse(item.startedAt);
+            if (!Number.isFinite(itemMs)) continue;
+            const diff = Math.abs(itemMs - lastMs);
+            if (diff > 10_000) continue;
+            const itemLabel = String(item.title || item.name || '').trim();
+            const sameLabel = Boolean(lastLabel && itemLabel && itemLabel === lastLabel);
+            if (!best || (sameLabel && !bestSameLabel) || (sameLabel === bestSameLabel && diff < bestDiff)) {
+              best = item;
+              bestSameLabel = sameLabel;
+              bestDiff = diff;
+            }
+          }
+          if (best) { ended = best; activeId = best.id; }
+        }
+      }
+    }
+    const state = ['done', 'failed', 'stopped'].includes(ended?.state) ? ended.state : ['done', 'failed', 'stopped'].includes(last.state) ? last.state : stopped.has(activeId) ? 'stopped' : 'done';
     if (!ended && state === 'stopped' && last.state !== 'stopped') last = { ...last, state };
     const canMessage = ended ? ended.canMessage === true : agentOf(last) === 'antigravity';
-    return { ...last, ...(ended || {}), state, stoppable: false, canMessage };
+    return { ...last, ...(ended || {}), id: activeId, state, stoppable: false, canMessage };
   };
   const live = () => ['running', 'waiting'].includes(current().state);
-  const agentOf = now => now.agent || view.chat()?.turn?.agent || view.chat()?.last?.agent || null;
+  const hasRealSessionId = (agent, now) => {
+    const id = String(now?.id || activeId || '').trim();
+    if (!id) return false;
+    if (agent === 'opencode' || agent === 'kilo') {
+      if (live() && !now.stoppable) return false;
+      if (/^(?:call_|toolu_|tooluse_|tool_|fc_|tc_|function_call_|chatcmpl-)/i.test(id)) return false;
+    }
+    return true;
+  };
   // Its model and effort, where the chat's step of it gave them (a Codex sub-agent's spawn).
-  const factsOf = () => (poly.state.chatId === chatId ? poly.state.records || [] : []).findLast(record => record.type === 'step' && record.kind === 'agent' && record.id === task.id)?.input || {};
+  const factsOf = () => (poly.state.chatId === chatId ? poly.state.records || [] : []).findLast(record => record.type === 'step' && record.kind === 'agent' && record.id === activeId)?.input || {};
 
   const element = make('div', 'agent-session subagent-session');
   // Its head, one line: the agent's mark, its name, whose sub-agent it is and its state, then what is done to it.
@@ -1888,11 +1931,11 @@ export function mountSubagent(context, host) {
   host.append(element);
 
   // "Open in terminal": the CLI's own command that resumes the sub-agent's own session (the engine's `resume-command`),
-  // run in a terminal tab of the chat, as Orca's "Continue in terminal" (`SortableTabContextMenu.tsx`); Codex's alone, as
-  // a Claude Code sub-agent has no session of its own to resume (the engine's 409).
+  // run in a terminal tab of the chat, as Orca's "Continue in terminal" (`SortableTabContextMenu.tsx`); Codex,
+  // Antigravity, OpenCode, and Kilo have resumable child sessions (a Claude Code sub-agent has none, 409).
   async function openInTerminal() {
     try {
-      const answer = await poly.get(`${view.chatPath(chatId, 'subagents')}/${enc(task.id)}/resume-command`);
+      const answer = await poly.get(`${view.chatPath(chatId, 'subagents')}/${enc(activeId)}/resume-command`);
       const command = String(answer?.terminalCommand || answer?.command || '').trim();
       if (!command) throw new Error('Nothing to resume yet');
       const cwd = String(answer.cwd || '').replace(/\/+$/, '');
@@ -1911,7 +1954,7 @@ export function mountSubagent(context, host) {
     const folder = now.cwd || view.chat()?.cwd || '';
     if (!folder) { poly.ui.toast('No folder for this sub-agent session.', { error: true }); return false; }
     const connection = view.connection?.() || poly.state.project?.connection || null;
-    const pane = await openHistorySession(poly, { agent, id: task.id, folder, connection, title: subagentName(now) });
+    const pane = await openHistorySession(poly, { agent, id: activeId, folder, connection, title: subagentName(now) });
     if (pane) poly.tabs.close(tabId, { forget: true });
     return Boolean(pane);
   }
@@ -1942,10 +1985,12 @@ export function mountSubagent(context, host) {
     const takes = agent === 'claude' || ((agent === 'codex' || agent === 'antigravity') && now.canMessage === true);
     const tools = make('span', 'session-tools');
     if (live() && now.stoppable) tools.append(button('btn btn-small', stopped.has(now.id) ? 'Stopping…' : 'Stop', () => stopTask(now)));
-    if (((agent === 'opencode' || agent === 'kilo') || (agent === 'codex' && !takes)) && !live() && (now.cwd || view.chat()?.cwd)) {
+    if ((((agent === 'opencode' || agent === 'kilo') && hasRealSessionId(agent, now)) || (agent === 'codex' && !takes)) && !live() && (now.cwd || view.chat()?.cwd)) {
       tools.append(button('btn btn-small', 'Open as chat tab', () => { openAsChatTab(); }));
     }
-    if (agent === 'codex' || agent === 'antigravity') tools.append(button('btn btn-small', 'Open in terminal', openInTerminal));
+    if ((agent === 'codex' || agent === 'antigravity' || agent === 'opencode' || agent === 'kilo') && hasRealSessionId(agent, now)) {
+      tools.append(button('btn btn-small', 'Open in terminal', openInTerminal));
+    }
     // Link to this session in SITREP when the Agents panel discovered one, opening in the user's browser.
     const page = poly.agents?.sitrepFor?.(now.id) || null;
     if (page) tools.append(button('btn btn-small', 'Open in SITREP', () => poly.open('browser', { url: page }).catch(error => poly.ui.toast(error.message))));
@@ -1972,16 +2017,16 @@ export function mountSubagent(context, host) {
   // while it runs or while a turn of that session runs and Settings says so.
   async function message(text, items = [], upload = null, queue = false, flight = null) {
     if (agentOf(current()) !== 'claude') {
-      stopped.delete(task.id);
+      stopped.delete(activeId);
       const pictures = items.filter(item => typeof item.text !== 'string');
       const images = pictures.length && upload ? await upload(chatId) : [];
       const body = [text, ...items.filter(item => typeof item.text === 'string').map(item => item.text)].filter(Boolean).join('\n');
-      await poly.post(`${view.chatPath(chatId, 'subagents')}/${enc(task.id)}/message`, { text: body, ...(images.length ? { images } : {}) });
+      await poly.post(`${view.chatPath(chatId, 'subagents')}/${enc(activeId)}/message`, { text: body, ...(images.length ? { images } : {}) });
       conversation.toEnd();
       read();
       return;
     }
-    if (!own) own = { id: (await poly.post(`${view.chatPath(chatId, 'subagents')}/${enc(task.id)}/session`, {})).id, chat: null, records: [] };
+    if (!own) own = { id: (await poly.post(`${view.chatPath(chatId, 'subagents')}/${enc(activeId)}/session`, {})).id, chat: null, records: [] };
     state.chatId = own.id;
     await sendTo(view, own.id, text, items, upload, queue, flight);
     conversation.toEnd();
@@ -2059,25 +2104,25 @@ export function mountSubagent(context, host) {
     const facts = factsOf();
     const key = JSON.stringify([records.length, now.tools, now.tokens, now.latest, now.state]);
     if (key !== changeKey) { changeKey = key; changedAt = Date.now(); }
-    const { records: log, last: lastTurn } = asLog(records, { sub: task.id, agent, model: facts.model || null, effort: facts.effort || null, startedAt: now.startedAt || null, endedAt: now.endedAt || null, state: now.state });
+    const { records: log, last: lastTurn } = asLog(records, { sub: activeId, agent, model: facts.model || null, effort: facts.effort || null, startedAt: now.startedAt || null, endedAt: now.endedAt || null, state: now.state });
     let turn = null;
     if (live()) {
       // A Claude, Antigravity, OpenCode, or Kilo tool call with no result yet is the step under way, drawn as the chat draws its running step.
       const open = log.findLast(record => record.type === 'step' && record.turn === lastTurn?.id && record.output === null && (agent === 'claude' || agent === 'antigravity' || agent === 'opencode' || agent === 'kilo'));
       const kept = open ? log.filter(record => record !== open) : log;
-      turn = { id: lastTurn?.id || `${task.id}:t1`, agent, model: facts.model || null, startedAt: lastTurn?.at || now.startedAt || new Date(changedAt).toISOString(),
+      turn = { id: lastTurn?.id || `${activeId}:t1`, agent, model: facts.model || null, startedAt: lastTurn?.at || now.startedAt || new Date(changedAt).toISOString(),
         lastEventAt: new Date(changedAt).toISOString(), phase: null, text: null,
         requests: now.state === 'waiting' ? [{ kind: 'approval', at: new Date(changedAt).toISOString() }] : [],
         steps: open ? [{ ...open }] : [] };
-      chat = { id: `subagent:${task.id}`, status: 'running', turn, cwd: view.chat()?.cwd, title: now.title };
+      chat = { id: `subagent:${activeId}`, status: 'running', turn, cwd: view.chat()?.cwd, title: now.title };
       Object.assign(state, { records: kept, chat });
       conversation.set(kept);
       return;
     }
     // What its own session holds follows it, after a line that says so.
     const said = own?.records.some(record => record.type === 'message' || record.type === 'step') || ownRunning();
-    const all = said ? [...log, { type: 'message', role: 'notice', id: `${task.id}:own`, turn: null, seq: -1, agent, at: own.records[0]?.at, text: 'Continued in a session of its own, which its chat does not see.' }, ...own.records] : log;
-    chat = said ? own.chat : { id: `subagent:${task.id}`, status: 'idle', turn: null, cwd: view.chat()?.cwd, title: now.title };
+    const all = said ? [...log, { type: 'message', role: 'notice', id: `${activeId}:own`, turn: null, seq: -1, agent, at: own.records[0]?.at, text: 'Continued in a session of its own, which its chat does not see.' }, ...own.records] : log;
+    chat = said ? own.chat : { id: `subagent:${activeId}`, status: 'idle', turn: null, cwd: view.chat()?.cwd, title: now.title };
     Object.assign(state, { records: all, chat });
     conversation.set(all);
   }
@@ -2088,7 +2133,7 @@ export function mountSubagent(context, host) {
     again = false;
     drawHead();
     try {
-      const answer = await poly.get(`${view.chatPath(chatId, 'subagents')}/${enc(task.id)}`);
+      const answer = await poly.get(`${view.chatPath(chatId, 'subagents')}/${enc(activeId)}`);
       failure?.remove();
       failure = null;
       const records = Array.isArray(answer?.records) ? answer.records : [];
@@ -2099,12 +2144,17 @@ export function mountSubagent(context, host) {
       const key = JSON.stringify(records);
       if (key !== shown || live()) { shown = key; draw(records); }
     } catch (error) {
-      // When an OpenCode or Kilo parent process is no longer running, seamlessly open the child session as an
-      // interactive chat tab via History's native `session/load` path instead of showing a dead-end error.
       const now = current();
       const agent = agentOf(now);
+      if (live() && !now.stoppable && (agent === 'opencode' || agent === 'kilo') && error?.code === 'not-found') {
+        // Pending spawn whose child session ID has not arrived yet: show its task if known and wait for promotion.
+        if (shown === null && now.task) draw([{ type: 'message', role: 'user', text: now.task, at: now.startedAt || null }]);
+        return;
+      }
+      // Offline OpenCode/Kilo sub-agent reading normally returns records directly; fall back to opening via History's
+      // `session/load` path only if an older/unreadable session still returns `not-found`.
       if (!handedOff && !live() && error?.code === 'not-found' && shown === null
-        && (agent === 'opencode' || agent === 'kilo') && (now.cwd || view.chat()?.cwd)) {
+        && (agent === 'opencode' || agent === 'kilo') && hasRealSessionId(agent, now) && (now.cwd || view.chat()?.cwd)) {
         handedOff = true;
         if (await openAsChatTab()) return;
       }

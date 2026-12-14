@@ -8,8 +8,8 @@ import { agentMark } from '../marks.js';
 
 const { el } = poly.ui;
 // Every agent with an installer: Poly's own three, then OpenCode and Kilo, which carry free models of their own, and
-// Cursor, then the rest in the engine's order.
-const FIRST = ['claude', 'codex', 'antigravity', 'opencode', 'kilo', 'cursor'];
+// Grok Build, then the rest in the engine's order.
+const FIRST = ['claude', 'codex', 'antigravity', 'opencode', 'kilo', 'grok'];
 const listed = agents => [...FIRST.map(id => agents.find(agent => agent.id === id)), ...agents.filter(agent => !FIRST.includes(agent.id))]
   .filter(agent => agent?.install);
 

@@ -129,7 +129,9 @@ enum CuaDenyList {
         "com.apple.localauthentication.uiagent",
         "com.apple.authorizationhosthelper",
         "com.apple.loginwindow",
-        "com.apple.appkit.xpc.openandsavepanelservice",
+        // Note: `com.apple.appkit.xpc.openandsavepanelservice` (Powerbox NSOpenPanel/NSSavePanel) is intentionally NOT
+        // globally denied here: it is gated per-host by `powerboxDeniedHostReason` + `powerboxBelongsToHost` so denied
+        // apps' file panels stay blocked while allowed apps' Open/Upload/Save dialogs work cleanly (Orca/Peekaboo).
         "com.apple.notificationcenterui",
         "org.keepassxc.keepassxc",
         "com.dashlane.dashlanephonefinal",
@@ -156,6 +158,9 @@ enum CuaDenyList {
         "1password",
         "bitwarden",
         "keepassxc",
+        "dashlane",
+        "lastpass",
+        "proton pass",
         "nordpass",
         "system settings",
         "system preferences",
@@ -455,7 +460,6 @@ private enum InputTransport {
         let appPid: pid_t
         let targetOwnerPid: pid_t
         let toOwnerPid: pid_t?
-        let bundleId: String
         let axWindow: AXElementBox?
         let targetElement: AXElementBox?
         let toElement: AXElementBox?
@@ -578,8 +582,18 @@ private enum InputTransport {
         }
 
         func guardKeyboard() async throws {
-            guard case .foreground(let ctx, _) = self else { return }
-            try await InputTransport.verifyForegroundKeyboard(context: ctx)
+            switch self {
+            case .background:
+                let secureInput = await MainActor.run { IsSecureEventInputEnabled() }
+                if secureInput {
+                    throw CuaError.deniedApp(
+                        "Refused: macOS Secure Event Input is active (a password or authentication prompt is focused), "
+                            + "so computer use synthetic input is blocked."
+                    )
+                }
+            case .foreground(let ctx, _):
+                try await InputTransport.verifyForegroundKeyboard(context: ctx)
+            }
         }
     }
 
@@ -805,18 +819,13 @@ private enum InputTransport {
 
     private static func verifyForegroundKeyboard(context: ForegroundContext) async throws {
         let (frontPid, secureInput): (pid_t?, Bool) = await MainActor.run {
-            let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
-            let secure =
-                CuaDenyList.isTerminalApp(bundleId: context.bundleId)
-                ? IsSecureEventInputEnabled()
-                : false
-            return (front, secure)
+            (NSWorkspace.shared.frontmostApplication?.processIdentifier, IsSecureEventInputEnabled())
         }
-        if secureInput,
-            let refusal = CuaDenyList.terminalPromptRefusal(
-                windowTitle: nil, textSample: nil, secureInputActive: true)
-        {
-            throw CuaError.deniedApp(refusal)
+        if secureInput {
+            throw CuaError.deniedApp(
+                "Refused: macOS Secure Event Input is active (a password or authentication prompt is focused), "
+                    + "so computer use synthetic input is blocked."
+            )
         }
         if let frontPid {
             try CuaEngine.validatePidAllowed(frontPid)
@@ -1465,6 +1474,9 @@ actor CuaEngine {
                 throw CuaError.permissionDenied(
                     "Refused: only the person at Poly's window can resume computer use.")
             }
+            if (params["onlyIfKilled"] as? Bool) == true, !killed {
+                return statusDictionary()
+            }
             paused = false
             takenOver = false
             killed = false
@@ -1723,6 +1735,12 @@ actor CuaEngine {
             throw CuaError.deniedApp(reason)
         }
         try Self.validatePidAllowed(app.pid)
+        if Self.isPowerboxProcess(app.pid) {
+            throw CuaError.invalidArgument(
+                "Target the host app's pid from cua_apps instead of openAndSavePanelService directly; "
+                    + "host-app snapshots and actions automatically handle its Open/Save panel."
+            )
+        }
         try await ensureAccessibilityTrusted()
 
         let requestedWindowId = Self.parseWindowId(params["windowId"])
@@ -1974,6 +1992,12 @@ actor CuaEngine {
             throw CuaError.deniedApp(reason)
         }
         try Self.validatePidAllowed(app.pid)
+        if Self.isPowerboxProcess(app.pid) {
+            throw CuaError.invalidArgument(
+                "Target the host app's pid from cua_apps instead of openAndSavePanelService directly; "
+                    + "host-app snapshots and actions automatically handle its Open/Save panel."
+            )
+        }
         try await ensureAccessibilityTrusted()
 
         // Refuse synthetic input whenever any macOS process holds Secure Event Input (password or auth prompt).
@@ -2111,7 +2135,6 @@ actor CuaEngine {
                     appPid: app.pid,
                     targetOwnerPid: effectivePid,
                     toOwnerPid: dragDestination?.ownerPid,
-                    bundleId: app.bundleId,
                     axWindow: axWin,
                     targetElement: resolvedTarget.refEntry?.element,
                     toElement: dragDestination?.refEntry?.element)
@@ -2415,6 +2438,14 @@ actor CuaEngine {
         if let reason = CuaDenyList.refusalReason(bundleId: bundleId, name: appName, pid: 0) {
             throw CuaError.deniedApp(reason)
         }
+        if let lowerBundle = bundleId?.lowercased(), lowerBundle.contains("openandsavepanelservice") {
+            throw CuaError.invalidArgument(
+                "Target the host app's bundleId or appName instead of openAndSavePanelService directly.")
+        }
+        if let lowerName = appName?.lowercased(), lowerName.contains("open and save panel service") {
+            throw CuaError.invalidArgument(
+                "Target the host app's bundleId or appName instead of Open and Save Panel Service directly.")
+        }
 
         let summaryName = appName ?? bundleId ?? "app"
         let actionSummary = "Launch \(summaryName)"
@@ -2461,6 +2492,11 @@ actor CuaEngine {
                 bundleId: existing.bundleId, name: existing.name, pid: existing.pid)
             {
                 throw CuaError.deniedApp(reason)
+            }
+            try Self.validatePidAllowed(existing.pid)
+            if Self.isPowerboxProcess(existing.pid) {
+                throw CuaError.invalidArgument(
+                    "Target the host app instead of openAndSavePanelService directly.")
             }
             if existing.hidden {
                 let existingPid = existing.pid
@@ -2509,6 +2545,11 @@ actor CuaEngine {
         let finalName = launched.name.isEmpty ? resolvedName : launched.name
         if let reason = CuaDenyList.refusalReason(bundleId: finalBundleId, name: finalName, pid: launched.pid) {
             throw CuaError.deniedApp(reason)
+        }
+        try Self.validatePidAllowed(launched.pid)
+        if Self.isPowerboxProcess(launched.pid) {
+            throw CuaError.invalidArgument(
+                "Target the host app instead of openAndSavePanelService directly.")
         }
         setTarget(pid: launched.pid, label: finalName)
         updatedAt = Self.isoNow()
@@ -2857,23 +2898,32 @@ actor CuaEngine {
             || bundleId.contains("openandsavepanelservice")
     }
 
-    /// Extracts `<HostAppName>` from macOS's per-app Powerbox name `"Open and Save Panel Service (<HostAppName>)"`.
+    /// Extracts `<HostAppName>` from macOS's per-app Powerbox name `"Open and Save Panel Service (<HostAppName>)"`
+    /// (supporting both ASCII `()` and full-width CJK `（）` parentheses).
     private nonisolated static func powerboxHostName(for pid: pid_t) -> String? {
         guard isPowerboxProcess(pid) else { return nil }
         guard let name = NSRunningApplication(processIdentifier: pid)?.localizedName else { return nil }
-        guard let openIdx = name.firstIndex(of: "("), let closeIdx = name.lastIndex(of: ")"), openIdx < closeIdx else {
-            return nil
+        let pairs: [(Character, Character)] = [("(", ")"), ("\u{FF08}", "\u{FF09}")]
+        for (openChar, closeChar) in pairs {
+            if let openIdx = name.firstIndex(of: openChar), let closeIdx = name.lastIndex(of: closeChar),
+                openIdx < closeIdx
+            {
+                let host = name[name.index(after: openIdx)..<closeIdx].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !host.isEmpty { return host }
+            }
         }
-        let host = name[name.index(after: openIdx)..<closeIdx].trimmingCharacters(in: .whitespacesAndNewlines)
-        return host.isEmpty ? nil : host
+        return nil
     }
 
-    /// Returns a refusal reason if `pid` is a Powerbox process whose host app is on `CuaDenyList` or matches the name
-    /// of any currently running denied app (e.g. Poly, PolyTest, Keychain Access, 1Password, System Settings).
+    /// Returns a refusal reason if `pid` is a Powerbox process whose host app cannot be verified (fail-closed) or is on
+    /// `CuaDenyList` / matches the name of any currently running denied app (e.g. Poly, PolyTest, Keychain Access,
+    /// 1Password, System Settings).
     private nonisolated static func powerboxDeniedHostReason(
         for pid: pid_t, runningApps: [RunningAppInfo]? = nil
     ) -> String? {
-        guard let hostName = powerboxHostName(for: pid) else { return nil }
+        guard let hostName = powerboxHostName(for: pid) else {
+            return "Refused: file panel host app could not be verified, so computer use blocks it by default."
+        }
         let message =
             "Refused: file panel belongs to \(hostName), which is protected by Poly's default security deny-list."
         if CuaDenyList.refusalReason(bundleId: nil, name: hostName, pid: 0) != nil {
@@ -2895,14 +2945,12 @@ actor CuaEngine {
         return nil
     }
 
-    /// Strict Powerbox host-ownership check:
-    /// 1. Powerbox host name (when present) must never be denied and must case-insensitively match `hostName`.
-    ///    When only one running regular app has that exact name, ownership is unambiguous even if another app (such as
-    ///    Poly) sits frontmost between the background app and its floating/standalone `NSOpenPanel`. If multiple
-    ///    regular apps share that exact name, tie-break by checking whether `hostPid` is the nearest same-name PID
-    ///    below `pbWindow` (ignoring overlay layers `>= dockLayer`).
-    /// 2. Only when `powerboxHostName` is `nil`, fall back to checking that `hostPid` is the first non-Powerbox
-    ///    normal/floating/modal window (`layer < dockLayer`) immediately below `pbWindow`.
+    /// Strict fail-closed Powerbox host-ownership check:
+    /// Requires a verified non-denied `powerboxHostName` matching `hostName` case-insensitively. When one running
+    /// regular app holds that name, requires `hostPid` to be that app (even when another app such as Poly sits
+    /// frontmost between the background app and its floating/standalone `NSOpenPanel`). If multiple regular apps share
+    /// that exact name, tie-breaks by checking whether `hostPid` is the nearest same-name PID below `pbWindow`
+    /// (ignoring overlay layers `>= dockLayer`). Never falls back to unverified z-order attribution.
     private nonisolated static func powerboxBelongsToHost(
         pbWindow: WindowRecord,
         allWindows: [WindowRecord],
@@ -2912,42 +2960,39 @@ actor CuaEngine {
     ) -> Bool {
         guard isPowerboxProcess(pbWindow.pid) else { return false }
         guard powerboxDeniedHostReason(for: pbWindow.pid, runningApps: runningApps) == nil else { return false }
+        guard let pbHost = powerboxHostName(for: pbWindow.pid), !hostName.isEmpty,
+            pbHost.caseInsensitiveCompare(hostName) == .orderedSame
+        else { return false }
         let dockLayer = Int(CGWindowLevelForKey(.dockWindow))
-        if let pbHost = powerboxHostName(for: pbWindow.pid) {
-            guard !hostName.isEmpty, pbHost.caseInsensitiveCompare(hostName) == .orderedSame else { return false }
-            let sameNameRegularPids: Set<pid_t>
-            if let runningApps {
-                sameNameRegularPids = Set(
-                    runningApps.compactMap { app -> pid_t? in
-                        guard app.isRegular, app.name.caseInsensitiveCompare(pbHost) == .orderedSame else {
-                            return nil
-                        }
-                        return app.pid
-                    })
-            } else {
-                sameNameRegularPids = Set(
-                    NSWorkspace.shared.runningApplications.compactMap { app -> pid_t? in
-                        guard app.activationPolicy == .regular,
-                            let name = app.localizedName,
-                            name.caseInsensitiveCompare(pbHost) == .orderedSame
-                        else { return nil }
-                        return app.processIdentifier
-                    })
-            }
-            if sameNameRegularPids.count <= 1 {
-                return true
-            }
-            guard let pbIdx = allWindows.firstIndex(where: { $0.windowId == pbWindow.windowId }) else { return false }
-            let nearestSameNameBelow = allWindows[(pbIdx + 1)...].first {
-                $0.layer < dockLayer && !isPowerboxProcess($0.pid) && sameNameRegularPids.contains($0.pid)
-            }
-            return nearestSameNameBelow?.pid == hostPid
+        let sameNameRegularPids: Set<pid_t>
+        if let runningApps {
+            sameNameRegularPids = Set(
+                runningApps.compactMap { app -> pid_t? in
+                    guard app.isRegular, app.name.caseInsensitiveCompare(pbHost) == .orderedSame else {
+                        return nil
+                    }
+                    return app.pid
+                })
+        } else {
+            sameNameRegularPids = Set(
+                NSWorkspace.shared.runningApplications.compactMap { app -> pid_t? in
+                    guard app.activationPolicy == .regular,
+                        let name = app.localizedName,
+                        name.caseInsensitiveCompare(pbHost) == .orderedSame
+                    else { return nil }
+                    return app.processIdentifier
+                })
         }
-        guard let pbIdx = allWindows.firstIndex(where: { $0.windowId == pbWindow.windowId }) else { return false }
-        let firstNonPowerboxBelow = allWindows[(pbIdx + 1)...].first {
-            $0.layer < dockLayer && !isPowerboxProcess($0.pid)
+        if sameNameRegularPids.count == 1 {
+            return sameNameRegularPids.contains(hostPid)
         }
-        return firstNonPowerboxBelow?.pid == hostPid
+        guard sameNameRegularPids.count > 1,
+            let pbIdx = allWindows.firstIndex(where: { $0.windowId == pbWindow.windowId })
+        else { return false }
+        let nearestSameNameBelow = allWindows[(pbIdx + 1)...].first {
+            $0.layer < dockLayer && !isPowerboxProcess($0.pid) && sameNameRegularPids.contains($0.pid)
+        }
+        return nearestSameNameBelow?.pid == hostPid
     }
 
     private nonisolated static func pidRefusalReason(
@@ -3594,14 +3639,12 @@ actor CuaEngine {
         if let topmostSheet = sheets.last {
             return try classify(topmostSheet, forcedSheet: true)
         }
-        // Also surface a host-owned standalone Powerbox dialog positioned above `primary` (or when `primary`
-        // is not on-screen, e.g. minimized). When Powerbox provides an explicit host name (`powerboxHostName != nil`),
-        // accept immediately once `powerboxBelongsToHost` passes; only require `directlyAbovePrimary` when `nil`.
+        // Also surface a verified host-owned standalone Powerbox dialog positioned above `primary` (or when `primary`
+        // is not on-screen, e.g. minimized). `powerboxBelongsToHost` fails closed on missing/denied host names.
         let primaryWid = axWindowID(of: primary)
         let primaryIdx =
             primaryWid.flatMap { wid in allWindows.firstIndex(where: { $0.windowId == wid }) }
             ?? allWindows.firstIndex(where: { $0.pid == hostPid })
-        let dockLayer = Int(CGWindowLevelForKey(.dockWindow))
         if let primaryIdx {
             for pbIdx in 0..<primaryIdx {
                 let candidate = allWindows[pbIdx]
@@ -3609,17 +3652,7 @@ actor CuaEngine {
                     powerboxBelongsToHost(
                         pbWindow: candidate, allWindows: allWindows, hostPid: hostPid, hostName: hostName)
                 else { continue }
-                let acceptCandidate: Bool
-                if powerboxHostName(for: candidate.pid) != nil {
-                    acceptCandidate = true
-                } else {
-                    let lowerNonPB = allWindows[(pbIdx + 1)...].first {
-                        $0.layer < dockLayer && !isPowerboxProcess($0.pid)
-                    }
-                    acceptCandidate =
-                        primaryWid != nil ? (lowerNonPB?.windowId == primaryWid) : (lowerNonPB?.pid == hostPid)
-                }
-                if acceptCandidate, let axWin = try standalonePowerboxAXWindow(for: candidate) {
+                if let axWin = try standalonePowerboxAXWindow(for: candidate) {
                     return PrimaryWindowSelection(
                         element: axWin, isSheet: true, isRemoteSheet: true, fallbackWindowId: candidate.windowId)
                 }

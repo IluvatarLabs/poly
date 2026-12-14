@@ -6,6 +6,7 @@ export interface ComposeGoal { threadId: string; objective: string; status: stri
 export interface ComposeGoalInput { action: 'get' | 'set' | 'clear'; objective?: string; status?: 'active' | 'paused'; tokenBudget?: number | null }
 export type ComposeReviewTarget = { type: 'commit'; sha: string; title?: string | null } | { type: 'custom'; instructions: string };
 export interface Engine {
+  readonly dataDir: string;
   initInstructions(chatId: string, selection: Partial<Selection>): Promise<unknown>;
 }
 export const AGENTS = ['claude', 'codex'] as const;
@@ -799,6 +800,16 @@ export interface CompareMeta {
   peers: string[];
   label?: string;
   baseCommit?: string | null;
+  /** Git tree SHA captured after `carry: true` worktree creation so status diffs ignore unchanged carried edits. */
+  carryTree?: string | null;
+}
+export interface CompareImageInput {
+  name?: string;
+  type?: string;
+  data?: string;
+  path?: string;
+  chatId?: string;
+  file?: string;
 }
 export interface CompareTarget {
   agent: Agent;
@@ -819,6 +830,7 @@ export interface CompareCreateInput {
   targets: CompareTarget[];
   mode: CompareMode;
   prompt?: string;
+  images?: CompareImageInput[];
   branch?: string;
   carry?: boolean;
   setup?: string;
@@ -828,6 +840,23 @@ export interface CompareCreateResult {
   mode: CompareMode;
   chats: ChatSummary[];
   sends: Record<string, { ok: boolean; turn?: string; error?: string }>;
+}
+export interface CompareSendInput {
+  text?: string;
+  images?: CompareImageInput[];
+  sourceChatId?: string | null;
+}
+export interface CompareSendPeerResult {
+  ok: boolean;
+  turn?: string;
+  queued?: boolean;
+  skipped?: boolean;
+  reason?: 'running' | 'paused' | 'limit';
+  error?: string;
+}
+export interface CompareSendResult {
+  group: string;
+  results: Record<string, CompareSendPeerResult>;
 }
 export interface ComparePeerStatus {
   id: string;
@@ -874,6 +903,7 @@ export interface ChatState { compare?: CompareMeta | null }
 export interface Engine {
   createCompare(input: CompareCreateInput): Promise<CompareCreateResult>;
   compareStatus(group: string): Promise<CompareGroupStatus>;
+  sendCompare(group: string, input: CompareSendInput): Promise<CompareSendResult>;
   resolveCompare(group: string, input: CompareResolveInput): Promise<CompareResolveResult>;
 }
 export interface PendingRequest {
@@ -1038,6 +1068,8 @@ export interface McpServer { name: string; agent: Agent; status: string | null; 
 /** One piece of background work, as the agent's CLI reports it. A command under a sub-agent's thread names it in `sub`. */
 export interface BackgroundTask {
   id: string;
+  /** Original pending toolCallId before promotion to a real child session id (OpenCode/Kilo). */
+  pendingId?: string;
   /** `agent`: a sub-agent. `task`: anything else the CLI lists (a monitor, a workflow). */
   kind: 'command' | 'agent' | 'task';
   agent: Agent;
@@ -1076,6 +1108,14 @@ export interface ManagedReviewWorktree {
   chats: ChatSummary[]; error?: string;
   /** The tree's display name (its branch; else the chat that made it; else its folder), and the chat that made it, while there is one. */
   name?: string; madeBy?: { chat: string; title: string } | null;
+  /** Count of dirty or untracked files in the worktree. */
+  uncommitted?: number;
+  /** True when the worktree's HEAD is merged into the repository's base branch (including squash and rebase merges). */
+  merged?: boolean;
+  /** True when merged, clean, unlocked, error-free, and no linked chat is pinned, running, waiting, or holding open terminals. */
+  safeToDelete?: boolean;
+  /** Pairwise file collisions against other managed worktrees in the same repository. */
+  conflicts?: { withId: string; withName: string; files: string[] }[];
 }
 export interface ReviewDisplayQuery { source: GitPatchSource; ref?: string; path?: string; ignoreWhitespace?: boolean; words?: boolean }
 export interface ReviewDisplay extends GitPatch { words?: string; wordsTruncated?: boolean }
@@ -1086,7 +1126,7 @@ export interface Settings { forcePush?: boolean }
 export interface Engine {
   reviewWorktrees(): Promise<ManagedReviewWorktree[]>;
   createReviewWorktreeChat(id: string): Promise<ChatSummary>;
-  deleteReviewWorktree(id: string): Promise<void>;
+  deleteReviewWorktree(id: string, options?: { safeOnly?: boolean }): Promise<void>;
   gitReviewDisplay(folder: WorkFolder, query: ReviewDisplayQuery): Promise<ReviewDisplay>;
   reviewIdle(folder: WorkFolder): void;
   gitApplyCommand(folder: WorkFolder, query: { source: GitPatchSource; ref?: string }): Promise<{ command: string }>;
@@ -1231,9 +1271,21 @@ export interface ProjectAction { id: string; name: string; command: string }
 export interface ProjectFolder { path: string; name: string; available: boolean; primary: boolean }
 
 /**
- * User settings persisted in `settings.json` by the engine. Synced to remote machines: `order`, `atLimit`,
- * `agents`, `start`, `hidden`, `hiddenModels`, `tags`, `autoDeleteWorktrees`, `worktreesToKeep`, and
- * `agentDefaults`. Local to each machine: `keepAwake`, `programs`, `connections`, and `worktreeRoot`.
+ * Settings keys synced from the primary Mac to every connected remote machine unless listed in that machine's
+ * `localOverrides`.
+ */
+export const SHARED_SETTINGS_KEYS = [
+  'tags', 'order', 'start', 'hidden', 'hiddenModels', 'agentDefaults', 'agents',
+  'atLimit', 'autoDeleteWorktrees', 'worktreesToKeep', 'upstreamRefresh', 'forcePush', 'deleteAgentHistory',
+] as const;
+export type SharedSettingKey = (typeof SHARED_SETTINGS_KEYS)[number];
+
+/**
+ * User settings persisted in `settings.json` by the engine. Synced from the primary Mac to connected remote machines
+ * unless listed in that machine's `localOverrides`: `SHARED_SETTINGS_KEYS` (`tags`, `order`, `start`, `hidden`,
+ * `hiddenModels`, `agentDefaults`, `agents`, `atLimit`, `autoDeleteWorktrees`, `worktreesToKeep`, `upstreamRefresh`,
+ * `forcePush`, `deleteAgentHistory`). Local to each machine: `keepAwake`, `programs`, `connections`, `worktreeRoot`,
+ * `projectlessFolder`, `provider`, `sitrep`, `claudeChrome`, and `localOverrides`.
  */
 export interface ChecksReading {
   provider?: 'github' | 'gitlab';
@@ -1310,6 +1362,11 @@ export interface Settings {
    * name}`; '' for the default, `<data folder>/worktrees`. This machine's own. Default ''.
    */
   worktreeRoot: string;
+  /**
+   * Shared setting keys (`SHARED_SETTINGS_KEYS`) explicitly customized on this machine so synced updates from the
+   * primary Mac (`_sharedSync: true`) do not overwrite them. Clearing a key lets shared sync take effect again.
+   */
+  localOverrides?: string[];
 }
 /**
  * What `GET` and `POST /api/settings` answer: the settings, and `worktreeRootDefault`, read-only: this engine's
@@ -1328,8 +1385,14 @@ export interface StartWithModel { model: string | null; effort: string | null; o
 export interface Tag { id: string; name: string; color: TagColor }
 /** Tag swatch colours: grey, blue, amber, green, red, purple, teal and pink, each readable on every theme. */
 export type TagColor = 'grey' | 'blue' | 'amber' | 'green' | 'red' | 'purple' | 'teal' | 'pink';
-/** What `POST /api/settings` takes: any field except `connections`; a tag without `id` is new and gets one. */
-export type SettingsPatch = Partial<Omit<Settings, 'tags' | 'connections'>> & { tags?: (Omit<Tag, 'id'> & { id?: string })[] };
+/** What `POST /api/settings` takes: any field except `connections`; a tag without `id` is new and gets one. `_sharedSync` marks a primary-to-remote sync push so keys in the remote's `localOverrides` are preserved; `_localOnly` saves on the primary Mac without pushing to remotes; `_markOverride` / `_clearOverride` manage per-machine overrides. */
+export type SettingsPatch = Partial<Omit<Settings, 'tags' | 'connections'>> & {
+  tags?: (Omit<Tag, 'id'> & { id?: string })[];
+  _sharedSync?: boolean;
+  _localOnly?: boolean;
+  _markOverride?: boolean;
+  _clearOverride?: string;
+};
 
 /** A remote machine, named as after `ssh`: `host` as typed, passed to `ssh` as it is; `name` the host until renamed; `on` its switch. */
 export interface Connection { id: string; host: string; name: string; on: boolean }
@@ -1343,7 +1406,15 @@ export type ConnectionState =
  * {system}."), else null; `details`: extended output behind Details (`ssh`'s, the download's or npm's last 40 lines, or the
  * engine's words), else null; `signIn`: the interactive SSH sign-in command with this data folder's ControlPath.
  */
-export interface ConnectionStatus extends Connection { state: ConnectionState; line: string | null; details: string | null; signIn: string }
+export interface ConnectionLinger { keepsRunning: boolean | null; user: string | null }
+export interface ConnectionStatus extends Connection {
+  state: ConnectionState;
+  line: string | null;
+  details: string | null;
+  signIn: string;
+  linger?: ConnectionLinger | null;
+  upgradePending?: boolean;
+}
 
 // ---- The engine's interface to the server ---------------------------------------------------------------------------
 
@@ -1357,7 +1428,8 @@ export type ErrorCode =
   | 'cancelled'      // the person cancelled the send before it reached the agent (`Engine.cancelSend`)
   | 'unavailable'    // the project's folder is missing
   | 'not-installed'  // the agent's CLI was not found
-  | 'conflict';      // the file changed on disk since it was read; the error carries the new `mtime`
+  | 'conflict'       // the file changed on disk since it was read; the error carries the new `mtime`
+  | 'uncertain';     // the remote link dropped after the request was written; outcome unknown
 
 /** What a refused action throws. The server maps `code` to an HTTP status. */
 export interface Engine { fileBlame(folder: WorkFolder, relative: string): Promise<import('./git.ts').FileBlameLine[]> }
@@ -1520,6 +1592,8 @@ export interface Terminals {
   snapshot(id: string): { data: string; seq: number; sizes: { cols: number; rows: number; length: number }[]; programStatus?: TerminalProgramStatus | null };
   /** How many shells run a command now: all, or one chat's (for Quit confirmation and closing a tab). */
   busy(chatId?: string): number;
+  /** How many shells have a live PTY (whether idle at a prompt or running a command). */
+  liveCount(): number;
   /** Ends each of the chat's shells and resolves once each and its process group has ended, as `endAll` waits. */
   endFor(chatId: string): Promise<void>;
   endAll(): Promise<void>;
@@ -1856,8 +1930,8 @@ export interface RemoteMailboxBridge { call<T = unknown>(request: RemoteMailboxR
 export interface Remotes {
   /** Every connection with its state, in `Settings.connections`' order. */
   list(): ConnectionStatus[];
-  /** Updates active connections: each `on` one not connected connects in the background with backoff; one off or removed is closed. */
-  update(connections: Connection[]): void;
+  /** Updates active connections: each `on` one not connected connects in the background with backoff; one off or removed is detached (or stopped if in `options.stop`). */
+  update(connections: Connection[], options?: { stop?: ReadonlySet<string> }): void;
   /** Connects immediately, resetting backoff. Throws `not-found`. */
   connect(id: string): void;
   /** Syncs shared fields of `settings.json` to every connected engine now and on future connects (`POST /api/settings`). */
@@ -1867,8 +1941,8 @@ export interface Remotes {
    * `unavailable`, "{name} is not connected.", while it is not Connected; `not-found` for no such connection.
    */
   request(id: string, request: { method: 'GET' | 'POST'; path: string; body?: string }): Promise<RelayReply>;
-  /** The connection whose machine holds a chat or a terminal, learned from what each machine's engine answered or sent; null for the local machine. */
-  machineOf(ref: { chat?: string; terminal?: string }): string | null;
+  /** The connection whose machine holds a chat, terminal, or compare group, learned from what each machine's engine answered or sent; null for the local machine. */
+  machineOf(ref: { chat?: string; terminal?: string; group?: string }): string | null;
   /** How many chats run a turn on connected machines, as their engines' `summary` events last said ("Keep the Mac awake"). */
   turns(): number;
   /** Registers the handler for reverse mailbox RPCs sent by connected `--remote` engines over their stdio pipes. */
@@ -2175,7 +2249,7 @@ export interface Engine {
    * each with its own effort values; `effort`, the selector an effort pick goes under in `Selection.options`; `selectors`,
    * its mode and other choices; `pending` while a slow list is still read (`wait` waits for it); `error`, what failed.
    */
-  acpModels(agent: Agent, options?: { refresh?: boolean; wait?: boolean; workspace?: string }): Promise<Record<string, unknown>>;
+  acpModels(agent: Agent, options?: { refresh?: boolean; wait?: boolean; workspace?: string; force?: boolean }): Promise<Record<string, unknown>>;
   /**
    * Refresh (`POST /api/agents/refresh`, `{ agent? }`): reads an agent's lists anew, or every installed agent's: its models
    * and providers and its plan usage where it reports one. Each agent read is told as `agent-lists` (and `usage` with a
@@ -2306,4 +2380,4 @@ export interface UpdateFromBaseResult {
   message: string;
 }
 
-export type OpenEngine = (options: { dataDir: string; remote?: string }) => Engine;
+export type OpenEngine = (options: { dataDir: string; remote?: string; holder?: { socket: string; version: string } }) => Engine;

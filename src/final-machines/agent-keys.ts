@@ -204,6 +204,19 @@ function integrations(answer: unknown): Integration[] {
 const askApi = <T>(agent: AgentProgram, env: NodeJS.ProcessEnv, read: Parameters<typeof withServer<T>>[4]): Promise<T> =>
   withServer(SERVERS.opencode2, agent.command, env, os.homedir(), async get => { await loaded(get); return read(get); });
 
+function offersFromIntegrations(agentId: KeyAgent, all: Integration[]): OfferedProvider[] {
+  return all.filter(item => item.methods.some(method => method !== 'env')).map(item => ({
+    id: item.id, name: providerName(agentId, item.id, item.name),
+    ...(item.methods.some(method => method === 'oauth' || method === 'external' || method === 'command') ? { login: true as const } : {}),
+    ...(item.methods.includes('key') ? {} : { key: false as const }),
+  }));
+}
+
+function credentialsFromIntegrations(agentId: KeyAgent, all: Integration[]): { id?: string; name: string; kind: string }[] {
+  return all.filter(item => item.connections.length)
+    .map(item => ({ id: item.id, name: providerName(agentId, item.id, item.name), kind: item.connections.map(connection => connection.method).join(', ') }));
+}
+
 /**
  * The providers the agent's own login offers (OpenCode 2.x: every provider integration it lists, `login` where it connects
  * by an account or a command, `key` false where it takes no key), else the fixed list for the agent (`OFFERED`).
@@ -212,11 +225,29 @@ export async function agentOffers(agent: AgentProgram): Promise<OfferedProvider[
   const env = envOf(agent);
   if (!await behindApi(agent, env)) return offeredProviders(agent.id).map(item => ({ ...item, name: providerName(agent.id, item.id, item.name) }));
   const all = await askApi(agent, env, get => get('/api/integration')).then(integrations);
-  return all.filter(item => item.methods.some(method => method !== 'env')).map(item => ({
-    id: item.id, name: providerName(agent.id, item.id, item.name),
-    ...(item.methods.some(method => method === 'oauth' || method === 'external' || method === 'command') ? { login: true as const } : {}),
-    ...(item.methods.includes('key') ? {} : { key: false as const }),
-  }));
+  return offersFromIntegrations(agent.id, all);
+}
+
+/**
+ * Reads both connected credentials and offered providers in a single OpenCode 2.x server round-trip
+ * (`GET /api/integration`), avoiding booting `opencode serve` twice per `GET /api/agent-keys/opencode`.
+ * For OpenCode 1.x and Kilo, runs `auth list` once and returns the static offered list.
+ */
+export async function readAgentCredentialsAndOffers(agent: AgentProgram): Promise<{
+  connected: { id?: string; name: string; kind: string }[];
+  offered: OfferedProvider[];
+}> {
+  const env = envOf(agent);
+  if (await behindApi(agent, env)) {
+    const all = await askApi(agent, env, get => get('/api/integration')).then(integrations);
+    return {
+      connected: credentialsFromIntegrations(agent.id, all),
+      offered: offersFromIntegrations(agent.id, all),
+    };
+  }
+  const offered = offeredProviders(agent.id).map(item => ({ ...item, name: providerName(agent.id, item.id, item.name) }));
+  const connected = await listedCredentials(agent);
+  return { connected, offered };
 }
 
 /** The key given to the agent through its own login; throws in its own words where it refuses (an unknown provider). */
@@ -260,8 +291,7 @@ export async function logoutKey(agent: AgentProgram, provider: string): Promise<
 export async function listedCredentials(agent: AgentProgram): Promise<{ id?: string; name: string; kind: string }[]> {
   const env = envOf(agent);
   if (await behindApi(agent, env)) {
-    return (await askApi(agent, env, get => get('/api/integration')).then(integrations)).filter(item => item.connections.length)
-      .map(item => ({ id: item.id, name: providerName(agent.id, item.id, item.name), kind: item.connections.map(connection => connection.method).join(', ') }));
+    return credentialsFromIntegrations(agent.id, await askApi(agent, env, get => get('/api/integration')).then(integrations));
   }
   const done = await run(agent.command, ['auth', 'list'], env, null, 30_000);
   if (done.code !== 0) throw new PolyError('unavailable', lastWords(done.out, '') || 'Its credentials could not be listed.');

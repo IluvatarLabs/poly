@@ -77,9 +77,48 @@ function keepConversationHook(turn: Turn, agent: Agent, event: ProviderEvent, _w
  * does, the patch is unavailable for the turn rather than wrong. Files are named as Claude's patch names them: relative to
  * the folder inside it, else by their own path.
  */
+const requireDiff = createRequire(import.meta.url);
+type AcpDiffLib = {
+  createTwoFilesPatch(
+    a: string,
+    b: string,
+    before: string,
+    after: string,
+    oldHeader?: string,
+    newHeader?: string,
+    options?: { headerOptions?: unknown; maxEditLength?: number },
+  ): string | undefined;
+  FILE_HEADERS_ONLY: unknown;
+};
+let acpDiffLib: AcpDiffLib | null = null;
+/**
+ * Longest old and new text together (characters) an inline step diff (`acpUpdateDiff`) is made for: the diff library's
+ * work grows with both texts' length. Over this, the inline preview diff is omitted (the step keeps its line counts).
+ */
+const ACP_DIFF_TEXT_MAX = 200_000;
+/**
+ * Most edit operations (lines added and removed) an inline step diff (`acpUpdateDiff`) is made for: Myers' work grows
+ * with it squared, so a large rewrite spends seconds on a preview patch. Over this, jsdiff stops early.
+ */
+const ACP_DIFF_EDIT_MAX = 1000;
+/** Maximum file size in bytes captured in `AcpTurnPatch` for Undo / Reapply (4 MB, matching `ClaudeTurnPatch`). */
 const ACP_PATCH_MAX = 4 * 1024 * 1024;
+/**
+ * O(N) unified patch for a brand-new (`sign: '+'`) or deleted (`sign: '-'`) file, matching `jsdiff`'s
+ * `createTwoFilesPatch(..., { headerOptions: FILE_HEADERS_ONLY })` header and hunk format identically without Myers diff.
+ */
+function wholeFilePatch(oldName: string, newName: string, text: string, sign: '+' | '-'): string {
+  const header = `--- ${oldName}\n+++ ${newName}\n`;
+  if (!text) return header;
+  const endsWithNewline = text.endsWith('\n');
+  const lines = text.split('\n');
+  if (endsWithNewline) lines.pop();
+  const range = sign === '+' ? `-0,0 +1,${lines.length}` : `-1,${lines.length} +0,0`;
+  const body = lines.map(line => `${sign}${line}`).join('\n');
+  return `${header}@@ ${range} @@\n${body}\n${endsWithNewline ? '' : '\\ No newline at end of file\n'}`;
+}
 class AcpTurnPatch {
-  private files = new Map<string, { name: string; before: string | null; after: string | null; by: string }>();
+  private files = new Map<string, { name: string; before: string | null; after: string | null; by: string; diff: string | null }>();
   private failed: string | null = null;
   private readonly cwd: string;
   private readonly real: string;
@@ -113,17 +152,29 @@ class AcpTurnPatch {
       for (const raw of paths) {
         const absolute = path.resolve(this.cwd, raw);
         if (this.files.has(absolute)) continue;
-        this.files.set(absolute, { name: this.nameOf(absolute), before: this.read(absolute), after: null, by: call });
+        this.files.set(absolute, { name: this.nameOf(absolute), before: this.read(absolute), after: null, by: call, diff: null });
       }
     } catch (error) { this.failed = (error as Error).message; }
   }
-  /** A call ended: its files read again, its diff taking back a first sight made after the write. The patch, or why none. */
+  /** Computes one file's cached git-format unified diff for Undo / Reapply (full fidelity up to `ACP_PATCH_MAX`). */
+  private diffOf(file: { name: string; before: string | null; after: string | null }): string | null {
+    if (file.before === file.after) return null;
+    const a = JSON.stringify(`a/${file.name}`), b = JSON.stringify(`b/${file.name}`);
+    const head = `diff --git ${a} ${b}\n${file.before === null ? 'new file mode 100644\n' : file.after === null ? 'deleted file mode 100644\n' : ''}`;
+    if (file.before === null) return head + wholeFilePatch('/dev/null', b, file.after ?? '', '+');
+    if (file.after === null) return head + wholeFilePatch(a, '/dev/null', file.before, '-');
+    acpDiffLib ||= requireDiff('./final-conversation/diff.cjs') as AcpDiffLib;
+    const body = acpDiffLib.createTwoFilesPatch(a, b, file.before, file.after, undefined, undefined, { headerOptions: acpDiffLib.FILE_HEADERS_ONLY });
+    return head + (body ?? '');
+  }
+  /** A call ended: only its touched files are re-read and re-diffed, taking back a first sight made after the write. */
   done(call: string, paths: string[], diffs: { path: string; oldText: string | null; newText: string }[]): { patch: string | null; error: string | null } {
     if (!this.failed) {
       try {
+        const touched = new Set<string>();
         for (const raw of paths) {
           const absolute = path.resolve(this.cwd, raw);
-          if (!this.files.has(absolute)) this.files.set(absolute, { name: this.nameOf(absolute), before: undefined as unknown as null, after: null, by: call });
+          if (!this.files.has(absolute)) this.files.set(absolute, { name: this.nameOf(absolute), before: undefined as unknown as null, after: null, by: call, diff: null });
           const file = this.files.get(absolute)!;
           const after = this.read(absolute);
           const own = diffs.filter(diff => path.resolve(this.cwd, diff.path) === absolute);
@@ -136,21 +187,19 @@ class AcpTurnPatch {
             } else throw new Error(`Poly could not read ${file.name} as it was before the agent changed it.`);
           }
           file.after = after;
+          touched.add(absolute);
+        }
+        for (const absolute of touched) {
+          const file = this.files.get(absolute)!;
+          file.diff = this.diffOf(file);
         }
       } catch (error) { this.failed = (error as Error).message; }
     }
     if (this.failed) return { patch: null, error: this.failed };
-    acpDiffLib ||= requireDiff('./final-conversation/diff.cjs') as typeof acpDiffLib;
-    const lib = acpDiffLib as unknown as {
-      createTwoFilesPatch(a: string, b: string, before: string, after: string, oldHeader?: string, newHeader?: string, options?: { headerOptions: unknown }): string;
-      FILE_HEADERS_ONLY: unknown;
-    };
-    const parts = [...this.files.values()].filter(file => file.before !== file.after).map(file => {
-      const a = JSON.stringify(`a/${file.name}`), b = JSON.stringify(`b/${file.name}`);
-      const head = `diff --git ${a} ${b}\n${file.before === null ? 'new file mode 100644\n' : file.after === null ? 'deleted file mode 100644\n' : ''}`;
-      return head + lib.createTwoFilesPatch(file.before === null ? '/dev/null' : a, file.after === null ? '/dev/null' : b, file.before ?? '', file.after ?? '',
-        undefined, undefined, { headerOptions: lib.FILE_HEADERS_ONLY });
-    });
+    const parts: string[] = [];
+    for (const file of this.files.values()) {
+      if (file.diff !== null) parts.push(file.diff);
+    }
     return { patch: parts.length ? parts.join('\n') : null, error: null };
   }
 }
@@ -254,6 +303,21 @@ export function lineCounts(before: unknown = '', after: unknown = ''): { added: 
   return { added: b.length - head - tail - kept, removed: a.length - head - tail - kept };
 }
 
+/**
+ * The same counts without the LCS (`lineCounts`): every line between the common head and tail counts as changed.
+ * Cheap enough to keep a streaming call's live files current on every update; its record gets the real counts as it ends.
+ */
+function simpleCounts(before: unknown, after: unknown): { added: number; removed: number } {
+  const split = (value: unknown) => (String(value ?? '') ? String(value ?? '').split('\n') : []);
+  const a = split(before);
+  const b = split(after);
+  let head = 0;
+  while (head < a.length && head < b.length && a[head] === b[head]) head++;
+  let tail = 0;
+  while (tail < a.length - head && tail < b.length - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail++;
+  return { added: b.length - head - tail, removed: a.length - head - tail };
+}
+
 type Input = Record<string, unknown>;
 
 function editCounts(name: string, input: Input): { added: number; removed?: number } | null {
@@ -313,12 +377,12 @@ function diffCounts(diff: unknown, kind: string): { added: number; removed: numb
   return { added, removed };
 }
 
-const requireDiff = createRequire(import.meta.url);
-let acpDiffLib: { createTwoFilesPatch(a: string, b: string, before: string, after: string): string } | null = null;
 function acpUpdateDiff(before: string, after: string): string | undefined {
+  if (before.length + after.length > ACP_DIFF_TEXT_MAX) return undefined;
   try {
-    acpDiffLib ||= requireDiff('./final-conversation/diff.cjs') as { createTwoFilesPatch(a: string, b: string, before: string, after: string): string };
-    const patch = acpDiffLib.createTwoFilesPatch('a', 'b', before, after);
+    acpDiffLib ||= requireDiff('./final-conversation/diff.cjs') as AcpDiffLib;
+    const patch = acpDiffLib.createTwoFilesPatch('a', 'b', before, after, undefined, undefined, { maxEditLength: ACP_DIFF_EDIT_MAX });
+    if (patch === undefined) return undefined;
     const hunk = patch.indexOf('@@');
     if (hunk < 0) return undefined;
     const text = patch.slice(hunk);
@@ -412,6 +476,7 @@ export interface OpenSub {
 /** A sub-agent's state, as the CLI names it, as its step's status: done, failed, or anything else that ends it. */
 const SUB_STATUS: Record<string, 'ok' | 'failed' | 'interrupted'> = {
   done: 'ok', completed: 'ok', failed: 'failed', stopped: 'interrupted', killed: 'interrupted', interrupted: 'interrupted',
+  cancelled: 'interrupted', canceled: 'interrupted', error: 'failed',
 };
 const FINAL = new Set(Object.keys(SUB_STATUS));
 
@@ -426,7 +491,7 @@ export function subRecord(sub: OpenSub, state: string, output: string | null): R
   const { id, kind, title, input: given, files, since } = sub.step;
   // Carry over CLI-reported duration, token, and tool counts onto the step record itself rather than keeping them in `input`.
   const { ms: counted, tokens, tools, ...input } = given && typeof given === 'object' && !Array.isArray(given) ? given as Record<string, unknown> : { ms: undefined, tokens: undefined, tools: undefined };
-  const ms = typeof counted === 'number' ? counted : typeof since === 'number' ? Date.now() - since : undefined;
+  const ms = typeof counted === 'number' ? counted : typeof since === 'number' ? Math.max(0, Date.now() - since) : undefined;
   return {
     type: 'step', id, turn: sub.turn, agent: sub.agent, kind, title, input: given && typeof given === 'object' && !Array.isArray(given) ? input : given,
     output, status: SUB_STATUS[state] ?? 'ok', exitCode: null, files,
@@ -492,6 +557,14 @@ export const claudeKind = (name: string): 'command' | 'file-change' | 'tool' => 
 /** The ACP steps whose input came from the agent's own `rawInput`, not one made up for a call announced without it. */
 const acpGiven = new WeakSet<OpenStep>();
 const ACP_KINDS: Record<string, StepKind> = { execute: 'command', edit: 'file-change', delete: 'file-change', move: 'file-change', search: 'search' };
+/** One diff block of an ACP tool call's content, as the agent sent it (`content.mdx`): its path and the texts it names. */
+interface AcpDiffItem { path: string; oldText: unknown; newText: unknown }
+/** The diff blocks of an ACP tool call's content. ACP resends a call's whole content on every update, so these are read
+ *  whole each time and compared with the last report before any diff is made (`Turn.acpFiles`). */
+function acpDiffItems(content: { type?: string; path?: unknown; oldText?: unknown; newText?: unknown }[]): AcpDiffItem[] {
+  return content.filter(item => item.type === 'diff' && typeof item.path === 'string')
+    .map(item => ({ path: String(item.path), oldText: item.oldText, newText: item.newText }));
+}
 /** The text of ACP content: a block, or a tool call's list of `content` entries (`content.mdx`). */
 function acpText(content: unknown): string {
   if (Array.isArray(content)) return content.map(acpText).filter(Boolean).join('\n');
@@ -606,6 +679,8 @@ export class Turn {
   private thought: { id: string; since: number; text: string } | null = null;
   /** Completed Codex review text and parsed findings, held until the matching assistant reply claims them. */
   private reviewed: { text: string; findings: ReviewFinding[] } | null = null;
+  /** The diff files last made for each ACP tool call, by id, with the content they were made from (`acpFiles`). */
+  private readonly acpDiffs = new Map<string, { items: AcpDiffItem[]; files: FileChange[] }>();
 
   constructor(options: TurnOptions) {
     this.o = options;
@@ -1353,7 +1428,10 @@ export class Turn {
         const type = typeof update.type === 'string' && update.type.trim() ? update.type.trim() : null;
         const model = typeof update.model === 'string' && update.model.trim() ? update.model.trim() : null;
         const name = typeof update.name === 'string' && update.name.trim() ? update.name.trim() : (type || id);
-        const seen = { kind: 'agent' as const, title: name, input: { type, model, task } };
+        const parsedSince = typeof update.startedAt === 'number' ? update.startedAt
+          : typeof update.startedAt === 'string' && update.startedAt.trim() ? Date.parse(update.startedAt) : Number.NaN;
+        const since = Number.isFinite(parsedSince) ? parsedSince : undefined;
+        const seen = { kind: 'agent' as const, title: name, input: { type, model, task }, ...(since !== undefined ? { since } : {}) };
         const state = typeof update.state === 'string' ? update.state : '';
         if (state && FINAL.has(state)) {
           const open = this.o.subs.get(id);
@@ -1407,20 +1485,15 @@ export class Turn {
     if (!id) return;
     const raw = update.rawInput && typeof update.rawInput === 'object' ? update.rawInput as Input : null;
     const content = Array.isArray(update.content) ? update.content as { type?: string; path?: unknown; oldText?: unknown; newText?: unknown }[] : [];
-    const diffs = content.filter(item => item.type === 'diff' && typeof item.path === 'string').map((item): FileChange => {
-      const kind = item.oldText === null || item.oldText === undefined ? 'add' : 'update';
-      const diff = kind === 'add' && typeof item.newText === 'string'
-        ? unifiedDiff(item.newText, 'add')
-        : kind === 'update' && typeof item.oldText === 'string' && typeof item.newText === 'string'
-          ? acpUpdateDiff(item.oldText, item.newText)
-          : undefined;
-      return { path: this.relative(item.path), kind, ...lineCounts(item.oldText ?? '', item.newText ?? ''), ...(diff ? { diff } : {}) };
-    });
+    // ACP sends a call's content in full on every update: its diff blocks are read whole here, and their files made
+    // once per distinct report, cheaply while it streams and whole as it ends (`acpFiles`).
+    const items = acpDiffItems(content);
+    const ending = update.status === 'completed' || update.status === 'failed';
     // The files the call changes, for the turn's patch (`AcpTurnPatch`): read at first sight, again as it ends.
-    const changing = diffs.length > 0 || ['edit', 'delete', 'move'].includes(String(update.kind ?? this.open.get(id)?.title ?? ''))
+    const changing = items.length > 0 || ['edit', 'delete', 'move'].includes(String(update.kind ?? this.open.get(id)?.title ?? ''))
       || this.open.get(id)?.kind === 'file-change';
     const named = [...new Set([
-      ...content.filter(item => item.type === 'diff' && typeof item.path === 'string').map(item => String(item.path)),
+      ...items.map(item => item.path),
       ...(Array.isArray(update.locations) ? (update.locations as { path?: unknown }[]).filter(item => typeof item.path === 'string').map(item => String(item.path)) : []),
     ])];
     let patch = acpPatches.get(this);
@@ -1428,7 +1501,7 @@ export class Turn {
       if (!patch) { patch = { capture: new AcpTurnPatch(this.o.project), told: false }; acpPatches.set(this, patch); }
       patch.calls ??= new Map();
       patch.calls.set(id, [...new Set([...(patch.calls.get(id) ?? []), ...named])]);
-      if (update.status !== 'completed' && update.status !== 'failed') patch.capture.seen(id, named);
+      if (!ending) patch.capture.seen(id, named);
     }
     let step = this.open.get(id);
     const inputOf = (name: string, kind: StepKind) => {
@@ -1450,12 +1523,16 @@ export class Turn {
       this.flushText();
       const name = typeof update.name === 'string' && update.name ? update.name : String(update.title ?? 'tool');
       const kind = ACP_KINDS[String(update.kind ?? '')] ?? 'tool';
-      this.start({ id, kind, title: name, input: inputOf(name, kind), files: kind === 'file-change' ? (diffs.length ? diffs : located) : [], ...(reads.length ? { sourceReads: reads } : {}) });
+      const files = kind === 'file-change' && items.length ? this.acpFiles(id, items, ending) : [];
+      this.start({ id, kind, title: name, input: inputOf(name, kind), files: kind === 'file-change' ? (files.length ? files : located) : [], ...(reads.length ? { sourceReads: reads } : {}) });
       step = this.open.get(id);
       if (!step) return;
       if (given) acpGiven.add(step);
     } else {
-      if (diffs.length && step.kind === 'file-change') step.files = diffs;
+      if (step.kind === 'file-change' && (items.length || ending)) {
+        const files = this.acpFiles(id, items, ending);
+        if (files.length) step.files = files;
+      }
       // OpenCode 2.x announces a call with `rawInput` `{}` and no locations, and gives them in the update that starts it
       // (probe of 2.5.1): the first update carrying them fills the step, its address and its reads for Sources included.
       if (given && !acpGiven.has(step)) {
@@ -1473,7 +1550,7 @@ export class Turn {
       step.output = text;
       this.showSteps();
     }
-    if (update.status !== 'completed' && update.status !== 'failed') {
+    if (!ending) {
       this.moved();
       return;
     }
@@ -1497,6 +1574,7 @@ export class Turn {
         .map(item => ({ path: String(item.path), oldText: typeof item.oldText === 'string' ? item.oldText : null, newText: String(item.newText) }));
       const made = patch.capture.done(id, paths, whole);
       if (made.patch !== null) conversationPatches.set(this, made.patch);
+      else conversationPatches.delete(this);
       if (made.error) {
         conversationPatches.delete(this);
         if (!patch.told) {
@@ -1505,6 +1583,41 @@ export class Turn {
         }
       }
     }
+  }
+
+  /**
+   * A tool call's diff files, by id, from the content it last reported: ACP resends that content in full on every
+   * update, so an unchanged report is not recomputed. While the call streams, its files carry cheap line counts only
+   * (`simpleCounts`); as it ends, its whole diff and LCS counts are made, once.
+   */
+  private acpFiles(id: string, items: AcpDiffItem[], ending: boolean): FileChange[] {
+    const memo = this.acpDiffs.get(id);
+    if (!ending) {
+      // The same report as last time (path and texts unchanged): its files stand.
+      if (memo && memo.items.length === items.length
+        && memo.items.every((was, at) => was.path === items[at].path && was.oldText === items[at].oldText && was.newText === items[at].newText)) return memo.files;
+      const files = this.acpFileList(items, false);
+      this.acpDiffs.set(id, { items, files });
+      return files;
+    }
+    // The call ended: its whole diff and LCS counts, from this report or the last one that carried the content.
+    const files = this.acpFileList(items.length ? items : memo?.items ?? [], true);
+    this.acpDiffs.delete(id);
+    return files;
+  }
+
+  /** One report's diff files: while streaming, cheap counts only; as the call ends, its whole diff and LCS counts. */
+  private acpFileList(items: AcpDiffItem[], full: boolean): FileChange[] {
+    return items.map(item => {
+      const kind: FileChange['kind'] = item.oldText === null || item.oldText === undefined ? 'add' : 'update';
+      if (!full) return { path: this.relative(item.path), kind, ...simpleCounts(item.oldText ?? '', item.newText ?? '') };
+      const diff = kind === 'add' && typeof item.newText === 'string'
+        ? unifiedDiff(item.newText, 'add')
+        : kind === 'update' && typeof item.oldText === 'string' && typeof item.newText === 'string'
+          ? acpUpdateDiff(item.oldText, item.newText)
+          : undefined;
+      return { path: this.relative(item.path), kind, ...lineCounts(item.oldText ?? '', item.newText ?? ''), ...(diff ? { diff } : {}) };
+    });
   }
 
   /**

@@ -4,17 +4,23 @@ import { within, otherFolders, fileIcon, autoSaveOn, UNTITLED_STORE, untitledKey
 import { shell, poly as page } from '../core.js';
 import { copyImage, createImageStage } from '../workbench.js';
 
+let jsonTreeModule = null;
+const loadJsonTree = () => (jsonTreeModule ||= import('./json-tree.js').catch(error => { jsonTreeModule = null; throw error; }));
+
 const IMAGE = /\.(?:png|jpe?g|gif|webp|bmp|ico|avif)$/i;
 const SVG = /\.svg$/i;
 const CSV = /\.(?:csv|tsv)$/i;
 const TSV = /\.tsv$/i;
+const JSON_FILE = /\.(?:json|jsonl|ndjson)$/i;
+const JSONL = /\.(?:jsonl|ndjson)$/i;
 const PDF = /\.pdf$/i;
 const HTML = /\.html?$/i;
 const MEDIA = /\.(?:mp3|wav|ogg|oga|ogv|mp4|m4v|m4a|mov|webm)$/i;
-// Markdown, SVG, and CSV/TSV files support dual-mode preview/source views (`view`).
+// Markdown, SVG, CSV/TSV, and JSON/JSONL files support dual-mode preview/source views (`view`).
 const MARKDOWN = /\.(?:md|markdown|mdx)$/i;
 const CSV_AUTO_BYTES = 2 * 1024 * 1024;
 const CSV_MAX_ROWS = 5000;
+const JSON_MAX_BYTES = 2 * 1024 * 1024;
 const DOC_ZOOM_MIN = 50;
 const DOC_ZOOM_MAX = 300;
 const DOC_ZOOM_STEP = 10;
@@ -174,6 +180,7 @@ export function files(poly, kit, seen) {
   // Files outside project and CLI folders are addressed by full path (absolute or `~/`), accepted by all Files endpoints
   // (`server/explorer.ts` `resolveInside`).
   const isAbsolute = value => /^~?\//.test(String(value || ''));
+  const stripHtmlSlash = value => String(value || '').replace(/(\.html?)\/+$/i, '$1');
   const cleanAbsolute = value => isAbsolute(value) && !value.endsWith('/') && value.replace(/^~?\//, '').split('/').every(part => part && part !== '.' && part !== '..');
   // `a/b/../c` as `a/c`, for a reply's `../` path read against the chat's folder; null where it climbs above the root.
   function resolveDots(value) {
@@ -192,7 +199,7 @@ export function files(poly, kit, seen) {
     if (/^file:/i.test(value)) {
       try { value = decodeURIComponent(new URL(value).pathname); } catch { return ''; }
     }
-    return value;
+    return stripHtmlSlash(value);
   }
   // The project's folder that holds an absolute path, the deepest where two do; a kept tab of another folder by it.
   const holder = value => (poly.state.project?.folders || []).map(item => trim(item.path)).filter(root => within(root, value)).sort((a, b) => b.length - a.length)[0] || null;
@@ -436,7 +443,7 @@ export function files(poly, kit, seen) {
     const activeFolder = kit.scope()?.folder || '';
     poly.workbench.terminal(activeFolder && clean === activeFolder ? {} : { folder: clean });
   }
-  // Direct one-click view actions for dual-mode files (HTML, Markdown, SVG, CSV/TSV), local and remote.
+  // Direct one-click view actions for dual-mode files (HTML, Markdown, SVG, CSV/TSV, JSON/JSONL), local and remote.
   function viewActions(place, { inTab = false, doc = null } = {}) {
     const target = place.path;
     if (HTML.test(target)) {
@@ -485,6 +492,18 @@ export function files(poly, kit, seen) {
       }
       return [
         { label: 'Open as Table', run: () => openFileForPlace(place, { view: 'preview' }) },
+        { label: 'Edit source', run: () => openFileForPlace(place, { view: 'source' }) },
+      ];
+    }
+    if (JSON_FILE.test(target)) {
+      if (inTab) {
+        if (doc?.view === 'preview') {
+          return [{ label: 'Edit source', key: '⇧⌘V', run: () => { if (doc?.editor) { poly.tabs.front(doc.id); view(doc, 'source', { explicit: true }); doc.editor.focus(); } else openFileForPlace(place, { view: 'source' }); } }];
+        }
+        return [{ label: 'View Tree', key: '⇧⌘V', run: () => { if (doc?.editor) { poly.tabs.front(doc.id); view(doc, 'preview', { explicit: true }); doc.jsonWrap?.focus({ preventScroll: true }); } else openFileForPlace(place, { view: 'preview' }); } }];
+      }
+      return [
+        { label: 'Open as Tree', run: () => openFileForPlace(place, { view: 'preview' }) },
         { label: 'Edit source', run: () => openFileForPlace(place, { view: 'source' }) },
       ];
     }
@@ -1492,7 +1511,7 @@ export function files(poly, kit, seen) {
     const map = poly.store.get('file-viewers', {});
     return map && typeof map === 'object' && !Array.isArray(map) ? map : {};
   };
-  const CANONICAL_EXT = { htm: 'html', markdown: 'md', mdx: 'md', tsv: 'csv' };
+  const CANONICAL_EXT = { htm: 'html', markdown: 'md', mdx: 'md', tsv: 'csv', jsonl: 'json', ndjson: 'json' };
   const viewerFor = filePath => {
     const ext = extensionOf(filePath);
     if (!ext) return undefined;
@@ -1513,6 +1532,7 @@ export function files(poly, kit, seen) {
   function preferredView(filePath, handler, remote = false) {
     if (MARKDOWN.test(filePath) && ['source', 'preview', 'live', 'split'].includes(handler)) return handler;
     if ((SVG.test(filePath) || CSV.test(filePath)) && ['source', 'preview'].includes(handler)) return handler;
+    if (JSON_FILE.test(filePath) && ['source', 'preview', 'tree'].includes(handler)) return handler === 'tree' ? 'preview' : handler;
     if (HTML.test(filePath) && !poly.browser?.available && (handler === 'browser' || handler === 'preview' || (remote && handler === 'browser-external'))) return 'preview';
     return undefined;
   }
@@ -1542,7 +1562,7 @@ export function files(poly, kit, seen) {
       id: `file:${scope.key}|${ref}`, path: place.path, folder: place.folder, ref, scope, key: `${scope.key}|${ref}`,
       view: preferredView(place.path, preferred, Boolean(remoteNameFor(scope))), language: null, el: null, head: null, body: null, bar: null, foot: null,
       zoom: 100, zoomBtn: null, zoomFit: null, zoomControl: null, imageEl: null, svgStage: null, svgZoom: null, svgImg: null, csvWrap: null, csvMeta: null,
-      htmlFrame: null, pdfWrap: null, segButtons: null, editor: null, mtime: null, saved: null, bytes: null, dirty: false, conflict: false,
+      jsonWrap: null, jsonMeta: null, jsonCleanup: null, htmlFrame: null, pdfWrap: null, segButtons: null, editor: null, mtime: null, saved: null, bytes: null, dirty: false, conflict: false,
       timer: null, saving: null, again: false, line: null, leaving: false, filled: false,
     };
   }
@@ -1590,9 +1610,14 @@ export function files(poly, kit, seen) {
         if (doc.untitled) { untitledNames.delete(doc.untitled); forgetUntitled(doc); }
       };
     },
-    focus: () => (doc.editor && (!SVG.test(doc.path) || doc.view !== 'preview')
-      ? doc.editor.focus()
-      : (doc.svgStage?.isConnected ? doc.svgStage : doc.zoomControl ? doc.body : null)?.focus({ preventScroll: true })),
+    focus: () => {
+      if (doc.view === 'preview') {
+        if (SVG.test(doc.path) && doc.svgStage?.isConnected) { doc.svgStage.focus({ preventScroll: true }); return; }
+        if (JSON_FILE.test(doc.path) && doc.jsonWrap?.isConnected) { doc.jsonWrap.focus({ preventScroll: true }); return; }
+      }
+      if (doc.editor) doc.editor.focus();
+      else (doc.zoomControl ? doc.body : null)?.focus({ preventScroll: true });
+    },
     closing: choice => (doc.leaving ? true : closeDoc(doc, choice)),
     // Its name while closing it would ask Save, Don't Save or Cancel, so that tabs closed together ask once (core.js `closeMany`).
     unsaved: () => (asksToClose(doc) ? kit.base(doc.path) : null),
@@ -1625,6 +1650,7 @@ export function files(poly, kit, seen) {
     }
     const scope = kit.scope();
     if (!scope) return;
+    if (JSON_FILE.test(place.path) && shownAs === 'tree') shownAs = 'preview';
     const handler = viewerFor(place.path);
     const remote = Boolean(machine());
     if (!lineAt && !shownAs) {
@@ -1692,6 +1718,7 @@ export function files(poly, kit, seen) {
     const found = chatPlace(input, folder, chatId, connection);
     if (!found) { poly.ui.toast(`${String(input || '').trim() || 'This path'} is not a file Poly can open`); return null; }
     const { scope, value } = found;
+    if (JSON_FILE.test(value) && shownAs === 'tree') shownAs = 'preview';
     const handler = viewerFor(value);
     const remote = Boolean(remoteNameFor(scope));
     if (!lineAt && !shownAs) {
@@ -2032,7 +2059,7 @@ export function files(poly, kit, seen) {
   }
   function isDualMode(doc) {
     if (!doc || doc.untitled) return false;
-    return MARKDOWN.test(doc.path) || SVG.test(doc.path) || CSV.test(doc.path) || HTML.test(doc.path);
+    return MARKDOWN.test(doc.path) || SVG.test(doc.path) || CSV.test(doc.path) || JSON_FILE.test(doc.path) || HTML.test(doc.path);
   }
   function clearDualView(doc) {
     doc.editor?.preview(null);
@@ -2047,6 +2074,12 @@ export function files(poly, kit, seen) {
     doc.csvWrap = null;
     doc.csvMeta = null;
     doc.csvNote = null;
+    doc.jsonCleanup?.();
+    doc.jsonCleanup = null;
+    doc.jsonWrap?.replaceChildren();
+    doc.jsonWrap?.remove();
+    doc.jsonWrap = null;
+    doc.jsonMeta = null;
     doc.htmlCleanup?.();
     doc.htmlFrame?.remove();
     doc.htmlFrame = null;
@@ -2224,6 +2257,17 @@ export function files(poly, kit, seen) {
           if (next === 'source') doc.editor?.focus();
         }),
       );
+    } else if (JSON_FILE.test(doc.path)) {
+      actions.append(
+        makeSeg('JSON view', [
+          ['preview', 'Tree', 'Tree (⇧⌘V)'],
+          ['source', 'Source', 'Source (⇧⌘V)'],
+        ], next => {
+          view(doc, next, { explicit: true });
+          if (next === 'source') doc.editor?.focus();
+          else doc.jsonWrap?.focus({ preventScroll: true });
+        }),
+      );
     } else if (HTML.test(doc.path)) {
       const isRemote = Boolean(remoteNameFor(doc.scope));
       if (poly.browser?.available) {
@@ -2281,6 +2325,8 @@ export function files(poly, kit, seen) {
         view(doc, 'source');
         showBar(doc);
       } else view(doc, 'preview', { explicit: false });
+    } else if (JSON_FILE.test(doc.path)) {
+      view(doc, startView ?? (doc.line || doc.editor.large() ? 'source' : doc.view || 'source'));
     } else if (HTML.test(doc.path) && !poly.browser?.available) {
       view(doc, startView ?? (doc.line || doc.editor.large() ? 'source' : doc.view || 'source'));
     }
@@ -2497,6 +2543,48 @@ export function files(poly, kit, seen) {
     if (!doc.csvWrap.isConnected) doc.body.append(doc.csvWrap);
     return true;
   }
+  function drawJson(doc) {
+    if (!doc.editor || doc.view !== 'preview') return;
+    doc.jsonCleanup?.();
+    doc.jsonCleanup = null;
+    if (!doc.jsonWrap) {
+      doc.jsonWrap = make('div', 'wb-json-wrap');
+      doc.jsonWrap.tabIndex = -1;
+    }
+    const raw = doc.editor.text();
+    const byteSize = raw.length > JSON_MAX_BYTES ? raw.length : new TextEncoder().encode(raw).length;
+    if (byteSize > JSON_MAX_BYTES) {
+      doc.jsonMeta = null;
+      const notice = make('div', 'wb-placeholder');
+      notice.append(
+        make('p', 'wb-placeholder-words', 'This file is too large for Tree view.'),
+        button('View source', 'btn', () => { view(doc, 'source', { explicit: true }); doc.editor?.focus(); }),
+      );
+      doc.jsonWrap.replaceChildren(notice);
+      if (!doc.jsonWrap.isConnected) doc.body.append(doc.jsonWrap);
+      return;
+    }
+    if (!doc.jsonWrap.isConnected) doc.body.append(doc.jsonWrap);
+    const stamp = (doc.jsonRenderSeq = (doc.jsonRenderSeq || 0) + 1);
+    void loadJsonTree().then(({ renderJsonTree }) => {
+      if (doc.jsonRenderSeq !== stamp || !doc.editor || doc.view !== 'preview' || !doc.jsonWrap?.isConnected) return;
+      doc.jsonCleanup?.();
+      doc.jsonCleanup = null;
+      const currentRaw = doc.editor.text();
+      const result = renderJsonTree(doc.jsonWrap, currentRaw, {
+        jsonl: JSONL.test(doc.path),
+        onSource: () => { view(doc, 'source', { explicit: true }); doc.editor?.focus(); },
+        toast: msg => poly.ui.toast(msg),
+        onError: say,
+      });
+      doc.jsonMeta = result.summary ? { summary: result.summary } : null;
+      doc.jsonCleanup = result.dispose;
+      facts(doc);
+    }).catch(error => {
+      if (doc.jsonRenderSeq !== stamp) return;
+      say(error);
+    });
+  }
   function sendHtmlPreview(doc) {
     if (!doc.htmlFrame?.contentWindow || !doc.htmlReady || !doc.editor || doc.view !== 'preview') return;
     doc.htmlFrame.contentWindow.postMessage({ type: 'poly-html-preview', html: doc.editor.text() }, '*');
@@ -2538,6 +2626,7 @@ export function files(poly, kit, seen) {
       const top = was === mode ? null : was === 'preview' ? previewLineAt(doc) : doc.editor?.topLine();
       doc.svgStage?.remove();
       doc.csvWrap?.remove();
+      doc.jsonWrap?.remove();
       doc.view = mode;
       if (mode !== 'preview') { doc.editView = mode; doc.find?.close(false); }
       doc.body.classList.toggle('wb-previewing', mode === 'preview');
@@ -2569,6 +2658,17 @@ export function files(poly, kit, seen) {
         doc.body.classList.remove('wb-previewing');
         doc.csvWrap?.remove();
         showBar(doc);
+      }
+    } else if (JSON_FILE.test(doc.path)) {
+      const next = mode === 'preview' || mode === 'tree' ? 'preview' : 'source';
+      doc.view = next;
+      doc.body.classList.toggle('wb-previewing', next === 'preview');
+      if (next === 'preview') drawJson(doc);
+      else {
+        doc.jsonCleanup?.();
+        doc.jsonCleanup = null;
+        doc.jsonWrap?.replaceChildren();
+        doc.jsonWrap?.remove();
       }
     } else if (HTML.test(doc.path) && !poly.browser?.available) {
       const next = mode === 'preview' ? 'preview' : 'source';
@@ -2775,6 +2875,10 @@ export function files(poly, kit, seen) {
       doc.facts.textContent = `${size(doc.bytes ?? 0)} · ${rows.toLocaleString()}${truncated ? '+' : ''} ${rows === 1 ? 'row' : 'rows'} × ${cols} ${cols === 1 ? 'col' : 'cols'}${shown}`;
       return;
     }
+    if (JSON_FILE.test(doc.path) && doc.view === 'preview' && doc.jsonMeta) {
+      doc.facts.textContent = `${size(doc.bytes ?? 0)} · ${doc.jsonMeta.summary}${shown}`;
+      return;
+    }
     if (SVG.test(doc.path) && doc.view === 'preview' && doc.svgSize) {
       doc.facts.textContent = `${doc.svgSize} · ${size(doc.bytes ?? 0)}${shown}`;
       return;
@@ -2829,6 +2933,7 @@ export function files(poly, kit, seen) {
         showBar(doc);
         facts(doc);
         if (!poly.browser?.available && HTML.test(doc.path) && doc.view === 'preview') drawHtml(doc);
+        else if (JSON_FILE.test(doc.path) && doc.view === 'preview') { drawJson(doc); facts(doc); }
         kit.emit('saved', doc.path);
       } catch (error) {
         if (error?.status === 409 && (await changedOnDisk(doc))) conflict(doc);
@@ -3023,6 +3128,7 @@ export function files(poly, kit, seen) {
     if ((doc.view === 'split' || doc.view === 'preview') && MARKDOWN.test(doc.path)) drawPreview(doc);
     else if (doc.view === 'preview' && SVG.test(doc.path)) drawSvg(doc);
     else if (doc.view === 'preview' && CSV.test(doc.path)) { drawCsv(doc, { explicit: true }); facts(doc); }
+    else if (doc.view === 'preview' && JSON_FILE.test(doc.path)) { drawJson(doc); facts(doc); }
     else if (doc.view === 'preview' && HTML.test(doc.path) && !poly.browser?.available) drawHtml(doc);
   }
   async function reload(doc) {
@@ -3711,11 +3817,12 @@ export function files(poly, kit, seen) {
       else if (focused === doc) doc.preview?.focus({ preventScroll: true });
       return true;
     }
-    if (SVG.test(doc.path) || CSV.test(doc.path)) {
+    if (SVG.test(doc.path) || CSV.test(doc.path) || JSON_FILE.test(doc.path)) {
       const next = doc.view === 'preview' ? 'source' : 'preview';
       view(doc, next, { explicit: true });
       if (next === 'source') doc.editor?.focus();
       else if (SVG.test(doc.path) && focused === doc) doc.svgStage?.focus({ preventScroll: true });
+      else if (JSON_FILE.test(doc.path) && focused === doc) doc.jsonWrap?.focus({ preventScroll: true });
       return true;
     }
     if (HTML.test(doc.path)) {

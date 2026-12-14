@@ -1,12 +1,15 @@
-// Side-by-side agent output comparisons: Compare… dialog, split-pane layout placement via Poly's unified `placeTab`
-// (`shell.chatTabs.openToSide`), per-pane compare banner with live status/diff summary, and safe "Keep this one"
-// resolution (asking before archiving losing worktrees with uncommitted edits, new commits, or running turns).
+// Side-by-side agent output comparisons: Compare… dialog (with native permissions/Plan/Fast parity, shared read-only
+// lock, attachments, and running-source notice), split-pane layout placement via Poly's unified `placeTab`
+// (`shell.chatTabs.openToSide`), per-pane compare banner with live status/diff summary, group-synced broadcast
+// follow-ups in `.composer-footer`, and safe "Keep this one" resolution.
 import { closeByOwner, el, icon, poly as page, settingsForHost, shell, tabRecords } from '../core.js';
 import { agentMark } from '../marks.js';
 
 const enc = encodeURIComponent;
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const COMPARE_ICON_PATH = 'M4 5.5A1.5 1.5 0 0 1 5.5 4h13A1.5 1.5 0 0 1 20 5.5v13a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 18.5zM12 4v16M7 9h2.5M14.5 9H17M7 13h2.5M14.5 13H17';
+const IMAGE_FILE = /\.(?:png|jpe?g|gif|webp|bmp|avif|heic|tiff?)$/i;
+const DIFF_DEBOUNCE_MS = 400;
 
 let globalMounted = false;
 let openingDialog = false;
@@ -15,6 +18,9 @@ const groupStatusCache = new Map();
 const groupFetches = new Map();
 const groupRefetchQueued = new Map();
 const resolvingGroups = new Set();
+// Group-synced broadcast toggle: ON by default for every active compare group (ChatHub / OpenRouter / LibreChat convention).
+const broadcastState = new Map();
+const groupDiffTimers = new Map();
 
 function compareIcon() {
   const svg = document.createElementNS(SVG_NS, 'svg');
@@ -25,6 +31,29 @@ function compareIcon() {
   path.setAttribute('d', COMPARE_ICON_PATH);
   svg.append(path);
   return svg;
+}
+
+function baseName(path) {
+  return String(path || '').replace(/\\/g, '/').split('/').pop() || 'file';
+}
+
+function quotePathForPrompt(path) {
+  let value = String(path || '');
+  if (!/[\s()[\]<>]/.test(value)) return value;
+  if (/\s/.test(value) && !value.includes('/') && !value.startsWith('~')) value = `./${value}`;
+  const longest = Math.max(0, ...(value.match(/`+/g) || []).map(run => run.length));
+  const ticks = '`'.repeat(longest + 1);
+  const pad = value.startsWith('`') || value.endsWith('`') || (value.startsWith(' ') && value.endsWith(' ')) ? ' ' : '';
+  return `${ticks}${pad}${value}${pad}${ticks}`;
+}
+
+function readAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(reader.error || new Error('Could not read file'));
+    reader.readAsDataURL(file);
+  });
 }
 
 function agentsForProject(project) {
@@ -39,6 +68,26 @@ function agentsForProject(project) {
 function agentNameOf(id, project = null) {
   const list = agentsForProject(project);
   return list.find(item => item.id === id)?.name || ({ claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity' }[id] ?? String(id || 'Agent'));
+}
+
+function imagelessName(id, project = null) {
+  if (!id) return null;
+  const info = agentsForProject(project).find(item => item.id === id);
+  return info?.prompt?.image === false ? agentNameOf(id, project) : null;
+}
+
+function isHostDisconnected(project) {
+  const connId = project?.connection || null;
+  if (!connId) return false;
+  const conn = (page.state.connections || []).find(item => item.id === connId) || null;
+  return conn?.state !== 'connected';
+}
+
+function hostNameOf(project) {
+  const connId = project?.connection || null;
+  if (!connId) return '';
+  const conn = (page.state.connections || []).find(item => item.id === connId) || null;
+  return conn?.name || connId;
 }
 
 // An ACP agent other than Antigravity (whose effort and mode are Poly's own fields): its effort, mode and other choices
@@ -131,30 +180,58 @@ function projectForChat(chatId) {
 }
 
 function activeChatId() {
+  if (page.state.chatId) return page.state.chatId;
   const activeBody = document.querySelector('.tab-body.tab-chat:not(.chat-away):not(.behind)');
   if (activeBody?.dataset.chatId) return activeBody.dataset.chatId;
-  return page.state.chatId || null;
+  return null;
 }
 
-function activeComposerDraft() {
-  const field = document.querySelector('.tab-body.tab-chat:not(.chat-away):not(.behind) .composer textarea')
-    || document.querySelector('.composer textarea');
-  return typeof field?.value === 'string' ? field.value.trim() : '';
-}
-
-function clearActiveComposerIfMatches(promptText) {
-  const trimmed = String(promptText || '').trim();
-  if (!trimmed) return;
-  const field = document.querySelector('.tab-body.tab-chat:not(.chat-away):not(.behind) .composer textarea')
-    || document.querySelector('.composer textarea');
-  if (field && field.value.trim() === trimmed) {
-    if (typeof page.composer?.fill === 'function') {
-      page.composer.fill('');
-    } else {
-      field.value = '';
-      field.dispatchEvent(new Event('input', { bubbles: true }));
+function liveChatFor(chatId) {
+  if (!chatId) return null;
+  for (const entry of banners) {
+    if (entry.scopePoly?.state?.chatId === chatId && entry.scopePoly.state.chat?.id === chatId) {
+      return entry.scopePoly.state.chat;
     }
   }
+  return page.state.chat?.id === chatId ? page.state.chat : null;
+}
+
+function composerForChat(chatId) {
+  if (chatId) {
+    for (const entry of banners) {
+      if (entry.scopePoly?.state?.chatId === chatId && entry.scopePoly.composer) {
+        return entry.scopePoly.composer;
+      }
+    }
+  }
+  if (!chatId || page.state.chatId === chatId) return page.composer || null;
+  return null;
+}
+
+// Convert composer/dialog attachments (all 4 Poly shapes: engine-saved copy, local path, inline data URL, or text) into
+// `CompareImageInput[]` for `/api/compare` and `/api/compare/:group/send`.
+async function toCompareImages(items) {
+  const out = [];
+  for (const item of items || []) {
+    if (!item || typeof item.text === 'string' || item.refused) continue;
+    if (item.saved && typeof item.saved.then === 'function') {
+      await item.saved.catch(() => null);
+      if (item.refused) continue;
+    }
+    if (item.file && item.savedFor) {
+      out.push({
+        chatId: item.savedFor,
+        file: item.file,
+        ...(item.path ? { path: item.path } : {}),
+        ...(item.name ? { name: item.name } : {}),
+      });
+    } else if (item.path) {
+      out.push({ path: item.path, ...(item.name ? { name: item.name } : {}) });
+    } else if (typeof item.url === 'string' && item.url.startsWith('data:')) {
+      out.push({ data: item.url, ...(item.name ? { name: item.name } : {}), ...(item.type ? { type: item.type } : {}) });
+    }
+  }
+  return out;
 }
 
 function plural(n, singular, many = `${singular}s`) {
@@ -172,12 +249,75 @@ function describeLoserRisk(peer) {
   return parts.length ? parts.join(' · ') : 'clean';
 }
 
-// ---- Shared Compare Group Status Sync -------------------------------------------------------------------------------
+// ---- Shared Compare Group Status & Broadcast Sync -------------------------------------------------------------------
+
+function isBroadcastOn(group) {
+  if (!group) return false;
+  return broadcastState.has(group) ? broadcastState.get(group) : true;
+}
+
+function setGroupBroadcast(group, on) {
+  if (!group) return;
+  broadcastState.set(group, Boolean(on));
+  notifyBanners(group);
+}
+
+function activePeerIds(compare) {
+  const raw = Array.isArray(compare?.peers) ? compare.peers : [];
+  const cachedPeers = compare?.group ? (groupStatusCache.get(compare.group)?.data?.peers || []) : [];
+  const out = [];
+  for (const id of raw) {
+    const summary = shell.chatSummary(id);
+    if (summary) {
+      if (!summary.archived) out.push(id);
+    } else {
+      const cached = cachedPeers.find(p => p.id === id);
+      if (cached && !cached.archived) out.push(id);
+    }
+  }
+  return out;
+}
+
+function peerAgentId(peerId, group) {
+  for (const entry of banners) {
+    if (entry.scopePoly?.state?.chatId === peerId) {
+      const live = entry.scopePoly.state.chat;
+      const agent = live?.turn?.agent ?? live?.selection?.agent ?? null;
+      if (agent) return agent;
+    }
+  }
+  const summary = shell.chatSummary(peerId);
+  if (summary?.agent) return summary.agent;
+  const cached = group ? groupStatusCache.get(group)?.data?.peers?.find(p => p.id === peerId) : null;
+  return cached?.agent || null;
+}
+
+function imagelessPeersFor(info) {
+  if (!info?.compare) return [];
+  const peers = activePeerIds(info.compare);
+  const names = new Set();
+  for (const peerId of peers) {
+    const agent = peerId === info.id ? (info.agent || peerAgentId(peerId, info.compare.group)) : peerAgentId(peerId, info.compare.group);
+    const blocked = imagelessName(agent, info.project);
+    if (blocked) names.add(blocked);
+  }
+  return [...names];
+}
 
 function notifyBanners(group = null) {
   for (const banner of banners) {
     if (!group || banner.group() === group) banner.draw();
   }
+}
+
+function scheduleGroupDiffRefresh(group, connection = null) {
+  if (!group) return;
+  const prev = groupDiffTimers.get(group);
+  if (prev) clearTimeout(prev);
+  groupDiffTimers.set(group, setTimeout(() => {
+    groupDiffTimers.delete(group);
+    void refreshGroupStatus(group, connection, true);
+  }, DIFF_DEBOUNCE_MS));
 }
 
 function refreshGroupStatus(group, connection = null, force = false) {
@@ -333,6 +473,9 @@ async function resolveCompare(group, winnerId, { disposition = 'archive', connec
 
     groupStatusCache.delete(group);
     groupRefetchQueued.delete(group);
+    broadcastState.delete(group);
+    const pendingDiff = groupDiffTimers.get(group);
+    if (pendingDiff) { clearTimeout(pendingDiff); groupDiffTimers.delete(group); }
     const closedIds = Array.isArray(res.closedIds) ? res.closedIds : [];
     for (const id of closedIds) {
       if (tabRecords.has(`chat:${id}`)) await closeByOwner(`chat:${id}`);
@@ -372,21 +515,29 @@ function defaultTargetsFor(project, sourceChatId) {
   const sorted = [...installed].sort((a, b) => rank(a.id) - rank(b.id));
   const fallback = sorted.length ? sorted.map(item => item.id) : ['claude', 'codex'];
 
-  const activeSel = sourceChatId && page.state.chat?.id === sourceChatId ? page.state.chat.selection : null;
+  const activeSel = liveChatFor(sourceChatId)?.selection || null;
   const firstAgent = activeSel?.agent || host?.start?.agent || fallback[0] || 'claude';
+  const firstGeneric = isGenericAcp(firstAgent, project);
   // An ACP agent's picks come as its model and effort do: the chat's, else its Settings defaults.
-  const ownOptions = activeSel?.options && Object.keys(activeSel.options).length && isGenericAcp(firstAgent, project) ? activeSel.options : null;
+  const ownOptions = activeSel?.options && Object.keys(activeSel.options).length && firstGeneric ? activeSel.options : null;
   const first = withOptions({
     agent: firstAgent,
     model: activeSel?.model ?? (host?.start?.agent === firstAgent ? host.start.model : null) ?? null,
     effort: activeSel?.effort ?? (host?.start?.agent === firstAgent ? host.start.effort : null) ?? null,
+    speed: activeSel?.speed ?? null,
+    ...(firstGeneric
+      ? (activeSel?.approval === 'full' ? { approval: 'full' } : {})
+      : { approval: activeSel?.approval || 'cli', ...(activeSel?.plan ? { plan: true } : {}) }),
   }, ownOptions || defaultOptionsFor(firstAgent, project));
   const secondAgent = fallback.find(id => id !== firstAgent) || firstAgent;
+  const secondGeneric = isGenericAcp(secondAgent, project);
   const secondDef = host?.agentDefaults?.[secondAgent];
   const second = withOptions({
     agent: secondAgent,
     model: secondDef?.model ?? null,
     effort: secondDef?.effort ?? null,
+    speed: null,
+    ...(secondGeneric ? {} : { approval: 'cli' }),
   }, defaultOptionsFor(secondAgent, project));
   return { targets: [first, second], orderedAgents: fallback, agentDefaults: host?.agentDefaults || {} };
 }
@@ -401,17 +552,22 @@ export async function openCompareDialog(options = {}) {
     return false;
   }
   const connection = project.connection || null;
-  if (connection) {
-    const conn = (page.state.connections || []).find(item => item.id === connection) || null;
-    if (conn?.state !== 'connected') {
-      page.ui.toast(`${conn?.name || connection} is disconnected.`);
-      return false;
-    }
+  if (isHostDisconnected(project)) {
+    page.ui.toast(`${hostNameOf(project)} is disconnected.`);
+    return false;
   }
-  const initialPrompt = typeof opts.prompt === 'string' && opts.prompt.trim()
-    ? opts.prompt.trim()
-    : activeComposerDraft();
-  const activeSel = sourceChatId && page.state.chat?.id === sourceChatId ? page.state.chat.selection : null;
+
+  // Export draft text + cloned attachments from the owning pane's composer (never DOM-order querySelector, never mutating live attachments).
+  const sourceComposer = composerForChat(sourceChatId);
+  const explicitPrompt = typeof opts.prompt === 'string' && opts.prompt.trim() ? opts.prompt.trim() : '';
+  const draftSnapshot = !explicitPrompt && typeof sourceComposer?.exportDraft === 'function' ? sourceComposer.exportDraft() : null;
+  const initialPrompt = explicitPrompt || draftSnapshot?.text || '';
+  const dialogAttachments = draftSnapshot ? draftSnapshot.attachments.map(item => ({ ...item })) : [];
+
+  const sourceLive = liveChatFor(sourceChatId);
+  const sourceSummary = sourceChatId ? shell.chatSummary(sourceChatId) : null;
+  const sourceRunning = (sourceLive?.status ?? sourceSummary?.status) === 'running';
+  const activeSel = sourceLive?.selection || null;
   const sourceAgent = activeSel?.agent || null;
   const sourceOptions = activeSel?.options && Object.keys(activeSel.options).length && isGenericAcp(sourceAgent, project)
     ? { ...activeSel.options }
@@ -438,9 +594,12 @@ export async function openCompareDialog(options = {}) {
 
     let contextMode = hasHistory ? 'fork' : 'fresh';
     let isolationMode = worktreeAvailable ? 'worktree' : 'shared';
+    let submitBtn = null;
 
     const slotsHost = el('div', { class: 'compare-slots' });
     const addBtn = el('button', { type: 'button', class: 'compare-add-btn', onclick: () => addSlot() }, icon('plus'), 'Add 3rd agent');
+    const imagelessNotice = el('div', { class: 'compare-notice', role: 'status', hidden: true });
+    const promptHint = el('span', { class: 'compare-prompt-hint' }, 'Paste or drop images · ⌘⏎ to compare');
 
     function disposeControls() {
       for (const slot of slots) {
@@ -449,8 +608,54 @@ export async function openCompareDialog(options = {}) {
       }
     }
 
+    function imagelessDialogWarning() {
+      if (!dialogAttachments.some(item => typeof item.text !== 'string')) return '';
+      const bad = [];
+      slots.forEach((slot, idx) => {
+        const name = imagelessName(slot.value.agent, project);
+        if (name) bad.push({ name, index: idx + 1 });
+      });
+      if (!bad.length) return '';
+      if (bad.length === 1) {
+        return `${bad[0].name} doesn’t accept images — remove the image or swap agent ${bad[0].index} before comparing.`;
+      }
+      const unique = [...new Set(bad.map(item => item.name))];
+      return `${listed(unique)} ${unique.length === 1 ? 'doesn’t' : 'don’t'} accept images — remove the image or swap those agents before comparing.`;
+    }
+
+    function syncPromptHint() {
+      const counts = new Map();
+      const effortsByKey = new Map();
+      for (const slot of slots) {
+        const key = `${slot.value.agent}\0${cleanModel(slot.value.model)}`;
+        counts.set(key, (counts.get(key) || 0) + 1);
+        const eff = effortOfTarget(slot.value) || 'default';
+        if (!effortsByKey.has(key)) effortsByKey.set(key, []);
+        effortsByKey.get(key).push(eff);
+      }
+      for (const [key, count] of counts) {
+        if (count > 1) {
+          const effs = effortsByKey.get(key);
+          if (effs.some(item => item !== 'default')) {
+            promptHint.textContent = `${count} agents differentiated as ${effs.map(item => `(${item})`).join(' / ')}`;
+            return;
+          }
+        }
+      }
+      promptHint.textContent = 'Paste or drop images · ⌘⏎ to compare';
+    }
+
+    function syncDialogWarnings() {
+      const warning = imagelessDialogWarning();
+      imagelessNotice.textContent = warning;
+      imagelessNotice.hidden = !warning;
+      if (submitBtn) submitBtn.disabled = Boolean(warning);
+    }
+
     function syncSharedUi() {
-      slotsHost.classList.toggle('compare-mode-shared', isolationMode === 'shared');
+      const isShared = isolationMode === 'shared';
+      slotsHost.classList.toggle('compare-mode-shared', isShared);
+      for (const slot of slots) slot.control?.setReadOnly?.(isShared);
     }
 
     function renderSlots() {
@@ -475,22 +680,29 @@ export async function openCompareDialog(options = {}) {
           ...(removeBtn ? [removeBtn] : []),
         );
         if (typeof page.models?.control === 'function') {
-          // `acpOptions`, `modes`: an ACP agent's own effort and mode, picked into `options` with its other picks; `full`: its
-          // launch Full access (OpenCode's, Kilo's) in the mode menu, sent as the target's `approval`.
           slot.control = page.models.control(pickerHost, {
             value: slot.value,
             connection,
             projectId: project.id,
             acpOptions: true,
             modes: true,
+            nativeModes: true,
+            speed: true,
             full: true,
+            readOnly: isolationMode === 'shared',
             onChange: next => {
-              // Another agent starts on its Settings picks where "When switching agents" says Settings defaults, as a side
-              // chat's switch does (`side.js` `selectModel`); the control starts it on none.
-              const seeded = next.agent !== slot.value.agent && page.store.get('switch-defaults', 'settings') !== 'cli' ? defaultOptionsFor(next.agent, project) : null;
-              slot.value = withOptions({ ...next }, seeded);
-              if (seeded) slot.control?.set(slot.value);
+              const switched = next.agent !== slot.value.agent;
+              const seeded = switched && page.store.get('switch-defaults', 'settings') !== 'cli' ? defaultOptionsFor(next.agent, project) : null;
+              const nextVal = withOptions({
+                ...next,
+                ...(switched && !isGenericAcp(next.agent, project) ? { approval: 'cli' } : {}),
+              }, seeded);
+              if (switched) delete nextVal.plan;
+              slot.value = nextVal;
+              if (switched && (seeded || !isGenericAcp(next.agent, project))) slot.control?.set(slot.value);
               syncShared();
+              syncDialogWarnings();
+              syncPromptHint();
             },
           });
         } else {
@@ -501,6 +713,8 @@ export async function openCompareDialog(options = {}) {
       addBtn.hidden = slots.length >= 3;
       syncShared();
       syncSharedUi();
+      syncDialogWarnings();
+      syncPromptHint();
     }
 
     function addSlot() {
@@ -508,19 +722,33 @@ export async function openCompareDialog(options = {}) {
       const used = new Set(slots.map(s => s.value.agent));
       const nextAgent = orderedAgents.find(id => !used.has(id)) || orderedAgents[0] || 'claude';
       const def = agentDefaults?.[nextAgent];
-      slots.push({ value: withOptions({ agent: nextAgent, model: def?.model ?? null, effort: def?.effort ?? null }, defaultOptionsFor(nextAgent, project)), control: null });
+      const generic = isGenericAcp(nextAgent, project);
+      slots.push({
+        value: withOptions({
+          agent: nextAgent,
+          model: def?.model ?? null,
+          effort: def?.effort ?? null,
+          speed: null,
+          ...(generic ? {} : { approval: 'cli' }),
+        }, defaultOptionsFor(nextAgent, project)),
+        control: null,
+      });
       renderSlots();
     }
 
     // Optional context toggle (Fork vs Fresh) shown only when starting from a chat with history.
     const contextRadios = [];
     let contextField = null;
+    const runningNotice = hasHistory && sourceRunning
+      ? el('div', { class: 'compare-notice', role: 'status' }, 'Source chat is still running — will fork from the last completed reply.')
+      : null;
     const carryInput = el('input', { type: 'checkbox' });
     const carryRow = el('label', { class: 'pick-row compare-carry-row', title: 'Copy uncommitted edits from the project folder into each new worktree' },
       carryInput, el('span', { class: 'pick-name' }, 'Carry uncommitted local changes'));
 
     function syncCarryVisibility() {
       carryRow.hidden = !(isolationMode === 'worktree' && contextMode === 'fresh' && worktreeAvailable);
+      if (runningNotice) runningNotice.hidden = contextMode !== 'fork';
     }
 
     if (hasHistory) {
@@ -553,6 +781,7 @@ export async function openCompareDialog(options = {}) {
           makeCtx('fork', 'Fork this chat', snippet),
           makeCtx('fresh', 'Fresh chat', 'Clean context in this project'),
         ),
+        ...(runningNotice ? [runningNotice] : []),
       );
     }
 
@@ -636,15 +865,209 @@ export async function openCompareDialog(options = {}) {
     syncCarryVisibility();
     syncShared();
 
+    // Prompt box with attachments strip, `+ Attach`, paste, and drag-drop image support.
+    const attachStrip = el('div', { class: 'compare-attachments', hidden: true });
     const promptInput = el('textarea', {
-      class: 'input compare-prompt',
+      class: 'compare-prompt',
       rows: 3,
       placeholder: 'Prompt to send to all selected agents simultaneously…',
       'aria-label': 'Comparison prompt',
     });
     promptInput.value = initialPrompt;
 
-    const promptField = el('div', { class: 'field' }, el('span', null, 'Prompt'), promptInput);
+    function drawDialogAttachments() {
+      attachStrip.hidden = !dialogAttachments.length;
+      attachStrip.replaceChildren(...dialogAttachments.map(item => {
+        const isText = typeof item.text === 'string';
+        const removeBtn = el('button', {
+          type: 'button',
+          class: 'compare-attach-remove',
+          title: `Remove ${item.name || 'attachment'}`,
+          'aria-label': `Remove ${item.name || 'attachment'}`,
+          onclick: () => {
+            const idx = dialogAttachments.indexOf(item);
+            if (idx >= 0) dialogAttachments.splice(idx, 1);
+            drawDialogAttachments();
+            syncDialogWarnings();
+          },
+        }, icon('close'));
+        if (isText) {
+          return el('div', { class: 'compare-attach-pill', title: item.name || 'Text attachment' },
+            el('span', { class: 'compare-attach-label' }, item.name || 'Pasted text.txt'),
+            removeBtn,
+          );
+        }
+        const tile = el('div', { class: 'compare-attach-thumb', title: item.path || item.name || 'Image' });
+        if (item.url) {
+          const img = el('img', { src: item.url, alt: item.name || 'Attached image' });
+          tile.append(img);
+        } else {
+          tile.append(el('span', { class: 'compare-attach-fallback' }, item.name || 'IMG'));
+          if (item.path && typeof page.app?.thumbnail === 'function') {
+            Promise.resolve(page.app.thumbnail(item.path)).then(url => {
+              if (url && !item.url && dialogAttachments.includes(item)) {
+                item.url = url;
+                drawDialogAttachments();
+              }
+            }, () => {});
+          }
+        }
+        tile.append(removeBtn);
+        return tile;
+      }));
+      syncDialogWarnings();
+    }
+
+    async function addImageFiles(files) {
+      for (const file of files || []) {
+        if (!file || !file.type?.startsWith('image/')) continue;
+        try {
+          const url = await readAsDataUrl(file);
+          dialogAttachments.push({ name: file.name || 'image.png', type: file.type || '', url });
+        } catch (error) {
+          page.ui.toast(error?.message || `Could not read ${file.name || 'image'}.`, { error: true });
+        }
+      }
+      drawDialogAttachments();
+    }
+
+    function insertPromptText(addition) {
+      const value = promptInput.value;
+      const start = promptInput.selectionStart ?? value.length;
+      const end = promptInput.selectionEnd ?? value.length;
+      const prefix = start > 0 && !/\s$/.test(value.slice(0, start)) ? ' ' : '';
+      const suffix = end < value.length && !/^\s/.test(value.slice(end)) ? ' ' : '';
+      promptInput.value = `${value.slice(0, start)}${prefix}${addition}${suffix}${value.slice(end)}`;
+      const caret = start + prefix.length + addition.length;
+      promptInput.setSelectionRange(caret, caret);
+    }
+
+    async function addPathsToDialog(paths, dropped = []) {
+      const list = (paths || []).filter(Boolean);
+      if (!list.length) return;
+      let refused = [];
+      try { refused = (await page.post('/api/files/refused', { paths: list }))?.refused || []; }
+      catch (error) { page.ui.toast(error?.message || 'Could not attach files.', { error: true }); return; }
+      if (refused.length) page.ui.toast(`${refused.map(baseName).join(', ')} can't be attached`, { error: true });
+      const taken = list.filter(item => !refused.includes(item));
+      const inserted = [];
+      const onMac = [];
+      for (const path of taken) {
+        const file = dropped.find(item => item.name === baseName(path));
+        const isImg = file ? file.type?.startsWith('image/') : IMAGE_FILE.test(path);
+        if (!isImg) {
+          if (connection) onMac.push(path);
+          else inserted.push(path);
+          continue;
+        }
+        const item = { name: baseName(path), path, url: '' };
+        dialogAttachments.push(item);
+        if (file) {
+          readAsDataUrl(file).then(url => {
+            if (url && dialogAttachments.includes(item)) { item.url = url; drawDialogAttachments(); }
+          }, () => {});
+        } else if (typeof page.app?.thumbnail === 'function') {
+          Promise.resolve(page.app.thumbnail(path)).then(url => {
+            if (url && !item.url && dialogAttachments.includes(item)) { item.url = url; drawDialogAttachments(); }
+          }, () => {});
+        }
+      }
+      if (onMac.length) {
+        try {
+          const there = (await page.post(`/api/connections/${enc(connection)}/upload`, { paths: onMac }))?.paths || [];
+          inserted.push(...there);
+        } catch (error) {
+          page.ui.toast(`${onMac.map(baseName).join(', ')} couldn't be copied to the chat's machine. ${error?.message || ''}`.trim(), { error: true });
+        }
+      }
+      if (!promptInput.isConnected) return;
+      if (inserted.length) insertPromptText(inserted.map(quotePathForPrompt).join(' '));
+      drawDialogAttachments();
+    }
+
+    const fileInput = el('input', {
+      type: 'file',
+      accept: 'image/*',
+      multiple: true,
+      hidden: true,
+      onchange: () => {
+        const picked = [...(fileInput.files || [])];
+        fileInput.value = '';
+        if (picked.length) void addImageFiles(picked);
+      },
+    });
+    const attachBtn = el('button', {
+      type: 'button',
+      class: 'compare-attach-btn',
+      title: 'Attach images',
+      onclick: async () => {
+        if (typeof page.app?.pickFiles === 'function') {
+          try {
+            const paths = (await page.app.pickFiles()) || [];
+            if (paths.length) await addPathsToDialog(paths);
+          } catch (error) {
+            page.ui.toast(error?.message || 'Could not pick files.', { error: true });
+          }
+          return;
+        }
+        fileInput.click();
+      },
+    }, icon('plus'), 'Attach');
+
+    promptInput.addEventListener('paste', event => {
+      const text = event.clipboardData?.getData('text/plain') || '';
+      if (text && new TextEncoder().encode(text).byteLength >= 32 * 1024) {
+        event.preventDefault();
+        dialogAttachments.push({ name: 'Pasted text.txt', text });
+        drawDialogAttachments();
+        return;
+      }
+      const pasted = [...(event.clipboardData?.files || [])];
+      if (pasted.some(file => !file.type?.startsWith('image/')) && typeof page.app?.pastedPaths === 'function') {
+        event.preventDefault();
+        Promise.resolve(page.app.pastedPaths()).then(paths => {
+          if (paths?.length) void addPathsToDialog(paths, pasted);
+        }, () => {});
+        return;
+      }
+      const images = pasted.filter(file => file.type?.startsWith('image/'));
+      if (!images.length) return;
+      if (!text) event.preventDefault();
+      void addImageFiles(images);
+    });
+
+    const promptBox = el('div', { class: 'compare-prompt-box' },
+      attachStrip,
+      promptInput,
+      el('div', { class: 'compare-prompt-bar' }, attachBtn, promptHint),
+      fileInput,
+    );
+    promptBox.addEventListener('dragover', event => {
+      if (![...(event.dataTransfer?.types || [])].includes('Files')) return;
+      event.preventDefault();
+      promptBox.classList.add('dropping');
+    });
+    promptBox.addEventListener('dragleave', event => {
+      if (!promptBox.contains(event.relatedTarget)) promptBox.classList.remove('dropping');
+    });
+    promptBox.addEventListener('drop', event => {
+      if (![...(event.dataTransfer?.types || [])].includes('Files')) return;
+      event.preventDefault();
+      event.stopPropagation();
+      promptBox.classList.remove('dropping');
+      const dropped = [...(event.dataTransfer?.files || [])];
+      if (typeof page.app?.droppedPaths === 'function') {
+        Promise.resolve(page.app.droppedPaths()).then(
+          paths => (paths?.length ? void addPathsToDialog(paths, dropped) : void addImageFiles(dropped)),
+          () => addImageFiles(dropped),
+        );
+      } else {
+        void addImageFiles(dropped);
+      }
+    });
+
+    drawDialogAttachments();
+    const promptField = el('div', { class: 'field' }, el('span', null, 'Prompt'), promptBox, imagelessNotice);
 
     return await shell.dialog({
       title: 'Compare agents',
@@ -658,13 +1081,16 @@ export async function openCompareDialog(options = {}) {
         ),
       ],
       submit: 'Compare',
-      onOpen: () => {
+      onOpen: dialogNode => {
+        submitBtn = dialogNode?.querySelector('button[type="submit"]') || null;
         renderSlots();
+        drawDialogAttachments();
         promptInput.focus();
         promptInput.setSelectionRange(promptInput.value.length, promptInput.value.length);
         promptInput.addEventListener('keydown', event => {
           if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
             event.preventDefault();
+            if (submitBtn?.disabled) return;
             const form = promptInput.closest('form');
             const primary = form?.querySelector('button[type="submit"]');
             if (form && primary) form.requestSubmit(primary);
@@ -672,11 +1098,15 @@ export async function openCompareDialog(options = {}) {
         });
       },
       onSubmit: async () => {
-        const prompt = promptInput.value.trim();
-        if (!prompt) {
+        const prompt = [promptInput.value, ...dialogAttachments.filter(item => typeof item.text === 'string').map(item => item.text)]
+          .filter(Boolean).join('\n').trim();
+        const images = await toCompareImages(dialogAttachments);
+        if (!prompt && !images.length) {
           promptInput.focus();
-          throw new Error('Enter a prompt to send to each agent.');
+          throw new Error('Enter a prompt or attach an image to send to each agent.');
         }
+        const imagelessWarn = imagelessDialogWarning();
+        if (imagelessWarn) throw new Error(imagelessWarn);
         // No worktree to be had, and an agent chosen that cannot be kept read-only: said, and nothing is made.
         const reason = isolationMode === 'shared' ? unshared() : '';
         if (reason) throw new Error(`${reason}, so this folder can't be shared read-only. Choose another agent.`);
@@ -697,15 +1127,22 @@ export async function openCompareDialog(options = {}) {
             }
             if (Object.keys(nextOpts).length) targetOptions = nextOpts;
           }
+          const modeFields = isolationMode === 'shared'
+            ? { plan: false }
+            : {
+              approval: slot.value.approval || 'cli',
+              plan: Boolean(slot.value.plan),
+            };
           return {
             agent: slot.value.agent,
             model: slot.value.model ?? null,
             effort: slot.value.effort ?? null,
+            ...(slot.value.speed ? { speed: slot.value.speed } : {}),
             access: isolationMode === 'shared' ? 'read' : 'edit',
             label: slotLabels[idx],
             // An ACP agent's picks by selector id: its effort, its mode and its other choices.
             ...(targetOptions ? { options: targetOptions } : {}),
-            ...(isolationMode !== 'shared' && genericAcp && slot.value.approval === 'full' ? { approval: 'full' } : {}),
+            ...modeFields,
           };
         });
         const query = connection ? `?connection=${enc(connection)}` : '';
@@ -714,10 +1151,11 @@ export async function openCompareDialog(options = {}) {
           ...(contextMode === 'fork' && sourceChatId ? { sourceChatId, ...(pickedPoint?.turn ? { turn: pickedPoint.turn } : {}) } : {}),
           targets,
           mode: isolationMode,
-          prompt,
+          ...(prompt ? { prompt } : {}),
+          ...(images.length ? { images } : {}),
           ...(isolationMode === 'worktree' && contextMode === 'fresh' && carryInput.checked ? { carry: true } : {}),
         });
-        clearActiveComposerIfMatches(initialPrompt);
+        if (draftSnapshot) sourceComposer?.clearDraftIfMatches?.(draftSnapshot);
         await openCompareLayout(created.chats.map(c => c.id), { group: created.group, connection });
         const failed = Object.entries(created.sends || {}).filter(([, info]) => !info?.ok);
         if (failed.length) {
@@ -780,9 +1218,9 @@ function installGlobalEntries() {
   };
 }
 
-// ---- Per-Pane Compare Banner ----------------------------------------------------------------------------------------
+// ---- Per-Pane Compare Banner & Broadcast Footer ---------------------------------------------------------------------
 
-export function mountCompare(scopePoly) {
+export function mountCompare(scopePoly, kit = null) {
   installGlobalEntries();
   const column = scopePoly.column;
   if (!column || column.querySelector(':scope > .compare-banner')) return;
@@ -817,9 +1255,23 @@ export function mountCompare(scopePoly) {
   );
   column.prepend(banner);
 
+  // Per-pane broadcast chip mounted into `.composer-footer` once `conversation.js` sets `scopePoly.composer`.
+  const imagelessPill = el('span', { class: 'compare-imageless-pill', hidden: true });
+  const broadcastFull = el('span', { class: 'compare-broadcast-full' });
+  const broadcastShort = el('span', { class: 'compare-broadcast-short' });
+  const broadcastBtn = el('button', {
+    type: 'button',
+    class: 'composer-chip compare-broadcast-chip',
+    'aria-pressed': 'true',
+  }, compareIcon(), broadcastFull, broadcastShort);
+  const footerWrap = el('div', { class: 'compare-broadcast-wrap', hidden: true }, imagelessPill, broadcastBtn);
+
   let busy = false;
   let lastGroup = null;
   let wasRunning = false;
+  let composerAttached = false;
+  let composerState = { localOnly: false, localReason: null, hasImages: false, editing: false };
+  let lastBroadcastSig = '';
 
   const syncKeepState = group => {
     const groupBusy = Boolean(group && resolvingGroups.has(group));
@@ -850,6 +1302,145 @@ export function mountCompare(scopePoly) {
       project: scopePoly.state.project || projectForChat(id),
     };
   };
+
+  function broadcastContext(info = currentChat()) {
+    if (!info?.compare) return { available: false, count: 0, disconnected: false, on: false, imageless: [] };
+    const peers = activePeerIds(info.compare);
+    if (peers.length < 2) return { available: false, count: peers.length, disconnected: false, on: false, imageless: [] };
+    const disconnected = isHostDisconnected(info.project);
+    const on = !disconnected && isBroadcastOn(info.compare.group);
+    const imageless = imagelessPeersFor(info);
+    return { available: true, count: peers.length, disconnected, on, imageless, group: info.compare.group, connection: info.project?.connection || null };
+  }
+
+  function drawBroadcastChip(info = currentChat()) {
+    const ctx = broadcastContext(info);
+    footerWrap.hidden = !ctx.available;
+    if (!ctx.available) {
+      imagelessPill.hidden = true;
+      return ctx;
+    }
+    const localOnly = composerState.localOnly;
+    const effectiveOn = ctx.on && !localOnly;
+    broadcastBtn.disabled = ctx.disconnected;
+    broadcastBtn.setAttribute('aria-pressed', String(effectiveOn));
+    broadcastBtn.classList.toggle('is-on', effectiveOn);
+    broadcastBtn.classList.toggle('is-local-only', ctx.on && localOnly);
+    const fullText = ctx.on && localOnly ? 'This pane only' : `Send to all ${ctx.count}`;
+    const shortText = ctx.on && localOnly ? 'This pane only' : `All ${ctx.count}`;
+    if (broadcastFull.textContent !== fullText) broadcastFull.textContent = fullText;
+    if (broadcastShort.textContent !== shortText) broadcastShort.textContent = shortText;
+    if (ctx.disconnected) {
+      broadcastBtn.title = `${hostNameOf(info.project)} is disconnected`;
+    } else if (ctx.on && localOnly) {
+      broadcastBtn.title = composerState.localReason || 'Sending to this pane only';
+    } else if (ctx.on) {
+      broadcastBtn.title = `Enter sends to all ${ctx.count} compare panes · ⇧⌘⏎ sends to this pane only · Click to turn off`;
+    } else {
+      broadcastBtn.title = `Send to all ${ctx.count} compare panes · ⇧⌘⏎ for one-shot broadcast`;
+    }
+    broadcastBtn.setAttribute('aria-label', broadcastBtn.title);
+
+    const showImageless = effectiveOn && composerState.hasImages && ctx.imageless.length > 0;
+    imagelessPill.hidden = !showImageless;
+    if (showImageless) {
+      const names = listed(ctx.imageless);
+      const pillText = `${names} can’t read images`;
+      if (imagelessPill.textContent !== pillText) imagelessPill.textContent = pillText;
+      imagelessPill.title = `${names} ${ctx.imageless.length === 1 ? 'doesn’t' : 'don’t'} accept images — remove the image or turn off All ${ctx.count}`;
+    }
+    return ctx;
+  }
+
+  broadcastBtn.addEventListener('click', () => {
+    const info = currentChat();
+    const ctx = broadcastContext(info);
+    if (!ctx.available || ctx.disconnected || !ctx.group) return;
+    setGroupBroadcast(ctx.group, !isBroadcastOn(ctx.group));
+  });
+
+  function peerDisplayName(chatId, info) {
+    const cached = info?.compare?.group ? groupStatusCache.get(info.compare.group)?.data?.peers?.find(p => p.id === chatId) : null;
+    const summary = shell.chatSummary(chatId);
+    return cached?.label || summary?.compare?.label || summary?.title || agentNameOf(cached?.agent || summary?.agent, info?.project);
+  }
+
+  async function submitBroadcast({ text, attachments, sourceChatId }) {
+    const info = currentChat();
+    const ctx = broadcastContext(info);
+    if (!ctx.available || ctx.disconnected || !ctx.group) {
+      throw new Error(ctx.disconnected ? `${hostNameOf(info?.project)} is disconnected.` : 'No active compare peers to send to.');
+    }
+    const images = await toCompareImages(attachments);
+    const query = ctx.connection ? `?connection=${enc(ctx.connection)}` : '';
+    const res = await page.post(`/api/compare/${enc(ctx.group)}/send${query}`, {
+      ...(text ? { text } : {}),
+      ...(images.length ? { images } : {}),
+      sourceChatId: sourceChatId || info.id,
+    });
+    const results = Object.entries(res?.results || {});
+    let sent = 0;
+    let queuedRunning = 0;
+    let queuedPaused = 0;
+    const atLimit = [];
+    const skippedOther = [];
+    const failed = [];
+    for (const [chatId, outcome] of results) {
+      const name = peerDisplayName(chatId, info);
+      if (outcome?.ok && !outcome.queued && !outcome.skipped) {
+        sent += 1;
+      } else if (outcome?.ok && outcome.queued) {
+        if (outcome.reason === 'paused') queuedPaused += 1;
+        else queuedRunning += 1;
+      } else if (outcome?.skipped) {
+        if (outcome.reason === 'limit') atLimit.push(name);
+        else skippedOther.push(name);
+      } else {
+        failed.push(`${name}: ${outcome?.error || 'failed'}`);
+      }
+    }
+    void refreshGroupStatus(ctx.group, ctx.connection, true);
+    if (sent === 0 && queuedRunning === 0 && queuedPaused === 0 && atLimit.length === 0 && skippedOther.length === 0 && failed.length > 0) {
+      throw new Error(failed.join('; '));
+    }
+    const summaryParts = [];
+    if (queuedRunning > 0 || queuedPaused > 0 || atLimit.length > 0 || skippedOther.length > 0 || failed.length > 0) {
+      if (sent > 0) summaryParts.push(`Sent to ${sent}`);
+      if (queuedRunning > 0) summaryParts.push(`queued on ${queuedRunning} running`);
+      if (queuedPaused > 0) summaryParts.push(`queued (${queuedPaused} paused)`);
+      if (atLimit.length > 0) summaryParts.push(`${listed(atLimit)} at usage limit`);
+      if (skippedOther.length > 0) summaryParts.push(`skipped ${listed(skippedOther)}`);
+      if (failed.length > 0) summaryParts.push(failed.join('; '));
+      page.ui.toast(summaryParts.join(' · '), { error: failed.length > 0 || atLimit.length > 0 });
+    }
+    return true;
+  }
+
+  // `workbench.js` mounts before `conversation.js`, so attach to `scopePoly.composer` lazily once ready.
+  function attachComposer() {
+    if (composerAttached || !scopePoly.composer?.setCompareFooter || !scopePoly.composer?.setBroadcastHandler) return false;
+    composerAttached = true;
+    scopePoly.composer.setCompareFooter(footerWrap);
+    scopePoly.composer.setBroadcastHandler({
+      isActive: () => broadcastContext().on,
+      canBroadcast: () => {
+        const ctx = broadcastContext();
+        return ctx.available && !ctx.disconnected;
+      },
+      peerCount: () => broadcastContext().count,
+      imagelessPeers: () => broadcastContext().imageless,
+      onSubmit: submitBroadcast,
+      onStateChange: next => {
+        const changed = next.localOnly !== composerState.localOnly
+          || next.localReason !== composerState.localReason
+          || next.hasImages !== composerState.hasImages
+          || next.editing !== composerState.editing;
+        composerState = next;
+        if (changed) drawBroadcastChip();
+      },
+    });
+    return true;
+  }
 
   keepBtn.addEventListener('click', async () => {
     const info = currentChat();
@@ -951,19 +1542,29 @@ export function mountCompare(scopePoly) {
       : info.last === 'stopped' ? 'Stopped'
       : info.last === 'completed' ? 'Done'
       : 'Ready';
-    const style = info.waitingFor === 'setup' || info.last === 'failed' ? 'color: var(--danger)'
-      : info.waitingFor === 'limit' ? 'color: var(--warn)'
+    const toneClass = info.waitingFor === 'setup' || info.last === 'failed' ? 'compare-status-danger'
+      : info.waitingFor === 'limit' ? 'compare-status-warn'
       : '';
-    statusHost.append(el('span', { ...(style ? { style } : {}) }, word));
+    statusHost.append(el('span', toneClass ? { class: toneClass } : null, word));
+  }
+
+  function syncComposerBroadcast(ctx) {
+    const sig = `${ctx.available}:${ctx.on}:${ctx.count}:${ctx.disconnected}:${ctx.imageless.join(',')}`;
+    if (sig === lastBroadcastSig) return;
+    lastBroadcastSig = sig;
+    scopePoly.composer?.refreshBroadcast?.();
   }
 
   function draw() {
+    attachComposer();
     const info = currentChat();
     if (!info?.compare) {
       banner.hidden = true;
       lastGroup = null;
       wasRunning = false;
       syncKeepState(null);
+      const ctx = drawBroadcastChip(null);
+      syncComposerBroadcast(ctx);
       return;
     }
     banner.hidden = false;
@@ -994,9 +1595,12 @@ export function mountCompare(scopePoly) {
 
     syncKeepState(group);
     drawStatus(info, peerStatus);
+    const ctx = drawBroadcastChip(info);
+    syncComposerBroadcast(ctx);
   }
 
   const entry = {
+    scopePoly,
     group: () => currentChat()?.compare?.group || null,
     draw,
   };
@@ -1009,10 +1613,25 @@ export function mountCompare(scopePoly) {
     }).observe(column);
   }
 
+  // Refresh worktree diff status automatically when files change on disk or are saved in an editor.
+  if (kit && typeof kit.on === 'function') {
+    const onDiskOrSaved = () => {
+      const info = currentChat();
+      if (info?.compare?.mode === 'worktree' && info.compare.group) {
+        scheduleGroupDiffRefresh(info.compare.group, info.project?.connection || null);
+      }
+    };
+    kit.on('disk', onDiskOrSaved);
+    kit.on('saved', onDiskOrSaved);
+  }
+
   scopePoly.on('chat', draw);
   scopePoly.on('route', draw);
+  page.on('connection', draw);
   page.on('summary', summary => {
-    if (summary?.id && summary.id === scopePoly.state.chatId) draw();
+    const info = currentChat();
+    if (summary?.id && (summary.id === scopePoly.state.chatId || info?.compare?.peers?.includes(summary.id))) draw();
   });
+  queueMicrotask(() => { if (attachComposer()) draw(); });
   draw();
 }

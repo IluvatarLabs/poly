@@ -113,6 +113,38 @@ export function open() {
   let more = {};
   let settingsRows = null;
   let filter = null;
+  // Hold async redraws while a pointer press is in flight on the results list so late search/history/issue responses
+  // cannot swap the row between pointerdown and click.
+  let pointerLocked = false;
+  let deferredDraw = false;
+  let deferredKeep = 0;
+  let releaseTimer = null;
+  const releasePointer = () => {
+    if (!pointerLocked) return;
+    clearTimeout(releaseTimer);
+    releaseTimer = setTimeout(() => {
+      releaseTimer = null;
+      pointerLocked = false;
+      if (deferredDraw && isOpen()) {
+        const keep = deferredKeep;
+        deferredDraw = false;
+        deferredKeep = 0;
+        draw(keep);
+      } else {
+        deferredDraw = false;
+        deferredKeep = 0;
+      }
+    }, 0);
+  };
+  list.addEventListener('pointerdown', event => {
+    if (event.button !== 0) return;
+    clearTimeout(releaseTimer);
+    releaseTimer = null;
+    pointerLocked = true;
+  });
+  window.addEventListener('pointerup', releasePointer);
+  window.addEventListener('pointercancel', releasePointer);
+  window.addEventListener('blur', releasePointer);
   // Selected project filter chips for this dialog session (cleared on close).
   const chips = new Set();
   const inFilter = projectId => !chips.size || chips.has(projectId);
@@ -147,6 +179,14 @@ export function open() {
   function close() {
     if (!isOpen()) return;
     clearTimeout(timer);
+    clearTimeout(releaseTimer);
+    releaseTimer = null;
+    pointerLocked = false;
+    deferredDraw = false;
+    deferredKeep = 0;
+    window.removeEventListener('pointerup', releasePointer);
+    window.removeEventListener('pointercancel', releasePointer);
+    window.removeEventListener('blur', releasePointer);
     closeFilter(false);
     dialog.close();
     dialog.remove();
@@ -289,7 +329,19 @@ export function open() {
     return (poly.state.connections || []).filter(connection => connection.state !== 'connected' && (!wanted || wanted.has(connection.id)));
   }
 
-  function draw(keep = 0) {
+  function draw(keep = 0, { force = false } = {}) {
+    if (pointerLocked && !force) {
+      deferredDraw = true;
+      deferredKeep = keep;
+      return;
+    }
+    if (force) {
+      clearTimeout(releaseTimer);
+      releaseTimer = null;
+      pointerLocked = false;
+      deferredDraw = false;
+      deferredKeep = 0;
+    }
     rows = [];
     recentRows = [];
     const typed = field.value.trim();
@@ -346,7 +398,7 @@ export function open() {
         const left = section.items.length - shown;
         if (left > 0) {
           const at = rows.length;
-          parts.push(item({ label: `${left} more`, className: 'palette-more', stay: true, run: () => { more[section.id] = (more[section.id] || 0) + STEP; draw(at); } }));
+          parts.push(item({ label: `${left} more`, className: 'palette-more', stay: true, run: () => { more[section.id] = (more[section.id] || 0) + STEP; draw(at, { force: true }); } }));
         }
       });
       if (!found.length) parts.push(el('p', { class: 'palette-empty' }, 'No matches'));
@@ -392,9 +444,9 @@ export function open() {
     searchError = null;
     more = {};
     const typed = field.value.trim();
-    if (ISSUE.test(typed)) { readIssue(typed); draw(); return; }
+    if (ISSUE.test(typed)) { readIssue(typed); draw(0, { force: true }); return; }
     if (typed && !typed.startsWith('>') && ['All', 'Chats'].includes(scope)) readHistory();
-    draw();
+    draw(0, { force: true });
     if (!typed || typed.startsWith('>')) return;
     const mine = ++ticket;
     timer = setTimeout(() => oneAtATime(mine, async () => {
@@ -531,7 +583,7 @@ export function open() {
   dialog.addEventListener('click', event => { if (event.target === dialog) close(); });
   document.body.append(dialog);
   dialog.showModal();
-  draw();
+  draw(0, { force: true });
   field.focus();
   return true;
 }

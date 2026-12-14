@@ -50,7 +50,7 @@ import { connectionArgs, type ConnectionOptions } from './final-machines/connect
 import { sshControlSocketSupport } from './platform/index.ts';
 import { CHAIN_LIMIT } from './services/mailbox-service.ts';
 import {
-  PolyError, type Connection, type ConnectionState, type ConnectionStatus, type EngineEvent, type MailboxSenderMeta,
+  PolyError, type Connection, type ConnectionLinger, type ConnectionState, type ConnectionStatus, type EngineEvent, type MailboxSenderMeta,
   type RelayReply, type RemoteMailboxRequest, type Remotes, type SettingsPatch,
 } from './contract.ts';
 
@@ -101,6 +101,12 @@ function nodeBuild(uname: string | null): string | null {
 }
 const HEARTBEAT = 5_000;
 const CHECK_TIME = 15_000;
+const DETACH_TIME = 1_500;
+const WAKE_TICK_MS = 2_000;
+const WAKE_JUMP_MS = 4_000;
+const PONG_TIMEOUT_MS = 3_000;
+const UNCACHEABLE_POST = /^\/api\/terminals\/[^/]+\/(?:write|resize)$/;
+const REUSE_REQUEST_ID = /^\/api\/chats\/[^/]+\/(?:send|edit|answer)$/;
 /**
  * Ending a machine: its engine there is given `END_TIME` to end once its input is closed, its `ssh` then `KILL_TIME`
  * after SIGTERM, and `ssh -O exit` `CONTROL_TIME`: 9 s at worst, all machines at once and beside this engine's own
@@ -226,10 +232,11 @@ interface Machine {
   busy: boolean;
   /** The check, the copy or the install now running. */
   step: ChildProcess | null;
-  /** The `ssh` that carries this machine's engine. */
+  /** The `ssh` carrying the thin `remote-bridge.ts` attached to this machine's persistent holder. */
   engine: ChildProcess | null;
   heartbeat: NodeJS.Timeout | null;
-  pending: Map<number, { resolve: (reply: RelayReply) => void; reject: (error: Error) => void }>;
+  pongTimer: NodeJS.Timeout | null;
+  pending: Map<number, { resolve: (reply: RelayReply) => void; reject: (error: Error) => void; method: 'GET' | 'POST'; written: boolean }>;
   /** The answers coming in pieces, by their ids: a file's bytes as a stream, JSON gathered whole. */
   streams: Map<number, PassThrough | { chunks: Buffer[]; done: (error: Error | null) => void }>;
   next: number;
@@ -239,6 +246,11 @@ interface Machine {
   mastered: boolean;
   /** Its home folder, as the last check read it; the copies to and from it now running. */
   home: string | null; transfers: Set<ChildProcess>;
+  /** Remote holder session resume tracking (`bootId`, last seen `eventId`) and host metadata. */
+  bootId: string | null;
+  lastEventId: number;
+  linger: ConnectionLinger | null;
+  upgradePending: boolean;
 }
 
 // Answers that can name a chat or a terminal this engine has not heard of: the project list, a project's chats and a
@@ -284,19 +296,29 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
   // `lastChats`), a removed connection's too, so that every chat the list shows is placed, after Undo as before.
   const chats = new Map<string, string>();
   const terminals = new Map<string, string>();
+  const terminalChats = new Map<string, string>();
+  const compareGroups = new Map<string, string>();
   const listeners = new Set<(event: EngineEvent) => void>();
   let mailboxHandler: ((connectionId: string, request: RemoteMailboxRequest) => Promise<unknown>) | null = null;
   let fields: SettingsPatch | null = null;
   let version: string | null = null;
   let closed = false;
+  let pingSeq = 0;
 
   function emit(event: EngineEvent): void {
     for (const listener of [...listeners]) {
       try { listener(event); } catch (error) { console.error('A Poly listener failed:', error); }
     }
   }
-  const status = (m: Machine): ConnectionStatus =>
-    ({ ...m.conn, state: m.state, line: m.line, details: m.details, signIn: signIn(m.conn) });
+  const status = (m: Machine): ConnectionStatus => ({
+    ...m.conn,
+    state: m.state,
+    line: m.line,
+    details: m.details,
+    signIn: signIn(m.conn),
+    ...(m.linger !== null ? { linger: m.linger } : {}),
+    ...(m.upgradePending ? { upgradePending: true } : {}),
+  });
   const changed = (m: Machine) => emit({ type: 'connection', status: status(m) });
   function set(m: Machine, state: ConnectionState, line: string | null = null, details: string | null = null): void {
     if (m.state === state && m.line === line && m.details === details) return;
@@ -317,8 +339,8 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
   function machine(conn: Connection): Machine {
     return {
       conn: { ...conn }, state: 'off', line: null, details: null, held: false, attempts: 0, signInAttempts: 0, readyAt: 0, timer: null, turn: 0,
-      busy: false, step: null, engine: null, heartbeat: null, pending: new Map(), streams: new Map(), next: 0, running: new Set(), mastered: false,
-      home: null, transfers: new Set(),
+      busy: false, step: null, engine: null, heartbeat: null, pongTimer: null, pending: new Map(), streams: new Map(), next: 0, running: new Set(), mastered: false,
+      home: null, transfers: new Set(), bootId: null, lastEventId: 0, linger: null, upgradePending: false,
     };
   }
 
@@ -366,38 +388,141 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
     if (m.heartbeat) clearInterval(m.heartbeat);
     m.heartbeat = null;
   }
+  function clearPongTimer(m: Machine): void {
+    if (m.pongTimer) clearTimeout(m.pongTimer);
+    m.pongTimer = null;
+  }
   function refusePending(m: Machine): void {
-    const error = notConnected(m);
-    for (const { reject } of m.pending.values()) reject(error);
+    const unavailable = notConnected(m);
+    for (const entry of m.pending.values()) {
+      if (entry.method === 'POST' && entry.written) {
+        entry.reject(new PolyError('uncertain', `The connection to ${m.conn.name} dropped before Poly received the answer. Retry to safely check or resend.`));
+      } else {
+        entry.reject(unavailable);
+      }
+    }
     m.pending.clear();
     // An answer cut off with its link fails where it is read, never ends as if it were whole.
     const streams = [...m.streams.values()];
     m.streams.clear();
-    for (const stream of streams) if (stream instanceof PassThrough) stream.destroy(error); else stream.done(error);
+    for (const stream of streams) if (stream instanceof PassThrough) stream.destroy(unavailable); else stream.done(unavailable);
   }
 
-  /** Ends the machine's engine (its input closed, then waited for), then its control master. */
-  async function end(m: Machine): Promise<void> {
+  function execSsh(ssh: string, args: string[], timeoutMs: number): Promise<{ code: number | null; out: string }> {
+    return new Promise(resolve => {
+      execFile(ssh, args, { timeout: timeoutMs, encoding: 'utf8' }, (error, stdout) => {
+        const code = !error ? 0 : typeof error.code === 'number' ? error.code : null;
+        resolve({ code, out: String(stdout ?? '') });
+      });
+    });
+  }
+
+  /**
+   * Detects and retires a dead/wedged shared OpenSSH ControlMaster socket before reconnecting (Herdr 5-step flow):
+   * 1) `ssh -G` resolves the concrete `ControlPath`; 2) verify it lives inside Poly's mode-0700 `sshDir`;
+   * 3) hardlink the socket inode into a private `0700` pin directory; 4) probe the master through the pin alias;
+   * 5) if the master probe fails and a fresh non-multiplexed probe succeeds (same inode), stop the dead master.
+   */
+  async function retireDeadMaster(m: Machine, ssh: string): Promise<void> {
+    if (!sshControl.supported || !sshDir || !controlPath) return;
+    let dirReal: string;
+    try { dirReal = fs.realpathSync(sshDir); } catch { return; }
+    const resolved = await execSsh(ssh, [...connectionArgs(m.conn), ...SSH_OPTIONS, '-G', '--', m.conn.host], CONTROL_TIME);
+    if (resolved.code !== 0) return;
+    const sockPath = lines(resolved.out).find(line => line.startsWith('controlpath '))?.slice('controlpath '.length).trim();
+    if (!sockPath || sockPath === 'none') return;
+    let origStat: fs.Stats;
+    try {
+      origStat = fs.lstatSync(sockPath);
+      if (!origStat.isSocket()) return;
+      if (fs.realpathSync(path.dirname(sockPath)) !== dirReal) return;
+    } catch {
+      return;
+    }
+
+    let pinDir: string;
+    try {
+      pinDir = fs.mkdtempSync(path.join(sshDir, '.pin-'));
+      fs.chmodSync(pinDir, 0o700);
+    } catch {
+      return;
+    }
+    const pinPath = path.join(pinDir, 's');
+    try {
+      fs.linkSync(sockPath, pinPath);
+      const sameInode = (): boolean => {
+        try {
+          const cur = fs.lstatSync(sockPath);
+          return cur.isSocket() && cur.dev === origStat.dev && cur.ino === origStat.ino;
+        } catch {
+          return false;
+        }
+      };
+      const masterProbe = await execSsh(ssh, [
+        ...connectionArgs(m.conn), '-S', pinPath, '-o', 'ControlMaster=no', '-o', 'ProxyCommand=false',
+        '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ClearAllForwardings=yes', '-T', '--', m.conn.host, 'exit',
+      ], CHECK_TIME);
+      if (masterProbe.code === 0 || !sameInode()) return;
+
+      const freshProbe = await execSsh(ssh, [
+        ...connectionArgs(m.conn), '-o', 'ControlPath=none', '-o', 'ControlMaster=no',
+        '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ClearAllForwardings=yes', '-T', '--', m.conn.host, 'exit',
+      ], CHECK_TIME);
+      if (freshProbe.code !== 0 || !sameInode()) return;
+
+      await execSsh(ssh, [
+        ...connectionArgs(m.conn), '-S', pinPath, '-o', 'ControlMaster=no', '-O', 'stop', '--', m.conn.host,
+      ], CONTROL_TIME);
+    } catch {
+      /* Socket disappeared or changed concurrently; proceed with normal connect. */
+    } finally {
+      fs.rmSync(pinDir, { recursive: true, force: true });
+    }
+  }
+
+  /**
+   * Detaches the SSH bridge (leaving the persistent remote holder alive) or, when `stop` is true, sends
+   * `{"control":"shutdown"}` first so the remote holder stops its running work cleanly, then exits the control master.
+   */
+  async function end(m: Machine, { stop = false }: { stop?: boolean } = {}): Promise<void> {
     m.turn++;
     m.busy = false;
     if (m.timer) clearTimeout(m.timer);
     m.timer = null;
     stopHeartbeat(m);
+    clearPongTimer(m);
     const step = m.step;
     step?.kill('SIGTERM');
     m.step = null;
     for (const copy of m.transfers) copy.kill('SIGTERM');
     refusePending(m);
     m.running.clear();
+    if (stop) {
+      m.bootId = null;
+      m.lastEventId = 0;
+      m.linger = null;
+      m.upgradePending = false;
+    }
     const child = m.engine;
     m.engine = null;
     if (child && child.exitCode === null && child.signalCode === null) {
       const gone = new Promise<void>(resolve => child.once('close', () => resolve()));
-      child.stdin?.end();
       const wait = (time: number) => new Promise<boolean>(resolve => { const timer = setTimeout(() => resolve(false), time); void gone.then(() => { clearTimeout(timer); resolve(true); }); });
-      if (!await wait(END_TIME)) {
-        child.kill('SIGTERM');
-        await wait(KILL_TIME);
+      if (stop) {
+        if (child.stdin?.writable) {
+          try { child.stdin.write('{"control":"shutdown"}\n'); } catch { /* ignore */ }
+        }
+        if (!await wait(END_TIME)) {
+          child.stdin?.end();
+          child.kill('SIGTERM');
+          await wait(KILL_TIME);
+        }
+      } else {
+        child.stdin?.end();
+        if (!await wait(DETACH_TIME)) {
+          child.kill('SIGTERM');
+          await wait(KILL_TIME);
+        }
       }
     }
     // The `ssh` ended above is waited for, as Zed waits for the one it kills (`crates/remote/src/transport/ssh.rs:434-435`):
@@ -408,9 +533,9 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
     }
     await exitMaster(m);
   }
-  function ending(m: Machine): void {
+  function ending(m: Machine, stop = false): void {
     const id = m.conn.id;
-    const done: Promise<void> = end(m).catch(error => console.error(`[${m.conn.name}] Ending its connection failed:`, error))
+    const done: Promise<void> = end(m, { stop }).catch(error => console.error(`[${m.conn.name}] Ending its connection failed:`, error))
       .finally(() => { if (endings.get(id) === done) endings.delete(id); });
     endings.set(id, done);
   }
@@ -463,6 +588,11 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
       }
       // Made again at each connect: the system may clear `/tmp`, and OpenSSH cannot listen in a folder that is gone.
       if (sshDir) sshControl.validateDir(sshDir, uid);
+      // Retire any dead shared SSH master socket (e.g. after laptop sleep or network switch) before probing.
+      if (sshControl.supported) {
+        await retireDeadMaster(m, ssh);
+        if (stale()) return;
+      }
       // Taken at the first connect, which for a connection kept on is the engine's start: so no Mac with no connection
       // reads its files for it, and the files copied are the ones the version names.
       version ??= engineVersion();
@@ -526,7 +656,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
         if (install.code === 255 && !install.out) return unreached(m, install);
         if (install.code !== 0) return set(m, 'install-failed', null, tail(install.all));
       }
-      await start(m, ssh, `~/.poly/node/${name}/bin/node`, `${folder}/server/stdio.ts`);
+      await start(m, ssh, `~/.poly/node/${name}/bin/node`, `${folder}/server/remote-bridge.ts`, version);
     } catch (error) {
       if (!stale()) set(m, 'cannot-connect', (error as Error).message, null);
     } finally {
@@ -535,20 +665,30 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
   }
 
   /**
-   * Runs the remote engine on `ssh`'s input and output with Poly's Node.js named by path (`node`), so the `PATH` it
-   * hands on is the login shell's; resolves once it is ready or has gone.
+   * Starts the thin remote bridge on `ssh`'s input and output with Poly's Node.js named by path (`node`), sends the
+   * resume `hello` immediately, and resolves once the holder answers `ready` or the link closes.
    */
-  function start(m: Machine, ssh: string, node: string, script: string): Promise<void> {
+  function start(m: Machine, ssh: string, node: string, script: string, engineVer: string): Promise<void> {
     return new Promise(resolve => {
       const name = m.conn.name;
-      const child = spawn(ssh, [...connectionArgs(m.conn), ...SSH_OPTIONS, '--', m.conn.host, login(`exec ${node} ${script} --remote ${quote(m.conn.id)}`)], { stdio: ['pipe', 'pipe', 'pipe'] });
+      const child = spawn(
+        ssh,
+        [...connectionArgs(m.conn), ...SSH_OPTIONS, '--', m.conn.host, login(`exec ${node} ${script} --remote ${quote(m.conn.id)} --version ${quote(engineVer)}`)],
+        { stdio: ['pipe', 'pipe', 'pipe'] },
+      );
       m.engine = child;
       m.mastered = true;
       let ready = false;
+      let refusedInUse = false;
       let said = '';
-      // A write after the engine there has gone fails; its end is heard on `close`.
+      // A write after the bridge there has gone fails; its end is heard on `close`.
       child.stdin.on('error', () => {});
+      // Immediately send bridge resume hello so the remote holder can replay missed events or attach cleanly.
+      try {
+        child.stdin.write(`${JSON.stringify({ hello: 1, lastBootId: m.bootId, lastEventId: m.lastEventId })}\n`);
+      } catch { /* handled on close */ }
       eachLine(child.stdout, line => {
+        if (m.engine === child) clearPongTimer(m);
         let message: Record<string, unknown>;
         try {
           message = JSON.parse(line);
@@ -558,11 +698,51 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
           return;
         }
         if (m.engine !== child) return;
+        if ('pong' in message) return;
         if (typeof message.event === 'string') {
+          if (typeof message.eventId === 'number' && Number.isInteger(message.eventId)) {
+            m.lastEventId = message.eventId;
+          }
           if (message.event === 'ready') {
             ready = true;
+            let info: Record<string, unknown> = {};
+            try { info = JSON.parse(String(message.data ?? '{}')) as Record<string, unknown>; } catch { info = {}; }
+            const nextBootId = typeof info.bootId === 'string' && info.bootId ? info.bootId : null;
+            const nextEventId = typeof info.eventId === 'number' && Number.isInteger(info.eventId) ? info.eventId : null;
+            const replayed = typeof info.replayed === 'number' ? info.replayed : 0;
+            const missed = info.missed === true;
+            const sameBoot = Boolean(nextBootId && nextBootId === m.bootId);
+            if (nextBootId) m.bootId = nextBootId;
+            if (nextEventId !== null && (!sameBoot || missed || replayed === 0)) m.lastEventId = nextEventId;
+            m.linger = info.linger && typeof info.linger === 'object' ? info.linger as ConnectionLinger : null;
+            m.upgradePending = info.upgradePending === true;
             connected(m);
+            if (missed) {
+              for (const [termId, connId] of terminals) {
+                if (connId === m.conn.id) {
+                  emit({ type: 'terminal-reset', id: termId, chat: terminalChats.get(termId) ?? '', seq: 0 });
+                }
+              }
+              emit({ type: 'index' });
+            }
             resolve();
+            return;
+          }
+          if (message.event === 'refused') {
+            try {
+              const info = JSON.parse(String(message.data ?? '{}')) as { code?: unknown; message?: unknown };
+              if (info.code === 'in-use') refusedInUse = true;
+              if (typeof info.message === 'string') said = `${said}${info.message}\n`.slice(-KEPT);
+            } catch { /* ignore */ }
+            return;
+          }
+          if (message.event === 'host-info') {
+            try {
+              const info = JSON.parse(String(message.data ?? '{}')) as { linger?: ConnectionLinger | null; upgradePending?: boolean };
+              if ('linger' in info) m.linger = info.linger ?? null;
+              if (typeof info.upgradePending === 'boolean') m.upgradePending = info.upgradePending;
+              changed(m);
+            } catch { /* ignore */ }
             return;
           }
           let event: EngineEvent;
@@ -588,13 +768,11 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
         if (m.engine !== child) return;
         m.engine = null;
         stopHeartbeat(m);
+        clearPongTimer(m);
         refusePending(m);
         m.running.clear();
         if (ready) return dropped(m);
-        // Its lock held there by a Poly that is not one whose Mac is gone (that one the engine there ends itself,
-        // `src/lock.ts` `endStaleHolder`): Poly on another computer, or one run on that machine. It is tried again by
-        // itself on the ladder, as after a drop, so this Mac connects once that one lets go, with no step of the person's.
-        if (said.includes('Another Poly is using')) {
+        if (refusedInUse || said.includes('Another Poly is using')) {
           set(m, m.held ? 'reconnecting' : 'in-use', null, tail(said));
           retry(m);
           return;
@@ -605,6 +783,52 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
       child.on('close', code => close(code));
     });
   }
+
+  /**
+   * 2 s wall-clock jump watch (detecting macOS/laptop sleep/wake): pings every connected bridge with a 3 s pong
+   * watchdog so dead half-open SSH sessions reconnect immediately (running `retireDeadMaster`), and wakes up machines
+   * sitting on reconnect backoff (except `sign-in`) within ≤ 2 s.
+   */
+  let lastWakeTick = Date.now();
+  function onWake(): void {
+    if (closed) return;
+    for (const m of machines.values()) {
+      if (m.state === 'connected' && m.engine) {
+        if (m.pongTimer) continue;
+        const deadChild = m.engine;
+        const seq = ++pingSeq;
+        try { deadChild.stdin?.write(`${JSON.stringify({ ping: seq })}\n`); } catch { /* timer handles disconnect */ }
+        m.pongTimer = setTimeout(() => {
+          m.pongTimer = null;
+          if (closed || !m.conn.on || m.engine !== deadChild) return;
+          m.engine = null;
+          stopHeartbeat(m);
+          refusePending(m);
+          m.running.clear();
+          try { deadChild.kill('SIGKILL'); } catch { /* already gone */ }
+          m.attempts = 0;
+          set(m, 'reconnecting');
+          void attempt(m, 'reconnecting');
+        }, PONG_TIMEOUT_MS);
+        m.pongTimer.unref();
+      } else if (m.conn.on && m.timer && m.state !== 'sign-in' && !m.busy && !m.engine) {
+        clearTimeout(m.timer);
+        m.attempts = 0;
+        const delay = 250 + Math.floor(Math.random() * 500);
+        m.timer = setTimeout(() => { m.timer = null; void attempt(m, null); }, delay);
+        m.timer.unref();
+      }
+    }
+  }
+  const wakeWatch = options.remote === null
+    ? setInterval(() => {
+        const now = Date.now();
+        const jumped = now - lastWakeTick > WAKE_JUMP_MS;
+        lastWakeTick = now;
+        if (jumped) onWake();
+      }, WAKE_TICK_MS)
+    : null;
+  wakeWatch?.unref();
 
   /** Ready there: the user's settings first, then the 5 s heartbeat line, then Connected. */
   function connected(m: Machine): void {
@@ -686,10 +910,37 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
   }
 
   function send(m: Machine, request: { method: 'GET' | 'POST'; path: string; body?: string; range?: string }): Promise<RelayReply> {
+    const stdin = m.engine?.stdin;
+    if (!stdin || stdin.destroyed || !stdin.writable) return Promise.reject(notConnected(m));
     const id = ++m.next;
+    const pathname = request.path.split('?')[0];
+    let cmdId: string | undefined;
+    if (request.method === 'POST' && !UNCACHEABLE_POST.test(pathname)) {
+      if (REUSE_REQUEST_ID.test(pathname) && typeof request.body === 'string' && request.body) {
+        try {
+          const parsed = JSON.parse(request.body) as { requestId?: unknown };
+          if (typeof parsed?.requestId === 'string' && parsed.requestId) cmdId = parsed.requestId;
+        } catch { /* fallback to generated cmdId */ }
+      }
+      cmdId ??= randomUUID();
+    }
     return new Promise<RelayReply>((resolve, reject) => {
-      m.pending.set(id, { resolve, reject });
-      m.engine!.stdin!.write(`${JSON.stringify({ id, method: request.method, path: request.path, ...(request.body !== undefined ? { body: request.body } : {}), ...(request.range !== undefined ? { range: request.range } : {}) })}\n`);
+      const entry = { resolve, reject, method: request.method, written: false };
+      m.pending.set(id, entry);
+      try {
+        stdin.write(`${JSON.stringify({
+          id,
+          method: request.method,
+          path: request.path,
+          ...(request.body !== undefined ? { body: request.body } : {}),
+          ...(request.range !== undefined ? { range: request.range } : {}),
+          ...(cmdId ? { cmdId } : {}),
+        })}\n`);
+        entry.written = true;
+      } catch {
+        m.pending.delete(id);
+        reject(notConnected(m));
+      }
     }).then(reply => {
       const where = request.path.split('?')[0];
       if (typeof reply.body === 'string' && reply.status < 300 && reply.type.startsWith('application/json') && NAMING.test(where)) {
@@ -700,6 +951,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
   }
 
   function giveSettings(m: Machine): void {
+    if (!fields) return;
     send(m, { method: 'POST', path: '/api/settings', body: JSON.stringify(fields) })
       .then(reply => { if (reply.status >= 300) console.error(`[${m.conn.name}] Its engine did not take the settings: ${String(reply.body).slice(0, 300)}`); })
       .catch(() => { /* The link went: they are given again at the next connect. */ });
@@ -768,6 +1020,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
     const id = m.conn.id;
     if (typeof item.id === 'string' && typeof item.chat === 'string' && typeof item.cols === 'number') {
       terminals.set(item.id, id);
+      terminalChats.set(item.id, item.chat);
       chats.set(item.chat, id);
     } else if (typeof item.id === 'string' && typeof item.project === 'string') {
       chats.set(item.id, id);
@@ -775,6 +1028,13 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
       else if (item.status === 'idle') m.running.delete(item.id);
     } else if (typeof item.chat === 'string' && typeof item.project === 'string') {
       chats.set(item.chat, id);
+    }
+    if (item.compare && typeof item.compare === 'object' && !Array.isArray(item.compare)) {
+      const group = (item.compare as Record<string, unknown>).group;
+      if (typeof group === 'string' && group) compareGroups.set(group, id);
+    }
+    if (typeof item.group === 'string' && item.group && (Array.isArray(item.chats) || Array.isArray(item.peers))) {
+      compareGroups.set(item.group, id);
     }
     if (Array.isArray(item.chats)) learn(m, item.chats, depth + 1);
   }
@@ -786,6 +1046,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
     if (event.type === 'chat' || event.type === 'terminals' || event.type === 'terminal-wait') chats.set(event.chat, id);
     else if (event.type === 'terminal' || event.type === 'terminal-reset') {
       terminals.set(event.id, id);
+      terminalChats.set(event.id, event.chat);
       chats.set(event.chat, id);
     } else if (event.type === 'summary') learn(m, event.summary, 0);
     emit(event.type === 'usage' || event.type === 'agent-lists' ? { ...event, connection: id } : event);
@@ -795,14 +1056,15 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
     // An engine that runs as another machine's has no machines of its own to list.
     list: () => options.remote !== null ? [] : order.flatMap(id => { const m = machines.get(id); return m ? [status(m)] : []; }),
 
-    update(connections) {
+    update(connections, updateOptions) {
       if (closed) return;
+      const stopIds = updateOptions?.stop;
       order = connections.map(conn => conn.id);
       const kept = new Set(order);
       for (const [id, m] of machines) {
         if (kept.has(id)) continue;
         machines.delete(id);
-        ending(m);
+        ending(m, stopIds?.has(id) === true);
       }
       for (const conn of connections) {
         const m = machines.get(conn.id);
@@ -819,13 +1081,21 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
         m.conn = { ...conn };
         if (options.remote !== null) continue;
         if (was.on && !conn.on) {
-          ending(m);
+          ending(m, stopIds?.has(conn.id) === true);
           m.held = false;
           m.attempts = 0;
           m.signInAttempts = 0;
+          m.linger = null;
+          m.upgradePending = false;
           set(m, 'off');
         } else if (conn.on && (!was.on || was.host !== conn.host || (was.port ?? null) !== (conn.port ?? null) || (was.identityFile ?? null) !== (conn.identityFile ?? null))) {
-          if (was.on) ending(m);
+          if (was.on) {
+            ending(m, false);
+            m.bootId = null;
+            m.lastEventId = 0;
+            m.linger = null;
+            m.upgradePending = false;
+          }
           m.held = false;
           m.attempts = 0;
           m.signInAttempts = 0;
@@ -846,7 +1116,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
     },
 
     settings(given) {
-      fields = given;
+      fields = structuredClone(given);
       for (const m of machines.values()) if (m.state === 'connected' && m.engine) giveSettings(m);
     },
 
@@ -857,8 +1127,11 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
       return send(m, request);
     },
 
-    machineOf({ chat, terminal }) {
-      return (terminal ? terminals.get(terminal) : undefined) ?? (chat ? chats.get(chat) : undefined) ?? null;
+    machineOf({ chat, terminal, group }) {
+      return (terminal ? terminals.get(terminal) : undefined)
+        ?? (chat ? chats.get(chat) : undefined)
+        ?? (group ? compareGroups.get(group) : undefined)
+        ?? null;
     },
 
     turns: () => [...machines.values()].reduce((count, m) => count + (m.state === 'connected' ? m.running.size : 0), 0),
@@ -909,9 +1182,10 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
 
     async close() {
       closed = true;
-      // One being ended already (turned off) is waited for, not ended twice.
+      if (wakeWatch) clearInterval(wakeWatch);
+      // Detach bridges cleanly on Poly Quit without shutting down remote holders; wait for any already-ending machines.
       const all = [...machines.values()].filter(m => !endings.has(m.conn.id));
-      await Promise.all([...all.map(m => end(m).catch(error => console.error(`[${m.conn.name}] Ending its connection failed:`, error))), ...endings.values()]);
+      await Promise.all([...all.map(m => end(m, { stop: false }).catch(error => console.error(`[${m.conn.name}] Ending its connection failed:`, error))), ...endings.values()]);
     },
   };
 }

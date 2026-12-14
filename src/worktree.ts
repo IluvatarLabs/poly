@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PolyError, type Worktree, type WorktreeRecovery, type WorktreeStart } from './contract.ts';
-import { gitIn, ownGh, ownGit, refusal, type GitResult } from './git.ts';
+import { filterOverrides, gitIn, ownGh, ownGit, refusal, type GitResult } from './git.ts';
 import { moveToTrash } from '../server/explorer.ts';
 
 const out = (result: { stdout: Buffer }) => result.stdout.toString('utf8').trim();
@@ -779,15 +779,552 @@ export async function restoreRecoveredWorktree(recovery: WorktreeRecovery, folde
  * Where a folder's own `.git` keeps its Git files: the `.git` folder, or the folder a `.git` file names (a linked
  * worktree's, a submodule's); null where the folder holds no `.git` of its own. One small file read, no process.
  */
-export async function reviewWorktreeInfo(folder: string): Promise<{ repository: string; branch: string | null }> {
+export async function reviewWorktreeInfo(folder: string): Promise<{ repository: string; branch: string | null; locked: boolean }> {
   const run = gitIn(folder);
   const listed = await run(['worktree', 'list', '--porcelain', '-z']);
   if (listed.status !== 0) throw refusal(listed);
-  const repository = listed.stdout.toString('utf8').split('\0').find(field => field.startsWith('worktree '))?.slice(9);
+  const fields = listed.stdout.toString('utf8').split('\0');
+  let repository: string | null = null;
+  let locked = false;
+  const realFolder = (() => { try { return fs.realpathSync.native(folder); } catch { return path.resolve(folder); } })();
+  let currentMatches = false;
+  for (const field of fields) {
+    if (!field) { currentMatches = false; continue; }
+    if (field.startsWith('worktree ')) {
+      const top = field.slice('worktree '.length);
+      if (repository === null) repository = top;
+      const realTop = (() => { try { return fs.realpathSync.native(top); } catch { return path.resolve(top); } })();
+      currentMatches = realTop === realFolder;
+    } else if (currentMatches && (field === 'locked' || field.startsWith('locked '))) {
+      locked = true;
+    }
+  }
   if (!repository) throw conflict('Git did not identify the repository for this worktree.');
   const branch = await run(['symbolic-ref', '--quiet', '--short', 'HEAD']);
   if (branch.status !== 0 && branch.status !== 1) throw refusal(branch);
-  return { repository, branch: branch.status === 0 ? out(branch) : null };
+  return { repository, branch: branch.status === 0 ? out(branch) : null, locked };
+}
+
+// ---- Managed worktree status, squash-merge detection, and cross-worktree conflict analysis ----------------------------
+
+export interface ReviewWorktreeAnalysisInput {
+  id: string;
+  path: string;
+  repository: string;
+  name: string;
+}
+export interface ReviewWorktreeConflict {
+  withId: string;
+  withName: string;
+  files: string[];
+}
+export interface ReviewWorktreeAnalysis {
+  uncommitted?: number;
+  merged?: boolean;
+  conflicts?: ReviewWorktreeConflict[];
+}
+
+const REVIEW_BASE_COMMITS = 24;
+const REVIEW_CONFLICT_PAIRS = 24;
+const REVIEW_SNAP_MAX_BYTES = 1024 * 1024;
+const REVIEW_SNAP_MAX_UNTRACKED = 500;
+const REVIEW_GIT_TIMEOUT = 10_000;
+const REVIEW_GIT_CONCURRENCY = 4;
+const UNMERGED_CODES = new Set(['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU']);
+const REFLOG_WORK = /^(?:commit(?:\s*\([^)]*\))?|merge\b|cherry-pick\b|revert\b|rebase\s*\(finish\))/i;
+const READONLY_ARGS = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false'];
+const READONLY_ENV: Record<string, string> = {
+  GIT_OPTIONAL_LOCKS: '0',
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_CONFIG_GLOBAL: '/dev/null',
+};
+
+type AnalysisGit = (
+  folder: string,
+  args: string[],
+  options?: { env?: Record<string, string>; input?: string; whole?: boolean; extra?: string[] },
+) => Promise<GitResult>;
+
+/**
+ * Lightweight read-only Git runner with bounded concurrency for bulk worktree analysis so Settings › Worktrees
+ * never starves `gitIn(repository)`'s serial interactive read queue used by the Changes/Git panel.
+ */
+function createAnalysisGit(concurrency = REVIEW_GIT_CONCURRENCY): AnalysisGit {
+  let active = 0;
+  const queue: (() => void)[] = [];
+  const acquire = () => new Promise<void>(resolve => {
+    if (active < concurrency) { active += 1; resolve(); }
+    else queue.push(() => { active += 1; resolve(); });
+  });
+  const release = () => {
+    active -= 1;
+    const next = queue.shift();
+    if (next) next();
+  };
+  return async (folder, args, { env = {}, input, whole = false, extra = [] } = {}) => {
+    await acquire();
+    try {
+      return await ownGit(folder, [...READONLY_ARGS, ...extra, ...args], REVIEW_GIT_TIMEOUT, {
+        env: { ...READONLY_ENV, ...env },
+        whole,
+        input,
+      });
+    } finally {
+      release();
+    }
+  };
+}
+
+const defaultAnalysisGit: AnalysisGit = createAnalysisGit();
+
+interface ScratchObjectStore {
+  dir: string;
+  objects: string;
+  env: Record<string, string>;
+  cleanup: () => void;
+}
+
+function formatAlternateObjectDirs(commonObjects: string, existing = process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES): string {
+  const quoted = commonObjects.includes(path.delimiter) || commonObjects.includes('"')
+    ? `"${commonObjects.replace(/(["\\])/g, '\\$1')}"`
+    : commonObjects;
+  return existing ? `${quoted}${path.delimiter}${existing}` : quoted;
+}
+
+/**
+ * Opens an isolated temporary object directory backed by the repository's real `.git/objects` via
+ * `GIT_ALTERNATE_OBJECT_DIRECTORIES` so `merge-tree --write-tree` and temporary conflict snapshots never write
+ * loose objects into the user's real repository.
+ */
+async function openScratchObjectStore(repository: string, runGit: AnalysisGit): Promise<ScratchObjectStore | null> {
+  const commonRes = await runGit(repository, ['rev-parse', '--git-common-dir']);
+  if (commonRes.status !== 0) return null;
+  const raw = out(commonRes);
+  if (!raw) return null;
+  let commonDir = path.resolve(repository, raw);
+  try { commonDir = fs.realpathSync.native(commonDir); } catch { /* Keep resolved. */ }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'poly-wt-obj-'));
+  const objects = path.join(dir, 'objects');
+  fs.mkdirSync(objects, { recursive: true });
+  const env: Record<string, string> = {
+    GIT_OBJECT_DIRECTORY: objects,
+    GIT_ALTERNATE_OBJECT_DIRECTORIES: formatAlternateObjectDirs(path.join(commonDir, 'objects')),
+  };
+  return {
+    dir,
+    objects,
+    env,
+    cleanup: () => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* Best effort. */ } },
+  };
+}
+
+/**
+ * Resolves the repository's primary/base branch commit in priority order:
+ * `origin/HEAD`, `main`, `master`, `init.defaultBranch`, `trunk`, `develop` (comparing local vs `origin/<name>`
+ * and preferring whichever is ahead). Returns `null` when no default/base ref exists — never falls back to an
+ * arbitrary feature branch checked out at primary `HEAD`.
+ */
+async function resolveBaseCommit(repository: string, runGit: AnalysisGit = defaultAnalysisGit): Promise<string | null> {
+  const verify = async (ref: string): Promise<string | null> => {
+    const res = await runGit(repository, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]);
+    return res.status === 0 ? out(res) || null : null;
+  };
+  const resolvePair = async (name: string): Promise<string | null> => {
+    const [localSha, remoteSha] = await Promise.all([
+      verify(`refs/heads/${name}`),
+      verify(`refs/remotes/origin/${name}`),
+    ]);
+    if (localSha && remoteSha) {
+      if (localSha === remoteSha) return localSha;
+      const remoteAhead = await runGit(repository, ['merge-base', '--is-ancestor', localSha, remoteSha]);
+      return remoteAhead.status === 0 ? remoteSha : localSha;
+    }
+    return localSha ?? remoteSha;
+  };
+  const seen = new Set<string>();
+  const tryBranch = async (name: string | null): Promise<string | null> => {
+    if (!name || seen.has(name) || name.startsWith('-') || /[\s\0]/.test(name)) return null;
+    seen.add(name);
+    return resolvePair(name);
+  };
+  const originHead = await runGit(repository, ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD']);
+  if (originHead.status === 0) {
+    const ref = out(originHead);
+    const name = ref.startsWith('refs/remotes/origin/') ? ref.slice('refs/remotes/origin/'.length) : null;
+    const sha = await tryBranch(name);
+    if (sha) return sha;
+  }
+  for (const name of ['main', 'master']) {
+    const sha = await tryBranch(name);
+    if (sha) return sha;
+  }
+  const initBranch = await ownGit(repository, [...READONLY_ARGS, 'config', '--get', 'init.defaultBranch'], REVIEW_GIT_TIMEOUT, {
+    env: { GIT_OPTIONAL_LOCKS: '0' },
+  });
+  if (initBranch.status === 0) {
+    const sha = await tryBranch(out(initBranch));
+    if (sha) return sha;
+  }
+  for (const name of ['trunk', 'develop']) {
+    const sha = await tryBranch(name);
+    if (sha) return sha;
+  }
+  return null;
+}
+
+/**
+ * Whether `head` lies on `base`'s first-parent chain (e.g. a worktree started at an older commit of `main`).
+ * Fails closed (returns `true`) on git errors, overflow, empty output, or hitting `--max-count=1000` without
+ * finding `head`, so uncertain ancestry never produces a false `merged: true`.
+ */
+async function isFirstParentAncestor(
+  repository: string,
+  head: string,
+  base: string,
+  runGit: AnalysisGit = defaultAnalysisGit,
+): Promise<boolean> {
+  if (head === base) return true;
+  const parent = await runGit(repository, ['rev-parse', '--verify', '--quiet', `${head}^1`]);
+  if (parent.status !== 0 && parent.status !== 1) return true;
+  const args = ['rev-list', '--first-parent', '--max-count=1000', base];
+  if (parent.status === 0 && out(parent)) args.push(`^${out(parent)}`);
+  const walk = await runGit(repository, args);
+  if (walk.status !== 0 || walk.overflow) return true;
+  const lines = out(walk).split('\n').filter(Boolean);
+  if (!lines.length) return true;
+  if (lines.includes(head)) return true;
+  if (lines.length >= 1000) return true;
+  return false;
+}
+
+/**
+ * Checks whether `head` has already landed in `base`, covering regular/fast-forward merges (`merge-base --is-ancestor`)
+ * and squash/rebase merges (via `git merge-tree --write-tree` against `<base>` first, then up to 23 older first-parent
+ * commits of `base` batched in one `--stdin` call inside an isolated scratch object directory).
+ * For an ancestor `head`, marks merged only if `head` is cleanly off `base`'s first-parent line (non-FF merge commit)
+ * or if the worktree's HEAD reflog records actual work (`commit`/`merge`/`cherry-pick`/`revert`/`rebase (finish)`) on
+ * a commit differing from the worktree's initial checkout commit that is an ancestor of `head`.
+ */
+export async function isMergedIntoBase(
+  repository: string,
+  head: string | null,
+  base: string | null,
+  worktreeFolder?: string,
+  options?: { runGit?: AnalysisGit; objectStore?: ScratchObjectStore | null },
+): Promise<boolean> {
+  if (!head || !base) return false;
+  const runGit = options?.runGit ?? defaultAnalysisGit;
+  const ancestor = await runGit(repository, ['merge-base', '--is-ancestor', head, base]);
+  if (ancestor.status === 0) {
+    if (head !== base && !(await isFirstParentAncestor(repository, head, base, runGit))) return true;
+    if (!worktreeFolder) return false;
+    const reflog = await runGit(worktreeFolder, ['log', '-g', '--format=%H%x09%gs', '--max-count=64', 'HEAD']);
+    if (reflog.status !== 0) return false;
+    const entries = reflog.stdout.toString('utf8').split('\n').filter(Boolean).map(line => {
+      const tab = line.indexOf('\t');
+      return tab >= 0
+        ? { oid: line.slice(0, tab).trim(), subject: line.slice(tab + 1).trim() }
+        : { oid: line.trim(), subject: '' };
+    }).filter(entry => /^[0-9a-f]{40,64}$/i.test(entry.oid));
+    if (!entries.length) return false;
+    const initial = entries[entries.length - 1].oid;
+    const checked = new Set<string>();
+    for (const entry of entries) {
+      if (entry.oid === initial || checked.has(entry.oid) || !REFLOG_WORK.test(entry.subject)) continue;
+      checked.add(entry.oid);
+      if (entry.oid === head) return true;
+      const inHead = await runGit(repository, ['merge-base', '--is-ancestor', entry.oid, head]);
+      if (inHead.status === 0) return true;
+    }
+    return false;
+  }
+  if (ancestor.status !== 1) return false;
+  const mbRes = await runGit(repository, ['merge-base', base, head]);
+  if (mbRes.status !== 0) return false;
+  const mb = out(mbRes);
+  if (!mb) return false;
+  // Guard against empty-diff branches (`head^{tree} === mb^{tree}`), which would otherwise match any commit's tree.
+  const [headTreeRes, mbTreeRes] = await Promise.all([
+    runGit(repository, ['rev-parse', '--verify', '--quiet', `${head}^{tree}`]),
+    runGit(repository, ['rev-parse', '--verify', '--quiet', `${mb}^{tree}`]),
+  ]);
+  if (headTreeRes.status !== 0 || mbTreeRes.status !== 0) return false;
+  const headTree = out(headTreeRes);
+  const mbTree = out(mbTreeRes);
+  if (!headTree || headTree === mbTree) return false;
+  const commitsRes = await runGit(repository, ['log', '--first-parent', '-n', String(REVIEW_BASE_COMMITS), '--format=%H %T', `${mb}..${base}`]);
+  if (commitsRes.status !== 0) return false;
+  const commits = out(commitsRes).split('\n').filter(Boolean).map(line => {
+    const [commit, tree] = line.split(' ', 2);
+    return commit && tree ? { commit, tree } : null;
+  }).filter((item): item is { commit: string; tree: string } => item !== null);
+  if (!commits.length) return false;
+  const ownedStore = options?.objectStore === undefined ? await openScratchObjectStore(repository, runGit) : null;
+  const store = options?.objectStore !== undefined ? options.objectStore : ownedStore;
+  if (!store) return false;
+  try {
+    const [latest, ...older] = commits;
+    const firstMerge = await runGit(repository, ['merge-tree', '--write-tree', '--no-messages', latest.commit, head], { env: store.env });
+    if (firstMerge.status === 0 && out(firstMerge) === latest.tree) return true;
+    if (!older.length) return false;
+    const input = older.map(item => `${item.commit} ${head}\n`).join('');
+    const batch = await runGit(repository, ['merge-tree', '--write-tree', '--no-messages', '--stdin'], { env: store.env, input });
+    if (batch.status !== 0 || batch.overflow) return false;
+    const records = batch.stdout.toString('utf8').split('\0\0');
+    for (let i = 0; i < older.length && i < records.length; i += 1) {
+      const record = records[i];
+      if (!record) continue;
+      const [status, tree] = record.split('\0');
+      if (status === '1' && tree === older[i].tree) return true;
+    }
+    return false;
+  } finally {
+    ownedStore?.cleanup();
+  }
+}
+
+interface InspectedWorktree {
+  item: ReviewWorktreeAnalysisInput;
+  head: string | null;
+  uncommitted: number | undefined;
+  merged: boolean;
+  touched: Set<string>;
+  untracked: string[];
+  unmerged: boolean;
+}
+
+/** Reads HEAD, uncommitted count/paths, and committed paths changed vs `diffBase` for one worktree without touching its index. */
+async function inspectWorktreeChanges(
+  folder: string,
+  base: string | null,
+  diffBase: string | null,
+  runGit: AnalysisGit,
+  filterArgs: string[] | null,
+): Promise<{
+  head: string | null; uncommitted: number | undefined; touched: Set<string>; untracked: string[]; unmerged: boolean;
+}> {
+  const headRes = await runGit(folder, ['rev-parse', '--verify', '--quiet', 'HEAD']);
+  const head = headRes.status === 0 ? out(headRes) || null : null;
+  const touched = new Set<string>();
+  const untracked: string[] = [];
+  let uncommitted: number | undefined;
+  let unmerged = false;
+  if (filterArgs !== null) {
+    const statusRes = await runGit(folder, ['status', '--porcelain=v1', '-z', '--untracked-files=all'], { extra: filterArgs });
+    if (statusRes.status === 0 && !statusRes.overflow) {
+      uncommitted = 0;
+      const entries = statusRes.stdout.toString('utf8').split('\0');
+      for (let index = 0; index < entries.length; index += 1) {
+        const entry = entries[index];
+        if (entry.length < 4) continue;
+        const code = entry.slice(0, 2);
+        const file = entry.slice(3);
+        const orig = /[RC]/.test(code) ? entries[++index] : undefined;
+        uncommitted += 1;
+        if (file) touched.add(file);
+        if (orig) touched.add(orig);
+        if (code === '??' && file) untracked.push(file);
+        if (UNMERGED_CODES.has(code)) unmerged = true;
+      }
+    }
+  }
+  if (diffBase && head && head !== diffBase) {
+    const diffRes = await runGit(folder, ['diff', '--name-only', '-z', `${diffBase}...${head}`]);
+    if (diffRes.status === 0 && !diffRes.overflow) {
+      for (const file of listed(diffRes)) touched.add(file);
+    }
+  } else if (!base && head) {
+    const diffRes = await runGit(folder, ['diff', '--name-only', '-z', `${head}~1..${head}`]);
+    if (diffRes.status === 0 && !diffRes.overflow) {
+      for (const file of listed(diffRes)) touched.add(file);
+    }
+  }
+  return { head, uncommitted, touched, untracked, unmerged };
+}
+
+/**
+ * Builds an unreferenced snapshot commit representing a dirty worktree's working state using a temporary private index
+ * (`GIT_INDEX_FILE`) and isolated scratch object store (`GIT_OBJECT_DIRECTORY` + `GIT_ALTERNATE_OBJECT_DIRECTORIES`)
+ * with repo-local attribute filters and split-index disabled, so neither the worktree's `.git/index` nor the
+ * repository's `.git/objects` is ever modified. Returns `head` directly for clean/unmerged worktrees or on any failure.
+ */
+async function snapshotWorktree(
+  inspected: InspectedWorktree,
+  runGit: AnalysisGit,
+  store: ScratchObjectStore,
+  filterArgs: string[] | null,
+): Promise<string | null> {
+  const { item, head, uncommitted, untracked, unmerged } = inspected;
+  if (!head) return null;
+  if (!uncommitted || unmerged || filterArgs === null) return head;
+  let scratch: string | null = null;
+  try {
+    scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'poly-wt-snap-'));
+    const tmpIndex = path.join(scratch, 'index');
+    const config = ['-c', 'core.splitIndex=false', '-c', 'splitIndex.sharedIndexExpire=never', ...filterArgs];
+    const objEnv = store.env;
+    const idxEnv = { ...objEnv, GIT_INDEX_FILE: tmpIndex };
+    const idxPathRes = await runGit(item.path, ['rev-parse', '--git-path', 'index']);
+    if (idxPathRes.status !== 0) return head;
+    const ownIndex = path.resolve(item.path, out(idxPathRes));
+    if (fs.existsSync(ownIndex)) {
+      const time = Math.floor(fs.statSync(ownIndex).mtimeMs / 1000) - 1;
+      fs.copyFileSync(ownIndex, tmpIndex);
+      fs.utimesSync(tmpIndex, time, time);
+    } else {
+      const readRes = await runGit(item.path, ['read-tree', head], { env: idxEnv, extra: config });
+      if (readRes.status !== 0) return head;
+    }
+    const addTracked = await runGit(item.path, ['add', '-u', '--', '.'], { env: idxEnv, extra: config });
+    if (addTracked.status !== 0) return head;
+    const smallUntracked: string[] = [];
+    for (const rel of untracked) {
+      if (smallUntracked.length >= REVIEW_SNAP_MAX_UNTRACKED) break;
+      try {
+        const st = fs.lstatSync(path.join(item.path, rel));
+        if ((st.isFile() || st.isSymbolicLink()) && st.size <= REVIEW_SNAP_MAX_BYTES) smallUntracked.push(rel);
+      } catch { /* File vanished or unreadable; skip. */ }
+    }
+    if (smallUntracked.length) {
+      const addUntracked = await runGit(item.path, ['update-index', '--add', '-z', '--stdin'], {
+        env: idxEnv,
+        extra: config,
+        input: `${smallUntracked.join('\0')}\0`,
+      });
+      if (addUntracked.status !== 0) return head;
+    }
+    const treeRes = await runGit(item.path, ['write-tree'], { env: idxEnv, extra: config });
+    if (treeRes.status !== 0) return head;
+    const tree = out(treeRes);
+    const headTreeRes = await runGit(item.path, ['rev-parse', '--verify', '--quiet', `${head}^{tree}`], { env: objEnv });
+    if (headTreeRes.status === 0 && out(headTreeRes) === tree) return head;
+    const commitRes = await runGit(item.path, [
+      '-c', 'user.name=Poly', '-c', 'user.email=noreply@poly.invalid',
+      'commit-tree', tree, '-p', head, '-m', 'Poly worktree conflict snapshot',
+    ], { env: objEnv });
+    return commitRes.status === 0 ? out(commitRes) || head : head;
+  } catch {
+    return head;
+  } finally {
+    if (scratch) try { fs.rmSync(scratch, { recursive: true, force: true }); } catch { /* Best effort. */ }
+  }
+}
+
+/** Whether two path sets share at least one relative file path. */
+function sharesPath(a: Set<string>, b: Set<string>): boolean {
+  const [small, large] = a.size <= b.size ? [a, b] : [b, a];
+  for (const file of small) if (large.has(file)) return true;
+  return false;
+}
+
+/**
+ * Computes pairwise cross-worktree file collisions for active worktrees in one repository using `git merge-tree`
+ * against the repo's isolated scratch object store. Only pairs with overlapping touched paths are tested (capped at
+ * `REVIEW_CONFLICT_PAIRS`), and dirty worktrees are snapshotted lazily into the same scratch object store.
+ */
+async function detectWorktreeConflicts(
+  repository: string,
+  group: InspectedWorktree[],
+  conflictsById: Map<string, ReviewWorktreeConflict[]>,
+  runGit: AnalysisGit,
+  store: ScratchObjectStore,
+  filterArgs: string[] | null,
+): Promise<void> {
+  const active = group.filter(entry => entry.head !== null && !(entry.merged && entry.uncommitted === 0));
+  if (active.length < 2) return;
+  const pairs: [InspectedWorktree, InspectedWorktree][] = [];
+  for (let i = 0; i < active.length && pairs.length < REVIEW_CONFLICT_PAIRS; i += 1) {
+    for (let j = i + 1; j < active.length && pairs.length < REVIEW_CONFLICT_PAIRS; j += 1) {
+      if (sharesPath(active[i].touched, active[j].touched)) pairs.push([active[i], active[j]]);
+    }
+  }
+  if (!pairs.length) return;
+  const snapshots = new Map<string, Promise<string | null>>();
+  const snapshotOf = (entry: InspectedWorktree): Promise<string | null> => {
+    let pending = snapshots.get(entry.item.id);
+    if (!pending) {
+      pending = snapshotWorktree(entry, runGit, store, filterArgs);
+      snapshots.set(entry.item.id, pending);
+    }
+    return pending;
+  };
+  for (const [a, b] of pairs) {
+    const [snapA, snapB] = await Promise.all([snapshotOf(a), snapshotOf(b)]);
+    if (!snapA || !snapB || snapA === snapB) continue;
+    const merged = await runGit(repository, ['merge-tree', '--write-tree', '--name-only', '--no-messages', '-z', snapA, snapB], { env: store.env });
+    if (merged.status !== 1 || merged.overflow) continue;
+    const files = [...new Set(merged.stdout.toString('utf8').split('\0').slice(1).filter(Boolean))].sort();
+    if (!files.length) continue;
+    const push = (id: string, conflict: ReviewWorktreeConflict) => {
+      const list = conflictsById.get(id) ?? [];
+      list.push(conflict);
+      conflictsById.set(id, list);
+    };
+    push(a.item.id, { withId: b.item.id, withName: b.item.name, files });
+    push(b.item.id, { withId: a.item.id, withName: a.item.name, files });
+  }
+}
+
+/**
+ * On-demand analysis of managed worktrees: uncommitted counts, regular & squash-merge detection against each
+ * repository's base branch, and pairwise cross-worktree file conflict detection. Never throws; sub-check failures
+ * degrade gracefully per worktree. Runs via a bounded-concurrency read-only Git runner and an isolated scratch
+ * object store so interactive Changes/Git reads never starve and `.git/objects` is never polluted.
+ */
+export async function analyzeReviewWorktrees(items: ReviewWorktreeAnalysisInput[]): Promise<Map<string, ReviewWorktreeAnalysis>> {
+  const results = new Map<string, ReviewWorktreeAnalysis>();
+  if (!items.length) return results;
+  const runGit = createAnalysisGit();
+  const canonicalRepo = (folder: string) => {
+    try { return fs.realpathSync.native(folder); } catch { return path.resolve(folder); }
+  };
+  const groups = new Map<string, { repository: string; items: ReviewWorktreeAnalysisInput[] }>();
+  for (const item of items) {
+    const key = canonicalRepo(item.repository);
+    const group = groups.get(key) ?? { repository: item.repository, items: [] };
+    group.items.push(item);
+    groups.set(key, group);
+  }
+  await Promise.all([...groups.values()].map(async ({ repository, items: repoItems }) => {
+    const store = await openScratchObjectStore(repository, runGit).catch(() => null);
+    try {
+      const [base, filters] = await Promise.all([
+        resolveBaseCommit(repository, runGit).catch(() => null),
+        filterOverrides((args, extra) => runGit(repository, args, { extra })).catch(() => ({ error: 'filter check failed', overrides: undefined })),
+      ]);
+      const filterArgs = filters.overrides ?? null;
+      let diffBase = base;
+      if (diffBase === null) {
+        const primaryHead = await runGit(repository, ['rev-parse', '--verify', '--quiet', 'HEAD']).catch(() => null);
+        diffBase = primaryHead?.status === 0 ? out(primaryHead) || null : null;
+      }
+      const inspected = await Promise.all(repoItems.map(async (item): Promise<InspectedWorktree> => {
+        try {
+          const changes = await inspectWorktreeChanges(item.path, base, diffBase, runGit, filterArgs);
+          const merged = await isMergedIntoBase(repository, changes.head, base, item.path, { runGit, objectStore: store }).catch(() => false);
+          return { item, ...changes, merged };
+        } catch {
+          return { item, head: null, uncommitted: undefined, merged: false, touched: new Set(), untracked: [], unmerged: false };
+        }
+      }));
+      const conflictsById = new Map<string, ReviewWorktreeConflict[]>();
+      if (inspected.length >= 2 && store) {
+        await detectWorktreeConflicts(repository, inspected, conflictsById, runGit, store, filterArgs).catch(() => {});
+      }
+      for (const entry of inspected) {
+        const conflicts = conflictsById.get(entry.item.id);
+        results.set(entry.item.id, {
+          ...(entry.uncommitted !== undefined ? { uncommitted: entry.uncommitted } : {}),
+          merged: entry.merged,
+          ...(conflicts?.length ? { conflicts } : {}),
+        });
+      }
+    } catch { /* Repository-level failure: degrade gracefully without failing reviewWorktrees. */ }
+    finally {
+      store?.cleanup();
+    }
+  }));
+  return results;
 }
 function gitDirOf(folder: string): string | null {
   const dotGit = path.join(folder, '.git');

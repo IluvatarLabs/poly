@@ -1,5 +1,6 @@
 // Finding the agents' programs and Git (resolve-binary.mjs). Only installations outside the project are searched: an
 // empty or relative PATH entry never lets a checked-out repository supply its own executable.
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -92,12 +93,93 @@ function runnable(file: string, platform: string, arch: string): string | null {
   return resolveCompanionSymlink(file, platform);
 }
 
-function firstRunnable(candidates: string[], platform: string = process.platform, arch: string = process.arch): string | null {
-  for (const candidate of candidates) {
-    const found = runnable(candidate, platform, arch);
-    if (found) return found;
+/**
+ * Version-manager shim directories whose wrappers exit non-zero (e.g. asdf exit 126 "No version is set") when
+ * shadowing another working install later in `PATH` or standard install folders.
+ */
+const SHIM_DIR = /(?:^|[/\\])(?:\.asdf|\.local[/\\]share[/\\]mise|mise|\.nodenv|\.rbenv|\.pyenv|\.rtx)[/\\]shims$/i;
+const SHIM_BROKEN_STDERR = /no (?:preset )?version|not installed|command not found|exists in these .* versions|\b(?:asdf|mise|rtx|nodenv|rbenv|pyenv):|\bmise ERROR\b/i;
+const SHIM_ENV_KEY = /^(?:ASDF|MISE|NODENV|RBENV|PYENV|RTX)_/;
+const SHIM_PROBE_MS = 1_500;
+const SHIM_CACHE_TTL_MS = 30_000;
+const shimHealthCache = new Map<string, { ok: boolean; at: number }>();
+
+function isShimPath(file: string): boolean {
+  return SHIM_DIR.test(path.dirname(file));
+}
+
+function shimEnvKey(env: Env): string {
+  const vmVars = Object.keys(env).filter(k => SHIM_ENV_KEY.test(k)).sort().map(k => `${k}=${env[k] ?? ''}`).join('\0');
+  let cwd = '';
+  try { cwd = process.cwd(); } catch { cwd = ''; }
+  return `${cwd}\0${env.HOME ?? ''}\0${env.PATH || env.Path || ''}\0${vmVars}`;
+}
+
+function shimHealthy(file: string, env: Env): boolean {
+  let stamp = '';
+  try {
+    const stat = fs.statSync(file);
+    stamp = `${stat.mtimeMs}:${stat.size}`;
+  } catch {
+    return false;
   }
-  return null;
+  const key = `${file}\0${stamp}\0${shimEnvKey(env)}`;
+  const now = performance.now();
+  const cached = shimHealthCache.get(key);
+  if (cached && now - cached.at < SHIM_CACHE_TTL_MS) return cached.ok;
+  const res = spawnSync(file, ['--version'], {
+    env,
+    stdio: ['ignore', 'ignore', 'pipe'],
+    encoding: 'utf8',
+    timeout: SHIM_PROBE_MS,
+    windowsHide: true,
+  });
+  const errCode = (res.error as NodeJS.ErrnoException | undefined)?.code;
+  // A slow cold start is uncertain, not proven broken: keep the shim and avoid caching a false negative.
+  if (errCode === 'ETIMEDOUT') return true;
+  const broken = errCode === 'ENOENT' || errCode === 'EACCES'
+    || res.status === 126 || res.status === 127
+    || (res.status !== 0 && SHIM_BROKEN_STDERR.test(res.stderr || ''));
+  const ok = !broken;
+  if (shimHealthCache.size >= 256) shimHealthCache.clear();
+  shimHealthCache.set(key, { ok, at: now });
+  return ok;
+}
+
+function firstRunnable(
+  candidates: string[],
+  platform: string = process.platform,
+  arch: string = process.arch,
+  env: Env = process.env,
+): string | null {
+  let first: string | null = null;
+  let firstIndex = -1;
+  for (let i = 0; i < candidates.length; i += 1) {
+    const found = runnable(candidates[i], platform, arch);
+    if (found) {
+      first = found;
+      firstIndex = i;
+      break;
+    }
+  }
+  if (!first) return null;
+  // Fast path: non-shim executables never spawn a probe.
+  if (!isShimPath(first)) return first;
+  // Only probe a shim when another distinct executable candidate exists later in the search order.
+  const seen = new Set<string>([first]);
+  const alternatives: string[] = [];
+  for (let i = firstIndex + 1; i < candidates.length; i += 1) {
+    const found = runnable(candidates[i], platform, arch);
+    if (found && !seen.has(found)) {
+      seen.add(found);
+      alternatives.push(found);
+    }
+  }
+  if (!alternatives.length || shimHealthy(first, env)) return first;
+  for (const alt of alternatives) {
+    if (!isShimPath(alt) || shimHealthy(alt, env)) return alt;
+  }
+  return first;
 }
 
 const commandNames = (name: string, platform: string): string[] =>
@@ -216,22 +298,27 @@ function installFolders(command: string, env: Env, home: string, platform: strin
   return folders;
 }
 
+function commandCandidates(command: string, options: ResolveOptions = {}): string[] {
+  const { env = process.env, home = os.homedir(), platform = process.platform } = options;
+  const systemBinDirs = options.systemBinDirs ?? ['/opt/homebrew/bin', '/usr/local/bin'];
+  const applicationRoots = options.applicationRoots ?? ['/Applications', path.join(home, 'Applications')];
+  const expanded = expandHome(command.trim(), home);
+  if (!expanded) return [];
+  if (path.isAbsolute(expanded)) return [expanded];
+  if (/[/\\]/.test(expanded)) return [];
+  const names = commandNames(expanded, platform);
+  const folders = [...searchPath(env, platform), ...installFolders(expanded, env, home, platform, systemBinDirs, applicationRoots)];
+  return folders.flatMap(folder => names.map(name => path.join(folder, name)));
+}
+
 /**
  * A program by its command, as today's agents are found: on the login shell's `PATH`, else in the usual program folders;
  * null if none. A command given as an absolute path is taken as written, if it runs; a relative path is never searched
  * for. Every agent's command is resolved this way, including ACP agents.
  */
 export function findCommand(command: string, options: ResolveOptions = {}): string | null {
-  const { env = process.env, home = os.homedir(), platform = process.platform, arch = process.arch } = options;
-  const systemBinDirs = options.systemBinDirs ?? ['/opt/homebrew/bin', '/usr/local/bin'];
-  const applicationRoots = options.applicationRoots ?? ['/Applications', path.join(home, 'Applications')];
-  const expanded = expandHome(command.trim(), home);
-  if (!expanded) return null;
-  if (path.isAbsolute(expanded)) return firstRunnable([expanded], platform, arch);
-  if (/[/\\]/.test(expanded)) return null;
-  const names = commandNames(expanded, platform);
-  const folders = [...searchPath(env, platform), ...installFolders(expanded, env, home, platform, systemBinDirs, applicationRoots)];
-  return firstRunnable(folders.flatMap(folder => names.map(name => path.join(folder, name))), platform, arch);
+  const { env = process.env, platform = process.platform, arch = process.arch } = options;
+  return firstRunnable(commandCandidates(command, options), platform, arch, env);
 }
 
 /** The program a bare command names on the `PATH` alone, as a login shell finds it, never the install folders; else null. */
@@ -239,7 +326,13 @@ export function onPath(command: string, options: ResolveOptions = {}): string | 
   const { env = process.env, platform = process.platform, arch = process.arch } = options;
   if (!command || /[/\\]/.test(command)) return null;
   const names = commandNames(command, platform);
-  return firstRunnable(searchPath(env, platform).flatMap(folder => names.map(name => path.join(folder, name))), platform, arch);
+  for (const folder of searchPath(env, platform)) {
+    for (const name of names) {
+      const found = runnable(path.join(folder, name), platform, arch);
+      if (found) return found;
+    }
+  }
+  return null;
 }
 
 /** The programs configured by the user, by agent id; empty until set by the engine. */
@@ -270,7 +363,7 @@ export function resolveBinary(provider: Agent, options: ResolveOptions = {}): st
     const expanded = expandHome(chosen, home);
     if (path.isAbsolute(expanded) || /[/\\]/.test(expanded)) return resolveCompanionSymlink(expanded, platform);
     // A command chosen by name is never silently replaced by another tool.
-    return firstRunnable(onPath(expanded), platform, arch) || expanded;
+    return firstRunnable(onPath(expanded), platform, arch, env) || expanded;
   }
   return searchBinary(provider, options);
 }
@@ -281,21 +374,21 @@ export function resolveBinary(provider: Agent, options: ResolveOptions = {}): st
  * (`AgentInfo.found`, "Use the one found"); null if none.
  */
 export function searchBinary(provider: Agent, options: ResolveOptions = {}): string | null {
-  const { home = os.homedir(), platform = process.platform, arch = process.arch } = options;
+  const { env = process.env, home = os.homedir(), platform = process.platform, arch = process.arch } = options;
   const applicationRoots = options.applicationRoots ?? ['/Applications', path.join(home, 'Applications')];
   const extensionRoots = options.extensionRoots ?? [path.join(home, '.vscode/extensions'), path.join(home, '.vscode-insiders/extensions')];
-  const standard = findCommand(provider, options);
-  if (standard) return standard;
-  if (provider !== 'codex') return null;
-  if (platform === 'darwin') {
-    const bundled = firstRunnable(applicationRoots.flatMap(root => ['ChatGPT.app', 'Codex.app'].flatMap(app => [
-      path.join(root, app, 'Contents/Resources/codex-cli/bin/codex'),
-      path.join(root, app, 'Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex'),
-      path.join(root, app, 'Contents/Resources/codex'),
-    ])), platform, arch);
-    if (bundled) return bundled;
+  const candidates = commandCandidates(provider, options);
+  if (provider === 'codex') {
+    if (platform === 'darwin') {
+      candidates.push(...applicationRoots.flatMap(root => ['ChatGPT.app', 'Codex.app'].flatMap(app => [
+        path.join(root, app, 'Contents/Resources/codex-cli/bin/codex'),
+        path.join(root, app, 'Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex'),
+        path.join(root, app, 'Contents/Resources/codex'),
+      ])));
+    }
+    candidates.push(...extensionExecutables(extensionRoots, platform, arch));
   }
-  return firstRunnable(extensionExecutables(extensionRoots, platform, arch), platform, arch);
+  return firstRunnable(candidates, platform, arch, env);
 }
 
 // Git by its full path: Windows looks for a bare program name in the working folder first, so an attached folder could
@@ -311,7 +404,7 @@ export function gitExecutable(env: Env = process.env, platform: string = process
       .filter((value): value is string => Boolean(value)).map(folder => path.join(folder, 'Git', 'cmd'))
     : ['/usr/bin', ...searchPath(env, platform), '/usr/local/bin', '/opt/homebrew/bin'];
   const folders = windows ? [...searchPath(env, platform), ...installs] : installs;
-  const found = firstRunnable(folders.map(folder => path.join(folder, windows ? 'git.exe' : 'git')), platform);
+  const found = firstRunnable(folders.map(folder => path.join(folder, windows ? 'git.exe' : 'git')), platform, process.arch, env);
   if (found) {
     gitFound.set(key, found);
     return found;

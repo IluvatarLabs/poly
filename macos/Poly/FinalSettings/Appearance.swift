@@ -21,8 +21,18 @@ final class FinalSettingsAppearance: NSObject, WKScriptMessageHandlerWithReply {
         _ userContentController: WKUserContentController, didReceive message: WKScriptMessage,
         replyHandler: @escaping @MainActor @Sendable (Any?, String?) -> Void
     ) {
-        guard Bridge.isPage(message.frameInfo), let body = message.body as? [String: Any],
-            let enabled = body["translucent"] as? Bool,
+        guard Bridge.isPage(message.frameInfo), let body = message.body as? [String: Any] else {
+            replyHandler(nil, "Appearance is available only in Poly's window.")
+            return
+        }
+        if let action = body["action"] as? String, action == "fonts" {
+            let families = NSFontManager.shared.availableFontFamilies.sorted {
+                $0.localizedCaseInsensitiveCompare($1) == .orderedAscending
+            }
+            replyHandler(["families": families], nil)
+            return
+        }
+        guard let enabled = body["translucent"] as? Bool,
             let view, let parent = view.superview, let window = view.window
         else {
             replyHandler(nil, "Appearance is available only in Poly's window.")

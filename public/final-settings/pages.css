@@ -37,6 +37,22 @@
 .settings-page .settings-number { display: inline-flex; align-items: center; gap: var(--space-1); color: var(--fg-muted); font-size: var(--text-sm); }
 .settings-page .settings-number .input { width: 64px; }
 .settings-page .settings-font { width: 200px; }
+/* Installed font combobox: free-text input plus picker trigger, aligned with the 200 px select column. */
+.settings-page .settings-font-pick { display: inline-flex; align-items: center; gap: var(--space-1); width: 200px; max-width: 100%; }
+.settings-page .settings-font-pick .settings-font-input { flex: 1 1 auto; min-width: 0; width: 0; }
+.settings-page .settings-font-pick .settings-font-btn { flex: none; width: var(--control); padding: 0; justify-content: center; }
+/* Searchable font family popover, reusing `.menu` chrome. */
+.settings-font-menu { width: 260px; max-height: min(360px, calc(100vh - 24px)); display: flex; flex-direction: column; overflow: hidden; padding: 0; }
+.settings-font-menu:not(:popover-open) { display: none; }
+.settings-font-menu-head { flex: none; padding: var(--space-2); border-bottom: 1px solid var(--border); }
+.settings-font-menu-head .input { width: 100%; }
+.settings-font-menu-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: var(--space-1); }
+.settings-font-menu-empty { margin: 0; padding: var(--space-3) var(--space-2); color: var(--fg-muted); font-size: var(--text-sm); text-align: center; }
+/* Obsidian-style CSS snippets list under Appearance › CSS snippets. */
+.settings-page .settings-snippets-list { display: flex; flex-direction: column; gap: var(--space-1); padding-top: var(--space-1); }
+.settings-page .settings-snippet-row { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); min-height: 36px; padding: var(--space-1) 0; border-top: 1px solid var(--border); }
+.settings-page .settings-snippet-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: var(--text-sm); color: var(--fg); }
+.settings-page .settings-snippets-empty { margin: 0; color: var(--fg-muted); font-size: var(--text-sm); }
 
 /* The theme chooser: a theme's mark, "Aa" in its accent on its background, on the button and in the menu, whose
    colours are each theme's own, set in theme-cards.css. */
@@ -58,10 +74,37 @@
 .settings-page .settings-details summary { width: max-content; color: var(--fg-muted); font-size: var(--text-sm); line-height: 18px; }
 .settings-page .settings-details pre { max-height: 240px; margin: var(--space-2) 0 0; padding: var(--space-2) var(--space-3); overflow: auto; border-radius: var(--radius); background: var(--code-bg); color: var(--fg); font: var(--code-size)/1.5 var(--mono); white-space: pre-wrap; user-select: text; -webkit-user-select: text; }
 .settings-navigation { min-height: 0; overflow: auto; }
-/* The host filter beside the search field, tinted while a machine is chosen, and the list's trailing status line. */
+/* Machine scope selector in the sidebar and persistent scope banner in the content pane (shown only with ≥1 SSH host). */
 .settings-search-row { display: flex; align-items: center; gap: var(--space-1); }
 .settings-search-row .settings-search { flex: 1; min-width: 0; }
-.settings-host-filter.active { color: var(--link); }
+.settings-scope-wrap:not([hidden]) { margin-top: var(--space-2); }
+.settings-scope-trigger { display: flex; align-items: center; gap: var(--space-2); width: 100%; min-height: 32px; padding: 0 var(--space-2); border: 1px solid var(--border-strong); border-radius: var(--radius); background: var(--surface-raised); color: var(--fg); font: inherit; font-size: var(--text-sm); font-weight: var(--weight-medium); text-align: left; cursor: pointer; }
+.settings-scope-trigger:hover { background: var(--hover); }
+.settings-scope-trigger[data-scope="remote"] { border-color: color-mix(in srgb, var(--accent) 45%, var(--border-strong)); }
+.settings-scope-mark { display: inline-flex; align-items: center; flex: none; color: var(--fg-muted); }
+.settings-scope-mark > .icon { width: 14px; height: 14px; }
+.settings-scope-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-strong); }
+.settings-scope-count { flex: none; color: var(--fg-muted); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.settings-scope-trigger > .icon { flex: none; width: 14px; height: 14px; color: var(--fg-muted); }
+.settings-page .settings-scope-banner:not([hidden]) { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-2) var(--space-3); margin-bottom: var(--space-4); padding: var(--space-2) var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-card); background: var(--surface-raised); color: var(--fg); font-size: var(--text-sm); line-height: 20px; }
+.settings-page .settings-scope-banner[data-scope="remote"] { border-color: color-mix(in srgb, var(--scope-accent, var(--accent)) 42%, var(--border)); background: color-mix(in srgb, var(--scope-accent, var(--accent)) 7%, var(--surface-raised)); }
+.settings-page .settings-scope-banner-lead { display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); min-width: 0; }
+.settings-page .settings-scope-banner-lead > .icon { flex: none; width: 15px; height: 15px; color: var(--fg-muted); }
+.settings-page .settings-scope-banner-label { color: var(--fg); }
+.settings-page .settings-scope-banner-label strong { color: var(--fg-strong); font-weight: var(--weight-bold); }
+.settings-page .settings-scope-banner-meta { color: var(--fg-muted); font-size: var(--text-sm); }
+.settings-page .settings-scope-banner-actions { display: inline-flex; align-items: center; gap: var(--space-2); margin-left: auto; flex: none; }
+.settings-page .settings-scope-banner-actions .btn { display: inline-flex; align-items: center; gap: var(--space-1); }
+.settings-page .settings-scope-callout-section { margin-top: 0; margin-bottom: var(--space-4); }
+.settings-page .settings-scope-callout { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-3) var(--space-4); border: 1px solid var(--border); border-radius: var(--radius-card); background: var(--surface-raised); }
+.settings-page .settings-scope-callout-text { margin: 0; color: var(--fg-muted); font-size: var(--text-sm); line-height: 19px; }
+.settings-page .settings-machine-chips { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.settings-page .settings-machine-chip { display: inline-flex; align-items: center; gap: 6px; }
+.settings-page .settings-machine-chip > .icon { width: 14px; height: 14px; color: var(--fg-muted); }
+.settings-page .setting-scope-meta { display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-1); font-size: var(--text-sm); }
+.settings-page .badge.setting-override-badge { background: var(--chip-bg); color: var(--fg-muted); font-weight: var(--weight-medium); }
+.settings-dialog .settings-apply-all-check { display: inline-flex; align-items: center; gap: var(--space-2); color: var(--fg); font-size: var(--text-sm); line-height: 20px; cursor: pointer; user-select: none; -webkit-user-select: none; }
+.settings-dialog .settings-apply-all-check input[type="checkbox"] { flex: none; margin: 0; accent-color: var(--accent); cursor: pointer; }
 .settings-host-clear { margin: var(--space-3) var(--space-2); color: var(--fg-muted); font-size: var(--text-sm); }
 /* The page's links, drawn as `.link`: "Clear filter", a row's "Learn more", a worktree's chat. */
 .settings-host-clear button, .settings-link { padding: 0; border: 0; background: none; color: var(--link); font: inherit; text-decoration: none; cursor: pointer; }
@@ -73,6 +116,13 @@
 .settings-page .setting-body .settings-keys-bar .input[type="search"] { flex: 1 1 180px; min-width: 140px; max-width: 360px; }
 .settings-page .setting-name .settings-link { color: inherit; }
 .settings-page .settings-more-chats { margin-left: var(--space-2); color: var(--fg-muted); font-size: var(--text-sm); }
+/* Managed worktrees: metadata line with branch, middle-truncated path, and status/conflict pills. */
+.settings-page .settings-worktree-line { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-1) var(--space-2); min-width: 0; }
+.settings-page .settings-worktree-where { display: inline-flex; align-items: center; flex: 0 1 auto; min-width: 0; max-width: 100%; }
+.settings-page .settings-worktree-badges { display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--space-1); min-width: 0; max-width: 100%; }
+.settings-page .badge.worktree-badge-merged { background: var(--success-bg); color: var(--success); font-weight: var(--weight-medium); }
+.settings-page .badge.worktree-badge-dirty { background: var(--chip-bg); color: var(--fg-muted); }
+.settings-page .badge.worktree-badge-conflict { max-width: 100%; overflow: hidden; text-overflow: ellipsis; background: var(--danger-bg); color: var(--danger); font-weight: var(--weight-medium); }
 .settings-page .settings-filter { display: inline-flex; align-items: center; gap: var(--space-1); color: var(--fg-muted); font-size: var(--text-sm); white-space: nowrap; }
 .settings-page .segmented.choices { flex-wrap: wrap; }
 /* Colors (Appearance › Customize…): the mode's choice over its rows of swatches. */

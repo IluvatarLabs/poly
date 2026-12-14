@@ -11,7 +11,7 @@ import { acpContext } from './context-state.ts';
 import { runClaude } from './claude.ts';
 import { runCodex } from './codex.ts';
 import type {
-  AdapterControls, ApprovalAnswer, ChildMessage, ParentMessage, ProviderEvent, RunMetadata, TurnInput, WorkerCallbacks, WorkerConfig,
+  AdapterControls, ApprovalAnswer, ChildMessage, EventItem, ParentMessage, ProviderEvent, RunMetadata, TurnInput, WorkerCallbacks, WorkerConfig,
 } from './worker-types.ts';
 
 function composeGoalControl(handlers: AdapterControls, arg: string | undefined): Promise<unknown> {
@@ -71,11 +71,91 @@ let next: ((turn: TurnInput | null) => void) | null = null;
 let sessionReady = false;
 let firstEventSent = false;
 
-const send = (value: ChildMessage) => {
+/** Coalescing window for consecutive streaming text/thought chunks before IPC send (one 60 fps frame). */
+const CHUNK_COALESCE_MS = 16;
+/** Flush buffered streaming chunks early once they reach this size so memory stays bounded. */
+const CHUNK_MAX_CHARS = 65_536;
+
+interface BufferedChunk {
+  key: string;
+  text: string;
+  make: (text: string) => ProviderEvent;
+}
+let pendingChunk: BufferedChunk | null = null;
+let chunkTimer: NodeJS.Timeout | null = null;
+
+const sendRaw = (value: ChildMessage) => {
   if (process.connected) process.send?.(value);
+};
+
+/** Flushes any buffered streaming text/thought chunk immediately so event and control ordering is 100% preserved. */
+const flushChunks = () => {
+  if (chunkTimer) {
+    clearTimeout(chunkTimer);
+    chunkTimer = null;
+  }
+  const chunk = pendingChunk;
+  if (!chunk) return;
+  pendingChunk = null;
+  sendRaw({ type: 'event', event: chunk.make(chunk.text) });
+};
+
+/** Extracts a coalescable streaming text/thought chunk descriptor, or null for any event that must pass through immediately. */
+function coalescableChunk(event: ProviderEvent): BufferedChunk | null {
+  if (event.type === 'acp' && !event.sub && event.result === undefined && !event.replyEnded && !event.unresumable) {
+    const item = event.item as Record<string, unknown> | undefined;
+    const kind = item?.sessionUpdate;
+    const content = item?.content as { type?: unknown; text?: unknown } | undefined;
+    if ((kind === 'agent_message_chunk' || kind === 'agent_thought_chunk') && content?.type === 'text' && typeof content.text === 'string') {
+      return {
+        key: `acp:${event.session_id ?? ''}:${kind}`,
+        text: content.text,
+        make: text => ({ ...event, item: { ...item, content: { ...content, text } } as unknown as EventItem }),
+      };
+    }
+    return null;
+  }
+  if (event.type === 'relay.delta' && !event.sub && typeof event.text === 'string') {
+    return {
+      key: `relay.delta:${String(event.id ?? 'reply')}`,
+      text: event.text,
+      make: text => ({ ...event, text }),
+    };
+  }
+  if (event.type === 'item.delta' && typeof event.delta === 'string') {
+    return {
+      key: `item.delta:${event.sub ?? ''}:${String(event.id ?? '')}`,
+      text: event.delta,
+      make: text => ({ ...event, delta: text }),
+    };
+  }
+  if (event.type === 'stream_event' && !event.sub && !event.parent_tool_use_id && !event.agent_id && event.event?.type === 'content_block_delta') {
+    const delta = event.event.delta;
+    if (delta?.type === 'text_delta' && typeof delta.text === 'string') {
+      return {
+        key: 'claude:text_delta',
+        text: delta.text,
+        make: text => ({ ...event, event: { ...event.event, delta: { ...delta, text } } }),
+      };
+    }
+    if (delta?.type === 'thinking_delta' && typeof delta.thinking === 'string') {
+      return {
+        key: 'claude:thinking_delta',
+        text: delta.thinking,
+        make: text => ({ ...event, event: { ...event.event, delta: { ...delta, thinking: text } } }),
+      };
+    }
+  }
+  return null;
+}
+
+const send = (value: ChildMessage) => {
+  flushChunks();
+  sendRaw(value);
 };
 // Resolves once written. IPC writes finish in order, so every earlier message is written too.
 const sendLast = (value: ChildMessage) => new Promise<void>(resolve => {
+  flushChunks();
   if (process.connected && process.send) process.send(value, () => resolve());
   else resolve();
 });
@@ -182,6 +262,19 @@ const forwardEvent = (event: ProviderEvent) => {
   if (sessionReady && !firstEventSent && !startSignal) {
     firstEventSent = true;
     send({ type: 'metadata', metadata: { firstEventAt: new Date().toISOString() } });
+  }
+  const chunk = coalescableChunk(event);
+  if (chunk) {
+    if (pendingChunk && pendingChunk.key === chunk.key) {
+      pendingChunk.text += chunk.text;
+      if (pendingChunk.text.length >= CHUNK_MAX_CHARS) flushChunks();
+    } else {
+      flushChunks();
+      pendingChunk = chunk;
+      chunkTimer = setTimeout(flushChunks, CHUNK_COALESCE_MS);
+      chunkTimer.unref();
+    }
+    return;
   }
   send({ type: 'event', event });
 };

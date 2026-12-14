@@ -575,7 +575,7 @@ function ke({ api: e, host: t }) {
 	]), q(() => {
 		if (!n.active) return;
 		let e = (e) => {
-			e.key !== "Escape" || e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || m() && (document.querySelector("dialog[open], [popover]:popover-open") || (e.preventDefault(), e.stopPropagation(), _({
+			e.key !== "Escape" || e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || m() && (document.querySelector("dialog[open], [popover]:popover-open:not(#toasts)") || (e.preventDefault(), e.stopPropagation(), _({
 				action: "kill",
 				reason: "Stopped via Esc kill switch"
 			})));

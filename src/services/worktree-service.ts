@@ -6,14 +6,14 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   PolyError, type ChatCheckout, type ChatSummary, type CreateChatOptions, type Engine, type EngineEvent,
-  type HandoffInput, type LogRecord, type ProjectTree, type PullRequestSummary, type RecordBody, type Remotes,
+  type HandoffInput, type LogRecord, type ManagedReviewWorktree, type ProjectTree, type PullRequestSummary, type RecordBody, type Remotes,
   type Terminals, type WorkFolder, type Worktree, type WorktreeStart, type WorktreeState,
 } from '../contract.ts';
 import { inspectPullRequest, listPullRequests } from '../final-checks/github.ts';
 import { gitIn, refusal } from '../git.ts';
 import { refusedPaths } from '../../server/explorer.ts';
 import {
-  CLEANUP, createPrWorktree, createWorktree, finishRemoval, handOffToLocal, handOffToWorktree, inspectRecovery, isLinkedWorktree,
+  CLEANUP, analyzeReviewWorktrees, createPrWorktree, createWorktree, finishRemoval, handOffToLocal, handOffToWorktree, inspectRecovery, isLinkedWorktree,
   notCopied, readHead, removeCheckout, restoreRecoveredWorktree, reviewWorktreeInfo, worktreeStartOf,
 } from '../worktree.ts';
 import * as worktreeModule from '../worktree.ts';
@@ -321,49 +321,97 @@ export class WorktreeService {
   }
 
   async reviewWorktrees(): ReturnType<Engine['reviewWorktrees']> {
-    const rows = [];
+    const rows: ManagedReviewWorktree[] = [];
+    const analyzable: { row: ManagedReviewWorktree; top: string; locked: boolean }[] = [];
     for (const item of this.reviewWorktreeCandidates()) {
       const chats = this.reviewLinked(item.top).map(entry => this.host.summary(entry));
       try {
-        const info = await reviewWorktreeInfo(item.top);
+        const { repository, branch, locked } = await reviewWorktreeInfo(item.top);
         const owner = this.host.entries.get(item.id);
-        const holder = this.host.projects.holderFor(info.repository);
+        const holder = this.host.projects.holderFor(repository);
         const project = owner && this.host.projects.owning.has(owner.project) ? this.host.projects.projectOf(owner) : holder ? this.host.projects.idOf(holder) : null;
         const madeBy = owner ? { chat: owner.id, title: this.host.title(owner) } : null;
-        const name = this.treeNameOf(item.top, info.branch, madeBy?.title ?? null);
-        rows.push({ id: item.id, path: item.top, ...info, project, chats, name, madeBy });
+        const name = this.treeNameOf(item.top, branch, madeBy?.title ?? null);
+        const row: ManagedReviewWorktree = { id: item.id, path: item.top, repository, branch, project, chats, name, madeBy };
+        rows.push(row);
+        analyzable.push({ row, top: item.top, locked });
       } catch (error) {
         rows.push({ id: item.id, path: item.top, repository: 'Unknown repository', branch: null, project: null, chats, error: (error as Error).message });
+      }
+    }
+    if (analyzable.length) {
+      const analyzed = await analyzeReviewWorktrees(analyzable.map(({ row }) => ({
+        id: row.id,
+        path: row.path,
+        repository: row.repository,
+        name: row.name || row.branch || path.basename(row.path),
+      }))).catch(() => new Map());
+      for (const { row, top, locked } of analyzable) {
+        const info = analyzed.get(row.id);
+        if (info?.uncommitted !== undefined) row.uncommitted = info.uncommitted;
+        if (info?.merged !== undefined) row.merged = info.merged;
+        if (info?.conflicts?.length) row.conflicts = info.conflicts;
+        row.safeToDelete = Boolean(
+          !row.error
+          && !locked
+          && info?.merged === true
+          && info.uncommitted === 0
+          && !this.reviewSharedProtection(top)
+          && !this.removing.has(row.id)
+          && !this.restoring.has(row.id)
+          && !this.making.has(row.id)
+          && !this.isCheckoutGuarded(top),
+        );
       }
     }
     return rows;
   }
 
   async createReviewWorktreeChat(id: string): Promise<ChatSummary> {
-    const row = (await this.reviewWorktrees()).find(item => item.id === id);
-    if (!row) throw invalid('This managed worktree is no longer available. Refresh the list.');
-    if (row.error) throw new PolyError('unavailable', row.error);
-    if (!isDirectory(row.path) || !isLinkedWorktree(row.path)) throw new PolyError('unavailable', 'This worktree is no longer available. Refresh the list.');
-    if (this.removing.has(id) || this.restoring.has(id) || [...this.removing.values()].some(guard => guard.checkout?.(row.path))) throw new PolyError('unavailable', CLEANUP);
+    const item = this.reviewWorktreeCandidates().find(candidate => candidate.id === id);
+    if (!item) throw invalid('This managed worktree is no longer available. Refresh the list.');
+    if (!isDirectory(item.top) || !isLinkedWorktree(item.top)) throw new PolyError('unavailable', 'This worktree is no longer available. Refresh the list.');
+    if (this.removing.has(id) || this.restoring.has(id) || this.isCheckoutGuarded(item.top)) throw new PolyError('unavailable', CLEANUP);
+    let info: { repository: string; branch: string | null; locked: boolean };
+    try { info = await reviewWorktreeInfo(item.top); }
+    catch (error) { throw new PolyError('unavailable', (error as Error).message); }
     const owner = this.host.entries.get(id);
-    const project = owner?.project || row.repository;
+    const project = owner?.project || info.repository;
     if (!this.host.projects.owning.has(project)) this.host.projects.addProject(project);
-    const folder = owner?.worktree?.path || row.path;
-    return this.host.summary(this.host.newChat(project, { path: folder, branch: row.branch || '', owner: id }));
+    const folder = owner?.worktree?.path || item.top;
+    return this.host.summary(this.host.newChat(project, { path: folder, branch: info.branch || '', owner: id }));
   }
 
-  async deleteReviewWorktree(id: string): Promise<void> {
+  async deleteReviewWorktree(id: string, options?: { safeOnly?: boolean }): Promise<void> {
+    const safeOnly = options?.safeOnly === true;
     const item = this.reviewWorktreeCandidates().find(candidate => candidate.id === id);
     if (!item) throw invalid('This managed worktree is no longer available. Refresh the list.');
     const checkout = this.reviewContains(item.top);
     const linked = this.reviewLinked(item.top);
     if (linked.some(entry => entry.meta.pinned)) throw invalid('Unpin its chats to delete this worktree.');
     const ids = new Set([id, ...linked.map(entry => entry.id)]);
-    if ([...ids].some(key => this.removing.has(key) || this.restoring.has(key)) || [...this.removing.values()].some(guard => guard.checkout?.(item.top))) throw new PolyError('unavailable', CLEANUP);
+    if ([...ids].some(key => this.removing.has(key) || this.restoring.has(key)) || this.isCheckoutGuarded(item.top)) throw new PolyError('unavailable', CLEANUP);
     let release = () => {};
     const guard = Object.assign(new Promise<string | null>(resolve => { release = () => resolve(null); }), { checkout });
     for (const key of ids) this.removing.set(key, guard);
     try {
+      if (safeOnly) {
+        const notSafe = () => new PolyError('conflict', 'This worktree is no longer clean and merged. Refresh the list.');
+        if (this.making.has(id) || this.reviewSharedProtection(item.top)) throw notSafe();
+        let info: { repository: string; branch: string | null; locked: boolean };
+        try { info = await reviewWorktreeInfo(item.top); }
+        catch { throw notSafe(); }
+        if (info.locked) throw notSafe();
+        const analyzed = await analyzeReviewWorktrees([{
+          id,
+          path: item.top,
+          repository: info.repository,
+          name: info.branch || path.basename(item.top),
+        }]).catch(() => new Map());
+        const state = analyzed.get(id);
+        if (!state || state.uncommitted !== 0 || state.merged !== true) throw notSafe();
+        if (this.making.has(id) || this.reviewSharedProtection(item.top)) throw notSafe();
+      }
       for (const entry of linked) if (entry.run) this.host.stopRun(entry, entry.run);
       const ending = [...this.host.procs].filter(proc => ids.has(proc.chat));
       for (const proc of ending) this.host.retire(proc);

@@ -14,7 +14,7 @@
 .wb-preview-editing { display: flex; }
 .wb-preview-editing > .cm-editor, .wb-preview-editing > .wb-markdown { flex: 1 1 50%; min-width: 0; width: 50%; }
 .wb-preview-editing > .wb-markdown { border-left: 1px solid var(--border); }
-.wb-blaming > .cm-editor, .wb-blaming > .wb-markdown, .wb-blaming > .wb-html, .wb-blaming > .wb-html-preview, .wb-blaming > .wb-svg-stage, .wb-blaming > .wb-csv-wrap { display: none !important; }
+.wb-blaming > .cm-editor, .wb-blaming > .wb-markdown, .wb-blaming > .wb-html, .wb-blaming > .wb-html-preview, .wb-blaming > .wb-svg-stage, .wb-blaming > .wb-csv-wrap, .wb-blaming > .wb-json-wrap { display: none !important; }
 .wb-blame { border-collapse: collapse; width: 100%; font: var(--code-size)/1.5 var(--mono); }
 .wb-blame td { border-bottom: 1px solid var(--border); padding: 0 6px; }
 .wb-blame-who { color: var(--fg-muted); white-space: nowrap; }
@@ -129,7 +129,7 @@
 .wb-lang-btn:disabled { opacity: 0.5; }
 .wb-save-where { margin: 0; color: var(--fg-muted); font-size: var(--text-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-/* ---- Dual-mode document header (Markdown, SVG, CSV/TSV, HTML) -------------------------------------------------------- */
+/* ---- Dual-mode document header (Markdown, SVG, CSV/TSV, JSON/JSONL, HTML) -------------------------------------------- */
 .wb-doc-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex: none; min-height: 38px; padding: 4px 12px 4px 16px; border-bottom: 1px solid var(--border); background: var(--bg); }
 .wb-doc-head[hidden] { display: none; }
 .wb-doc-crumb { flex: 1 1 auto; min-width: 0; color: var(--fg-muted); font-size: var(--text-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
@@ -151,6 +151,48 @@
 .wb-csv-table tbody tr:hover td { background: var(--hover); }
 .wb-csv-table .wb-csv-number { position: sticky; left: 0; z-index: 1; width: 1%; min-width: 36px; color: var(--fg-muted); text-align: right; font-variant-numeric: tabular-nums; background: var(--bg); user-select: none; }
 .wb-csv-table thead th.wb-csv-number { z-index: 2; background: var(--bg-raised); }
+/* ---- JSON / JSONL collapsible tree viewer ---------------------------------------------------------------------------- */
+.wb-json-wrap { display: flex; flex-direction: column; width: 100%; height: 100%; min-height: 0; overflow: hidden; background: var(--code-bg); }
+.wb-json-wrap:focus { outline: none; }
+.wb-json-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; flex: none; padding: 6px 12px; border-bottom: 1px solid var(--border); background: var(--bg-raised); }
+.wb-json-filter { flex: 1 1 180px; min-width: 120px; max-width: 320px; height: 28px; border-radius: var(--radius-md, 8px); font-size: var(--text-sm); }
+.wb-json-count { color: var(--fg-muted); font-size: var(--text-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.wb-json-count[hidden] { display: none; }
+.wb-json-btn { height: 26px; padding: 0 10px; font-size: var(--text-sm); }
+.wb-json-stats { margin-left: auto; color: var(--fg-muted); font-size: var(--text-sm); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.wb-json-tree { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 8px 12px 24px; font-family: var(--mono); font-size: var(--code-size); line-height: 1.55; color: var(--syntax-text); }
+.wb-json-node { min-width: 0; }
+.wb-json-row { display: flex; align-items: baseline; gap: 2px; min-height: 24px; padding: 1px 6px; border-radius: var(--radius-xs, 4px); }
+.wb-json-row:hover { background: var(--hover); }
+.wb-json-row.wb-json-match { background: var(--search-match); }
+.wb-json-row.wb-json-expandable { cursor: default; }
+.wb-json-toggle, .wb-json-spacer { flex: none; width: 18px; height: 18px; margin-right: 2px; }
+.wb-json-toggle { display: inline-flex; align-items: center; justify-content: center; padding: 0; border: 0; border-radius: var(--radius-xs, 4px); background: none; color: var(--fg-muted); cursor: default; }
+.wb-json-toggle:hover { background: var(--chip-bg); color: var(--fg); }
+.wb-json-toggle::before { content: ''; width: 0; height: 0; border-left: 5px solid currentColor; border-top: 4px solid transparent; border-bottom: 4px solid transparent; transition: transform .12s ease; }
+.wb-json-toggle[aria-expanded="true"]::before { transform: rotate(90deg); }
+.wb-json-key { color: var(--syntax-property); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.wb-json-index { color: var(--fg-muted); font-variant-numeric: tabular-nums; white-space: nowrap; user-select: text; }
+.wb-json-colon { color: var(--fg-muted); margin-right: 4px; user-select: none; }
+.wb-json-summary { color: var(--fg-muted); white-space: nowrap; user-select: text; }
+.wb-json-preview { min-width: 0; margin-left: 6px; color: var(--fg-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; user-select: text; }
+.wb-json-preview[hidden] { display: none; }
+.wb-json-val { min-width: 0; user-select: text; }
+.wb-json-string { color: var(--syntax-string); white-space: pre-wrap; overflow-wrap: anywhere; }
+.wb-json-number { color: var(--syntax-number); }
+.wb-json-bool { color: var(--syntax-keyword); }
+.wb-json-null { color: var(--fg-muted); font-style: italic; }
+.wb-json-error { color: var(--danger); font-family: var(--font); font-size: var(--text-sm); margin-right: 6px; user-select: text; }
+.wb-json-actions { display: inline-flex; align-items: center; gap: 4px; flex: none; margin-left: auto; padding-left: 10px; opacity: 0; pointer-events: none; transition: opacity .1s ease; }
+.wb-json-row:hover > .wb-json-actions, .wb-json-row:focus-within > .wb-json-actions { opacity: 1; pointer-events: auto; }
+.wb-json-act { height: 22px; padding: 0 7px; border: 1px solid var(--border); border-radius: var(--radius-xs, 4px); background: var(--bg-raised); color: var(--fg-muted); font: var(--weight) var(--text-sm) var(--font); cursor: default; white-space: nowrap; }
+.wb-json-act:hover { border-color: var(--border-strong); color: var(--fg-strong); background: var(--hover); }
+.wb-json-children { margin-left: 14px; padding-left: 10px; border-left: 1px solid var(--border); }
+.wb-json-children[hidden] { display: none; }
+.wb-json-pager { display: flex; align-items: center; gap: 6px; padding: 4px 6px 4px 22px; }
+.wb-json-more { height: 24px; margin-left: 6px; padding: 0 8px; border: 1px solid var(--border); border-radius: var(--radius-xs, 4px); background: var(--bg-raised); color: var(--link); font: var(--weight) var(--text-sm) var(--font); cursor: default; }
+.wb-json-more:hover { border-color: var(--border-strong); background: var(--hover); }
+.wb-json-empty { margin: 28px 0; color: var(--fg-muted); font-family: var(--font); font-size: var(--text-sm); text-align: center; }
 .wb-pdf-stage { width: 100%; height: 100%; overflow: auto; background: var(--code-bg); }
 .wb-pdf-wrap { width: 100%; height: 100%; margin: 0 auto; }
 .wb-doc-body.wb-doc-zoomed .cm-editor.wb-md-live { font-size: var(--text-doc-body); }
@@ -167,6 +209,7 @@
 .wb-row.wb-row-flash { animation: wb-row-flash 1.2s ease-out; }
 @media (prefers-reduced-motion: reduce) {
   .wb-row.wb-row-flash { animation: none; background: var(--list-active); }
+  .wb-json-toggle::before { transition: none; }
 }
 
 /* ---- Folder Browser tab ---------------------------------------------------------------------------------------------- */

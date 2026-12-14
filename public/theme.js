@@ -34,7 +34,11 @@
       'vitesse-black', 'vitesse-dark',
     ],
   };
-  const PAGE = { light: 'poly:theme-light', dark: 'poly:theme-dark', codeFont: 'poly:code-font', codeFontSize: 'poly:code-font-size' };
+  const PAGE = { light: 'poly:theme-light', dark: 'poly:theme-dark', codeFont: 'poly:code-font', codeFontSize: 'poly:code-font-size', snippets: 'poly:css-snippets' };
+  const SNIPPET_NAME = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}\.css$/;
+  const PAGE_PARAMS = new URLSearchParams(location.search);
+  const PAGE_TOKEN = PAGE_PARAMS.get('token');
+  const NO_SNIPPETS = PAGE_PARAMS.has('no-snippets');
   // Default code font (`styles.css`'s `--mono`), after a user-specified font, so that a name not on this Mac falls back.
   const MONO = 'ui-monospace, "SF Mono", Menlo, monospace';
   const root = document.documentElement;
@@ -61,7 +65,72 @@
     const link = Object.assign(document.createElement('link'), { rel: 'stylesheet', href });
     link.onload = () => { linked.add(id); then(); };
     link.onerror = () => { link.remove(); fail(`The theme ${id} could not be loaded.`); };
-    document.head.append(link);
+    // Keep theme sheets before user CSS snippets so snippets always win the cascade.
+    const firstSnippet = document.head.querySelector('link[data-poly-snippet]');
+    if (firstSnippet) document.head.insertBefore(link, firstSnippet);
+    else document.head.append(link);
+  }
+  function snippetHref(name, stamp) {
+    const base = `/api/appearance/snippets/${encodeURIComponent(name)}`;
+    const params = new URLSearchParams();
+    if (PAGE_TOKEN) params.set('token', PAGE_TOKEN);
+    if (stamp) params.set('v', String(stamp));
+    const q = params.toString();
+    return q ? `${base}?${q}` : base;
+  }
+  // Keep lazily appended app stylesheets (`rich.css`, `session.css`, `pages.css`, etc.) before user CSS snippets
+  // without touching already-loaded snippet `<link>` elements.
+  let headObserver = null;
+  function watchHead() {
+    if (headObserver || !document.head || typeof MutationObserver !== 'function') return;
+    headObserver = new MutationObserver(records => {
+      const firstSnippet = document.head.querySelector('link[data-poly-snippet]');
+      if (!firstSnippet) return;
+      for (const record of records) {
+        for (const node of record.addedNodes) {
+          if (!(node instanceof Element) || node.matches('link[data-poly-snippet]')) continue;
+          if (!node.matches('link[rel="stylesheet"], style')) continue;
+          if (firstSnippet.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING) {
+            document.head.insertBefore(node, firstSnippet);
+          }
+        }
+      }
+    });
+    headObserver.observe(document.head, { childList: true });
+  }
+  let snippetSeq = 0;
+  function syncSnippets({ reload = false } = {}) {
+    if (!document.head) return;
+    watchHead();
+    const raw = NO_SNIPPETS ? [] : stored(PAGE.snippets);
+    const wanted = Array.isArray(raw) ? [...new Set(raw.filter(name => typeof name === 'string' && SNIPPET_NAME.test(name)))] : [];
+    const existing = new Map();
+    for (const node of document.head.querySelectorAll('link[data-poly-snippet]')) {
+      const name = node.dataset.polySnippet;
+      if (!existing.has(name)) existing.set(name, []);
+      existing.get(name).push(node);
+    }
+    const stamp = reload ? `${Date.now()}-${++snippetSeq}` : '';
+    for (const [name, nodes] of existing) {
+      if (!wanted.includes(name)) for (const node of nodes) node.remove();
+    }
+    for (const name of wanted) {
+      const current = existing.get(name) || [];
+      // Keep unchanged snippets in place so WebKit does not re-parse them on unrelated toggles.
+      if (current.length && !reload) continue;
+      const next = Object.assign(document.createElement('link'), { rel: 'stylesheet', href: snippetHref(name, stamp) });
+      next.dataset.polySnippet = name;
+      if (current.length) {
+        // Swap after load so reloading a snippet never flashes unstyled content.
+        const removeOld = () => { for (const old of current) old.remove(); };
+        next.onload = removeOld;
+        next.onerror = () => { next.remove(); removeOld(); };
+        document.head.append(next);
+      } else {
+        next.onerror = () => next.remove();
+        document.head.append(next);
+      }
+    }
   }
   function paint(value) {
     const choice = choiceOf(value);
@@ -250,16 +319,19 @@
       if (half(size) && size >= 12 && size <= 24) root.style.setProperty(`--text-${name}`, `${size * times}px`);
       else root.style.removeProperty(`--text-${name}`);
     }
-    // Apply chat content width and message jump rail visibility before first paint.
+    // Apply chat content width, chat display style, and message jump rail visibility before first paint.
     const widthChoice = stored('poly:chat-width');
     root.dataset.chatWidth = widthChoice === 'wide' || widthChoice === 'full' ? widthChoice : 'standard';
+    const styleChoice = stored('poly:chat-style');
+    root.dataset.chatStyle = styleChoice === 'plain' || styleChoice === 'terminal' ? styleChoice : 'bubbles';
     root.dataset.jumpRail = stored('poly:show-message-rail') === false ? 'off' : 'on';
     root.dataset.statusBar = stored('poly:status-bar') === false ? 'hidden' : 'shown';
     root.style.removeProperty('--text-xl');
     for (const kind of ['ui', 'content']) {
       const font = stored(`poly:${kind}-font`);
       const property = kind === 'ui' ? '--font' : '--content-font';
-      if (typeof font === 'string' && font.trim()) root.style.setProperty(property, `${JSON.stringify(font.trim())}, system-ui, sans-serif`);
+      const trimmed = typeof font === 'string' ? font.trim() : '';
+      if (trimmed) root.style.setProperty(property, `${/[,"']/.test(trimmed) ? trimmed : JSON.stringify(trimmed)}, system-ui, sans-serif`);
       else root.style.removeProperty(property);
     }
   }
@@ -276,17 +348,20 @@
     for (const rule of motionRules) rule.media.mediaText = choice === 'on' ? 'all' : choice === 'off' ? 'not all' : '(prefers-reduced-motion: reduce)';
   }
   const refreshColors = () => { if (root.dataset.theme) customColors(root.dataset.theme); };
-  document.addEventListener('DOMContentLoaded', () => { appearance(); refreshColors(); }, { once: true });
+  document.addEventListener('DOMContentLoaded', () => { appearance(); refreshColors(); syncSnippets(); }, { once: true });
   window.addEventListener('load', refreshColors, { once: true });
+  document.addEventListener('poly-snippets', event => syncSnippets(event.detail || {}));
   paint(read(KEY));
   code();
   appearance();
+  if (document.readyState !== 'loading') syncSnippets();
   if (system && system.addEventListener) system.addEventListener('change', () => paint(read(KEY)));
   if (moreContrast && moreContrast.addEventListener) moreContrast.addEventListener('change', contrast);
   window.addEventListener('storage', event => {
     appearance();
     if (event.key === KEY || event.key === PAGE.light || event.key === PAGE.dark || event.key?.startsWith('poly:colors-')) paint(read(KEY));
     if (event.key === PAGE.codeFont || event.key === PAGE.codeFontSize) code();
+    if (event.key === PAGE.snippets) syncSnippets();
   });
   document.addEventListener('poly-theme', event => {
     const detail = event.detail;

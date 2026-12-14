@@ -43,7 +43,7 @@ interface CuaHostBridge {
   cuaHostFrame?: () => Promise<Partial<CuaFrame> | null>;
   cuaHostControl?: (
     action: CuaControlAction,
-    opts?: { kind?: 'accessibility' | 'screenRecording'; reason?: string },
+    opts?: { kind?: 'accessibility' | 'screenRecording'; reason?: string; onlyIfKilled?: boolean },
   ) => Promise<HostStatus | null>;
   subscribeCuaHost?: (
     onStatus: (status: HostStatus) => void,
@@ -443,5 +443,23 @@ export class CuaStreamService {
     const result = await cuaHostControl(action, controlOpts);
     if (!result) throw new PolyError('unavailable', "Poly's computer-use host gave no state, so nothing is known to have changed.");
     return this.publish(normalizeStatus(result, this.lastStatus, this.chatOf), undefined, true);
+  }
+
+  /**
+   * Clears a stale `killed` stop flag ("Stopped by user" / "Stopped by Esc kill switch") when the user starts a new
+   * turn in Poly. Atomic in `CuaEngine` via `onlyIfKilled: true` so manual Pause or Human Takeover stays untouched,
+   * and still gated by `LOCAL_PEERPID` so agents cannot un-kill themselves.
+   */
+  async clearKilledForUserTurn(): Promise<void> {
+    if (this.closed) return;
+    if (!this.lastStatus.killed && !this.lastStatus.active && !this.sub) return;
+    try {
+      const { cuaHostControl } = await this.bridge();
+      if (typeof cuaHostControl !== 'function') return;
+      const result = await cuaHostControl('resume', { onlyIfKilled: true });
+      if (result) this.publish(normalizeStatus(result, this.lastStatus, this.chatOf), undefined, true);
+    } catch {
+      // Helper offline or unavailable: never block a user message over a CUA socket error.
+    }
   }
 }
