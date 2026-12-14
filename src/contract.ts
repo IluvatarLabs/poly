@@ -180,7 +180,7 @@ export interface LimitState {
   ways: Partial<Record<Agent, string | null>>;
 }
 /** One working tree of a project's repository (`src/worktree.ts` `WorkingTree`): its top folder, branch, commit, whether it is the main checkout, and its display name. */
-export interface ProjectTree { top: string; branch: string | null; head: string | null; primary: boolean; name: string; prunable: boolean }
+export interface ProjectTree { top: string; branch: string | null; head: string | null; primary: boolean; name: string; prunable: boolean; locked?: boolean; lockReason?: string | null }
 /** One CLI session a chat holds or held, oldest first. */
 export interface ChatSession {
   agent: Agent; id: string; folder: string; at: string;
@@ -364,6 +364,10 @@ export type TurnStatus = 'completed' | 'failed' | 'interrupted';
 export type SessionMode = 'new' | 'resume';
 export type BriefKind = 'none' | 'full' | 'delta';
 export interface PlanStep { text: string; status: 'done' | 'active' | 'pending' }
+/** Compact progress summary of an active/unfinished task list (`src/turn.ts` `planProgressOf`). */
+export interface PlanProgress { done: number; total: number; current: string | null }
+/** A terminal tab waiting on the user (OSC 7501 `blocked`/`error`). */
+export interface TerminalWait { id: string; kind: string; app: string | null; detail: string | null }
 /**
  * `import`: a session started in a terminal, brought in as one turn that holds its earlier messages.
  * `review`: Codex's own review (`review/start`) of the turn record's `review` target.
@@ -804,8 +808,8 @@ export interface CompareTarget {
   approval?: Approval;
   speed?: string | null;
   plan?: boolean;
-  /** An ACP agent's other picks, its mode and effort among them (`Selection.options`). */
-  options?: Record<string, string>;
+  /** An ACP agent's other picks, its mode and effort among them (`Selection.options`); `null` clears an inherited pick. */
+  options?: Record<string, string | null>;
   label?: string;
 }
 export interface CompareCreateInput {
@@ -817,6 +821,7 @@ export interface CompareCreateInput {
   prompt?: string;
   branch?: string;
   carry?: boolean;
+  setup?: string;
 }
 export interface CompareCreateResult {
   group: string;
@@ -862,6 +867,7 @@ export interface CompareResolveResult {
   closedIds?: string[];
   riskyLosers?: ComparePeerStatus[];
   losers?: ComparePeerStatus[];
+  warnings?: string[];
 }
 export interface ChatSummary { compare?: CompareMeta | null }
 export interface ChatState { compare?: CompareMeta | null }
@@ -915,6 +921,10 @@ export interface LiveTurn {
   text: { id: string; text: string } | null;
   /** Steps that have started and not finished, with their output so far; `kind`, `title` and `input` as in the record. */
   steps: { id: string; kind: StepKind; title: string; input: unknown; output: string; sub?: string }[];
+  /** Live hook runs of this turn (`hook/started`, updated in place on `hook/completed`). */
+  hooks?: ConversationHook[];
+  /** Latest active/unfinished task list reported in this turn; absent or null when none or all steps are done. */
+  plan?: PlanStep[] | null;
   requests: PendingRequest[];
   usage: Usage | null;
   context: ContextReading | null;
@@ -1110,6 +1120,8 @@ export interface ChatSummary {
    * that did not end with 0, or the offer at a limit; else null. `waiting` counts the held turn as one.
    */
   waitingFor: 'approval' | 'question' | 'setup' | 'limit' | null;
+  /** When the oldest pending approval or question waiting on the user began, UTC ISO 8601; omitted when none has a timestamp. */
+  waitingSince?: string;
   /**
    * The user's messages given to the running agent and not yet taken, in the order sent, each by the id its
    * `message` record carries once the agent takes it; empty with no turn running.
@@ -1144,6 +1156,10 @@ export interface ChatSummary {
   pr?: ChatPr | null;
   /** The chat's log path, absolute, on the chat's own machine, which an `@` mention of the chat inserts. */
   log?: string;
+  /** Compact progress of the chat's active/unfinished task list; absent or null when none or all steps are done. */
+  planProgress?: PlanProgress | null;
+  /** Terminal tab waiting on the user (OSC 7501 `blocked`/`error`); absent or null when none. */
+  terminalWaiting?: TerminalWait | null;
 }
 /**
  * `kind`: the chat's own worktree or its project's folder ("Worktree" / "Local"); `branch`: the branch its
@@ -1392,6 +1408,10 @@ export type EngineEvent =
   | { type: 'terminal'; id: string; chat: string; seq: number; data: string }
   /** A terminal's list changed for a chat: one opened, closed, exited or was renamed. */
   | { type: 'terminals'; chat: string }
+  /** A chat's aggregate terminal OSC 7501 wait state changed (`blocked` / `error` / cleared). */
+  | { type: 'terminal-wait'; chat: string; waiting: TerminalWait | null }
+  /** A terminal's burst backlog exceeded the flood cap; clients resync from `GET /api/terminals/:id`. */
+  | { type: 'terminal-reset'; id: string; chat: string; seq: number }
   /**
    * An agent's CLI reported its plan usage. `connection`: the machine whose CLI it was, where it was another
    * machine's; the Mac's engine adds it to what that machine's engine sends.
@@ -1453,8 +1473,21 @@ export interface UsageAnswer {
   detail?: string;
 }
 
+/** Current summarized OSC 7501 program status for a terminal tab. */
+export interface TerminalProgramStatus {
+  state: 'idle' | 'working' | 'done' | 'blocked' | 'error';
+  kind: string | null;
+  app: string | null;
+  detail: string | null;
+}
+
 /** A shell in a chat. `running`: the command the shell runs now, else null (`exited` is its code). */
-export interface TerminalInfo { id: string; chat: string; title: string; cwd: string; cols: number; rows: number; running: string | null; exited: number | null }
+export interface TerminalInfo {
+  id: string; chat: string; title: string; cwd: string; cols: number; rows: number; running: string | null; exited: number | null;
+  programStatus?: TerminalProgramStatus | null;
+  foregroundApp?: string | null;
+  lastCwd?: string;
+}
 
 /** The engine's shells. Built by `src/terminal.ts`; the engine ends a chat's with the chat, and all at `close`. */
 export interface Terminals {
@@ -1484,13 +1517,15 @@ export interface Terminals {
    * size each run of it was written at, in order, `length` characters of `data` at `cols` by `rows`, so that the page
    * draws each run at its own size and ends at its own (VS Code's terminal replay).
    */
-  snapshot(id: string): { data: string; seq: number; sizes: { cols: number; rows: number; length: number }[] };
+  snapshot(id: string): { data: string; seq: number; sizes: { cols: number; rows: number; length: number }[]; programStatus?: TerminalProgramStatus | null };
   /** How many shells run a command now: all, or one chat's (for Quit confirmation and closing a tab). */
   busy(chatId?: string): number;
   /** Ends each of the chat's shells and resolves once each and its process group has ended, as `endAll` waits. */
   endFor(chatId: string): Promise<void>;
   endAll(): Promise<void>;
-  on(listener: (event: Extract<EngineEvent, { type: 'terminal' | 'terminals' }>) => void): () => void;
+  /** First active `blocked` or `error` OSC 7501 wait across this chat's live terminals, else null. */
+  waitingFor(chatId: string): TerminalWait | null;
+  on(listener: (event: Extract<EngineEvent, { type: 'terminal' | 'terminals' | 'terminal-wait' | 'terminal-reset' }>) => void): () => void;
 }
 
 /**
@@ -1669,13 +1704,14 @@ export interface SubagentDefaults {
   file: string | null;
 }
 /** Computer & Browser Use prerequisites, TCC permissions, Codex native policy, presets, and live stream types. */
-export type CuaPresetId = 'poly-cua' | 'agent-browser' | 'chrome-devtools' | 'playwright-cli' | 'playwright-mcp' | 'peekaboo';
+export type CuaPresetId = 'poly-cua' | 'lightpanda' | 'agent-browser' | 'chrome-devtools' | 'playwright-cli' | 'playwright-mcp' | 'peekaboo';
 export interface CuaPermissions {
   accessibility: boolean | null;
   screenRecording: boolean | null;
 }
 export interface CuaPrerequisites {
   chrome: { installed: boolean; version: string | null; autoConnect: boolean };
+  lightpanda: boolean;
   agentBrowser: boolean;
   playwrightCli: boolean;
   npx: boolean;
@@ -1702,6 +1738,7 @@ export interface CuaPresetStatus {
     codex: boolean | null;
     antigravity: boolean | null;
   };
+  legacyAgents?: ('claude' | 'codex' | 'antigravity')[];
 }
 export interface CuaState {
   prerequisites: CuaPrerequisites;
@@ -1790,6 +1827,32 @@ export interface RelayReply { status: number; type: string; body: string | Buffe
  * system's `ssh`; its JSON lines follow the same protocol as the app's stdio pipe. An engine with `remote` (one that runs on
  * another machine) holds one that connects to none.
  */
+/** A reachable chat returned by `list_chats` (locally or across connected remote machines). */
+export interface MailboxChatInfo {
+  id: string; title: string; agent: string; project: string | null; working: boolean; sideOf: string | null;
+  /** Connection or machine display name when the chat lives on another machine; omitted for local chats. */
+  machine?: string;
+}
+/** One message returned by `read_chat`. */
+export interface MailboxMessageInfo { role: 'user' | 'assistant'; from: string | null; agent: string | null; text: string }
+/** Sender metadata carried with a cross-machine or local `send_to_chat` delivery. */
+export interface MailboxSenderMeta {
+  id: string; title: string; agent: string;
+  /** Display name of the sender's machine when crossing machines; omitted for same-machine delivery. */
+  machine?: string;
+  access: { level: number | null; key: string };
+}
+/** Outcome returned by `mailboxDeliverIncoming` so the sending machine can record its `To …` notice. */
+export interface MailboxDeliverResult { answer: string; targetTitle: string; targetMachine?: string }
+/** Reverse mailbox RPC sent from a `--remote` engine to the primary Mac engine over the existing SSH stdio pipe. */
+export type RemoteMailboxRequest =
+  | { op: 'list' }
+  | { op: 'read'; target: string }
+  | { op: 'title'; target: string }
+  | { op: 'send'; sender: MailboxSenderMeta; target: string; text: string; hop: number };
+/** Bridge wired by `server/stdio.ts --remote` so a remote engine can reach chats on the Mac and other remotes. */
+export interface RemoteMailboxBridge { call<T = unknown>(request: RemoteMailboxRequest): Promise<T> }
+
 export interface Remotes {
   /** Every connection with its state, in `Settings.connections`' order. */
   list(): ConnectionStatus[];
@@ -1808,6 +1871,8 @@ export interface Remotes {
   machineOf(ref: { chat?: string; terminal?: string }): string | null;
   /** How many chats run a turn on connected machines, as their engines' `summary` events last said ("Keep the Mac awake"). */
   turns(): number;
+  /** Registers the handler for reverse mailbox RPCs sent by connected `--remote` engines over their stdio pipes. */
+  setMailboxHandler(handler: ((connectionId: string, request: RemoteMailboxRequest) => Promise<unknown>) | null): void;
   /** Every event of each connected machine's engine, as it sent it, a `usage` with its `connection`; and each `connection` event. */
   on(listener: (event: EngineEvent) => void): () => void;
   /** Closes each machine's pipe, waits for its engine to end, then runs `ssh -O exit` on each control master. */
@@ -2183,6 +2248,15 @@ export interface Engine {
   listProjectPrs(projectId: string, query?: string): Promise<PullRequestSummary[]>;
   /** Checks out a pull request into a dedicated worktree and opens a chat in it. */
   createPrChat(projectId: string, prRef: string, options?: { setup?: string; noSetup?: boolean }): Promise<ChatSummary>;
+
+  /** Reachable chats on this engine alone, without querying remote machines (`GET /api/mailbox/chats`). */
+  localMailboxChats(): MailboxChatInfo[];
+  /** Messages of a reachable chat on this engine alone (`GET /api/mailbox/messages`). */
+  localMailboxMessages(chatId: string): { title: string; messages: MailboxMessageInfo[] };
+  /** Queues an incoming chat-to-chat message on this engine, enforcing queue bounds, access gating, and hop tracking (`POST /api/mailbox/deliver`). */
+  mailboxDeliverIncoming(sender: MailboxSenderMeta, targetId: string, text: string, hop: number): Promise<MailboxDeliverResult>;
+  /** Connects a `--remote` engine's reverse mailbox RPC channel back to the primary Mac engine (`server/stdio.ts`). */
+  setRemoteMailboxBridge(bridge: RemoteMailboxBridge | null): void;
 
   on(listener: (event: EngineEvent) => void): () => void;
   /** Stops every running turn and waits for their processes to end. */

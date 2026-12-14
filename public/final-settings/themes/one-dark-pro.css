@@ -46,6 +46,8 @@
   --term-bright-white: #e6e6e6;
   /* r1#21: the state colours drawn as text, at 4.5:1 on this palette's surfaces. */
   --danger: #ff8d9f;
+  /* Syntax colours at >= 4.5:1 on --code-bg. */
+  --syntax-comment: #6f9f5a;
 }
 /* Increase contrast (Settings › Appearance, or the system's; `theme.js` sets `data-contrast`): the lines at 1.5:1 and 2:1. */
 :root:root[data-palette="one-dark-pro"][data-contrast="more"] {

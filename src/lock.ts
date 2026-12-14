@@ -80,7 +80,7 @@ function free(folder: string): boolean {
  */
 export function lockDataFolder(folder: string, { remote = null }: { remote?: string | null } = {}): () => void {
   const lockPath = path.join(folder, 'engine.lock');
-  const deadline = Date.now() + WAIT;
+  const deadline = performance.now() + WAIT;
   let lock: DatabaseSync | null = null;
   for (;;) {
     const attempt = new DatabaseSync(lockPath);
@@ -92,7 +92,7 @@ export function lockDataFolder(folder: string, { remote = null }: { remote?: str
     } catch (error) {
       attempt.close();
       if ((Number((error as { errcode?: unknown }).errcode) & 0xff) !== BUSY) throw error;
-      const left = deadline - Date.now();
+      const left = deadline - performance.now();
       if (left <= 0) throw new FolderInUse(folder);
       Atomics.wait(PAUSE, 0, 0, Math.min(left, 10 + Math.floor(Math.random() * 40)));
     }
@@ -171,10 +171,10 @@ const ENGINE = /\bserver\/(stdio|main)\.ts\b/;
 const REMOTE = /\s--remote\s+(\S+)/;
 
 async function until(done: () => boolean, ms: number): Promise<boolean> {
-  const end = Date.now() + ms;
+  const end = performance.now() + ms;
   for (;;) {
     if (done()) return true;
-    if (Date.now() >= end) return false;
+    if (performance.now() >= end) return false;
     await new Promise(resolve => setTimeout(resolve, 250));
   }
 }

@@ -21,6 +21,8 @@ import { PolyError } from './contract.ts';
 import type { SessionRecord } from './session-records.ts';
 import { antigravityFull, antigravityMode, levelOf, profileOf } from './permission-modes.ts';
 import { harnessAcp, harnessModes, harnessNeeds, offered, ownPlanPicked, type HarnessAcp } from './providers.ts';
+import { cursorAnswers, cursorQuestions, type CursorAskQuestionParams } from './questions.ts';
+import { isTimeoutError, withTccTimeoutHint } from './tcc-check.ts';
 import { POLY_VERSION } from './version.ts';
 import type { ApprovalAnswer, ApprovalAsk, EventItem, TaskInfo, TurnInput, WorkerCallbacks, WorkerConfig } from './worker-types.ts';
 
@@ -33,6 +35,10 @@ const CLIENT_INFO = { name: 'poly', title: 'Poly', version: POLY_VERSION };
  * printed would wait as long as the user does; an agent's exit ends the wait here too (`AcpClient`).
  */
 const STARTUP_MS = 90_000;
+/** Maximum pre-newline stdout frame size (64 MiB) before failing cleanly to avoid OOMing the worker. */
+const MAX_FRAME_BYTES = 64 * 1024 * 1024;
+/** Grace period after child `exit` to drain pipes before forcing teardown when a descendant holds FDs open. */
+const EXIT_DRAIN_MS = 1_500;
 /** The selectors kept from the protocol's older fields, named by the field each comes from (H8). */
 const MODES = 'modes';
 const MODELS = 'models';
@@ -123,7 +129,7 @@ function commandsOf(list: unknown): AgentCommand[] {
  */
 export interface AcpFacts {
   version: string | null;
-  session: { fork: boolean; delete: boolean; list: boolean; resume: boolean; load: boolean };
+  session: { fork: boolean; delete: boolean; list: boolean; resume: boolean; load: boolean; close: boolean };
   prompt: { image: boolean; embeddedContext: boolean };
   /** `command` absent: the agent's own program with its arguments, then `args` (a `terminal` method). */
   signIn: { command?: string; args: string[]; env: Record<string, string>; label: string } | null;
@@ -150,7 +156,7 @@ export function factsOf(init: Initialized): AcpFacts {
   const meta = init._meta ?? {};
   return {
     version: text(init.agentInfo?.version) ?? text(meta.agentVersion),
-    session: { fork: Boolean(caps.fork), delete: Boolean(caps.delete), list: Boolean(caps.list), resume: Boolean(caps.resume), load: init.agentCapabilities?.loadSession === true },
+    session: { fork: Boolean(caps.fork), delete: Boolean(caps.delete), list: Boolean(caps.list), resume: Boolean(caps.resume), load: init.agentCapabilities?.loadSession === true, close: Boolean(caps.close) },
     prompt: { image: init.agentCapabilities?.promptCapabilities?.image === true, embeddedContext: init.agentCapabilities?.promptCapabilities?.embeddedContext === true },
     signIn,
     logout: Boolean(init.agentCapabilities?.auth?.logout),
@@ -479,8 +485,12 @@ export function antigravitySubagentsFor(sessionId: string): EndedSubagent[] {
   if (!metas.length) return [];
   return metas.map(meta => {
     const child = inspectAgyChild(meta.id);
-    const state: EndedSubagent['state'] = (child.canceled || /KILLED|STOPPED|CANCELLED/i.test(meta.state)) ? 'stopped'
-      : (child.failed || /FAILED|ERROR/i.test(meta.state)) ? 'failed' : 'done';
+    const state: EndedSubagent['state'] = child.canceled ? 'stopped'
+      : child.failed ? 'failed'
+      : child.finished ? 'done'
+      : /KILLED|STOPPED|CANCELLED/i.test(meta.state) ? 'stopped'
+      : /FAILED|ERROR/i.test(meta.state) ? 'failed'
+      : 'done';
     return {
       id: meta.id,
       agent: 'antigravity',
@@ -601,7 +611,10 @@ export interface OfflineSubagentOptions {
 
 export interface OfflineSubagentHandle {
   sessionId: string;
+  readonly stopping: boolean;
   done: Promise<void>;
+  prompt(text: string, images?: string[]): Promise<void>;
+  stop(): void;
   close(): void;
 }
 
@@ -656,34 +669,77 @@ export async function messageAntigravitySubagent(
     if (init.agentCapabilities?.loadSession !== true) {
       throw new Error('This agent cannot load its sub-agent session: it does not offer session/load.');
     }
-    if (images.length && init.agentCapabilities?.promptCapabilities?.image !== true) {
-      throw new Error('This agent does not take images, so nothing was sent.');
-    }
+    const takesImages = init.agentCapabilities?.promptCapabilities?.image === true;
+    const buildBlocks = async (nextText: string, nextImages: string[]): Promise<Record<string, unknown>[]> => {
+      if (!nextText.trim() && !nextImages.length) throw new Error('Write a message.');
+      if (nextImages.length && !takesImages) {
+        throw new Error('This agent does not take images, so nothing was sent.');
+      }
+      return [
+        ...(nextText || !nextImages.length ? [{ type: 'text', text: nextText }] : []),
+        ...await Promise.all(nextImages.map(imageBlock)),
+      ];
+    };
+    const initialBlocks = await buildBlocks(text, images);
     await client.request<Opened | null>('session/load', { sessionId: subId, cwd, mcpServers: [] }, STARTUP_MS);
-    const prompt: Record<string, unknown>[] = [
-      ...(text || !images.length ? [{ type: 'text', text }] : []),
-      ...await Promise.all(images.map(imageBlock)),
-    ];
     const timeoutMs = options.timeoutMs ?? SUBAGENT_PROMPT_TIMEOUT_MS;
-    const promptReq = client.request('session/prompt', { sessionId: subId, prompt }, timeoutMs);
-    const earlyError = await Promise.race([
-      promptReq.then(() => null, (error: Error) => error),
-      new Promise<null>(resolve => {
-        const timer = setTimeout(() => resolve(null), 150);
-        timer.unref?.();
-      }),
-    ]);
-    if (earlyError) {
+    let inFlight = 0;
+    let stopping = false;
+    let stopTimer: NodeJS.Timeout | undefined;
+    let finishDone!: () => void;
+    const done = new Promise<void>(resolve => { finishDone = resolve; });
+    const cleanup = () => {
+      if (stopTimer) { clearTimeout(stopTimer); stopTimer = undefined; }
+      open = false;
       client.close();
-      throw earlyError;
-    }
-    const done = promptReq
-      .then(() => {}, () => {})
-      .finally(() => { open = false; client.close(); });
+      finishDone();
+    };
+    const sendPrompt = async (blocks: Record<string, unknown>[]): Promise<void> => {
+      inFlight += 1;
+      const req = client.request('session/prompt', { sessionId: subId, prompt: blocks }, timeoutMs);
+      void req.then(() => {}, () => {}).finally(() => {
+        inFlight -= 1;
+        if (inFlight <= 0) cleanup();
+      });
+      const earlyError = await Promise.race([
+        req.then(() => null, (error: Error) => error),
+        new Promise<null>(resolve => {
+          const timer = setTimeout(() => resolve(null), 150);
+          timer.unref?.();
+        }),
+      ]);
+      if (earlyError) throw earlyError;
+    };
+    await sendPrompt(initialBlocks);
     return {
       sessionId: subId,
+      get stopping() { return stopping; },
       done,
-      close: () => client.close(),
+      prompt: async (nextText: string, nextImages: string[] = []) => {
+        if (!open || stopping) throw new Error('The sub-agent process is closing; send again.');
+        const blocks = await buildBlocks(nextText, nextImages);
+        if (!open || stopping) throw new Error('The sub-agent process is closing; send again.');
+        await sendPrompt(blocks);
+      },
+      stop: () => {
+        if (!open || stopping) return;
+        stopping = true;
+        client.send({ method: 'session/cancel', params: { sessionId: subId } });
+        open = false;
+        if (!stopTimer) {
+          stopTimer = setTimeout(() => {
+            stopTimer = undefined;
+            client.close();
+          }, 2000);
+          stopTimer.unref?.();
+        }
+      },
+      close: () => {
+        stopping = true;
+        open = false;
+        if (stopTimer) { clearTimeout(stopTimer); stopTimer = undefined; }
+        client.close();
+      },
     };
   } catch (error) {
     client.close();
@@ -741,6 +797,8 @@ class AcpClient extends EventEmitter {
   server: ServerAuth | null = null;
   /** The process being replaced at `initialize`, whose output and end are no longer heard while it is ended (`endTree`). */
   private retiring: ChildProcessWithoutNullStreams | null = null;
+  /** Clears any active post-`exit` drain timer for the current child. */
+  private clearDrain: (() => void) | null = null;
 
   /** The agent's id, whose `initialize` facts are told (`heard`). */
   private readonly agent: string;
@@ -758,6 +816,8 @@ class AcpClient extends EventEmitter {
 
   /** Starts the process as `start` says, ending one it replaces; only the current one's output and end are heard. */
   private spawn(): void {
+    this.clearDrain?.();
+    this.clearDrain = null;
     const before = this.child as ChildProcessWithoutNullStreams | undefined;
     if (before) this.stop(before);
     this.heard = '';
@@ -770,7 +830,13 @@ class AcpClient extends EventEmitter {
     const hear = (text: string) => { this.heard = (this.heard + text).slice(-16_000); };
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', (chunk: string) => { if (current()) hear(chunk); });
+    let exitDrain: NodeJS.Timeout | null = null;
+    const clearExitDrain = () => {
+      if (exitDrain) { clearTimeout(exitDrain); exitDrain = null; }
+    };
+    this.clearDrain = clearExitDrain;
     const end = (error: Error) => {
+      clearExitDrain();
       if (this.closed || !current()) return;
       this.closed = true;
       for (const entry of this.pending.values()) {
@@ -809,27 +875,73 @@ class AcpClient extends EventEmitter {
       }
     };
     // Only LF ends a frame, as in Poly's Codex client: U+2028 and U+2029 are valid inside JSON strings.
+    let bufferedBytes = 0;
+    const failOversized = () => {
+      this.buffered = '';
+      bufferedBytes = 0;
+      const error = new Error(`The agent sent an oversized stdout frame exceeding ${MAX_FRAME_BYTES / (1024 * 1024)} MiB without a newline.`);
+      this.stop(child);
+      end(error);
+      child.stdout.destroy();
+      child.stderr.destroy();
+    };
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk: string) => {
-      if (!current()) return;
+      if (!current() || this.closed) return;
+      const nlInChunk = chunk.indexOf('\n');
+      if (nlInChunk === -1) {
+        bufferedBytes += Buffer.byteLength(chunk, 'utf8');
+        if (bufferedBytes > MAX_FRAME_BYTES) {
+          failOversized();
+          return;
+        }
+        this.buffered += chunk;
+        return;
+      }
+      if (bufferedBytes + Buffer.byteLength(chunk.slice(0, nlInChunk), 'utf8') > MAX_FRAME_BYTES) {
+        failOversized();
+        return;
+      }
       this.buffered += chunk;
       let newline: number;
       while (!this.closed && current() && (newline = this.buffered.indexOf('\n')) !== -1) {
         const line = this.buffered.slice(0, newline);
         this.buffered = this.buffered.slice(newline + 1);
+        if (line.length * 3 > MAX_FRAME_BYTES && Buffer.byteLength(line, 'utf8') > MAX_FRAME_BYTES) {
+          failOversized();
+          return;
+        }
         receive(line);
       }
+      bufferedBytes = this.buffered ? Buffer.byteLength(this.buffered, 'utf8') : 0;
+      if (!this.closed && current() && bufferedBytes > MAX_FRAME_BYTES) failOversized();
     });
     child.stdout.on('end', () => {
       if (!current()) return;
       const rest = this.buffered;
       this.buffered = '';
+      bufferedBytes = 0;
       if (rest && !this.closed) receive(rest);
     });
+    const exitError = (code: number | null, signal: NodeJS.Signals | null) =>
+      Object.assign(new Error(this.words() || `The agent's process ended (${code ?? signal}).`), this.words() ? {} : { silent: true });
     child.on('error', end);
+    child.on('exit', (code, signal) => {
+      if (this.closed || !current() || exitDrain) return;
+      exitDrain = setTimeout(() => {
+        exitDrain = null;
+        if (this.closed || !current()) return;
+        end(exitError(code, signal));
+        child.stdout.destroy();
+        child.stderr.destroy();
+      }, EXIT_DRAIN_MS);
+      exitDrain.unref?.();
+    });
     // An end with no words of the agent's is marked `silent`, which `runAcp` names for what it is where nothing was answered.
-    child.on('close', (code, signal) => end(Object.assign(new Error(this.words() || `The agent's process ended (${code ?? signal}).`),
-      this.words() ? {} : { silent: true })));
+    child.on('close', (code, signal) => {
+      clearExitDrain();
+      end(exitError(code, signal));
+    });
     child.stdin.on('error', () => {});
   }
 
@@ -883,7 +995,7 @@ class AcpClient extends EventEmitter {
     return new Promise<T>((resolve, reject) => {
       const timer = timeout === null ? undefined : setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`The agent did not answer ${method} in ${Math.round(timeout / 1000)} s.`));
+        reject(Object.assign(new Error(`The agent did not answer ${method} in ${Math.round(timeout / 1000)} s.`), { timedOut: true }));
       }, timeout);
       this.pending.set(id, { resolve: resolve as (value: unknown) => void, reject, timer });
       this.send({ id, method, params });
@@ -897,6 +1009,8 @@ class AcpClient extends EventEmitter {
 
   /** Ends the process at once with every process under it, as at a restart (`endTree`), for a short read Poly started. */
   async end(): Promise<void> {
+    this.clearDrain?.();
+    this.clearDrain = null;
     if (!this.closed) {
       this.closed = true;
       for (const entry of this.pending.values()) {
@@ -1339,6 +1453,129 @@ const noBackgroundWork = async (): Promise<never> => {
   throw new Error('This agent reports no background work.');
 };
 
+/** Idle settle window for autonomous ACP turns (e.g. plugin continuations or background wakes with no client `session/prompt`). */
+const AUTONOMOUS_SETTLE_MS = 2_500;
+/** Brief suppression window after user-cancelling an autonomous turn so late in-flight frames do not spawn a second turn. */
+const AUTONOMOUS_CANCEL_QUIET_MS = 1_500;
+/** Substantive ACP session updates that signal an autonomous turn is active when no client `session/prompt` is running. */
+const AUTONOMOUS_UPDATES = new Set(['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update', 'plan']);
+/** OpenCode / Kilo tool names that launch sub-agent child sessions (built-in `task` and plugin delegation tools). */
+const OC_SUBAGENT_TOOLS = new Set(['task', 'delegate_task', 'background_task']);
+/** OpenCode / Kilo companion tools that report or cancel a running background sub-agent. */
+const OC_SUBAGENT_FOLLOWUP_TOOLS = new Set(['background_output', 'task_output', 'background_cancel']);
+/** Minimum interval between `session/load` polls for a running OpenCode / Kilo child session without live child updates. */
+const OC_CHILD_READ_THROTTLE_MS = 4_000;
+
+function isOpenCodeSubagentAgent(agent: string): boolean {
+  return agent === 'opencode' || agent === 'kilo';
+}
+
+function sanitizeChildSessionId(raw: unknown, parentSessionId: string | null): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 200 || /\s/.test(trimmed) || trimmed === parentSessionId) return null;
+  return trimmed;
+}
+
+function extractOcSessionId(
+  update: Record<string, unknown>,
+  merged: Record<string, unknown>,
+  outputText: string | null,
+  parentSessionId: string | null,
+): string | null {
+  const tryId = (value: unknown) => sanitizeChildSessionId(value, parentSessionId);
+  for (const rawOut of [update.rawOutput, merged.rawOutput]) {
+    if (!rawOut || typeof rawOut !== 'object' || Array.isArray(rawOut)) continue;
+    const obj = rawOut as Record<string, unknown>;
+    const meta = obj.metadata && typeof obj.metadata === 'object' && !Array.isArray(obj.metadata)
+      ? obj.metadata as Record<string, unknown> : null;
+    const found = tryId(meta?.sessionId) ?? tryId(meta?.session_id) ?? tryId(meta?.jobId)
+      ?? tryId(obj.sessionId) ?? tryId(obj.session_id);
+    if (found) return found;
+  }
+  for (const metaRaw of [update._meta, merged._meta]) {
+    if (!metaRaw || typeof metaRaw !== 'object' || Array.isArray(metaRaw)) continue;
+    const meta = metaRaw as Record<string, unknown>;
+    const found = tryId(meta.childSessionId) ?? tryId(meta.sessionId) ?? tryId(meta.session_id);
+    if (found) return found;
+  }
+  const texts: string[] = [];
+  if (outputText) texts.push(outputText);
+  const rawOutObj = (update.rawOutput && typeof update.rawOutput === 'object' ? update.rawOutput
+    : merged.rawOutput && typeof merged.rawOutput === 'object' ? merged.rawOutput : null) as Record<string, unknown> | null;
+  if (typeof rawOutObj?.output === 'string' && rawOutObj.output && rawOutObj.output !== outputText) texts.push(rawOutObj.output);
+  if (typeof rawOutObj?.error === 'string' && rawOutObj.error) texts.push(rawOutObj.error);
+  for (const text of texts) {
+    const tagged = /<task_metadata>[\s\S]*?\bsession_id:\s*([^\s<]+)/i.exec(text)
+      ?? /\bsession_id:\s*([^\s<"'`]+)/i.exec(text)
+      ?? /<task\b[^>]*\bid="([^"]+)"/i.exec(text)
+      ?? /\btask_id:\s*([^\s<"'`)]+)/i.exec(text);
+    const found = tryId(tagged?.[1]);
+    if (found) return found;
+  }
+  for (const rawIn of [merged.rawInput, update.rawInput]) {
+    if (!rawIn || typeof rawIn !== 'object' || Array.isArray(rawIn)) continue;
+    const input = rawIn as Record<string, unknown>;
+    const found = tryId(input.session_id) ?? tryId(input.sessionId) ?? tryId(input.task_id);
+    if (found) return found;
+  }
+  return null;
+}
+
+function extractOcModel(rawOutput: unknown, rawInput: unknown): string | null {
+  const outObj = rawOutput && typeof rawOutput === 'object' && !Array.isArray(rawOutput) ? rawOutput as Record<string, unknown> : null;
+  const meta = outObj?.metadata && typeof outObj.metadata === 'object' && !Array.isArray(outObj.metadata)
+    ? outObj.metadata as Record<string, unknown> : null;
+  const model = meta?.model;
+  if (typeof model === 'string' && model.trim()) return model.trim();
+  if (model && typeof model === 'object' && !Array.isArray(model)) {
+    const pair = model as { providerID?: unknown; modelID?: unknown };
+    const mid = typeof pair.modelID === 'string' ? pair.modelID.trim() : '';
+    const pid = typeof pair.providerID === 'string' ? pair.providerID.trim() : '';
+    if (mid) return pid && !mid.startsWith(`${pid}/`) ? `${pid}/${mid}` : mid;
+  }
+  const inObj = rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput) ? rawInput as Record<string, unknown> : null;
+  if (typeof inObj?.model === 'string' && inObj.model.trim()) return inObj.model.trim();
+  return null;
+}
+
+function isOcBackgroundTask(
+  toolName: string,
+  rawInput: Record<string, unknown> | null,
+  rawOutput: Record<string, unknown> | null,
+  outputText: string | null,
+): boolean {
+  if (toolName === 'background_task') return true;
+  if (rawInput?.background === true || rawInput?.run_in_background === true) return true;
+  const meta = rawOutput?.metadata && typeof rawOutput.metadata === 'object' && !Array.isArray(rawOutput.metadata)
+    ? rawOutput.metadata as Record<string, unknown> : null;
+  if (meta?.background === true) return true;
+  const body = outputText || (typeof rawOutput?.output === 'string' ? rawOutput.output : '');
+  if (body && (/<task\b[^>]*\bstate="running"/i.test(body) || /\bBackground task (?:started|updated|launched)\b/i.test(body))) return true;
+  return false;
+}
+
+function isOcSubagentCallUpdate(
+  update: Record<string, unknown>,
+  merged: Record<string, unknown>,
+  callName: string,
+  knownIds: Map<string, string>,
+): string | null {
+  const toolCallId = typeof update.toolCallId === 'string' ? update.toolCallId : '';
+  if (toolCallId && knownIds.has(toolCallId)) return knownIds.get(toolCallId)!;
+  const normalizedName = callName.trim().toLowerCase();
+  if (OC_SUBAGENT_TOOLS.has(normalizedName)) return normalizedName;
+  const normalizedTitle = typeof update.title === 'string' ? update.title.trim().toLowerCase() : '';
+  if (OC_SUBAGENT_TOOLS.has(normalizedTitle)) return normalizedTitle;
+  const rawIn = (merged.rawInput ?? update.rawInput) as Record<string, unknown> | null | undefined;
+  if (rawIn && typeof rawIn === 'object' && !Array.isArray(rawIn)
+    && typeof rawIn.subagent_type === 'string' && rawIn.subagent_type.trim()
+    && typeof rawIn.prompt === 'string') {
+    return 'task';
+  }
+  return null;
+}
+
 /**
  * One ACP agent's process: open or load its session, then run each turn the worker gives on it, until the process is to
  * end. A turn the agent refuses, or a selector it refuses to take, ends that turn alone, and the session stays; the agent's
@@ -1347,6 +1584,7 @@ const noBackgroundWork = async (): Promise<never> => {
 export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): Promise<void> {
   const { event, approval, metadata, cancelled, turnEnded, selectors } = callbacks;
   const isAntigravity = config.provider === 'antigravity';
+  const isOpenCodeLike = isOpenCodeSubagentAgent(config.provider);
   // What this agent does beyond the protocol, by its table (`HarnessAcp`): its modes, its hidden `/compact`, its task-list
   // tool.
   const own = harnessAcp(config.provider);
@@ -1381,6 +1619,8 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
   client.on('closed', die);
 
   let sessionId: string | null = null;
+  let sessionOpened = false;
+  let canClose = false;
   // `session/load` replays the conversation before it answers (`session-setup.mdx:136`): the chat's log holds it already.
   let replaying = false;
   let configOptions: ConfigOption[] = [];
@@ -1425,10 +1665,18 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
   type PromptResult = { stopReason?: string; usage?: Record<string, unknown> } | null;
   interface ActivePrompt { request: Promise<PromptResult>; settled: Promise<void> }
   let inTurn = false;
+  let betweenTurns = false;
+  let autonomous = false;
+  let autonomousSettleTimer: NodeJS.Timeout | null = null;
+  let autonomousCancelledUntil = 0;
   let activePrompt: ActivePrompt | null = null;
   let handover: Promise<void> | null = null;
   let pendingPermissions = 0;
   let steerSerial: Promise<void> = Promise.resolve();
+  /** Parent-session tool calls that are currently pending or in progress (pauses autonomous turn settle). */
+  const openTools = new Set<string>();
+  /** Set once `initialize` answers, used by `readOcSubagent` to know whether `session/load` or `session/resume` is offered. */
+  let sessionCanLoadOrResume = false;
   // Text chunks streamed in the current segment of the turn, so Antigravity fatal notice lines are detected on `end_turn`.
   let streamedText = '';
   let resetSegment = false;
@@ -1520,9 +1768,11 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
       if (parentReports.has(sub.id)) sub.output = parentReports.get(sub.id) ?? sub.output;
       else if (child.output) sub.output = child.output;
       if (activeSubPrompts.has(sub.id)) sub.state = 'running';
-      else if (stoppedSubs.has(sub.id) || child.canceled || /KILLED|STOPPED|CANCELLED/i.test(metaState)) sub.state = 'stopped';
-      else if (child.failed || /FAILED|ERROR/i.test(metaState)) sub.state = 'failed';
+      else if (stoppedSubs.has(sub.id) || child.canceled) sub.state = 'stopped';
+      else if (child.failed) sub.state = 'failed';
       else if (child.finished || (finalizingTurn && parentReports.has(sub.id))) sub.state = 'done';
+      else if (/KILLED|STOPPED|CANCELLED/i.test(metaState)) sub.state = 'stopped';
+      else if (/FAILED|ERROR/i.test(metaState)) sub.state = 'failed';
       else sub.state = 'running';
 
       const name = sub.role || sub.typeName || sub.id.slice(0, 8);
@@ -1572,6 +1822,63 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     }
   };
 
+  // Live OpenCode / Kilo sub-agent tracking (`task`, `delegate_task`, `background_task` + optional child-session updates).
+  interface PendingOcSpawn {
+    toolCallId: string;
+    toolName: string;
+    title: string;
+    typeName: string | null;
+    prompt: string | null;
+    model: string | null;
+    background: boolean;
+    startedAt: string;
+  }
+  interface TrackedOcSub {
+    id: string;
+    toolCallId: string | null;
+    title: string;
+    typeName: string | null;
+    task: string | null;
+    model: string | null;
+    background: boolean;
+    startedAt: string;
+    endedAt: string | null;
+    state: TaskInfo['state'];
+    tools: number | null;
+    tokens: number | null;
+    latest: string | null;
+    output: string | null;
+    reportedStart: boolean;
+    reportedEnd: boolean;
+    liveRecords: SubagentRecord[];
+    liveSteps: Map<string, Extract<SubagentRecord, { type: 'step' }>>;
+    pendingRole: 'user' | 'assistant' | 'thought' | null;
+    pendingText: string;
+    cachedRead: { at: number; final: boolean; records: SubagentRecord[] } | null;
+  }
+  const ocTaskCalls = new Map<string, string>();
+  const ocFollowupCalls = new Map<string, string>();
+  const ocPending = new Map<string, PendingOcSpawn>();
+  const ocSubs = new Map<string, TrackedOcSub>();
+  const ocCallToSub = new Map<string, string>();
+  let lastOcTasksJson = '[]';
+  let ocUserChunkBuf = '';
+
+  // Autonomous turn settlement only waits on foreground OpenCode/Kilo sub-agents (and pending spawns); background
+  // sub-agents remain tracked in `ocSubs` / `callbacks.tasks` so `holdsWork(proc)` still protects them from reaping.
+  const hasRunningOcSubagents = (): boolean => {
+    if (!isOpenCodeLike) return false;
+    if (ocPending.size > 0) return true;
+    for (const sub of ocSubs.values()) if (!sub.background && !sub.reportedEnd) return true;
+    return false;
+  };
+  let steerInFlight = 0;
+  const clearAutonomousSettle = () => {
+    if (autonomousSettleTimer) { clearTimeout(autonomousSettleTimer); autonomousSettleTimer = null; }
+  };
+  const canSettleAutonomous = (): boolean =>
+    autonomous && steerInFlight === 0 && openTools.size === 0 && pendingPermissions === 0 && !hasRunningOcSubagents();
+
   const launchPrompt = (prompt: Record<string, unknown>[]): ActivePrompt => {
     const request = client.request<PromptResult>('session/prompt', { sessionId: sessionId!, prompt }, null);
     const settled = request.then(() => {}, () => {});
@@ -1580,16 +1887,321 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
   let steerHandler: ((text: string, id: string, joined?: boolean, images?: string[]) => Promise<void>) | null = null;
   const updateSteerable = () => {
     if (!steerHandler) return;
-    callbacks.steerable(inTurn && !cancelled() && pendingPermissions === 0 ? steerHandler : null);
+    const activeForSteer = isAntigravity ? (inTurn && Boolean(activePrompt)) : (inTurn || autonomous);
+    callbacks.steerable(activeForSteer && !cancelled() && pendingPermissions === 0 ? steerHandler : null);
+  };
+
+  let endAutonomous!: (failure: Error | null, reason?: string) => void;
+  const scheduleAutonomousSettle = () => {
+    clearAutonomousSettle();
+    if (!canSettleAutonomous()) return;
+    autonomousSettleTimer = setTimeout(() => {
+      autonomousSettleTimer = null;
+      if (canSettleAutonomous()) endAutonomous(null, 'end_turn');
+    }, AUTONOMOUS_SETTLE_MS);
+    autonomousSettleTimer.unref?.();
+  };
+  endAutonomous = (failure: Error | null, reason = 'end_turn') => {
+    if (!autonomous || !sessionId) return;
+    autonomous = false;
+    clearAutonomousSettle();
+    if (reason === 'cancelled') autonomousCancelledUntil = Date.now() + AUTONOMOUS_CANCEL_QUIET_MS;
+    updateSteerable();
+    callbacks.stopped(null);
+    event({ type: 'acp', session_id: sessionId, result: reason });
+    settleForegroundOcSubs(reason === 'cancelled' || Boolean(failure));
+    calls.clear();
+    openTools.clear();
+    callbacks.autonomousEnded?.(failure);
+  };
+  const startAutonomous = () => {
+    if (!betweenTurns || inTurn || autonomous || !sessionId || Date.now() < autonomousCancelledUntil) return;
+    autonomous = true;
+    streamedText = '';
+    resetSegment = false;
+    answered = false;
+    openTools.clear();
+    const session = sessionId;
+    callbacks.turnStarted();
+    event({ type: 'acp', session_id: session, ...(sessionCanLoadOrResume ? {} : { unresumable: true as const }) });
+    const nowSelectors = current();
+    const model = nowSelectors.find(selector => selector.category === 'model')?.current;
+    const effort = nowSelectors.find(selector => selector.category === 'thought_level')?.current;
+    if (model || effort) metadata({ ...(model ? { effectiveModel: model } : {}), ...(effort ? { effectiveEffort: effort } : {}) });
+    callbacks.stopped(() => {
+      updateSteerable();
+      client.send({ method: 'session/cancel', params: { sessionId: session } });
+      endAutonomous(new Error('Run interrupted.'), 'cancelled');
+    });
+    updateSteerable();
+  };
+
+  const publishOcTasks = () => {
+    if (!isOpenCodeLike) return;
+    const activeList: TaskInfo[] = [
+      ...[...ocSubs.values()]
+        .filter(sub => !sub.reportedEnd)
+        .map((sub): TaskInfo => ({
+          id: sub.id, kind: 'agent', title: sub.title,
+          cwd: config.workspace, sub: null, state: 'running',
+          stoppable: true, output: false,
+          type: sub.typeName, task: sub.task, startedAt: sub.startedAt,
+          tools: sub.tools, tokens: sub.tokens, latest: sub.latest, canMessage: false,
+        })),
+      ...[...ocPending.values()].map((pending): TaskInfo => ({
+        id: pending.toolCallId, kind: 'agent', title: pending.title,
+        cwd: config.workspace, sub: null, state: 'running',
+        stoppable: false, output: false,
+        type: pending.typeName, task: pending.prompt, startedAt: pending.startedAt,
+        tools: null, tokens: null, latest: null, canMessage: false,
+      })),
+    ];
+    const nextJson = JSON.stringify(activeList);
+    if (nextJson !== lastOcTasksJson) {
+      lastOcTasksJson = nextJson;
+      callbacks.tasks(activeList);
+    }
+    if (autonomous) scheduleAutonomousSettle();
+  };
+  const emitOcSubStart = (sub: TrackedOcSub) => {
+    if (sub.reportedStart || !sessionId) return;
+    sub.reportedStart = true;
+    event({
+      type: 'acp', session_id: sessionId, sub: sub.id,
+      item: {
+        sessionUpdate: 'subagent', id: sub.id, state: 'running',
+        name: sub.title, type: sub.typeName, task: sub.task, model: sub.model, startedAt: sub.startedAt,
+      } as unknown as EventItem,
+    });
+  };
+  const finishOcSub = (sub: TrackedOcSub, state: 'done' | 'failed' | 'stopped', output: string | null) => {
+    if (sub.reportedEnd || !sessionId) return;
+    emitOcSubStart(sub);
+    sub.state = state;
+    sub.endedAt = new Date().toISOString();
+    if (output !== null && output.trim()) sub.output = output;
+    sub.reportedEnd = true;
+    sub.cachedRead = null;
+    // Emit the sub-agent's end event BEFORE publishing the updated task list without it (`src/worker-types.ts`, `tasks`).
+    event({
+      type: 'acp', session_id: sessionId, sub: sub.id,
+      item: {
+        sessionUpdate: 'subagent', id: sub.id, state,
+        name: sub.title, type: sub.typeName, task: sub.task, model: sub.model,
+        tools: sub.tools, tokens: sub.tokens, output: sub.output,
+      } as unknown as EventItem,
+    });
+    publishOcTasks();
+  };
+  /** Finalizes any foreground OpenCode/Kilo sub-agent calls left open when their parent turn ends or is cancelled. */
+  const settleForegroundOcSubs = (interrupted: boolean) => {
+    if (!isOpenCodeLike) return;
+    const hadPending = ocPending.size > 0;
+    if (hadPending) ocPending.clear();
+    for (const sub of ocSubs.values()) {
+      if (!sub.background && !sub.reportedEnd) finishOcSub(sub, interrupted ? 'stopped' : 'done', null);
+    }
+    if (hadPending) publishOcTasks();
+  };
+  const promoteOcPending = (toolCallId: string, childId: string): TrackedOcSub => {
+    const pending = ocPending.get(toolCallId);
+    if (pending) ocPending.delete(toolCallId);
+    ocCallToSub.set(toolCallId, childId);
+    let sub = ocSubs.get(childId);
+    if (!sub) {
+      sub = {
+        id: childId,
+        toolCallId,
+        title: pending?.title || childId.slice(0, 8),
+        typeName: pending?.typeName ?? null,
+        task: pending?.prompt ?? null,
+        model: pending?.model ?? null,
+        background: pending?.background ?? false,
+        startedAt: pending?.startedAt ?? new Date().toISOString(),
+        endedAt: null,
+        state: 'running',
+        tools: null,
+        tokens: null,
+        latest: null,
+        output: null,
+        reportedStart: false,
+        reportedEnd: false,
+        liveRecords: [],
+        liveSteps: new Map(),
+        pendingRole: null,
+        pendingText: '',
+        cachedRead: null,
+      };
+      ocSubs.set(childId, sub);
+    } else {
+      sub.toolCallId = toolCallId;
+      if (pending?.title && sub.title === childId.slice(0, 8)) sub.title = pending.title;
+      if (pending?.typeName && !sub.typeName) sub.typeName = pending.typeName;
+      if (pending?.prompt && !sub.task) sub.task = pending.prompt;
+      if (pending?.model && !sub.model) sub.model = pending.model;
+      if (pending?.background) sub.background = true;
+      if (sub.reportedEnd) {
+        sub.reportedEnd = false;
+        sub.state = 'running';
+        sub.endedAt = null;
+        sub.cachedRead = null;
+      }
+    }
+    emitOcSubStart(sub);
+    publishOcTasks();
+    return sub;
+  };
+  const flushOcChildText = (sub: TrackedOcSub) => {
+    if (sub.pendingRole === 'thought' && sub.pendingText.trim()) {
+      sub.liveRecords.push({ type: 'step', kind: 'reasoning', title: 'thinking', input: null, output: sub.pendingText, status: 'ok', exitCode: null, files: [] });
+    } else if (sub.pendingRole && sub.pendingRole !== 'thought' && sub.pendingText.trim()) {
+      sub.liveRecords.push({ type: 'message', role: sub.pendingRole, text: sub.pendingText, at: new Date().toISOString() });
+    }
+    sub.pendingRole = null;
+    sub.pendingText = '';
+  };
+  const handleOcChildUpdate = (childId: string, params: Record<string, unknown>, update: Record<string, unknown>) => {
+    let sub = ocSubs.get(childId);
+    if (!sub) {
+      const pMeta = params._meta && typeof params._meta === 'object' ? params._meta as Record<string, unknown> : null;
+      const uMeta = update._meta && typeof update._meta === 'object' ? update._meta as Record<string, unknown> : null;
+      const linkedCall = typeof uMeta?.toolCallId === 'string' ? uMeta.toolCallId
+        : typeof pMeta?.toolCallId === 'string' ? pMeta.toolCallId : '';
+      const parentMatch = uMeta?.parentSessionId === sessionId || pMeta?.parentSessionId === sessionId;
+      if (linkedCall && ocPending.has(linkedCall)) {
+        sub = promoteOcPending(linkedCall, childId);
+      } else if (ocPending.size === 1) {
+        const only = [...ocPending.keys()][0];
+        sub = promoteOcPending(only, childId);
+      } else if (parentMatch) {
+        sub = {
+          id: childId, toolCallId: null, title: childId.slice(0, 8), typeName: null, task: null, model: null,
+          background: true, startedAt: new Date().toISOString(), endedAt: null, state: 'running',
+          tools: null, tokens: null, latest: null, output: null, reportedStart: false, reportedEnd: false,
+          liveRecords: [], liveSteps: new Map(), pendingRole: null, pendingText: '', cachedRead: null,
+        };
+        ocSubs.set(childId, sub);
+        emitOcSubStart(sub);
+        publishOcTasks();
+      } else {
+        return;
+      }
+    }
+    if (update.sessionUpdate === 'session_info_update' && typeof update.title === 'string' && update.title.trim()) {
+      sub.title = update.title.trim();
+      publishOcTasks();
+      return;
+    }
+    if (update.sessionUpdate === 'user_message_chunk' || update.sessionUpdate === 'agent_message_chunk' || update.sessionUpdate === 'agent_thought_chunk') {
+      const role = update.sessionUpdate === 'user_message_chunk' ? 'user' : update.sessionUpdate === 'agent_thought_chunk' ? 'thought' : 'assistant';
+      const content = update.content as { type?: unknown; text?: unknown } | undefined;
+      if (content?.type !== 'text' || typeof content.text !== 'string') return;
+      if (sub.pendingRole !== role) { flushOcChildText(sub); sub.pendingRole = role; }
+      sub.pendingText += content.text;
+      return;
+    }
+    if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
+      flushOcChildText(sub);
+      const id = typeof update.toolCallId === 'string' && update.toolCallId ? update.toolCallId : '';
+      const existing = id ? sub.liveSteps.get(id) : undefined;
+      const stepTitle = typeof update.title === 'string' && update.title ? update.title : String(update.name ?? 'tool');
+      const output = acpTextFromContent(update.content) ?? (typeof update.rawOutput === 'string' ? update.rawOutput : null);
+      const files = acpFilesFromUpdate(update, config.workspace);
+      if (existing) {
+        if (typeof update.title === 'string' && update.title) existing.title = update.title;
+        if (update.kind !== undefined) existing.kind = acpStepKind(update.kind);
+        if (update.rawInput !== undefined) existing.input = update.rawInput;
+        if (output !== null) existing.output = output;
+        if (update.status === 'failed' || update.status === 'completed') existing.status = update.status === 'failed' ? 'failed' : 'ok';
+        if (files.length) existing.files = files;
+      } else {
+        const step: Extract<SubagentRecord, { type: 'step' }> = {
+          type: 'step', ...(id ? { id } : {}), kind: acpStepKind(update.kind), title: stepTitle,
+          input: update.rawInput ?? null, output, status: update.status === 'failed' ? 'failed' : 'ok', exitCode: null, files,
+        };
+        if (id) sub.liveSteps.set(id, step);
+        sub.liveRecords.push(step);
+        sub.tools = (sub.tools ?? 0) + 1;
+      }
+      if (stepTitle && stepTitle !== 'tool') sub.latest = stepTitle;
+      publishOcTasks();
+      return;
+    }
+    if (update.sessionUpdate === 'usage_update' && typeof update.used === 'number' && update.used > 0) {
+      sub.tokens = update.used;
+      publishOcTasks();
+    }
+  };
+  const ocSubFallbackRecords = (sub: TrackedOcSub | undefined): SubagentRecord[] => {
+    if (!sub) return [];
+    const records: SubagentRecord[] = [];
+    if (sub.task) records.push({ type: 'message', role: 'user', text: sub.task, at: sub.startedAt });
+    if (sub.output) records.push({ type: 'message', role: 'assistant', text: sub.output, at: sub.endedAt });
+    return records;
+  };
+  const readOcSubagent = async (id: string): Promise<SubagentRecord[]> => {
+    const pending = ocPending.get(id);
+    if (pending) return pending.prompt ? [{ type: 'message', role: 'user', text: pending.prompt, at: pending.startedAt }] : [];
+    const resolvedId = ocCallToSub.get(id) ?? id;
+    const sub = ocSubs.get(resolvedId);
+    if (sub && !sub.reportedEnd && (sub.liveRecords.length > 0 || sub.pendingText.trim())) {
+      const snapshot: SubagentRecord[] = [...sub.liveRecords];
+      if (sub.pendingRole === 'thought' && sub.pendingText.trim()) {
+        snapshot.push({ type: 'step', kind: 'reasoning', title: 'thinking', input: null, output: sub.pendingText, status: 'ok', exitCode: null, files: [] });
+      } else if (sub.pendingRole && sub.pendingRole !== 'thought' && sub.pendingText.trim()) {
+        snapshot.push({ type: 'message', role: sub.pendingRole, text: sub.pendingText, at: new Date().toISOString() });
+      }
+      if (sub.task && !snapshot.some(item => item.type === 'message' && item.role === 'user')) {
+        snapshot.unshift({ type: 'message', role: 'user', text: sub.task, at: sub.startedAt });
+      }
+      return snapshot;
+    }
+    if (sub?.cachedRead && (sub.cachedRead.final || Date.now() - sub.cachedRead.at < OC_CHILD_READ_THROTTLE_MS)) {
+      return sub.cachedRead.records;
+    }
+    if (sessionCanLoadOrResume && sanitizeChildSessionId(resolvedId, sessionId)) {
+      try {
+        const loaded = await readAcpSession(config.provider, config.bin, launchArgs, resolvedId, config.workspace);
+        if (loaded.records.length > 0) {
+          if (sub) sub.cachedRead = { at: Date.now(), final: sub.reportedEnd, records: loaded.records };
+          return loaded.records;
+        }
+      } catch { /* Fall back to tracked prompt/output when child session cannot be loaded yet. */ }
+    }
+    return ocSubFallbackRecords(sub);
+  };
+  const scanOcBackgroundCompletion = (chunkText: string) => {
+    if (!isOpenCodeLike || !ocSubs.size) return;
+    ocUserChunkBuf = (ocUserChunkBuf + chunkText).slice(-8_000);
+    const taskTag = /<task\b([^>]*)>/gi;
+    let match: RegExpExecArray | null;
+    while ((match = taskTag.exec(ocUserChunkBuf)) !== null) {
+      const attrs = match[1];
+      const idAttr = /\bid="([^"]+)"/i.exec(attrs)?.[1];
+      const stateAttr = /\bstate="(completed|error|failed|cancelled)"/i.exec(attrs)?.[1]?.toLowerCase();
+      if (!idAttr || !stateAttr) continue;
+      const sub = ocSubs.get(idAttr);
+      if (!sub || sub.reportedEnd) continue;
+      const finalState: 'done' | 'failed' | 'stopped' = stateAttr === 'cancelled' ? 'stopped' : stateAttr === 'completed' ? 'done' : 'failed';
+      finishOcSub(sub, finalState, null);
+    }
   };
 
   const earlyNotifications: RpcMessage[] = [];
   const handleNotification = (message: RpcMessage) => {
     const params = message.params;
     const session = sessionId;
-    if (message.method !== 'session/update' || !params || !session || params.sessionId !== session) return;
+    if (message.method !== 'session/update' || !params || !session) return;
     const update = params.update as Record<string, unknown> | undefined;
     if (!update || typeof update !== 'object') return;
+    if (params.sessionId !== session) {
+      if (isOpenCodeLike && typeof params.sessionId === 'string' && params.sessionId) {
+        const replayed = (params._meta as { isReplay?: unknown } | undefined)?.isReplay === true
+          || (update._meta as { isReplay?: unknown } | undefined)?.isReplay === true;
+        if (!replaying && !replayed) handleOcChildUpdate(params.sessionId, params, update);
+      }
+      return;
+    }
     // What the session runs with is the agent's state, also while it replays (`session-config-options.mdx:379-458`;
     // `session-modes.mdx:106-122`).
     if (update.sessionUpdate === 'config_option_update' && Array.isArray(update.configOptions)) {
@@ -1621,7 +2233,26 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
       if (update.sessionUpdate === 'usage_update') event({ type: 'acp', session_id: session, item: update as unknown as EventItem });
       return;
     }
-    if (['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update', 'plan'].includes(String(update.sessionUpdate))) answered = true;
+    const updateKind = String(update.sessionUpdate ?? '');
+    if (isOpenCodeLike && updateKind === 'user_message_chunk') {
+      const content = update.content as { type?: unknown; text?: unknown } | undefined;
+      if (content?.type === 'text' && typeof content.text === 'string') scanOcBackgroundCompletion(content.text);
+    }
+    // An ACP agent (such as OpenCode with plugins or background task wakes) can initiate a turn on the session while
+    // no client `session/prompt` is active. Promote substantive updates into an autonomous turn instead of dropping them.
+    if (betweenTurns && !inTurn && !autonomous) {
+      if (Date.now() < autonomousCancelledUntil) return;
+      if (AUTONOMOUS_UPDATES.has(updateKind)) startAutonomous();
+    }
+    if ((updateKind === 'tool_call' || updateKind === 'tool_call_update') && typeof update.toolCallId === 'string') {
+      const mergedStatus = calls.get(update.toolCallId)?.status;
+      if (mergedStatus === 'completed' || mergedStatus === 'failed' || mergedStatus === 'cancelled' || mergedStatus === 'canceled') {
+        openTools.delete(update.toolCallId);
+      } else if (mergedStatus === 'pending' || mergedStatus === 'in_progress' || updateKind === 'tool_call') {
+        openTools.add(update.toolCallId);
+      }
+    }
+    if (AUTONOMOUS_UPDATES.has(updateKind)) answered = true;
     if (update.sessionUpdate === 'agent_message_chunk') {
       const content = update.content as { type?: string; text?: unknown } | undefined;
       if (content?.type === 'text' && typeof content.text === 'string') {
@@ -1717,6 +2348,109 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
         }
       }
     }
+    const isOcSubagentCall = isOpenCodeLike
+      && (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update')
+      && typeof update.toolCallId === 'string';
+    const ocToolName = isOcSubagentCall
+      ? isOcSubagentCallUpdate(update, calls.get(update.toolCallId as string) ?? update, callName, ocTaskCalls)
+      : null;
+    if (ocToolName && typeof update.toolCallId === 'string') {
+      const toolCallId = update.toolCallId;
+      ocTaskCalls.set(toolCallId, ocToolName);
+      const merged = calls.get(toolCallId) ?? update;
+      const rawIn = merged.rawInput && typeof merged.rawInput === 'object' && !Array.isArray(merged.rawInput)
+        ? merged.rawInput as Record<string, unknown> : null;
+      const rawOut = merged.rawOutput && typeof merged.rawOutput === 'object' && !Array.isArray(merged.rawOutput)
+        ? merged.rawOutput as Record<string, unknown> : null;
+      const outputText = acpTextFromContent(update.content) ?? acpTextFromContent(merged.content)
+        ?? (typeof update.rawOutput === 'string' ? update.rawOutput : typeof rawOut?.output === 'string' ? rawOut.output : null);
+      const typeName = typeof rawIn?.subagent_type === 'string' && rawIn.subagent_type.trim() ? rawIn.subagent_type.trim()
+        : typeof rawIn?.agent === 'string' && rawIn.agent.trim() ? rawIn.agent.trim()
+          : typeof rawIn?.category === 'string' && rawIn.category.trim() ? rawIn.category.trim() : null;
+      const desc = typeof rawIn?.description === 'string' && rawIn.description.trim() ? rawIn.description.trim() : '';
+      const rawTitle = typeof merged.title === 'string' && merged.title.trim() && !OC_SUBAGENT_TOOLS.has(merged.title.trim().toLowerCase())
+        ? merged.title.trim() : '';
+      const title = desc || rawTitle || typeName || 'Sub-agent';
+      const prompt = typeof rawIn?.prompt === 'string' && rawIn.prompt.trim() ? rawIn.prompt.trim() : (desc || null);
+      const model = extractOcModel(merged.rawOutput, merged.rawInput);
+      const background = isOcBackgroundTask(ocToolName, rawIn, rawOut, outputText);
+      const childId = extractOcSessionId(update, merged, outputText, session) ?? ocCallToSub.get(toolCallId) ?? null;
+
+      if (update.status === 'failed') {
+        ocPending.delete(toolCallId);
+        if (childId) {
+          const sub = ocSubs.get(childId) ?? promoteOcPending(toolCallId, childId);
+          sub.title = title;
+          if (typeName) sub.typeName = typeName;
+          if (prompt && !sub.task) sub.task = prompt;
+          if (model) sub.model = model;
+          finishOcSub(sub, 'failed', outputText);
+        } else {
+          publishOcTasks();
+        }
+      } else if (update.status === 'completed') {
+        const targetId = childId ?? toolCallId;
+        const sub = promoteOcPending(toolCallId, targetId);
+        sub.title = title;
+        if (typeName) sub.typeName = typeName;
+        if (prompt && !sub.task) sub.task = prompt;
+        if (model) sub.model = model;
+        sub.background = sub.background || background;
+        if (sub.background) {
+          // Background sub-agent launched: keep it running in `ocSubs` and `callbacks.tasks` so `holdsWork` stays true.
+          publishOcTasks();
+        } else {
+          finishOcSub(sub, 'done', outputText);
+        }
+      } else if (childId) {
+        const sub = promoteOcPending(toolCallId, childId);
+        sub.title = title;
+        if (typeName) sub.typeName = typeName;
+        if (prompt && !sub.task) sub.task = prompt;
+        if (model) sub.model = model;
+        sub.background = sub.background || background;
+        publishOcTasks();
+      } else {
+        const existingPending = ocPending.get(toolCallId);
+        ocPending.set(toolCallId, {
+          toolCallId, toolName: ocToolName, title,
+          typeName: typeName ?? existingPending?.typeName ?? null,
+          prompt: prompt ?? existingPending?.prompt ?? null,
+          model: model ?? existingPending?.model ?? null,
+          background: background || (existingPending?.background ?? false),
+          startedAt: existingPending?.startedAt ?? new Date().toISOString(),
+        });
+        publishOcTasks();
+      }
+    }
+    // Companion background tools (`background_output`, `task_output`, `background_cancel`) can reveal that a running
+    // OpenCode / Kilo background sub-agent has completed or been cancelled.
+    if (isOpenCodeLike && !ocToolName && (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') && typeof update.toolCallId === 'string') {
+      const normalized = callName.trim().toLowerCase();
+      if (OC_SUBAGENT_FOLLOWUP_TOOLS.has(normalized)) ocFollowupCalls.set(update.toolCallId, normalized);
+      const followup = ocFollowupCalls.get(update.toolCallId);
+      if (followup && (update.status === 'completed' || update.status === 'failed')) {
+        const merged = calls.get(update.toolCallId) ?? update;
+        const rawIn = merged.rawInput && typeof merged.rawInput === 'object' && !Array.isArray(merged.rawInput)
+          ? merged.rawInput as Record<string, unknown> : null;
+        const outputText = acpTextFromContent(update.content) ?? acpTextFromContent(merged.content)
+          ?? (typeof update.rawOutput === 'string' ? update.rawOutput : null);
+        if (followup === 'background_cancel' && rawIn?.all === true) {
+          for (const sub of ocSubs.values()) if (!sub.reportedEnd) finishOcSub(sub, 'stopped', null);
+        } else {
+          const targetId = extractOcSessionId(update, merged, outputText, session);
+          const sub = targetId ? ocSubs.get(targetId) : undefined;
+          if (sub && !sub.reportedEnd) {
+            if (followup === 'background_cancel') {
+              finishOcSub(sub, 'stopped', outputText);
+            } else if (update.status === 'completed' && !(outputText && /\b(?:still running|status:\s*running|state="running")\b/i.test(outputText))) {
+              const failed = Boolean(outputText && /\b(?:status:\s*(?:error|failed)|state="error")\b/i.test(outputText));
+              finishOcSub(sub, failed ? 'failed' : 'done', outputText);
+            }
+          }
+        }
+      }
+    }
     // Antigravity ends every model reply with a `usage_update` of the tokens used (T3 Code's `replyEndsWithUsageUpdate`,
     // `AntigravityAdapterV2.ts`; agy 1.5.25 sends it after a reply, and its answer to a message sent mid-reply follows it
     // with no tool call between, 2026-12-06): the reply is whole there (`replyEnded`). Not where it is one of its fatal
@@ -1725,8 +2459,10 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     // there is cut short, which the turn's end marks (`partial`) only where it is still unwritten (review, 2026-12-06).
     const replyEnded = isAntigravity && update.sessionUpdate === 'usage_update' && typeof update.used === 'number' && update.used > 0
       && !AGY_TURN_FAILURE_NOTICE.test(streamedText) && !cancelled();
-    // Suppress the raw `invoke_subagent` tool call unless it failed; `syncAgySubagents` represents it as a `kind: 'agent'` step.
-    if ((!isAgySubagentCall || update.status === 'failed') && !isAgySteps && (!isTodos || update.status === 'failed')) {
+    // Suppress raw sub-agent launch calls (`invoke_subagent` for Antigravity, `task`/`delegate_task`/`background_task` for
+    // OpenCode/Kilo) unless they failed without a tracked child; they appear as `kind: 'agent'` sub-agent steps instead.
+    const suppressOcCall = Boolean(ocToolName) && (update.status !== 'failed' || Boolean(typeof update.toolCallId === 'string' && ocCallToSub.has(update.toolCallId)));
+    if ((!isAgySubagentCall || update.status === 'failed') && !suppressOcCall && !isAgySteps && (!isTodos || update.status === 'failed')) {
       event({ type: 'acp', session_id: session, item: update as unknown as EventItem, ...(replyEnded ? { replyEnded: true as const } : {}) });
     }
     if (isAgySubagentCall || (isAntigravity && (callName === 'manage_subagents' || callName === 'send_message'))) {
@@ -1735,6 +2471,13 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     if (isAntigravity && update.sessionUpdate === 'usage_update' && typeof update.used === 'number' && update.used > 0) {
       resetSegment = true;
       syncAgySubagents(false);
+    }
+    if (autonomous) {
+      if (updateKind === 'usage_update' && canSettleAutonomous()) {
+        endAutonomous(null, 'end_turn');
+      } else if (AUTONOMOUS_UPDATES.has(updateKind)) {
+        scheduleAutonomousSettle();
+      }
     }
   };
   client.on('notification', (message: RpcMessage) => {
@@ -1755,6 +2498,7 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     // while waiting on the parent session so Enter queues cleanly, and restore it as soon as the request is answered.
     if (!subTarget) {
       pendingPermissions += 1;
+      clearAutonomousSettle();
       updateSteerable();
     }
     try {
@@ -1764,7 +2508,28 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
       if (!subTarget) {
         pendingPermissions = Math.max(0, pendingPermissions - 1);
         updateSteerable();
+        if (autonomous) scheduleAutonomousSettle();
       }
+    }
+  };
+  const askCursorQuestion = async (id: number | string, params: CursorAskQuestionParams) => {
+    const questions = cursorQuestions(params);
+    if (!questions) {
+      client.send({ id, error: { code: -32602, message: 'Cursor AskUserQuestion requires a tool call id and valid questions with options.' } });
+      return;
+    }
+    if (!inTurn) {
+      client.send({ id, error: { code: -32600, message: 'Cursor asked a question outside an active ACP turn.' } });
+      return;
+    }
+    pendingPermissions += 1;
+    updateSteerable();
+    try {
+      const answers = await callbacks.question({ id: String(id), questions, sub: null });
+      client.send({ id, result: cursorAnswers(params, cancelled() ? null : answers) });
+    } finally {
+      pendingPermissions = Math.max(0, pendingPermissions - 1);
+      updateSteerable();
     }
   };
   client.on('request', (message: RpcMessage) => {
@@ -1772,6 +2537,11 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     const reqSession = typeof message.params?.sessionId === 'string' ? message.params.sessionId : null;
     if (message.method === 'session/request_permission' && reqSession) {
       if (reqSession === sessionId) {
+        if (betweenTurns && !inTurn && !autonomous) startAutonomous();
+        if (!inTurn && !autonomous) {
+          client.send({ id, result: { outcome: { outcome: 'cancelled' } } });
+          return;
+        }
         permit(id, message.params!).catch(error => die(error as Error));
         return;
       }
@@ -1781,6 +2551,15 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
         permit(id, message.params!, { id: reqSession, name }).catch(error => die(error as Error));
         return;
       }
+      if (isOpenCodeLike && ocSubs.has(reqSession)) {
+        const sub = ocSubs.get(reqSession)!;
+        permit(id, message.params!, { id: reqSession, name: sub.title }).catch(error => die(error as Error));
+        return;
+      }
+    }
+    if (message.method === 'cursor/ask_question' && (!reqSession || reqSession === sessionId)) {
+      askCursorQuestion(id, (message.params ?? {}) as CursorAskQuestionParams).catch(error => die(error as Error));
+      return;
     }
     // Poly offers the agent no file system, terminal or other method of a client's (`initialize`), and answers as a
     // receiver answers a method it does not implement (`error.mdx:41-43`).
@@ -1809,12 +2588,14 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
   // stderr only when it has gone without answering (`crates/agent_servers/src/acp.rs:85-102`; `acp/debug_log.rs:260-279`).
   // An answer of the agent's own, a JSON-RPC error (it carries its `code`), is shown as it is; an end of the connection
   // holds the agent's words already (`AcpClient`).
-  const starting = (error: unknown): Error => {
+  const starting = async (error: unknown): Promise<Error> => {
     const said = quiet(error);
     const failure = said instanceof Error ? said : new Error(String(said));
     const words = client.words();
-    if (Object.hasOwn(failure, 'code') || !words || failure.message.includes(words)) return failure;
-    return new Error(`${words}\n${failure.message}`);
+    const withWords = Object.hasOwn(failure, 'code') || !words || failure.message.includes(words)
+      ? failure
+      : new Error(`${words}\n${failure.message}`);
+    return isTimeoutError(error) ? withTccTimeoutHint(withWords, config.workspace) : withWords;
   };
 
   try {
@@ -1822,7 +2603,7 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     try {
       init = await client.initialize(STARTUP_MS);
     } catch (error) {
-      throw starting(error);
+      throw await starting(error);
     }
     // What the process said it is: Settings › Agents says where it is an OpenCode or Kilo too old to protect its stored keys.
     callbacks.server(client.server);
@@ -1830,6 +2611,7 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     if (init?.protocolVersion !== 1) throw new Error(`The agent speaks version ${String(init?.protocolVersion)} of the Agent Client Protocol, and Poly speaks version 1.`);
     const facts = factsOf(init);
     logout ||= facts.logout;
+    canClose = facts.session.close;
     // The project's other folders, as the protocol's `additionalDirectories` on the session's start or its load, sent
     // only where the agent advertises `sessionCapabilities.additionalDirectories`, as a client must
     // (`docs/rfds/additional-directories.mdx:13-25`, `:112`, `:418`; stabilized, `docs/updates.mdx:190-194`); else the agent has the
@@ -1841,6 +2623,7 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     // engine never asks one that cannot to resume it, and starts a new session instead (`log-derive.ts` `sessionFor`).
     const canLoad = init.agentCapabilities?.loadSession === true;
     const canResume = Boolean(caps.resume);
+    sessionCanLoadOrResume = canLoad || canResume;
     let opened: Opened | null;
     // The picks a new session was given as it started, and what `session/options` said it would open with before them.
     const initial: { configId: string; type: 'id'; value: string }[] = [];
@@ -1855,7 +2638,7 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
       try {
         opened = await client.request<Opened | null>('session/fork', { sessionId: config.sessionId, cwd: config.workspace, mcpServers, ...roots }, STARTUP_MS);
       } catch (error) {
-        throw withSignIn(starting(error), init.authMethods);
+        throw withSignIn(await starting(error), init.authMethods);
       }
       if (typeof opened?.sessionId !== 'string' || !opened.sessionId) throw new Error('The agent forked no session: it sent no session id.');
       sessionId = opened.sessionId;
@@ -1869,7 +2652,7 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
       try {
         opened = await client.request<Opened | null>(canLoad ? 'session/load' : 'session/resume', { sessionId, cwd: config.workspace, mcpServers, ...roots }, STARTUP_MS);
       } catch (error) {
-        throw withSignIn(starting(error), init.authMethods);
+        throw withSignIn(await starting(error), init.authMethods);
       } finally {
         replaying = false;
       }
@@ -1892,12 +2675,13 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
       try {
         opened = await client.request<Opened | null>('session/new', { cwd: config.workspace, mcpServers, ...roots, ...(initial.length ? { configOptions: initial } : {}) }, STARTUP_MS);
       } catch (error) {
-        throw withSignIn(starting(error), init.authMethods);
+        throw withSignIn(await starting(error), init.authMethods);
       }
       if (typeof opened?.sessionId !== 'string' || !opened.sessionId) throw new Error('The agent opened no session: it sent no session id.');
       sessionId = opened.sessionId;
     }
     const session: string = sessionId;
+    sessionOpened = true;
     // Every sub-agent the session already lists is past: one runs in the `agy acp` process that spawned it (its stop and
     // its message go to that process, `stopTask`, `messageSubagent`), and a session is resumed in a new process only
     // once its last one has ended (engine.ts `exited`), its sub-agents with it, as `give`'s notice says. agy leaves a
@@ -1947,7 +2731,14 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
           client.send({ method: 'session/cancel', params: { sessionId: id } });
           syncAgySubagents(false);
         }
-        : noBackgroundWork,
+        : isOpenCodeLike
+          ? async (id: string) => {
+            const sub = ocSubs.get(id);
+            if (!sub || sub.reportedEnd) throw new Error('There is no such running sub-agent in this session.');
+            client.send({ method: 'session/cancel', params: { sessionId: sub.id } });
+            finishOcSub(sub, 'stopped', null);
+          }
+          : noBackgroundWork,
       stopAll: isAntigravity
         ? async (options: { sub?: string; agents?: boolean }) => {
           if (options.sub) {
@@ -1964,9 +2755,27 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
           }
           syncAgySubagents(false);
         }
-        : noBackgroundWork,
+        : isOpenCodeLike
+          ? async (options: { sub?: string; agents?: boolean }) => {
+            if (options.sub) {
+              const sub = ocSubs.get(options.sub);
+              if (sub && !sub.reportedEnd) {
+                client.send({ method: 'session/cancel', params: { sessionId: sub.id } });
+                finishOcSub(sub, 'stopped', null);
+              }
+              return;
+            }
+            for (const sub of ocSubs.values()) {
+              if (sub.reportedEnd) continue;
+              client.send({ method: 'session/cancel', params: { sessionId: sub.id } });
+              finishOcSub(sub, 'stopped', null);
+            }
+          }
+          : noBackgroundWork,
       taskOutput: noBackgroundWork,
-      subagent: isAntigravity ? (id => readAntigravitySubagent(id, config.workspace)) : noBackgroundWork,
+      subagent: isAntigravity ? (id => readAntigravitySubagent(id, config.workspace))
+        : isOpenCodeLike ? readOcSubagent
+          : noBackgroundWork,
       setOption,
       ...(isAntigravity ? {
         messageSubagent: async (id: string, text: string, images: string[] = []) => {
@@ -2073,14 +2882,35 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     // turn instead of starting one detached from Poly's.
     if (!isAntigravity && facts.steering) {
       const runSteer = async (text: string, id: string, joined = false, images: string[] = []): Promise<void> => {
-        if (!inTurn || cancelled()) throw new Error('This turn has finished.');
+        if ((!inTurn && !autonomous) || cancelled()) throw new Error('This turn has finished.');
         if (images.length && !takesImages) throw new Error('This agent does not take images, so nothing was sent.');
-        const blocks = await buildPrompt(text, images);
-        const answer = await client.request<{ outcome?: unknown } | null>('_session/steering', {
-          sessionId: session, prompt: blocks, _meta: { steering: { idleBehavior: 'promptRequired' } },
-        }, 30_000);
-        if (answer?.outcome !== 'injected') throw new Error(`${config.name ?? 'The agent'} did not take the message into its turn (${String(answer?.outcome ?? 'no answer')}).`);
+        steerInFlight += 1;
+        clearAutonomousSettle();
+        let answer: { outcome?: unknown } | null;
+        let steerErr: unknown = null;
+        try {
+          const blocks = await buildPrompt(text, images);
+          answer = await client.request<{ outcome?: unknown } | null>('_session/steering', {
+            sessionId: session, prompt: blocks, _meta: { steering: { idleBehavior: 'promptRequired' } },
+          }, 30_000);
+        } catch (error) {
+          steerErr = error;
+          answer = null;
+        } finally {
+          steerInFlight -= 1;
+        }
+        if (steerErr) {
+          if (!joined && canSettleAutonomous()) endAutonomous(null, 'end_turn');
+          else if (autonomous && canSettleAutonomous()) scheduleAutonomousSettle();
+          throw steerErr;
+        }
+        if (answer?.outcome !== 'injected') {
+          if (!joined && canSettleAutonomous()) endAutonomous(null, 'end_turn');
+          else if (autonomous && canSettleAutonomous()) scheduleAutonomousSettle();
+          throw new Error(`${config.name ?? 'The agent'} did not take the message into its turn (${String(answer?.outcome ?? 'no answer')}).`);
+        }
         if (!joined) callbacks.taken([id]);
+        if (autonomous && canSettleAutonomous()) scheduleAutonomousSettle();
       };
       steerHandler = (text, id, joined = false, images = []) => {
         const attempt = steerSerial.then(() => runSteer(text, id, joined, images));
@@ -2291,13 +3121,36 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
       metadata({ transport: 'acp', ...(sessionReadyAt ? { sessionReadyAt } : {}) });
       sessionReadyAt = null;
       const failure: Error | null = await Promise.race([turn(next), dead]).catch(error => { throw quiet(error); });
+      settleForegroundOcSubs(Boolean(failure) || cancelled());
       calls.clear();
-      next = await Promise.race([turnEnded(failure), dead]);
+      openTools.clear();
+      const waitingNext = turnEnded(failure);
+      betweenTurns = true;
+      next = await Promise.race([waitingNext, dead]);
+      betweenTurns = false;
+      autonomousCancelledUntil = 0;
+      if (autonomous) {
+        // A user turn arrived while an autonomous turn was active or settling and took over this run; abort the
+        // autonomous settle state without emitting a duplicate `turn-end` and proceed cleanly into `turn(next)`.
+        const needsCancel = !canSettleAutonomous();
+        autonomous = false;
+        clearAutonomousSettle();
+        updateSteerable();
+        callbacks.stopped(null);
+        if (needsCancel) client.send({ method: 'session/cancel', params: { sessionId: session } });
+        settleForegroundOcSubs(true);
+        calls.clear();
+        openTools.clear();
+      }
     }
   } finally {
+    clearAutonomousSettle();
     stopSubPoll();
     callbacks.steerable(null);
     callbacks.controls(null);
+    if (sessionOpened && sessionId && canClose && !client.closed) {
+      await client.request('session/close', { sessionId }, 2_000).catch(() => {});
+    }
     client.close();
   }
 }

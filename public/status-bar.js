@@ -120,7 +120,7 @@ export function mount(frame) {
     type: 'button', class: 'status-item status-terminals', hidden: true,
     onclick: () => poly.commands.run('view.bottom'),
   });
-  // Live CUA pill, shown only when a CUA session is active (zero chrome when idle).
+  // Live CUA pill, shown while a CUA session is active, paused, taken over, or stopped/locked (zero chrome when idle).
   const cua = el('button', {
     type: 'button', class: 'status-item status-cua', hidden: true,
     onclick: () => poly.commands.run('cua.viewer'),
@@ -517,25 +517,30 @@ export function mount(frame) {
     }
   }
 
-  // ---- 3b. Live CUA pill (shown ONLY when cua.active is true) --------------------------------------------------------
+  // ---- 3b. Live CUA pill (shown while CUA is active, paused, taken over, or stopped/locked) --------------------------
   let cuaState = null;
   function drawCua() {
     const active = Boolean(cuaState?.active);
-    cua.hidden = !active;
-    if (!active) return;
+    const killed = Boolean(cuaState?.killed);
     const paused = Boolean(cuaState?.paused);
-    const takeover = Boolean(cuaState?.takenOver || cuaState?.takeover || (paused && /\b(take\s*over|takeover|human|manual)\b/i.test(cuaState?.pauseReason || '')));
-    const label = takeover ? 'CUA · Takeover' : paused ? 'CUA · Paused' : 'CUA';
-    setData(cua, 'tone', paused ? 'warn' : 'work');
+    const visible = cuaState?.available !== false && (active || killed || paused);
+    cua.hidden = !visible;
+    if (!visible) return;
+    const takeover = !killed && Boolean(cuaState?.takenOver || cuaState?.takeover || (paused && /\b(take\s*over|takeover|human|manual)\b/i.test(cuaState?.pauseReason || '')));
+    const label = killed ? 'CUA · Stopped' : takeover ? 'CUA · Takeover' : paused ? 'CUA · Paused' : 'CUA';
+    setData(cua, 'tone', (killed || paused || takeover) ? 'warn' : 'work');
     cua.replaceChildren(el('span', { class: 'status-cua-dot', 'aria-hidden': 'true' }), icon('monitor'), el('span', { class: 'status-words' }, label));
     // The chat whose agent is using the computer, where Poly started it (`CuaLiveStatus.chat`); the viewer opens beside it.
     const chat = cuaState?.chat ? shell.chatSummary(cuaState.chat) : null;
+    const clickHint = killed
+      ? 'Stopped — click to open Live CUA Viewer to resume'
+      : chat ? 'Click to open Live CUA Viewer beside its chat' : 'Click to open Live CUA Viewer';
     const lines = [
       cuaState?.target ? `${label} · ${cuaState.target}` : label,
       chat ? `Chat: ${chat.title || 'New chat'}` : '',
       cuaState?.pauseReason || cuaState?.lastAction || '',
-      chat ? 'Click to open Live CUA Viewer beside its chat' : 'Click to open Live CUA Viewer',
-      paused ? '' : 'Esc stops it',
+      clickHint,
+      active && !paused && !killed && !takeover ? 'Esc stops it' : '',
     ].filter(Boolean);
     cua.title = lines.join('\n');
     cua.setAttribute('aria-label', `${label}. Open Live CUA Viewer`);
@@ -543,7 +548,7 @@ export function mount(frame) {
   poly.on('cua', event => {
     const status = event?.status || event;
     if (!status || typeof status !== 'object') return;
-    cuaState = { ...(cuaState || {}), ...status };
+    cuaState = { ...status };
     if (!bar.hidden) drawCua();
   });
   shell.ready.then(() => poly.get('/api/cua/status').then(status => {

@@ -11,9 +11,12 @@ import type {
 } from '@anthropic-ai/claude-agent-sdk';
 import type { ApprovalChoice, PlanUsage, SubagentRecord } from './contract.ts';
 import { claudeRequestContext } from './context-state.ts';
-import { claudeWindow, offered } from './providers.ts';
+import { claudeWindow, cleanClaudeEnv, offered } from './providers.ts';
 import { claudeAnswers, claudeQuestions } from './questions.ts';
+import { isTimeoutError, withTccTimeoutHint } from './tcc-check.ts';
 import { claudeKind, cutOutput, resultText, toolInput } from './turn.ts';
+
+export { cleanClaudeEnv };
 import { claudeMode } from './permission-modes.ts';
 import { POLY_VERSION } from './version.ts';
 import type { AgentCommand, ClaudeBlock, ClaudeMessage, ProviderEvent, RemoteState, TaskInfo, TurnInput, WorkerCallbacks, WorkerConfig } from './worker-types.ts';
@@ -1040,7 +1043,7 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
       // `CLAUDE_AGENT_SDK_CLIENT_APP`), as it names itself to Codex (`src/codex.ts`, `CLIENT_INFO`), so a hook or mod can
       // tell an interactive chat from a script's run. Claude Code sends it only in its `x-client-app` request header and
       // User-Agent; it reaches no model.
-      env: { ...process.env, CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1', CLAUDE_AGENT_SDK_CLIENT_APP: CLIENT_APP },
+      env: { ...cleanClaudeEnv(), CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1', CLAUDE_AGENT_SDK_CLIENT_APP: CLIENT_APP },
       ...launchOptions(config),
       // Claude names the tasks it has scheduled (wake-ups, loops, crons) to a host each time it stops by itself (`sdk.d.ts:10119-10121`),
       // and the engine keeps a process that holds one. A session hook, beside the user's own; it changes nothing.
@@ -1257,7 +1260,8 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
       void noted.then(failure => waited.then(turn => (turn === null || failure !== null ? close() : go(turn))));
     } else void go(config);
     let ready = false;
-    for await (const received of claude) {
+    try {
+      for await (const received of claude) {
       const raw = received as unknown as SdkMessage;
       // A message the CLI took and wrote back (`--replay-user-messages`, `isReplay`) came from elsewhere when it has a
       // sender (`sentBy`: its `origin`, no parent tool, not synthetic) and is not one of Poly's own uuids (removed on
@@ -1450,6 +1454,9 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
       event(withoutTodos(sub ? { ...message, sub } : message, todos, event) as unknown as ProviderEvent);
       if (listed) tasks([...running.values()].map(taskInfo));
       follow(message);
+      }
+    } catch (error) {
+      throw !ready && isTimeoutError(error) ? await withTccTimeoutHint(error, config.workspace) : error;
     }
     if (refused) throw refused;
   } finally {

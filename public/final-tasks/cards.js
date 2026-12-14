@@ -2,7 +2,7 @@
 const RECOMMENDED = /\s*\(recommended\)\s*$/i;
 const CHANGES_FILES = ['Edit', 'MultiEdit', 'Write', 'NotebookEdit'];
 
-export function cardBuilders(view, { planActions, hooksRead, dismissOffer }) {
+export function cardBuilders(view, { planActions, hooksRead, dismissOffer, markResolved = () => {}, unmarkResolved = () => {} }) {
   const { poly, make, button } = view;
   function hooksCard(request) {
     const card = make('article', 'card');
@@ -68,9 +68,189 @@ export function cardBuilders(view, { planActions, hooksRead, dismissOffer }) {
   async function answer(requestId, body, controls) {
     const targetChatId = poly.state.chatId;
     if (!targetChatId) return;
+    markResolved(requestId);
     for (const control of controls) control.disabled = true;
     try { await poly.post(view.chatPath(targetChatId, 'answer'), { requestId, answer: body }); }
-    catch (error) { view.fail(error); for (const control of controls) control.disabled = false; }
+    catch (error) { unmarkResolved(requestId); view.fail(error); for (const control of controls) control.disabled = false; }
+  }
+  const commandBox = (text, label = 'Command') => {
+    const pre = make('pre', 'card-command', text);
+    pre.tabIndex = 0;
+    pre.setAttribute('aria-label', label);
+    return pre;
+  };
+  // Safe client-side Markdown renderer for question prompts (strictly DOM construction, never `innerHTML`).
+  const SECTION_LABEL = /^\s*(?:\*\*|__)?(Context|Background|Details|Trade-?offs|Pros and cons|Evidence|Findings|Analysis|Options|Impact|Risks|Recommendation|Recommended|Suggestion|What happens next|Next steps|Summary)(?:\*\*|__)?\s*:\s*(.*)$/i;
+  const SECTION_HEADING = /^\s*#{2,6}\s+(.+?)\s*#*$/;
+  const RECOMMENDATION_HEAD = /^(?:Recommendation|Recommended|Suggestion)\b/i;
+  function appendInline(parent, raw) {
+    const text = String(raw || '');
+    // Match inline code, **bold**, __bold__, *italic*, or _italic_ (requiring non-word boundaries around `_`).
+    const token = /`([^`\n]+)`|\*\*([^*\n]+?)\*\*|(?<![\w])__([^_\n]+?)__(?![\w])|\*([^\s*\n](?:[^*\n]*?[^\s*\n])?)\*|(?<![\w])_([^\s_\n](?:[^_\n]*?[^\s_\n])?)_(?![\w])/g;
+    let last = 0;
+    let match;
+    while ((match = token.exec(text)) !== null) {
+      if (match.index > last) parent.append(document.createTextNode(text.slice(last, match.index)));
+      if (match[1] !== undefined) parent.append(make('code', '', match[1]));
+      else if (match[2] !== undefined || match[3] !== undefined) parent.append(make('strong', '', match[2] ?? match[3]));
+      else if (match[4] !== undefined || match[5] !== undefined) parent.append(make('em', '', match[4] ?? match[5]));
+      last = token.lastIndex;
+    }
+    if (last < text.length) parent.append(document.createTextNode(text.slice(last)));
+  }
+  function renderQuestionBlocks(raw) {
+    const lines = String(raw || '').replace(/\r\n?/g, '\n').split('\n');
+    const nodes = [];
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (!line.trim()) { i += 1; continue; }
+      const fence = /^\s*(```+|~~~+)/.exec(line);
+      if (fence) {
+        const mark = fence[1][0];
+        const len = fence[1].length;
+        const codeLines = [];
+        i += 1;
+        while (i < lines.length && !new RegExp(`^\\s*${mark}{${len},}\\s*$`).test(lines[i])) {
+          codeLines.push(lines[i]);
+          i += 1;
+        }
+        if (i < lines.length) i += 1;
+        const pre = make('pre', 'question-code');
+        pre.tabIndex = 0;
+        pre.append(make('code', '', codeLines.join('\n')));
+        nodes.push(pre);
+        continue;
+      }
+      const headMatch = /^\s{0,3}#{1,6}\s+(\S.*?)\s*#*$/.exec(line);
+      if (headMatch) {
+        const h = make('h4', 'question-heading');
+        appendInline(h, headMatch[1]);
+        nodes.push(h);
+        i += 1;
+        continue;
+      }
+      if (/^\s*[-*+]\s+/.test(line)) {
+        const ul = make('ul', 'question-list');
+        while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+          const li = make('li');
+          appendInline(li, lines[i].replace(/^\s*[-*+]\s+/, ''));
+          ul.append(li);
+          i += 1;
+        }
+        nodes.push(ul);
+        continue;
+      }
+      if (/^\s*\d+[.)]\s+/.test(line)) {
+        const ol = make('ol', 'question-list');
+        while (i < lines.length && /^\s*\d+[.)]\s+/.test(lines[i])) {
+          const li = make('li');
+          appendInline(li, lines[i].replace(/^\s*\d+[.)]\s+/, ''));
+          ol.append(li);
+          i += 1;
+        }
+        nodes.push(ol);
+        continue;
+      }
+      const paraLines = [];
+      while (
+        i < lines.length
+        && lines[i].trim()
+        && !/^\s*(```+|~~~+)/.test(lines[i])
+        && !/^\s{0,3}#{1,6}\s+\S/.test(lines[i])
+        && !/^\s*[-*+]\s+/.test(lines[i])
+        && !/^\s*\d+[.)]\s+/.test(lines[i])
+      ) {
+        paraLines.push(lines[i]);
+        i += 1;
+      }
+      if (!paraLines.length) {
+        paraLines.push(lines[i]);
+        i += 1;
+      }
+      const p = make('p', 'question-p');
+      paraLines.forEach((part, at) => {
+        if (at > 0) p.append(document.createElement('br'));
+        appendInline(p, part);
+      });
+      nodes.push(p);
+    }
+    return nodes;
+  }
+  function splitQuestionSections(raw) {
+    const lines = String(raw || '').replace(/\r\n?/g, '\n').split('\n');
+    const lead = [];
+    const sections = [];
+    let current = null;
+    let inFence = null;
+    for (const line of lines) {
+      const fence = /^\s*(```+|~~~+)/.exec(line);
+      if (fence) {
+        if (!inFence) inFence = { mark: fence[1][0], len: fence[1].length };
+        else if (fence[1][0] === inFence.mark && fence[1].length >= inFence.len && /^\s*(```+|~~~+)\s*$/.test(line)) inFence = null;
+        (current ? current.lines : lead).push(line);
+        continue;
+      }
+      if (!inFence) {
+        const mdHead = SECTION_HEADING.exec(line);
+        const labelHead = !mdHead ? SECTION_LABEL.exec(line) : null;
+        if (mdHead || labelHead) {
+          const title = (mdHead ? mdHead[1] : labelHead[1]).replace(/[*_`]+/g, '').trim();
+          current = { title, lines: [] };
+          if (labelHead && labelHead[2].trim()) current.lines.push(labelHead[2].trim());
+          sections.push(current);
+          continue;
+        }
+      }
+      (current ? current.lines : lead).push(line);
+    }
+    return { lead: lead.join('\n').trim(), sections: sections.filter(section => section.lines.join('\n').trim()) };
+  }
+  function appendQuestionPrompt(box, rawText) {
+    const text = String(rawText || '').trim();
+    const structured = text.length > 360 ? splitQuestionSections(text) : null;
+    if (structured && structured.sections.length) {
+      const legend = make('legend', 'sr-only', structured.lead || text.split('\n')[0]);
+      const body = make('div', 'question-text question-body');
+      if (structured.lead) body.append(...renderQuestionBlocks(structured.lead));
+      const hasRec = structured.sections.some(section => RECOMMENDATION_HEAD.test(section.title));
+      structured.sections.forEach((section, index) => {
+        const content = section.lines.join('\n').trim();
+        const isRec = RECOMMENDATION_HEAD.test(section.title);
+        if (isRec) {
+          const block = make('div', 'question-rec');
+          block.append(make('p', 'question-rec-title', section.title), ...renderQuestionBlocks(content));
+          body.append(block);
+        } else if (!structured.lead && !hasRec && index === 0) {
+          const h = make('h4', 'question-heading', section.title);
+          body.append(h, ...renderQuestionBlocks(content));
+        } else {
+          const details = make('details', 'question-section');
+          details.append(make('summary', '', section.title));
+          const inner = make('div', 'question-section-body');
+          inner.append(...renderQuestionBlocks(content));
+          details.append(inner);
+          body.append(details);
+        }
+      });
+      box.append(legend, body);
+      return;
+    }
+    const hasBlock = /(?:^|\n)\s*(?:```|~~~|#{1,6}\s+|[-*+]\s+|\d+[.)]\s+)|\n\s*\n/.test(text);
+    if (!hasBlock) {
+      const legend = make('legend', 'question-text');
+      const lines = text.split('\n');
+      lines.forEach((part, at) => {
+        if (at > 0) legend.append(document.createElement('br'));
+        appendInline(legend, part);
+      });
+      box.append(legend);
+      return;
+    }
+    const legend = make('legend', 'sr-only', text.split('\n')[0]);
+    const body = make('div', 'question-text question-body');
+    body.append(...renderQuestionBlocks(text));
+    box.append(legend, body);
   }
   // Plain Tab reaches each card choice: WebKit skips buttons and radios in Tab order unless Full Keyboard Access is
   // enabled in macOS or the element sets an explicit `tabindex`.
@@ -111,6 +291,7 @@ export function cardBuilders(view, { planActions, hooksRead, dismissOffer }) {
     const card = make('article', `card approval-card${plan ? ' plan-card' : ''}`);
     card.tabIndex = -1;
     card.dataset.requestId = request.id;
+    if (request.defaultDeny) card.dataset.defaultDeny = '1';
     card.append(head(request, make('h3', 'card-title', heading)));
     // Avoid repeating the same filename twice: if the CLI's title or description already names the file shown on the path
     // line (full, relative, or `~`-prefixed), omit the duplicate line and keep it as a tooltip—except when the path line
@@ -153,7 +334,7 @@ export function cardBuilders(view, { planActions, hooksRead, dismissOffer }) {
         card.append(text);
         card.append(planActions(String(ask.plan), request.id));
       }
-    } else if (command) card.append(make('pre', 'card-command', command));
+    } else if (command) card.append(commandBox(command, 'Command'));
     else if (diff) {
       const pre = make('pre', 'card-diff');
       for (const line of diff.split('\n')) {
@@ -166,8 +347,8 @@ export function cardBuilders(view, { planActions, hooksRead, dismissOffer }) {
       if (pathShown) pathLine();
       card.append(pre);
     } else if (path) { if (pathShown) pathLine(); }
-    else if (typeof ask.details === 'string' && ask.details) card.append(make('pre', 'card-command', ask.details));
-    else if (input && Object.keys(input).length) card.append(make('pre', 'card-command', JSON.stringify(input, null, 2)));
+    else if (typeof ask.details === 'string' && ask.details) card.append(commandBox(ask.details, 'Request details'));
+    else if (input && Object.keys(input).length) card.append(commandBox(JSON.stringify(input, null, 2), 'Request details'));
     const full = make('details', 'card-full');
     full.append(make('summary', '', 'Full request'), make('pre', '', JSON.stringify(ask, null, 2)));
     card.append(full);
@@ -310,23 +491,31 @@ export function cardBuilders(view, { planActions, hooksRead, dismissOffer }) {
     if (tabs) { tabs.setAttribute('role', 'tablist'); card.append(tabs); }
     let current = 0;
     let sending = false;
+    let validated = false;
     const skip = button('btn', 'Skip', () => submit(null));
     skip.hidden = reply;
     const last = () => !tabs || current === fields.length - 1;
-    const primary = button('btn btn-primary', 'Submit', async () => {
+    const validation = make('div', 'question-validation');
+    validation.setAttribute('role', 'alert');
+    validation.hidden = true;
+    const validationMsg = make('span', 'question-validation-msg');
+    const sendAnyway = button('btn question-send-anyway', 'Send anyway', () => submit(fields.map(item => item.values())));
+    sendAnyway.hidden = reply;
+    validation.append(validationMsg, sendAnyway);
+    const primary = button('btn btn-primary', 'Submit', () => {
       if (!last()) { show(current + 1, true); return; }
-      const open = fields.filter(item => !item.values().length).length;
-      if (open && !reply && !await poly.ui.confirm({ title: 'Submit with unanswered questions?',
-        body: `${open} ${open === 1 ? 'question has' : 'questions have'} no answer.`, confirm: 'Submit' })) {
-        show(fields.findIndex(item => !item.values().length), true);
+      const missing = fields.map((item, at) => (item.values().length ? -1 : at)).filter(at => at >= 0);
+      if (missing.length && !reply) {
+        validated = true;
+        show(missing[0], true);
         return;
       }
-      submit(fields.map(field => field.values()));
+      submit(fields.map(item => item.values()));
     });
     const fields = questions.map((question, index) => field(question, index));
     function field(question, index) {
       const box = make('fieldset', 'question');
-      box.append(make('legend', 'question-text', question.question));
+      appendQuestionPrompt(box, question.question);
       if (question.link) {
         let host = question.link;
         try { host = new URL(question.link).host; } catch { /* shown as given */ }
@@ -364,9 +553,20 @@ export function cardBuilders(view, { planActions, hooksRead, dismissOffer }) {
       }
       // One field under the options: a note beside a chosen option, or the answer itself where the question takes its
       // own (one with no options always does); many lines, growing with them, and no length but the CLI's. A secret
-      // stays one masked line.
+      // stays one masked line. For single-select questions with "Something else", preserve typed "Other" text separately
+      // from preset notes so clicking a preset option and returning to "Something else" never loses what was typed.
       const takesOwn = question.other || !inputs.length;
+      const splitBuffers = Boolean(other && type === 'radio');
+      let savedOther = '';
+      let savedNote = '';
+      let bufferMode = 'other';
       let own = null;
+      const resizeOwn = () => {
+        if (own && own.tagName === 'TEXTAREA') {
+          own.style.height = 'auto';
+          own.style.height = `${own.scrollHeight}px`;
+        }
+      };
       if (takesOwn || inputs.length) {
         if (question.secret) {
           own = make('input', 'question-own');
@@ -374,20 +574,35 @@ export function cardBuilders(view, { planActions, hooksRead, dismissOffer }) {
         } else {
           own = make('textarea', 'question-own');
           own.rows = 1;
-          own.addEventListener('input', () => { own.style.height = 'auto'; own.style.height = `${own.scrollHeight}px`; });
+          own.addEventListener('input', resizeOwn);
         }
         box.append(own);
         own.addEventListener('input', () => {
           if (other && own.value.trim() && !inputs.some(input => input.checked)) mark(other, true);
+          if (splitBuffers) {
+            if (bufferMode === 'other') savedOther = own.value;
+            else savedNote = own.value;
+          }
           changed();
         });
       }
       const all = [...inputs, other].filter(Boolean);
       const chosen = () => inputs.filter(input => input.checked);
+      const syncBuffer = () => {
+        if (!splitBuffers || !own) return;
+        const nextMode = chosen().length ? 'note' : 'other';
+        if (nextMode === bufferMode) return;
+        if (bufferMode === 'other') savedOther = own.value;
+        else savedNote = own.value;
+        bufferMode = nextMode;
+        own.value = nextMode === 'other' ? savedOther : savedNote;
+        resizeOwn();
+      };
       // A single choice keeps exactly one input checked, however it was chosen.
       function mark(input, on) {
         if (type === 'radio') for (const item of all) item.checked = item === input && on;
         else input.checked = on;
+        syncBuffer();
       }
       for (const input of all) {
         input.addEventListener('change', () => {
@@ -444,12 +659,29 @@ export function cardBuilders(view, { planActions, hooksRead, dismissOffer }) {
     }
     function changed() {
       for (const item of fields) item.sync();
+      const missingCount = fields.filter(item => !item.values().length).length;
+      if (validated && missingCount === 0) validated = false;
+      fields.forEach(item => {
+        const invalid = validated && !item.values().length;
+        item.box.classList.toggle('question-unanswered', invalid);
+      });
+      if (validated && missingCount > 0 && !reply) {
+        validationMsg.textContent = fields.length === 1
+          ? 'Please choose an option or enter an answer.'
+          : `${missingCount} ${missingCount === 1 ? 'question still needs' : 'questions still need'} an answer.`;
+        validation.hidden = false;
+      } else {
+        validation.hidden = true;
+      }
       primary.textContent = last() ? (reply ? 'Send answer' : 'Submit') : 'Next';
       primary.disabled = sending || (reply && last() && !fields.some(item => item.values().length));
+      sendAnyway.disabled = sending;
       if (!tabs) return;
       [...tabs.children].forEach((tab, index) => {
+        const answered = fields[index].values().length > 0;
         tab.setAttribute('aria-selected', String(index === current));
-        tab.classList.toggle('answered', fields[index].values().length > 0);
+        tab.classList.toggle('answered', answered);
+        tab.classList.toggle('unanswered', validated && !answered);
       });
     }
     async function submit(answers) {
@@ -457,11 +689,13 @@ export function cardBuilders(view, { planActions, hooksRead, dismissOffer }) {
       if (sending || (!reply && !targetChatId)) return;
       sending = true;
       skip.disabled = true;
+      if (!reply) markResolved(request.id);
       changed();
       try {
         if (reply) await view.composer.send({ text: fields.flatMap((item, index) => (answers[index].length ? [`${item.question.question} → ${answers[index].join(', ')}`] : [])).join('\n') });
         else await poly.post(view.chatPath(targetChatId, 'answer'), { requestId: request.id, answer: { answers } });
       } catch (error) {
+        if (!reply) unmarkResolved(request.id);
         view.fail(error);
       } finally {
         sending = false;
@@ -472,7 +706,7 @@ export function cardBuilders(view, { planActions, hooksRead, dismissOffer }) {
     card.addEventListener('keydown', event => {
       if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return;
       const target = event.target;
-      if (event.key === 'Enter' && !event.shiftKey && target?.tagName !== 'BUTTON') {
+      if (event.key === 'Enter' && !event.shiftKey && target?.tagName !== 'BUTTON' && target?.tagName !== 'SUMMARY') {
         event.preventDefault();
         if (!primary.disabled) primary.click();
         return;
@@ -484,7 +718,7 @@ export function cardBuilders(view, { planActions, hooksRead, dismissOffer }) {
     });
     const actions = make('div', 'card-actions');
     actions.append(skip, primary);
-    card.append(actions);
+    card.append(validation, actions);
     tabbable(card.querySelectorAll('button, input[type="radio"], input[type="checkbox"]'));
     show(0);
     return { node: card, skip: () => { if (!reply && !skip.disabled) skip.click(); return !reply; }, focus: () => fields[current]?.focus() };
@@ -545,9 +779,10 @@ export function cardBuilders(view, { planActions, hooksRead, dismissOffer }) {
     const send = async answers => {
       const targetChatId = poly.state.chatId;
       if (!targetChatId) return;
+      markResolved(request.id);
       submit.disabled = cancel.disabled = true;
       try { await poly.post(view.chatPath(targetChatId, 'answer'), { requestId: request.id, answer: { answers } }); }
-      catch (failure) { error.textContent = failure.message; }
+      catch (failure) { unmarkResolved(request.id); error.textContent = failure.message; }
       finally { submit.disabled = cancel.disabled = false; }
     };
     card.addEventListener('submit', event => { event.preventDefault(); if (card.reportValidity()) void send(readers.map(read => read())); });
@@ -608,12 +843,14 @@ export function cardBuilders(view, { planActions, hooksRead, dismissOffer }) {
     // `view.composer.send` (carrying `clearContext: true` for option 2).
     const start = async (text, clearContext = false) => {
       const chatId = poly.state.chatId;
+      markResolved(request.id);
       setBusy(true);
       try {
         await view.composer.setPlan(false);
         if (poly.state.chatId !== chatId || !card.isConnected) return;
         await view.composer.send({ text, plan: false, ...(clearContext ? { clearContext: true } : {}) });
       } catch (error) {
+        unmarkResolved(request.id);
         view.fail(error);
       } finally {
         if (card.isConnected) setBusy(false);

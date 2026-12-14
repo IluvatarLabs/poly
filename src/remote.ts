@@ -28,8 +28,8 @@
 // Which `ssh` words need a sign-in follow Herdr's `ssh_error_requires_authentication` (`attach.rs:745-760`), including
 // a new host key, since `BatchMode=yes` refuses a key not yet known and the sign-in command asks for it; a key that
 // changed is not, as Herdr has it. The retries follow Herdr's supervisor (`src/client/endpoint/supervisor.rs:11-17`,
-// `:280-313`, `:563-570`): 0.5 s doubling to 120 s, the count starting over after a connection held 60 s, 30 s while it
-// needs a sign-in. The time a command gets follows Herdr's 15 s for a background `ssh` command and 3 s for a control
+// `:280-313`, `:563-570`): 0.5 s doubling to 120 s, the count starting over after a connection held 60 s, and 2 min,
+// 5 min, then 10 min while it needs a sign-in (avoiding fail2ban lockouts, resetting on connect or manual retry). The time a command gets follows Herdr's 15 s for a background `ssh` command and 3 s for a control
 // command (`attach.rs:35`, `:37`). Installing its own back end at the Mac's version where missing and carrying it on
 // `ssh`'s standard input and output follows Zed (`crates/remote/src/transport/ssh.rs:571-704`, `:1018-1149`). The Node.js
 // it runs on, pinned with its hashes, downloaded on the machine, checked before it is unpacked, and kept apart from the
@@ -48,9 +48,10 @@ import { fileURLToPath } from 'node:url';
 import { findCommand } from './binaries.ts';
 import { connectionArgs, type ConnectionOptions } from './final-machines/connections.ts';
 import { sshControlSocketSupport } from './platform/index.ts';
+import { CHAIN_LIMIT } from './services/mailbox-service.ts';
 import {
-  PolyError, type Connection, type ConnectionState, type ConnectionStatus, type EngineEvent, type RelayReply, type Remotes,
-  type SettingsPatch,
+  PolyError, type Connection, type ConnectionState, type ConnectionStatus, type EngineEvent, type MailboxSenderMeta,
+  type RelayReply, type RemoteMailboxRequest, type Remotes, type SettingsPatch,
 } from './contract.ts';
 
 // Files carried to and from a machine by the system's `scp`.
@@ -127,7 +128,7 @@ const CONTROL_TIME = 3_000;
 const FIRST_RETRY = 500;
 const LAST_RETRY = 120_000;
 const HELD = 60_000;
-const SIGN_IN_RETRY = 30_000;
+const SIGN_IN_RETRIES = [120_000, 300_000, 600_000];
 /** What is kept of a command's output: npm's last 40 lines go behind Details. */
 const KEPT = 256 * 1024;
 const TAIL = 40;
@@ -217,6 +218,7 @@ interface Machine {
   /** It has been Connected since it was turned on: a failure reads Reconnecting… and is tried again. */
   held: boolean;
   attempts: number;
+  signInAttempts: number;
   readyAt: number;
   timer: NodeJS.Timeout | null;
   /** Counts each attempt and each end: an attempt, or a process of one, from before the last of them changes nothing. */
@@ -248,7 +250,7 @@ const NAMING = /^\/api\/(projects|compare|history\/(chats|continue|open)|search|
  * This engine's remote machines (`Remotes`, `src/contract.ts`). `dataDir` names the control sockets (`CONTROL_BASE`).
  * With `remote` (this engine runs on another machine itself) it connects to none, whatever it is given. Each connection
  * `on` connects in the background when `update` gives it, and again by itself after a drop (0.5 s, doubling to 120 s,
- * the count starting over after 60 s held; 30 s apart while it needs a sign-in); each connect runs the check, installs
+ * the count starting over after 60 s held; 2 min, 5 min, then 10 min while it needs a sign-in); each connect runs the check, installs
  * Poly's Node.js and the engine where missing, starts the engine, then gives it the `settings` fields. It learns which
  * machine holds each chat and terminal from what each engine answers and sends (`machineOf`), adds `connection` to each
  * `usage` event it passes on, and sends a `connection` event at each change of state.
@@ -283,6 +285,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
   const chats = new Map<string, string>();
   const terminals = new Map<string, string>();
   const listeners = new Set<(event: EngineEvent) => void>();
+  let mailboxHandler: ((connectionId: string, request: RemoteMailboxRequest) => Promise<unknown>) | null = null;
   let fields: SettingsPatch | null = null;
   let version: string | null = null;
   let closed = false;
@@ -313,7 +316,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
 
   function machine(conn: Connection): Machine {
     return {
-      conn: { ...conn }, state: 'off', line: null, details: null, held: false, attempts: 0, readyAt: 0, timer: null, turn: 0,
+      conn: { ...conn }, state: 'off', line: null, details: null, held: false, attempts: 0, signInAttempts: 0, readyAt: 0, timer: null, turn: 0,
       busy: false, step: null, engine: null, heartbeat: null, pending: new Map(), streams: new Map(), next: 0, running: new Set(), mastered: false,
       home: null, transfers: new Set(),
     };
@@ -428,8 +431,10 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
   function unreached(m: Machine, ran: Ran): void {
     const words = ran.err;
     if (needsSignIn(words)) {
+      const delay = SIGN_IN_RETRIES[Math.min(m.signInAttempts, SIGN_IN_RETRIES.length - 1)];
+      m.signInAttempts += 1;
       set(m, 'sign-in', null, tail(words));
-      retry(m, SIGN_IN_RETRY);
+      retry(m, delay);
       return;
     }
     const line = lastLine(words) ?? (ran.late ? `${m.conn.host} did not answer in ${CHECK_TIME / 1000} s.` : `ssh ended with ${ran.code ?? 'a signal'}.`);
@@ -565,6 +570,10 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
           passOn(m, event);
           return;
         }
+        if (typeof message.mailbox === 'number') {
+          handleMailbox(m, child, message);
+          return;
+        }
         if (typeof message.id === 'number') answered(m, message);
       });
       eachLine(child.stderr, line => {
@@ -599,8 +608,9 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
 
   /** Ready there: the user's settings first, then the 5 s heartbeat line, then Connected. */
   function connected(m: Machine): void {
-    m.readyAt = Date.now();
+    m.readyAt = performance.now();
     m.held = true;
+    m.signInAttempts = 0;
     m.busy = false;
     if (fields) giveSettings(m);
     stopHeartbeat(m);
@@ -611,9 +621,68 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
 
   /** The link is gone, and that machine's engine with it; Poly tries again by itself. */
   function dropped(m: Machine): void {
-    if (Date.now() - m.readyAt >= HELD) m.attempts = 0;
+    if (performance.now() - m.readyAt >= HELD) m.attempts = 0;
     set(m, 'reconnecting');
     retry(m);
+  }
+
+  /** Answers a reverse mailbox RPC sent by a connected `--remote` engine over the existing SSH stdio pipe. */
+  function handleMailbox(m: Machine, child: ChildProcess, message: Record<string, unknown>): void {
+    const reqId = message.mailbox as number;
+    const reply = (payload: { ok: true; data: unknown } | { ok: false; error: string }) => {
+      if (m.engine !== child || child.killed || child.exitCode !== null) return;
+      try { child.stdin?.write(`${JSON.stringify({ mailboxReply: reqId, ...payload })}\n`); } catch { /* link closed */ }
+    };
+    if (!mailboxHandler) {
+      reply({ ok: false, error: 'Cross-machine mailbox is not available.' });
+      return;
+    }
+    const op = message.op;
+    let req: RemoteMailboxRequest;
+    if (op === 'list') {
+      req = { op: 'list' };
+    } else if ((op === 'read' || op === 'title') && typeof message.target === 'string' && message.target.trim()) {
+      req = { op, target: message.target };
+    } else if (op === 'send') {
+      const sender = message.sender && typeof message.sender === 'object' ? message.sender as Record<string, unknown> : null;
+      const access = sender?.access && typeof sender.access === 'object' ? sender.access as Record<string, unknown> : null;
+      const validLevel = access && (access.level === null
+        || (typeof access.level === 'number' && Number.isInteger(access.level) && access.level >= 0 && access.level <= 3));
+      if (
+        !sender
+        || typeof sender.id !== 'string' || !sender.id.trim()
+        || typeof sender.title !== 'string'
+        || typeof sender.agent !== 'string' || !sender.agent.trim()
+        || (sender.machine !== undefined && typeof sender.machine !== 'string')
+        || !access || !validLevel || typeof access.key !== 'string'
+        || typeof message.target !== 'string' || !message.target.trim()
+        || typeof message.text !== 'string' || !message.text.trim()
+        || typeof message.hop !== 'number' || !Number.isInteger(message.hop) || message.hop < 1 || message.hop > CHAIN_LIMIT
+      ) {
+        reply({ ok: false, error: 'Malformed mailbox request.' });
+        return;
+      }
+      req = {
+        op: 'send',
+        sender: {
+          id: sender.id,
+          title: sender.title,
+          agent: sender.agent,
+          ...(typeof sender.machine === 'string' && sender.machine ? { machine: sender.machine } : {}),
+          access: { level: access.level as number | null, key: access.key },
+        },
+        target: message.target,
+        text: message.text,
+        hop: message.hop,
+      };
+    } else {
+      reply({ ok: false, error: 'Malformed mailbox request.' });
+      return;
+    }
+    void mailboxHandler(m.conn.id, req).then(
+      data => reply({ ok: true, data }),
+      error => reply({ ok: false, error: error instanceof Error ? error.message : String(error) }),
+    );
   }
 
   function send(m: Machine, request: { method: 'GET' | 'POST'; path: string; body?: string; range?: string }): Promise<RelayReply> {
@@ -714,8 +783,8 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
   function passOn(m: Machine, event: EngineEvent): void {
     if (!event || typeof event !== 'object' || typeof event.type !== 'string') return;
     const id = m.conn.id;
-    if (event.type === 'chat' || event.type === 'terminals') chats.set(event.chat, id);
-    else if (event.type === 'terminal') {
+    if (event.type === 'chat' || event.type === 'terminals' || event.type === 'terminal-wait') chats.set(event.chat, id);
+    else if (event.type === 'terminal' || event.type === 'terminal-reset') {
       terminals.set(event.id, id);
       chats.set(event.chat, id);
     } else if (event.type === 'summary') learn(m, event.summary, 0);
@@ -753,11 +822,13 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
           ending(m);
           m.held = false;
           m.attempts = 0;
+          m.signInAttempts = 0;
           set(m, 'off');
         } else if (conn.on && (!was.on || was.host !== conn.host || (was.port ?? null) !== (conn.port ?? null) || (was.identityFile ?? null) !== (conn.identityFile ?? null))) {
           if (was.on) ending(m);
           m.held = false;
           m.attempts = 0;
+          m.signInAttempts = 0;
           void attempt(m, 'connecting');
         } else if (was.name !== conn.name || was.color !== conn.color) {
           changed(m);
@@ -770,6 +841,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
       if (!m) throw new PolyError('not-found', 'No such connection.');
       if (m.state === 'connected' || m.busy) return;
       m.attempts = 0;
+      m.signInAttempts = 0;
       void attempt(m, m.held ? 'reconnecting' : 'connecting');
     },
 
@@ -790,6 +862,10 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
     },
 
     turns: () => [...machines.values()].reduce((count, m) => count + (m.state === 'connected' ? m.running.size : 0), 0),
+
+    setMailboxHandler(handler) {
+      mailboxHandler = handler;
+    },
 
     async download(id, remotePath) {
       const m = connectedMachine(id);

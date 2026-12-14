@@ -1,4 +1,4 @@
-// On-device dictation (recorded in place and inserted at the composer caret with no dialog) and attachment previews.
+// On-device dictation (recorded in place and inserted at the composer caret with no dialog).
 // Nothing initializes at page load.
 import { poly, shell } from './core.js';
 import { mediaCapabilities, setDictationLevel, setDictationState, setMediaBusy } from './final-media/controls.js';
@@ -11,6 +11,13 @@ const same = source => source.chat === poly.state.chatId && source.project === p
 const input = () => document.querySelector('.tab-chat:not(.chat-away) .composer-input');
 const available = () => Boolean(poly.state.project && input() && !input().disabled && poly.tabs.isShown('chat'));
 const capabilities = mediaCapabilities();
+const NON_RETRYABLE = new Set([
+  'The recording contains no audio.',
+  'No recording is active.',
+  'Dictation was cancelled.',
+  'The dictation recording is empty.',
+  'No cached dictation recording is available to retry.',
+]);
 let mounted = false;
 let active = false;
 let finishDictation = null;
@@ -70,35 +77,85 @@ function meter(stream) {
   return () => { stopped = true; clearTimeout(timer); context?.close().catch(() => {}); };
 }
 
+async function deliverTranscript(transcript, source) {
+  const text = (transcript || '').trim();
+  if (!text) return false;
+  if (same(source) && available()) {
+    poly.composer.insert(text);
+    return true;
+  }
+  try {
+    await navigator.clipboard.writeText(text);
+    toast('Chat changed while dictating — copied your text to the clipboard.');
+  } catch {
+    toast('Chat changed while dictating — click Copy to copy your text.', {
+      error: true,
+      action: 'Copy',
+      run: () => navigator.clipboard.writeText(text).then(
+        () => toast('Copied your dictation to the clipboard.'),
+        error => toast(error.message, { error: true }),
+      ),
+    });
+  }
+  return true;
+}
+
+function showRetryToast(message, source) {
+  if (native() && !NON_RETRYABLE.has(message)) toast(message, { error: true, action: 'Retry', run: () => retryDictation(source) });
+  else toast(message, { error: true });
+}
+
+function retryDictation(source) {
+  if (!native() || active) return;
+  active = true;
+  setMediaBusy(true);
+  setDictationState('transcribing');
+  callNative('retry', { language: language(), noiseReduction: noiseReduction() }).then(
+    async result => {
+      const delivered = await deliverTranscript(result?.text || '', source);
+      if (result?.warning) showRetryToast(result.warning, source);
+      else if (!delivered) toast('No speech was recognized.');
+    },
+    error => { showRetryToast(error.message, source); },
+  ).finally(() => {
+    active = false;
+    setMediaBusy(false);
+    setDictationState('idle');
+  });
+}
+
 // In-place dictation (no modal dialog): the microphone button reflects recording state, and a second click, pressing
 // the shortcut again, releasing in Hold mode, or pressing Esc finishes recording and keeps the transcribed text. Words
-// transcribe on-device and insert at the caret with spacing before prior text so they can be edited before sending. A
-// brief tap of the held shortcut discards the recording. Capped at 60 seconds.
+// transcribe on-device with no duration or size limit and insert at the caret with spacing before prior text so they
+// can be edited before sending. A brief tap of the held shortcut discards the recording.
 async function dictate(mode = 'toggle', gen = null, started = () => {}) {
   if (gen !== null && gen !== generation) return;
   const source = origin();
-  let stream, recognition, speechEnded, speechFailure, transcript = '', timer, finished, endMeter;
-  let stopping = false;
+  let stream, recognition, speechEnded, speechFailure, transcript = '', finished, endMeter;
+  let stopping = false, stopError = null, stopWarning = '';
   const done = new Promise(resolve => { finished = resolve; });
   const stop = async keep => {
     if (stopping) return;
-    stopping = true; clearTimeout(timer); endMeter?.();
+    stopping = true; endMeter?.();
     if (keep) setDictationState('transcribing');
     try {
       if (keep) {
         if (native()) {
-          const recording = await callNative('stop');
-          transcript = (await callNative('transcribe', { data: recording.data, language: language() })).text || '';
+          const result = await callNative('stop', { language: language(), noiseReduction: noiseReduction() });
+          transcript = result?.text || '';
+          stopWarning = result?.warning || '';
         } else {
           recognition.stop();
           await speechEnded;
-          if (speechFailure) throw speechFailure;
+          if (speechFailure) {
+            if (transcript.trim()) stopWarning = `${speechFailure.message} Inserted what was recognized so far.`;
+            else throw speechFailure;
+          }
         }
-        requireOrigin(source);
-        if (transcript.trim()) poly.composer.insert(transcript.trim());
-        else toast('No speech was recognized.');
+        const delivered = await deliverTranscript(transcript, source);
+        if (!delivered && !stopWarning) toast('No speech was recognized.');
       }
-    } catch (error) { toast(error.message, { error: true }); }
+    } catch (error) { stopError = error; }
     finally { finished(); }
   };
   dictationMode = mode;
@@ -124,11 +181,10 @@ async function dictate(mode = 'toggle', gen = null, started = () => {}) {
     setDictationState('recording');
     endMeter = meter(stream);
     started();
-    timer = setTimeout(() => stop(true), 60_000);
     if (finishWhenReady) { finishWhenReady = false; stop(true); }
     await done;
   } finally {
-    clearTimeout(timer); endMeter?.(); finishDictation = null; dictationStarting = false; finishWhenReady = false;
+    endMeter?.(); finishDictation = null; dictationStarting = false; finishWhenReady = false;
     // A start with no release (the palette's Dictation in Hold mode) ends with its dictation.
     dictationMode = null; cancelDictation = null; if (gen !== null && held?.gen === gen) held = null; started();
     if (native()) await callNative('cancel').catch(error => toast(error.message));
@@ -136,6 +192,9 @@ async function dictate(mode = 'toggle', gen = null, started = () => {}) {
     stream?.getTracks().forEach(track => track.stop());
     setDictationState('idle');
   }
+  // Surface retryable warnings/errors only after `cancel` finishes so clicking Retry cannot race cleanup.
+  if (stopWarning) showRetryToast(stopWarning, source);
+  if (stopError) showRetryToast(stopError.message, source);
 }
 
 function toggleDictation() {
@@ -205,7 +264,6 @@ export function perform(action, image) {
     case 'finish':
       if (holding()) return release();
       if (dictationStarting) finishWhenReady = true; return finishDictation?.() ?? false;
-    case 'preview': return shell.dialog({ title: image.alt || 'Attachment', body: el('img', { class: 'media-preview', src: image.src, alt: image.alt }), submit: 'Done', cancel: null });
     default: throw new Error('Unknown media action.');
   }
 }

@@ -111,6 +111,7 @@ private struct PolyCommands: Commands {
             item("Keyboard Shortcuts", "shortcuts.open")
             Button("Show Logs") { NSWorkspace.shared.activateFileViewerSelecting([Engine.logFile]) }
             Button("Copy Diagnostics") { delegate.copyDiagnostics() }
+            Button("Report a Problem…") { delegate.reportProblem() }
         }
     }
 
@@ -304,6 +305,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     /// The page a menu command or a global key goes to: the one window's.
     var commandBridge: Bridge { bridge }
 
+    /// Notification category and action identifiers for actionable approval banners.
+    nonisolated static let approvalCategory = "poly.approval"
+    nonisolated static let approvalAllowAction = "poly.approval.allow"
+    nonisolated static let approvalDenyAction = "poly.approval.deny"
+    /// Last app version seen by this user on this Mac, used to show a quiet "What's new" notice once after an update.
+    private static let lastSeenVersionKey = "lastSeenAppVersion"
     /// Whether the window was in full screen when Poly quit.
     private static let fullScreenKey = "fullScreen"
 
@@ -318,6 +325,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         Self.current = self
+        Self.raiseFileDescriptorLimit()
         updates.onPendingUpdate = { [weak self] pending in
             self?.notifyPendingUpdate(pending)
         }
@@ -342,7 +350,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         // be held now is shown beside its choice, which stays on for the next launch to try again.
         if UserDefaults.standard.bool(forKey: "searchKey") { setSearchKey(true) }
         // Before launch ends, so that a click on a notification that opened Poly reaches it as well.
-        UNUserNotificationCenter.current().delegate = self
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        let allowAction = UNNotificationAction(
+            identifier: Self.approvalAllowAction, title: "Allow", options: [.foreground])
+        let denyAction = UNNotificationAction(
+            identifier: Self.approvalDenyAction, title: "Deny", options: [.destructive])
+        let approvalCategory = UNNotificationCategory(
+            identifier: Self.approvalCategory, actions: [allowAction, denyAction], intentIdentifiers: [], options: [])
+        center.setNotificationCategories([approvalCategory])
+    }
+
+    /// Raises `RLIMIT_NOFILE` from macOS's 256-fd GUI default toward 4096 before starting the engine and its agents;
+    /// halves down if `setrlimit` rejects a cap above `kern.maxfilesperproc`.
+    private static func raiseFileDescriptorLimit() {
+        var limit = rlimit()
+        guard getrlimit(RLIMIT_NOFILE, &limit) == 0 else {
+            let reason = String(cString: strerror(errno))
+            try? FileHandle.standardError.write(
+                contentsOf: Data("poly: getrlimit(RLIMIT_NOFILE) failed: \(reason)\n".utf8))
+            return
+        }
+        var target = min(limit.rlim_max, rlim_t(4096))
+        while target > limit.rlim_cur {
+            var next = rlimit(rlim_cur: target, rlim_max: limit.rlim_max)
+            if setrlimit(RLIMIT_NOFILE, &next) == 0 { return }
+            target /= 2
+        }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -354,7 +388,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         if UserDefaults.standard.bool(forKey: Self.fullScreenKey), !window.styleMask.contains(.fullScreen) {
             Task { window.toggleFullScreen(nil) }
         }
+        queueWhatsNewIfUpdated()
         Task { await engine.start() }
+    }
+
+    /// Compares the running version with the last seen version in `UserDefaults`; never fires on first install.
+    private func queueWhatsNewIfUpdated() {
+        guard let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+            !current.isEmpty
+        else { return }
+        let defaults = UserDefaults.standard
+        let previous = defaults.string(forKey: Self.lastSeenVersionKey)
+        defaults.set(current, forKey: Self.lastSeenVersionKey)
+        guard let previous, !previous.isEmpty, previous != current else { return }
+        let payload: [String: Any] = [
+            "version": current,
+            "previousVersion": previous,
+            "url": "https://github.com/IluvatarLabs/poly/releases/tag/v\(current)",
+        ]
+        guard let bytes = try? JSONSerialization.data(withJSONObject: payload),
+            let text = String(data: bytes, encoding: .utf8)
+        else { return }
+        bridge.send("mac.whatsNew", text)
     }
 
     /// The window, made once: its close asked through `ClosePolicy` (`NativeSettings.swift`).
@@ -449,10 +504,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         NSApp.orderFrontStandardAboutPanel(options: options)
     }
 
-    /// Pending downloaded update payload for the status bar (`mac.update` and `macAction("pendingUpdate")`).
+    /// Pending downloaded update and check status payload (`mac.update` and `macAction("pendingUpdate")`).
     func pendingUpdatePayload() -> [String: Any] {
-        guard let pending = updates.pendingUpdate else { return ["ready": false] }
-        return ["ready": true, "version": pending.version, "build": pending.build]
+        var payload: [String: Any] = ["ready": updates.pendingUpdate != nil]
+        if let pending = updates.pendingUpdate {
+            payload["version"] = pending.version
+            payload["build"] = pending.build
+        }
+        if let error = updates.lastError, !error.isEmpty {
+            payload["lastError"] = error
+        }
+        if let checkedAt = updates.lastCheckedAt {
+            payload["lastCheckedAt"] = ISO8601DateFormatter().string(from: checkedAt)
+        }
+        return payload
     }
 
     private func notifyPendingUpdate(_ pending: Updates.PendingUpdate?) {
@@ -476,6 +541,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         return pasteboard.setString(report, forType: .string)
+    }
+
+    /// Shows the exact non-sensitive pre-filled GitHub issue text before opening the browser (`Help › Report a Problem…`).
+    func reportProblem() {
+        activateApp()
+        let report = Diagnostics.problemReport()
+        let alert = NSAlert()
+        alert.messageText = "Report a Problem on GitHub"
+        alert.informativeText =
+            "Poly will open github.com/IluvatarLabs/poly in your browser with the text below pre-filled. "
+            + "Nothing is sent until you submit the issue."
+        alert.addButton(withTitle: "Open GitHub Issue")
+        alert.addButton(withTitle: "Cancel")
+
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 420, height: 170))
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+        let textView = NSTextView(frame: scroll.contentView.bounds)
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
+        textView.textContainerInset = NSSize(width: 6, height: 6)
+        textView.string = report.body
+        textView.autoresizingMask = [.width]
+        scroll.documentView = textView
+        alert.accessoryView = scroll
+
+        if alert.runModal() == .alertFirstButtonReturn {
+            NSWorkspace.shared.open(report.url)
+        }
     }
 
     // MARK: Find
@@ -510,28 +605,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         [.banner, .list, .sound]
     }
 
-    /// A click on a notification: Poly comes to the front with its window, and the page opens the chat.
+    /// Handles notification clicks and approval actions: Deny runs in the background without stealing focus, Allow
+    /// activates Poly and focuses the approval card, and a normal banner click opens the chat.
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse
     ) async {
-        let chat = response.notification.request.content.userInfo["chat"] as? String
-        await opened(chat: chat)
+        let info = response.notification.request.content.userInfo
+        let chat = info["chat"] as? String
+        let requestId = info["requestId"] as? String
+        let actionId = response.actionIdentifier
+        await handleNotificationResponse(actionId: actionId, chat: chat, requestId: requestId)
+    }
+
+    private func handleNotificationResponse(actionId: String, chat: String?, requestId: String?) {
+        switch actionId {
+        case Self.approvalDenyAction:
+            guard let chat, !chat.isEmpty else { return }
+            sendNotificationAction(chat: chat, requestId: requestId, action: "deny")
+        case Self.approvalAllowAction:
+            show()
+            bridge.focusPage()
+            guard let chat, !chat.isEmpty else { return }
+            sendNotificationAction(chat: chat, requestId: requestId, action: "allow")
+        default:
+            opened(chat: chat)
+        }
+    }
+
+    private func sendNotificationAction(chat: String, requestId: String?, action: String) {
+        var payload: [String: Any] = ["chat": chat, "action": action]
+        if let requestId, !requestId.isEmpty { payload["requestId"] = requestId }
+        guard let bytes = try? JSONSerialization.data(withJSONObject: payload),
+            let text = String(data: bytes, encoding: .utf8)
+        else { return }
+        bridge.send("mac.notificationAction", text)
     }
 
     private func opened(chat: String?) {
         show()
+        bridge.focusPage()
         if let chat { bridge.send("chat.open", chat) }
     }
 
     // MARK: Quit
 
+    /// A quit is already underway: a second ⌘Q or termination event waits on the first rather than spawning another
+    /// task or replying to AppKit twice.
+    private var terminating = false
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !terminating else { return .terminateLater }
+        terminating = true
         UserDefaults.standard.set(window?.styleMask.contains(.fullScreen) == true, forKey: Self.fullScreenKey)
         // AppKit keeps the app alive, its run loop turning, until the reply.
         Task {
             // The page's files are settled first, while the engine that writes them runs; the page's `beforeunload`
             // does nothing in a web view, and a large file is saved only on ⌘S, on its tab's close and as it leaves view.
             guard case .go(let lost, _) = await settleFiles(by: "Quitting") else {
+                terminating = false
                 sender.reply(toApplicationShouldTerminate: false)
                 return
             }
@@ -546,6 +677,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 let quitFirst = lost == nil
                 for title in quitFirst ? ["Quit", "Cancel"] : ["Cancel", "Quit"] { alert.addButton(withTitle: title) }
                 guard alert.runModal() == (quitFirst ? .alertFirstButtonReturn : .alertSecondButtonReturn) else {
+                    terminating = false
                     sender.reply(toApplicationShouldTerminate: false)
                     return
                 }
@@ -553,6 +685,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             // Always: the engine ends before the app goes, so no agent, command or shell outlives it, nor computer use's
             // helper, which ends with the engine (`macos/PolyCUA/PolyCUA.swift`).
             await engine.stop()
+            await bridge.settleDraftStorage()
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater

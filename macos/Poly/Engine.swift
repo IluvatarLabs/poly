@@ -34,6 +34,10 @@ final class Engine {
 
     /// Where the engine's log is kept, under `~/Library/Logs`.
     static let logFile = URL.libraryDirectory.appending(path: "Logs/Poly/engine.log")
+    /// One rotated backup beside `logFile`, replaced whenever `logFile` reaches `maxLogBytes`.
+    private static let rotatedLogFile = URL.libraryDirectory.appending(path: "Logs/Poly/engine.1.log")
+    /// Size cap for `logFile` (10 MiB) before rotating to `engine.1.log`.
+    private static let maxLogBytes: UInt64 = 10 * 1024 * 1024
 
     private(set) var state: State = .starting
     /// Told each of the engine's events, by name with its JSON text, and `nil` once when the engine has gone.
@@ -94,8 +98,11 @@ final class Engine {
     @ObservationIgnored private var partial = Data()
     /// The last 16 KB of stderr, the engine's log: its own last words, should it stop.
     @ObservationIgnored private var lastWords = Data()
-    /// `logFile`, open to append, while an engine runs.
+    /// `logFile`, open to append, while an engine runs, and its tracked byte size for rotation.
     @ObservationIgnored private var log: FileHandle?
+    @ObservationIgnored private var logBytes: UInt64 = 0
+    /// Monotonic timestamp when the current `start()` attempt began, for elapsed-ms startup stage logs.
+    @ObservationIgnored private var launchStart: SuspendingClock.Instant?
     @ObservationIgnored private var openPipes = 0
     @ObservationIgnored private var exit: String?
     /// The data folder the engine is started on, as `server/stdio.ts` reads it (`POLY_DATA`, else `~/.poly` in the
@@ -126,12 +133,19 @@ final class Engine {
         starting = true
         defer { starting = false }
         if state != .starting { state = .starting }
+        launchStart = SuspendingClock.now
         // Opened first, so that Show Logs finds the file whatever happens next.
-        log = Self.openLog()
+        let opened = Self.openLog()
+        log = opened.handle
+        logBytes = opened.size
+        logStage("shell-env")
         let launch: (node: String, environment: [String: String])
         do throws(EngineFailure) {
             launch = try await EngineLaunch.prepare()
         } catch {
+            logStage("failed (\(error.kind))")
+            closeLog()
+            launchStart = nil
             state = .failed(error)
             return
         }
@@ -143,6 +157,7 @@ final class Engine {
         snapshotHold = nil
         let root = EngineSnapshot.root(for: EngineLaunch.folder)
         var engineFolder = EngineLaunch.folder
+        logStage(EngineLaunch.bundled == nil ? "snapshot" : "snapshot (bundled)")
         if EngineLaunch.bundled == nil {
             do {
                 let taken = try await Task.detached { try EngineSnapshot.take(of: EngineLaunch.folder, in: root) }.value
@@ -154,7 +169,7 @@ final class Engine {
                     "Poly could not make a snapshot of its engine (\(error.localizedDescription)), so it runs from "
                     + "\(checkout) itself. A change to those files while Poly runs reaches what the engine starts next; "
                     + "restart Poly after one."
-                try? log?.write(contentsOf: Data("\(why)\n".utf8))
+                writeLog(Data("\(why)\n".utf8))
                 // Once for each reason, not at every start: the reason without the names a launch makes anew (a staging
                 // folder's, a link's), which the words of the failure carry and which differ each time.
                 let cause = Self.cause(of: why)
@@ -195,9 +210,13 @@ final class Engine {
                         ? "It was ended by signal \(ended.terminationStatus)."
                         : "It exited with status \(ended.terminationStatus)."))
         }
+        logStage("spawn")
         do {
             try process.run()
         } catch {
+            logStage("failed (notStarted)")
+            closeLog()
+            launchStart = nil
             state = .failed(
                 EngineFailure(kind: .notStarted, summary: "Poly did not start.", detail: error.localizedDescription))
             return
@@ -326,9 +345,9 @@ final class Engine {
         guard let process else { return }
         stopping = true
         try? input?.close()
-        let limit = ContinuousClock.now + .seconds(15)
+        let limit = SuspendingClock.now + .seconds(15)
         while process.isRunning {
-            if ContinuousClock.now > limit {
+            if SuspendingClock.now > limit {
                 kill(process.processIdentifier, SIGKILL)
                 break
             }
@@ -345,8 +364,7 @@ final class Engine {
                 openPipes -= 1
             } else {
                 lastWords = (lastWords + data).suffix(16_384)
-                // A write that fails costs the file a line; the window still shows the last words.
-                try? log?.write(contentsOf: data)
+                writeLog(data)
             }
         case .exited(let how):
             exit = how
@@ -405,7 +423,11 @@ final class Engine {
             }
         } else if line.event == "ready" {
             // The engine holds its lock and is open (`server/stdio.ts`): the window shows the page from here on.
-            if state == .starting { state = .ready }
+            if state == .starting {
+                logStage("ready")
+                launchStart = nil
+                state = .ready
+            }
             publish(("ready", "{}"))
         } else if let event = line.event {
             publish((event, line.data ?? "{}"))
@@ -416,9 +438,11 @@ final class Engine {
     /// requests end, and, unless the app asked for it, the window says why.
     private func finish(_ how: String) {
         let started = state == .ready
+        if !started, !stopping { logStage("failed (notStarted)") }
+        launchStart = nil
         process = nil
         input = nil
-        log = nil
+        closeLog()
         feed?.finish()
         feed = nil
         let broken = streams
@@ -433,13 +457,70 @@ final class Engine {
                 detail: words.isEmpty ? how : "\(words)\n\(how)"))
     }
 
-    /// `logFile`, opened to append: what an earlier run wrote stays, for a run that ended badly, and a second copy of the
-    /// app, refused by the engine's lock, adds its refusal whole. The engine's child processes do not inherit it. `nil`
-    /// when it cannot be opened: the engine runs without the file.
-    private static func openLog() -> FileHandle? {
+    private func logStage(_ stage: String) {
+        let timestamp = Date.now.ISO8601Format(
+            .iso8601.year().month().day().time(includingFractionalSeconds: true).timeZone(separator: .omitted))
+        let elapsed: String
+        if let launchStart {
+            let duration = launchStart.duration(to: .now)
+            let ms = duration.components.seconds * 1000 + duration.components.attoseconds / 1_000_000_000_000_000
+            elapsed = " (\(max(0, ms))ms)"
+        } else {
+            elapsed = ""
+        }
+        writeLog(Data("[\(timestamp)] launch: \(stage)\(elapsed)\n".utf8))
+    }
+
+    /// Appends `data` to `logFile`, rotating to `engine.1.log` once the file would reach `maxLogBytes`.
+    private func writeLog(_ data: Data) {
+        guard !data.isEmpty, log != nil else { return }
+        if logBytes > 0, logBytes + UInt64(data.count) >= Self.maxLogBytes {
+            rotateLog()
+        }
+        guard let active = log else { return }
+        do {
+            try active.write(contentsOf: data)
+            logBytes += UInt64(data.count)
+        } catch {
+            // A write that fails costs the file a line; the window still shows the last words.
+        }
+    }
+
+    private func rotateLog() {
+        closeLog()
+        let path = Self.logFile.path(percentEncoded: false)
+        let rotatedPath = Self.rotatedLogFile.path(percentEncoded: false)
+        _ = rename(path, rotatedPath)
+        let descriptor = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o644)
+        if descriptor >= 0 {
+            log = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        }
+    }
+
+    private func closeLog() {
+        try? log?.close()
+        log = nil
+        logBytes = 0
+    }
+
+    /// `logFile`, opened to append (after rotating to `engine.1.log` if already at or above `maxLogBytes`): what an
+    /// earlier run wrote stays, for a run that ended badly, and a second copy of the app, refused by the engine's lock,
+    /// adds its refusal whole. The engine's child processes do not inherit it. `nil` when it cannot be opened: the
+    /// engine runs without the file.
+    private static func openLog() -> (handle: FileHandle?, size: UInt64) {
         try? FileManager.default.createDirectory(
             at: logFile.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let descriptor = open(logFile.path(percentEncoded: false), O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0o644)
-        return descriptor < 0 ? nil : FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        let path = logFile.path(percentEncoded: false)
+        let rotatedPath = rotatedLogFile.path(percentEncoded: false)
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+            let size = (attrs[.size] as? NSNumber)?.uint64Value, size >= maxLogBytes
+        {
+            _ = rename(path, rotatedPath)
+        }
+        let descriptor = open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0o644)
+        guard descriptor >= 0 else { return (nil, 0) }
+        var info = stat()
+        let currentSize: UInt64 = fstat(descriptor, &info) == 0 && info.st_size > 0 ? UInt64(info.st_size) : 0
+        return (FileHandle(fileDescriptor: descriptor, closeOnDealloc: true), currentSize)
     }
 }

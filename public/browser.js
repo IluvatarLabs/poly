@@ -1,8 +1,9 @@
-// Poly's browser tab: a web page, a dev server on localhost or an HTML file of this Mac, in a tab of the middle's panes
-// like any other tab, with a browser's own controls. The page itself is drawn by a web view of the app's own, laid over
-// the tab's stage (`macos/Poly/Browser.swift`, `BrowserHost`), which loads a file as WebKit loads one, so its relative
-// styles, scripts, modules, pictures and `fetch` load as in a browser. Only in the Mac app: in the browser backup Poly's
-// page is itself in a browser, and a link or a file goes to that browser (`settings.js`, `poly.browser`).
+// Poly's browser tab: a web page, a dev server on localhost, or an HTML file (local on this Mac or on a connected SSH
+// host), in a tab of the middle's panes like any other tab, with a browser's own controls. The page itself is drawn by
+// a web view of the app's own, laid over the tab's stage (`macos/Poly/Browser.swift`, `BrowserHost`), which loads local
+// files via `loadFileURL` and remote files via its `poly-remote://` scheme handler so relative styles, scripts, modules,
+// pictures, and `fetch` load as in a browser. Only in the Mac app: in the browser backup Poly's page is itself in a
+// browser, and HTML files render inline in a sandboxed preview tab (`final-files/pane.js`).
 //
 // The chrome copies Orca's browser pane (`browser-pane/assemble-chrome/toolbar/browser-navigation-control-row.tsx`,
 // `browser-reload-control.tsx`, `address-bar/browser-load-progress.tsx`, `navigate/browser-load-failure-overlay.tsx`,
@@ -60,11 +61,13 @@ function rootFor(file) {
   const folders = [chat?.cwd, project.path, ...(Array.isArray(project.folders) ? project.folders.map(folder => folder.path) : [])].map(trimmed).filter(Boolean);
   return folders.filter(folder => file.startsWith(`${folder}/`)).sort((a, b) => b.length - a.length)[0] || null;
 }
-const where = tab => (tab.file ? { file: tab.file, ...(tab.root ? { root: tab.root } : {}) } : { url: tab.url });
-const shown = tab => tab.file || tab.url || '';
+const where = tab => (tab.remote?.file ? { remote: tab.remote } : tab.file ? { file: tab.file, ...(tab.root ? { root: tab.root } : {}) } : { url: tab.url });
+const shown = tab => tab.remote?.file || tab.file || tab.url || '';
 const fileName = path => path.split('/').filter(Boolean).pop() || path;
+const tooltipOf = tab => (tab.remote?.file ? `${tab.remote.file} (${tab.remote.hostName || 'remote'})` : shown(tab) || 'New tab');
 function titleOf(tab) {
   if (tab.title) return tab.title;
+  if (tab.remote?.file) return fileName(tab.remote.file);
   if (tab.file) return fileName(tab.file);
   try { return new URL(tab.url).host || tab.url; } catch { return tab.url || 'New tab'; }
 }
@@ -80,11 +83,64 @@ function save(key = current) {
   const list = [...tabs.values()].filter(tab => tab.key === key && !tab.gone && shown(tab))
     .map(tab => ({
       id: tab.id,
-      ...(tab.file ? { file: tab.file, root: tab.root || null } : { url: tab.url }),
+      ...(tab.remote?.file ? { remote: tab.remote } : tab.file ? { file: tab.file, root: tab.root || null } : { url: tab.url }),
       title: tab.title || '',
       ...(tab.zoom && tab.zoom !== 100 ? { zoom: tab.zoom } : {}),
     }));
   poly.store.set(storeKey(key), list);
+}
+function editSource(tab) {
+  if (tab.remote?.file) {
+    const r = tab.remote;
+    const foreignChat = r.scopeParam === 'chatId' && r.scopeValue && r.scopeValue !== poly.state.chatId;
+    const opts = {
+      view: 'source',
+      ...(foreignChat
+        ? { folder: r.folder || r.root || undefined, chatId: r.scopeValue, connection: r.connection || null }
+        : r.folder ? { folder: r.folder } : {}),
+    };
+    Promise.resolve(poly.workbench?.openFile?.(r.file, opts)).catch(shell.fail);
+    return true;
+  }
+  if (tab.file) {
+    Promise.resolve(poly.workbench?.openFile?.(tab.file, { view: 'source' })).catch(shell.fail);
+    return true;
+  }
+  return false;
+}
+async function downloadRemote(remote) {
+  if (!remote?.file || !remote.scopeParam || !remote.scopeValue) return;
+  const query = new URLSearchParams({ [remote.scopeParam]: remote.scopeValue });
+  if (remote.folder) query.set('folder', remote.folder);
+  const answer = await poly.post(`/api/files/download?${query}`, { path: remote.file });
+  poly.ui.toast(`Downloaded to ${answer.path}`);
+}
+function tabMenuItems(tab) {
+  if (tab.remote?.file) {
+    return [
+      { label: 'Edit source', key: '⇧⌘V', run: () => editSource(tab) },
+      { label: 'Download', run: () => downloadRemote(tab.remote).catch(shell.fail) },
+      '-',
+      { label: 'Copy path', run: () => navigator.clipboard.writeText(tab.remote.file).then(() => poly.ui.toast('Copied'), shell.fail) },
+    ];
+  }
+  if (tab.file) {
+    return [
+      { label: 'Edit source', key: '⇧⌘V', run: () => editSource(tab) },
+      { label: 'Open in default browser', run: () => external(where(tab)).catch(shell.fail) },
+      { label: 'Reveal in Finder', run: () => poly.open('finder', { path: tab.file }).catch(shell.fail) },
+      '-',
+      { label: 'Copy path', run: () => navigator.clipboard.writeText(tab.file).then(() => poly.ui.toast('Copied'), shell.fail) },
+    ];
+  }
+  if (tab.url) {
+    return [
+      { label: 'Open in default browser', run: () => external(where(tab)).catch(shell.fail) },
+      '-',
+      { label: 'Copy address', run: () => navigator.clipboard.writeText(tab.url).then(() => poly.ui.toast('Copied'), shell.fail) },
+    ];
+  }
+  return [];
 }
 
 // ---- A tab ------------------------------------------------------------------------------------------------------------
@@ -134,13 +190,11 @@ function mount(tab, host) {
     onclick: () => zoomTab(tab, 0),
   });
   tab.editSource = el('button', {
-    class: 'browser-edit-source', type: 'button', hidden: !tab.file,
-    title: 'Edit source', 'aria-label': 'Edit source',
-    onclick: () => {
-      if (tab.file) Promise.resolve(poly.workbench?.openFile?.(tab.file, { view: 'source' })).catch(shell.fail);
-    },
+    class: 'browser-edit-source', type: 'button', hidden: !(tab.file || tab.remote?.file),
+    title: 'Edit source (⇧⌘V)', 'aria-label': 'Edit source',
+    onclick: () => { editSource(tab); },
   }, poly.ui.icon('code'), el('span', null, 'Edit source'));
-  const outside = iconButton('external', 'Open in default browser', () => (shown(tab) ? external(where(tab)) : null));
+  const outside = iconButton('external', 'Open in default browser', () => (shown(tab) && !tab.remote?.file ? external(where(tab)) : null));
   const toolbar = el('div', { class: 'browser-toolbar', role: 'toolbar', 'aria-label': 'Browser' },
     tab.back, tab.forward, tab.reload, el('div', { class: 'browser-address-box' }, tab.address, tab.progress),
     tab.zoomBadge, tab.editSource, outside);
@@ -196,11 +250,45 @@ function start(tab) {
   }, error => { tab.failure = { text: error.message, url: shown(tab) }; draw(tab); });
 }
 async function go(tab, text) {
-  const next = target(text);
-  if (!next) { tab.failure = { title: 'Not an address', text: 'Enter a web address, a file path or words to search for.', url: String(text).trim() }; draw(tab); return; }
+  const raw = String(text || '').trim();
+  const next = target(raw);
+  if (!next) { tab.failure = { title: 'Not an address', text: 'Enter a web address, a file path or words to search for.', url: raw }; draw(tab); return; }
   tab.failure = null;
-  if (next.file) Object.assign(tab, { file: next.file, root: rootFor(next.file), url: '' });
-  else Object.assign(tab, { url: next.url, file: null, root: null });
+  if (next.file) {
+    if (tab.remote?.file && !/^file:/i.test(raw) && (next.file.startsWith('/') || next.file === '~' || next.file.startsWith('~/'))) {
+      let remoteFile = next.file;
+      let nextRoot = tab.remote.root;
+      if (remoteFile === '~' || remoteFile.startsWith('~/')) {
+        if (!tab.remote.scopeParam || !tab.remote.scopeValue) {
+          tab.failure = { title: 'Can’t open this file', text: 'Give the remote file’s whole path.', url: raw };
+          draw(tab);
+          return;
+        }
+        try {
+          const query = new URLSearchParams({ [tab.remote.scopeParam]: tab.remote.scopeValue, path: '~' });
+          if (tab.remote.folder) query.set('folder', tab.remote.folder);
+          const homeListing = await poly.get(`/api/files?${query}`);
+          const remoteHome = trimmed(homeListing?.folder || homeListing?.path || '');
+          if (!remoteHome || !remoteHome.startsWith('/')) throw new Error(`Could not resolve home folder on ${tab.remote.hostName || 'remote host'}.`);
+          remoteFile = remoteFile === '~' ? remoteHome : `${remoteHome}/${remoteFile.slice(2)}`;
+          const cut = remoteFile.lastIndexOf('/');
+          const parent = cut <= 0 ? '/' : remoteFile.slice(0, cut);
+          nextRoot = parent === remoteHome ? remoteFile : (nextRoot && remoteFile.startsWith(`${trimmed(nextRoot)}/`) ? nextRoot : null);
+        } catch (error) {
+          tab.failure = { text: error.message, url: raw };
+          draw(tab);
+          return;
+        }
+      } else if (nextRoot && !remoteFile.startsWith(`${trimmed(nextRoot)}/`)) {
+        nextRoot = null;
+      }
+      Object.assign(tab, { remote: { ...tab.remote, file: remoteFile, root: nextRoot }, file: null, root: null, url: '' });
+    } else {
+      Object.assign(tab, { file: next.file, root: rootFor(next.file), remote: null, url: '' });
+    }
+  } else {
+    Object.assign(tab, { url: next.url, file: null, root: null, remote: null });
+  }
   tab.title = '';
   tab.address.value = shown(tab);
   tab.address.blur();
@@ -242,16 +330,18 @@ async function find(tab, backwards = false) {
 // network; else WebKit's own sentence.
 const DEV = /^(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\]|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|.+\.(?:localhost|local|test|internal|lan))$/i;
 function failureWords(tab) {
-  if (tab.failure) return { title: tab.failure.title || (tab.file ? 'Can’t open this file' : 'Can’t open this address'), text: tab.failure.text, url: tab.failure.url };
+  if (tab.failure) return { title: tab.failure.title || (tab.file || tab.remote?.file ? 'Can’t open this file' : 'Can’t open this address'), text: tab.failure.text, url: tab.failure.url };
   const error = tab.error;
   let host = '', name = '';
   try { ({ host, hostname: name } = new URL(error.url)); } catch { /* none */ }
-  const url = error.url?.startsWith('file:') ? decodeURIComponent(new URL(error.url).pathname) : error.url || shown(tab);
+  const url = error.url?.startsWith('file:') ? decodeURIComponent(new URL(error.url).pathname)
+    : error.url?.startsWith('poly-remote:') ? shown(tab)
+    : error.url || shown(tab);
   const own = text => ({ title: text, text: null, url });
   if (error.domain === 'PolyBrowser' && error.code === 3) return { title: 'This page stopped', text: error.text, url };
   // A file outside the folder the page was opened with: refused by Poly's policy (`Browser.swift`), or by WebKit's
   // sandbox before it, whose refusal ("WebKitInternal", "…outside the sandbox") names no address.
-  const outside = `Pages here may open files only inside ${tab.root || 'the folder they were opened from'}.`;
+  const outside = `Pages here may open files only inside ${tab.remote?.root || tab.root || 'the folder they were opened from'}.`;
   if (error.domain === 'PolyBrowser') return { title: 'Can’t open this file here', text: outside, url };
   if (error.domain === 'WebKitInternal' && /sandbox/i.test(error.text || '')) return { title: 'Can’t open this file here', text: outside, url: null };
   if (error.domain === 'NSURLErrorDomain') {
@@ -293,8 +383,12 @@ function draw(tab) {
   tab.back.disabled = !tab.canBack;
   tab.forward.disabled = !tab.canForward;
   setIcon(tab.reload, tab.loading ? 'close' : 'refresh', tab.loading ? 'Stop' : 'Reload');
-  tab.outside.disabled = !shown(tab);
-  if (tab.editSource) tab.editSource.hidden = !tab.file;
+  const isRemote = Boolean(tab.remote?.file);
+  tab.outside.disabled = !shown(tab) || isRemote;
+  tab.outside.title = isRemote ? `On ${tab.remote.hostName || 'remote host'}` : 'Open in default browser';
+  tab.outside.setAttribute('aria-label', isRemote ? `Open in default browser (on ${tab.remote.hostName || 'remote host'})` : 'Open in default browser');
+  tab.address.title = isRemote ? `On ${tab.remote.hostName || 'remote host'}` : '';
+  if (tab.editSource) tab.editSource.hidden = !(tab.file || isRemote);
   updateZoomBadge(tab);
   if (document.activeElement !== tab.address) tab.address.value = shown(tab);
   // Orca's line along the address's foot: nothing for a load quicker than 200 ms (a local file, most dev servers).
@@ -316,29 +410,54 @@ function draw(tab) {
     tab.failWhere.textContent = words.url || '';
     tab.failWhere.hidden = !words.url;
   }
-  poly.tabs.update(tab.id, { title: titleOf(tab), tooltip: shown(tab) || 'New tab', busy: Boolean(tab.loading), warning: failed });
+  poly.tabs.update(tab.id, { title: titleOf(tab), tooltip: tooltipOf(tab), busy: Boolean(tab.loading), warning: failed });
   schedule();
 }
 
 // ---- What the app says --------------------------------------------------------------------------------------------------
+function remoteFromEvent(event, fallback = null) {
+  if (!event?.remoteFile) return null;
+  const base = event.scopeParam && event.scopeValue ? {} : (fallback || {});
+  return {
+    file: String(event.remoteFile),
+    root: event.remoteRoot ? String(event.remoteRoot) : (base.root || null),
+    scopeParam: event.scopeParam ? String(event.scopeParam) : (base.scopeParam || null),
+    scopeValue: event.scopeValue ? String(event.scopeValue) : (base.scopeValue || null),
+    folder: event.folder ? String(event.folder) : (base.folder || null),
+    connection: event.connection ? String(event.connection) : (base.connection || null),
+    hostName: event.hostName ? String(event.hostName) : (base.hostName || null),
+  };
+}
 function heard(raw) {
   const event = typeof raw === 'string' ? JSON.parse(raw) : raw;
-  if (event.kind === 'open') { const from = tabs.get(event.from); return openBrowser({ ...(event.file ? { file: event.file, root: event.root } : { url: event.url }), beside: from?.id }); }
+  if (event.kind === 'open') {
+    const from = tabs.get(event.from);
+    if (event.remoteFile) {
+      const remote = remoteFromEvent(event, from?.remote);
+      if (remote?.scopeParam && remote?.scopeValue) return openBrowser({ remote, beside: from?.id });
+    }
+    return openBrowser({ ...(event.file ? { file: event.file, root: event.root } : { url: event.url }), beside: from?.id });
+  }
   const tab = tabs.get(event.id);
   if (!tab) return;
   if (event.kind === 'focus') { lastFocusedId = tab.id; return; }
   if (event.kind === 'key') return keyed(tab, event.key);
   const url = String(event.url || '');
-  if (url.startsWith('file:')) {
-    try { Object.assign(tab, { file: decodeURIComponent(new URL(url).pathname), root: event.root || tab.root, url: '' }); } catch { /* kept */ }
-  } else if (/^https?:/i.test(url)) Object.assign(tab, { url, file: null, root: null });
+  if (event.remoteFile) {
+    Object.assign(tab, {
+      remote: remoteFromEvent(event, tab.remote),
+      file: null, root: null, url: '',
+    });
+  } else if (url.startsWith('file:')) {
+    try { Object.assign(tab, { file: decodeURIComponent(new URL(url).pathname), root: event.root || tab.root, remote: null, url: '' }); } catch { /* kept */ }
+  } else if (/^https?:/i.test(url)) Object.assign(tab, { url, file: null, root: null, remote: null });
   if (event.kind === 'visited') { save(tab.key); return; }
   Object.assign(tab, { loading: Boolean(event.loading), progressValue: Number(event.progress) || 0, canBack: Boolean(event.back), canForward: Boolean(event.forward), error: event.error || null });
   if (event.loading) tab.failure = null;
   if (typeof event.title === 'string') tab.title = event.title;
   draw(tab);
 }
-// A key the app's view had (`Browser.swift`, `key`): the address, find, a new tab beside it, its close.
+// A key the app's view had (`Browser.swift`, `key`): the address, find, a new tab beside it, its close, zoom, toggle preview.
 function keyed(tab, key) {
   if (key === 'l') { tab.address?.focus(); tab.address?.select(); }
   else if (key === 'f') showFind(tab);
@@ -347,6 +466,7 @@ function keyed(tab, key) {
   else if (key === 'zoom-in') zoomTab(tab, 1);
   else if (key === 'zoom-out') zoomTab(tab, -1);
   else if (key === 'zoom-reset') zoomTab(tab, 0);
+  else if (key === 'toggle-preview') editSource(tab);
 }
 
 // ---- The view over the stage --------------------------------------------------------------------------------------------
@@ -431,13 +551,25 @@ poly.on('layout', schedule);
 poly.on('tabs', schedule);
 
 // ---- Opening ----------------------------------------------------------------------------------------------------------
-// `{ url }` a web address, `{ file, root? }` a file of this Mac, or nothing for a new tab waiting for its address; `pane`,
-// the pane whose + asked; `beside`, the tab whose page asked (a link to a new window, ⌘T in its page): in its pane.
-// Answers the tab's id, or null where no project is on screen to hold a tab.
-export async function openBrowser({ url = null, file = null, root = null, pane = null, beside = null, kept = null, front = true } = {}) {
+// `{ url }` a web address, `{ file, root? }` a file of this Mac, `{ remote }` a file on a connected SSH host, or nothing
+// for a new tab waiting for its address; `pane`, the pane whose + asked; `beside`, the tab whose page asked (a link to
+// a new window, ⌘T in its page): in its pane. Answers the tab's id, or null where no project is on screen to hold a tab.
+export async function openBrowser({ url = null, file = null, root = null, remote = null, pane = null, beside = null, kept = null, front = true } = {}) {
   const key = scopeKey();
   if (!key) { if (url || file) await external(url ? { url } : { file }); return null; }
   if (current !== key) setScope();
+  if (remote?.file && !kept && !beside) {
+    const normalized = trimmed(remote.file);
+    const conn = remote.connection || null;
+    const existing = normalized ? [...tabs.values()].find(item =>
+      item.key === key && !item.gone && item.remote?.file && trimmed(item.remote.file) === normalized && (item.remote.connection || null) === conn) : null;
+    if (existing) {
+      const wasMounted = Boolean(existing.page);
+      if (front) poly.tabs.front(existing.id);
+      if (wasMounted && !existing.loading && (existing.opened || existing.failure)) reload(existing).catch(shell.fail);
+      return existing.id;
+    }
+  }
   if (file && !kept && !beside) {
     const normalized = trimmed(file);
     const existing = normalized ? [...tabs.values()].find(item => item.key === key && !item.gone && item.file && trimmed(item.file) === normalized) : null;
@@ -450,16 +582,30 @@ export async function openBrowser({ url = null, file = null, root = null, pane =
   }
   if (!pane && typeof beside === 'string' && beside) pane = poly.tabs.list().find(item => item.id === beside)?.pane || null;
   const splitBeside = beside && typeof beside === 'object' ? beside : null;
+  const cleanRemote = remote?.file ? {
+    file: remote.file,
+    root: remote.root || null,
+    scopeParam: remote.scopeParam || null,
+    scopeValue: remote.scopeValue || null,
+    folder: remote.folder || null,
+    connection: remote.connection || null,
+    hostName: remote.hostName || null,
+  } : null;
   const tab = kept ? { ...kept, key, zoom: clampZoom(kept.zoom) } : {
-    id: `browser-${crypto.randomUUID()}`, key, url: file ? '' : url ? (target(url)?.url || url) : '', file: file || null,
-    root: file ? root || rootFor(file) : null, title: '', zoom: 100,
+    id: `browser-${crypto.randomUUID()}`, key,
+    url: (file || cleanRemote) ? '' : url ? (target(url)?.url || url) : '',
+    file: cleanRemote ? null : file || null,
+    root: cleanRemote ? null : file ? root || rootFor(file) : null,
+    remote: cleanRemote,
+    title: '', zoom: 100,
   };
   tabs.set(tab.id, tab);
   poly.tabs.open({
-    id: tab.id, kind: 'browser', title: titleOf(tab), tooltip: shown(tab) || 'New tab', pane, ...(splitBeside ? { beside: splitBeside } : {}), front,
+    id: tab.id, kind: 'browser', title: titleOf(tab), tooltip: tooltipOf(tab), pane, ...(splitBeside ? { beside: splitBeside } : {}), front,
     mount: host => mount(tab, host),
     closing: () => { tab.gone = true; return true; },
-    reopen: () => openBrowser(tab.file ? { file: tab.file, root: tab.root } : tab.url ? { url: tab.url } : {}),
+    menu: () => tabMenuItems(tab),
+    reopen: () => openBrowser(tab.remote?.file ? { remote: tab.remote } : tab.file ? { file: tab.file, root: tab.root } : tab.url ? { url: tab.url } : {}),
     focus: () => { if (tab.opened && !tab.error && !tab.failure) call('focus', { id: tab.id }).catch(shell.fail); else tab.address?.focus(); },
     split: side => openBrowser({ beside: { tab: tab.id, side } }),
   });
@@ -484,8 +630,8 @@ function setScope() {
   current = key;
   if (!key) return;
   for (const kept of poly.store.get(storeKey(key), []) || []) {
-    if (!kept?.id || tabs.has(kept.id) || !(kept.url || kept.file)) continue;
-    openBrowser({ kept: { id: kept.id, url: kept.url || '', file: kept.file || null, root: kept.root || null, title: kept.title || '', zoom: clampZoom(kept.zoom) }, front: false }).catch(shell.fail);
+    if (!kept?.id || tabs.has(kept.id) || !(kept.url || kept.file || kept.remote?.file)) continue;
+    openBrowser({ kept: { id: kept.id, url: kept.url || '', file: kept.file || null, root: kept.root || null, remote: kept.remote?.file ? kept.remote : null, title: kept.title || '', zoom: clampZoom(kept.zoom) }, front: false }).catch(shell.fail);
   }
   save(key);
 }
@@ -521,7 +667,15 @@ export function zoom(step) {
   if (!tab) return false;
   return zoomTab(tab, step);
 }
-if (poly.browser) poly.browser.zoom = zoom;
+export function togglePreview() {
+  const tab = activeBrowserTab();
+  if (!tab || !(tab.file || tab.remote?.file)) return false;
+  return editSource(tab);
+}
+if (poly.browser) {
+  poly.browser.zoom = zoom;
+  poly.browser.togglePreview = togglePreview;
+}
 poly.commands.register('browser.address', { key: '⌘L', run: () => { const tab = here(); if (!tab) return false; tab.address.focus(); tab.address.select(); return true; } });
 poly.commands.register('browser.reload', { key: '⌘R', run: () => { const tab = here() || inFront(); if (!tab) return false; reload(tab).catch(shell.fail); return true; } });
 poly.commands.register('browser.back', { key: '⌘[', run: () => { const tab = here(); if (!tab?.opened) return false; call('back', { id: tab.id }).catch(shell.fail); return true; } });

@@ -32,8 +32,10 @@
 .palette .palette-mark .icon { width: 16px; height: 16px; }
 .palette .palette-mark .icon-failed { color: var(--danger); }
 .palette .palette-end { display: flex; align-items: center; gap: var(--space-2); flex: none; margin-left: auto; }
-/* A row's age at the caption size; its place (a project, a machine, a folder) at the secondary size. */
+/* A row's age and task count at the caption size; its place (a project, a machine, a folder) at the secondary size. */
 .palette .palette-age { color: var(--fg-muted); font-size: var(--text-xs); line-height: 16px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.palette .chat-plan-count { display: inline-flex; align-items: center; gap: 3px; flex: none; color: var(--fg-muted); font-size: var(--text-xs); line-height: 16px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.palette .chat-plan-count .icon { flex: none; width: 12px; height: 12px; }
 .palette .palette-place { color: var(--fg-muted); font-size: var(--text-sm); line-height: 18px; white-space: nowrap; }
 /* A message's line takes the room and its chat's title keeps up to two fifths of it, so that both show. */
 .palette .palette-hit .side-label { flex: 1 1 0; }

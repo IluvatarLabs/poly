@@ -209,6 +209,7 @@ export interface ChatEntry {
   meta: Meta;
   lastTurn: string | null;
   end: { status: string; category: string | null } | null;
+  planProgress?: import('../contract.ts').PlanProgress | null;
   agent: Agent | null;
   chain: Agent[];
   limited: boolean;

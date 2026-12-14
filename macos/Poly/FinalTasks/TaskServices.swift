@@ -67,7 +67,11 @@ enum TaskServices {
         case "savePlan":
             guard let text = fields["text"] as? String else { return (nil, "A plan needs text.") }
             let panel = NSSavePanel()
-            panel.nameFieldStringValue = "plan.md"
+            if let title = fields["title"] as? String, !title.isEmpty { panel.title = title }
+            let rawName = (fields["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let baseName = rawName.isEmpty ? "plan.md" : URL(fileURLWithPath: rawName).lastPathComponent
+            panel.nameFieldStringValue =
+                baseName.isEmpty || baseName == "/" || baseName == "." || baseName == ".." ? "plan.md" : baseName
             panel.allowedContentTypes = [UTType(filenameExtension: "md") ?? .plainText]
             guard await panel.beginSheetModal(for: window) == .OK, let url = panel.url else { return (false, nil) }
             do {

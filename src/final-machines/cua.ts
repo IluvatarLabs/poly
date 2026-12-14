@@ -1,9 +1,9 @@
 // Fast, zero-port, strictly opt-in Computer & Browser Use (CUA) manager.
-// Inspects local prerequisites (Chrome >= 144 for `--autoConnect`, `agent-browser`, `playwright-cli`, `npx`), queries
+// Inspects local prerequisites (Chrome >= 144 for `--autoConnect`, `lightpanda`, `agent-browser`, `playwright-cli`, `npx`), queries
 // live TCC Accessibility / Screen Recording permissions and status/frames/controls from computer use's helper app,
 // PolyCUA, over its Unix socket while computer use is on (`macos/PolyCUA/CuaHost.swift`, zero TCP ports), reads Codex's own effective `browser_use` / `computer_use` feature state
 // (`experimentalFeature/list`) and toggles them in its config (`config/batchWrite`), and registers/unregisters
-// multi-harness stdio MCP presets (`poly-cua`, `chrome-devtools-mcp --autoConnect`, `@steipete/peekaboo-mcp`) strictly
+// multi-harness stdio MCP presets (`poly-cua`, `lightpanda`, `chrome-devtools-mcp --autoConnect`, `@playwright/mcp`, `@steipete/peekaboo-mcp`) strictly
 // through each CLI's own native MCP config (`claude mcp`, Codex `config/batchWrite`, `agy mcp`). Opens no ports and
 // injects nothing into prompts.
 import fs from 'node:fs';
@@ -172,8 +172,8 @@ function normalizeHostStatus(raw: Record<string, unknown> | null): CuaHostStatus
     startedAt: typeof raw.startedAt === 'string' && raw.startedAt ? raw.startedAt : null,
     updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : null,
     available: true,
-    ...(typeof raw.takenOver === 'boolean' ? { takenOver: raw.takenOver } : {}),
-    ...(typeof raw.killed === 'boolean' ? { killed: raw.killed } : {}),
+    takenOver: raw.takenOver === true,
+    killed: raw.killed === true,
     driver: Array.isArray(raw.driver) ? raw.driver.filter((pid): pid is number => Number.isSafeInteger(pid) && pid > 1) : null,
   };
 }
@@ -285,7 +285,7 @@ export async function cuaHostStatus(): Promise<CuaHostStatus | null> {
 
 /** Latest scaled preview frame from `CuaHost` (`GET /api/cua/frame`). */
 export async function cuaHostFrame(): Promise<CuaHostFrame> {
-  const raw = await queryCuaHost<Record<string, unknown>>('frame', {}, 1_000);
+  const raw = await queryCuaHost<Record<string, unknown>>('frame', {}, 2_000);
   return normalizeHostFrame(raw);
 }
 
@@ -374,7 +374,7 @@ export function cuaServer(): AcpMcpServer {
 }
 
 interface McpPresetSpec {
-  id: 'poly-cua' | 'chrome-devtools' | 'playwright-mcp' | 'peekaboo';
+  id: 'poly-cua' | 'lightpanda' | 'chrome-devtools' | 'playwright-mcp' | 'peekaboo';
   name: string;
   target: 'browser' | 'desktop';
   description: string;
@@ -393,6 +393,15 @@ const MCP_PRESETS: Record<McpPresetSpec['id'], McpPresetSpec> = {
     tokenNote: 'Background input · zero TCP ports · stdio MCP',
     serverName: 'poly-cua',
     mcpConfig: POLY_CUA_MCP,
+  },
+  lightpanda: {
+    id: 'lightpanda',
+    name: 'Lightpanda MCP',
+    target: 'browser',
+    description: 'Fast Zig headless browser over stdio MCP (lightpanda mcp), low RAM with no Chrome overhead.',
+    tokenNote: 'stdio MCP · fast headless · brew install lightpanda-io/browser/lightpanda',
+    serverName: 'lightpanda',
+    mcpConfig: { command: 'lightpanda', args: ['mcp'] },
   },
   'chrome-devtools': {
     id: 'chrome-devtools',
@@ -467,10 +476,19 @@ async function detectPrerequisites(): Promise<CuaPrerequisites> {
   const chrome = await detectChrome();
   return {
     chrome,
+    lightpanda: Boolean(resolveBinary('lightpanda')),
     agentBrowser: Boolean(resolveBinary('agent-browser')),
     playwrightCli: Boolean(resolveBinary('playwright-cli')),
     npx: Boolean(resolveBinary('npx')),
   };
+}
+
+/** True when a `poly-cua` MCP entry still launches the legacy Node bridge (`cua-mcp.ts`) instead of `PolyCUA --mcp`. */
+function usesLegacyCuaBridge(cfg: Record<string, unknown>): boolean {
+  const isLegacy = (value: unknown): boolean => typeof value === 'string' && /(?:^|[/\\])cua-mcp\.ts$/i.test(value.trim());
+  if (isLegacy(cfg.command)) return true;
+  if (Array.isArray(cfg.args) && cfg.args.some(isLegacy)) return true;
+  return false;
 }
 
 async function runWithCodex<T>(
@@ -570,10 +588,37 @@ async function listCua(
         ? null
         : antigravityServers.some(server => server.name === serverName && server.enabled !== false),
   });
-  const polyCuaAgents = mcpAgents(MCP_PRESETS['poly-cua'].serverName);
+  const polyServer = MCP_PRESETS['poly-cua'].serverName;
+  const polyCuaAgents = mcpAgents(polyServer);
+  const lightpandaAgents = mcpAgents(MCP_PRESETS.lightpanda.serverName);
   const chromeAgents = mcpAgents(MCP_PRESETS['chrome-devtools'].serverName);
   const playwrightAgents = mcpAgents(MCP_PRESETS['playwright-mcp'].serverName);
   const peekabooAgents = mcpAgents(MCP_PRESETS.peekaboo.serverName);
+
+  const legacyAgents: ('claude' | 'codex' | 'antigravity')[] = [];
+  if (CUA_HELPER_APP) {
+    if (
+      polyCuaAgents.claude === true &&
+      claudeServers?.some(server => server.name === polyServer && server.enabled !== false && usesLegacyCuaBridge(server.config))
+    ) {
+      legacyAgents.push('claude');
+    }
+    if (
+      polyCuaAgents.codex === true &&
+      codexServers !== null &&
+      Object.hasOwn(codexServers, polyServer) &&
+      object(codexServers[polyServer]).enabled !== false &&
+      usesLegacyCuaBridge(object(codexServers[polyServer]))
+    ) {
+      legacyAgents.push('codex');
+    }
+    if (
+      polyCuaAgents.antigravity === true &&
+      antigravityServers?.some(server => server.name === polyServer && server.enabled !== false && usesLegacyCuaBridge(server.config))
+    ) {
+      legacyAgents.push('antigravity');
+    }
+  }
 
   const presets: ExtendedCuaPresetStatus[] = [
     {
@@ -588,9 +633,24 @@ async function listCua(
       // On for an ACP agent too (`acp-mcp.json`), so the helper starts and stays for it alone (`cua-stream.ts` `follow`).
       installed: Object.values(polyCuaAgents).some(value => value === true) || acpMcpAgents('cua').length > 0,
       installCommand: null,
-      serverName: MCP_PRESETS['poly-cua'].serverName,
+      serverName: polyServer,
       agents: polyCuaAgents,
       allRead,
+      ...(legacyAgents.length ? { legacyAgents } : {}),
+    },
+    {
+      id: 'lightpanda',
+      name: MCP_PRESETS.lightpanda.name,
+      target: MCP_PRESETS.lightpanda.target,
+      kind: 'mcp',
+      description: MCP_PRESETS.lightpanda.description,
+      tokenNote: MCP_PRESETS.lightpanda.tokenNote,
+      recommended: true,
+      ready: prerequisites.lightpanda,
+      installed: Object.values(lightpandaAgents).some(value => value === true),
+      installCommand: 'brew install lightpanda-io/browser/lightpanda',
+      serverName: MCP_PRESETS.lightpanda.serverName,
+      agents: lightpandaAgents,
     },
     {
       id: 'agent-browser',
@@ -802,7 +862,7 @@ export async function cuaAction(
       throw new PolyError('invalid', 'Install CLI presets from a terminal tab rather than registering an MCP server.');
     }
     if (!Object.hasOwn(MCP_PRESETS, presetId)) {
-      throw new PolyError('invalid', 'Choose poly-cua, chrome-devtools, playwright-mcp, or peekaboo.');
+      throw new PolyError('invalid', 'Choose poly-cua, lightpanda, chrome-devtools, playwright-mcp, or peekaboo.');
     }
     if (typeof input.enabled !== 'boolean') throw new PolyError('invalid', 'Choose Enable or Disable.');
     const target = (input.agent as string | undefined) ?? 'all';
@@ -813,7 +873,14 @@ export async function cuaAction(
       setAcpMcp('cua', target, input.enabled);
       return listCua(safeCwd, programs, withCodex);
     }
-    const spec = MCP_PRESETS[presetId as McpPresetSpec['id']];
+    let spec: Pick<McpPresetSpec, 'serverName' | 'mcpConfig'> = MCP_PRESETS[presetId as McpPresetSpec['id']];
+    if (presetId === 'lightpanda' && input.enabled) {
+      const bin = resolveBinary('lightpanda');
+      if (!bin) {
+        throw new PolyError('not-installed', 'Lightpanda is not installed. Run: brew install lightpanda-io/browser/lightpanda');
+      }
+      spec = { serverName: 'lightpanda', mcpConfig: { command: bin, args: ['mcp'] } };
+    }
     const targets: ('claude' | 'codex' | 'antigravity')[] =
       target === 'all'
         ? (['claude', 'codex', 'antigravity'] as const).filter(agent => Boolean(programs[agent]))
@@ -826,6 +893,102 @@ export async function cuaAction(
       } catch (error) {
         if (target !== 'all') throw error;
         errors.push(`${harness}: ${(error as Error).message}`);
+      }
+    }
+    if (errors.length) throw new PolyError('unavailable', errors.join(' · '));
+    return listCua(safeCwd, programs, withCodex);
+  }
+
+  if (input.action === 'upgrade-poly-cua') {
+    if (!CUA_HELPER_APP) {
+      throw new PolyError('unavailable', 'Native PolyCUA is available only in Poly’s Mac app.');
+    }
+    const requested = input.agent;
+    if (requested !== undefined && requested !== 'all' && !['claude', 'codex', 'antigravity'].includes(requested)) {
+      throw new PolyError('invalid', 'Choose Claude Code, Codex, Antigravity, or All.');
+    }
+    const spec = MCP_PRESETS['poly-cua'];
+    const polyServer = spec.serverName;
+    const single = requested && requested !== 'all' ? (requested as 'claude' | 'codex' | 'antigravity') : null;
+    const upgradeClaude = async (scopes: string[]): Promise<void> => {
+      if (!programs.claude) throw new PolyError('not-installed', 'Claude Code is not installed.');
+      for (const scope of scopes) {
+        if (scope === 'user') {
+          await applyPresetToHarness('claude', spec, true, safeCwd, programs, withCodex);
+        } else {
+          await claudeMcp(programs.claude, safeCwd, {
+            kind: 'mcp',
+            agent: 'claude',
+            action: 'save',
+            name: spec.serverName,
+            scope,
+            value: spec.mcpConfig,
+          });
+        }
+      }
+    };
+    const claudeLegacyScopes = (): string[] =>
+      programs.claude
+        ? [
+            ...new Set(
+              readClaudeMcpServers(safeCwd).servers
+                .filter(server => server.name === polyServer && server.enabled !== false && usesLegacyCuaBridge(server.config))
+                .map(server => server.scope || 'user'),
+            ),
+          ]
+        : [];
+    const codexHasLegacy = async (): Promise<boolean> => {
+      if (!programs.codex) return false;
+      const codexState = await readCodexState(programs.codex, safeCwd, withCodex);
+      const codexServers = codexState.config ? object(codexState.config.config.mcp_servers) : null;
+      return Boolean(
+        codexServers &&
+          Object.hasOwn(codexServers, polyServer) &&
+          object(codexServers[polyServer]).enabled !== false &&
+          usesLegacyCuaBridge(object(codexServers[polyServer])),
+      );
+    };
+    const antigravityHasLegacy = (): boolean =>
+      Boolean(
+        programs.antigravity &&
+          readAntigravityMcpServers().servers.some(
+            server => server.name === polyServer && server.enabled !== false && usesLegacyCuaBridge(server.config),
+          ),
+      );
+    if (single) {
+      if (single === 'claude') {
+        const scopes = claudeLegacyScopes();
+        if (scopes.length) await upgradeClaude(scopes);
+      } else if (single === 'codex') {
+        if (await codexHasLegacy()) await applyPresetToHarness('codex', spec, true, safeCwd, programs, withCodex);
+      } else if (antigravityHasLegacy()) {
+        await applyPresetToHarness('antigravity', spec, true, safeCwd, programs, withCodex);
+      }
+      return listCua(safeCwd, programs, withCodex);
+    }
+    const legacyClaudeScopes = claudeLegacyScopes();
+    const legacyCodex = await codexHasLegacy();
+    const legacyAntigravity = antigravityHasLegacy();
+    const errors: string[] = [];
+    if (legacyClaudeScopes.length) {
+      try {
+        await upgradeClaude(legacyClaudeScopes);
+      } catch (error) {
+        errors.push(`claude: ${(error as Error).message}`);
+      }
+    }
+    if (legacyCodex) {
+      try {
+        await applyPresetToHarness('codex', spec, true, safeCwd, programs, withCodex);
+      } catch (error) {
+        errors.push(`codex: ${(error as Error).message}`);
+      }
+    }
+    if (legacyAntigravity) {
+      try {
+        await applyPresetToHarness('antigravity', spec, true, safeCwd, programs, withCodex);
+      } catch (error) {
+        errors.push(`antigravity: ${(error as Error).message}`);
       }
     }
     if (errors.length) throw new PolyError('unavailable', errors.join(' · '));
@@ -845,5 +1008,5 @@ export async function cuaAction(
     return listCua(safeCwd, programs, withCodex);
   }
 
-  throw new PolyError('invalid', 'Choose list, enabled, toggle-preset, codex-policy, or open-permissions.');
+  throw new PolyError('invalid', 'Choose list, enabled, toggle-preset, upgrade-poly-cua, codex-policy, or open-permissions.');
 }

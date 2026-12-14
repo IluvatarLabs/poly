@@ -17,28 +17,64 @@ export function createCards(view) {
   // once, and ⏎ on a Deny that has the focus (`defaultDeny`) still denies; a digit typed into a field, or on a card no
   // digit answers (`defaultDeny`: `digits`), goes where it went before.
   const HOLD_MS = 150;
+  // Longer safety hold when a stacked blocking card vanishes externally and another card shifts into its slot.
+  const SHIFT_HOLD_MS = 350;
+  const SHIFT_NOTICE_MS = 5000;
   let held = null;
+  // Request IDs resolved directly from this page (clicking Allow/Deny/Submit/Cancel/Implement) so external resolutions
+  // (e.g. Claude `/rc` on another device, terminal, or sub-agent cancel) can be told apart when cards shift.
+  const resolvedLocally = new Set();
+  const markResolved = id => { if (id) resolvedLocally.add(id); };
+  const unmarkResolved = id => { if (id) resolvedLocally.delete(id); };
+  let lastChatId = null;
+  let shiftNoticeTimer = null;
+  let shiftNoticeShown = false;
+  const shiftNotice = make('div', 'cards-shift-notice');
+  shiftNotice.setAttribute('role', 'status');
+  shiftNotice.textContent = 'Previous request was answered elsewhere.';
+  function clearShiftNotice(redraw = false) {
+    clearTimeout(shiftNoticeTimer);
+    shiftNoticeTimer = null;
+    if (!shiftNoticeShown) return;
+    shiftNoticeShown = false;
+    if (redraw) {
+      view.setChildren(node, [...built.values()].map(card => card.node));
+    }
+  }
+  function showShiftNotice() {
+    clearTimeout(shiftNoticeTimer);
+    shiftNoticeShown = true;
+    shiftNoticeTimer = setTimeout(() => clearShiftNotice(true), SHIFT_NOTICE_MS);
+  }
   node.addEventListener('keydown', event => {
-    if (!held || performance.now() - held.at >= HOLD_MS || !held.card.node.contains(event.target)) return;
-    if (event.shiftKey || event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return;
-    const digit = /^[1-9]$/.test(event.key);
-    if (event.key !== 'Enter' && !digit) return;
-    if (event.key === 'Enter' && event.target.closest?.('.card-deny')) return;
-    if (digit && (held.card.digits === false || event.target.closest?.('textarea, input[type="text"], input[type="password"]'))) return;
-    event.preventDefault();
-    event.stopPropagation();
+    if (held && performance.now() - held.at < (held.ms ?? HOLD_MS) && held.card.node.contains(event.target)) {
+      if (event.shiftKey || event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return;
+      const digit = /^[1-9]$/.test(event.key);
+      if (event.key !== 'Enter' && !digit) return;
+      if (event.key === 'Enter' && event.target.closest?.('.card-deny')) return;
+      if (digit && (held.card.digits === false || event.target.closest?.('textarea, input[type="text"], input[type="password"]'))) return;
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    if (shiftNoticeShown && event.target.closest?.('.card')) clearShiftNotice(true);
   }, true);
+  // Clear on bubble-phase click (never capture pointerdown, which would shift the card upward under the pointer mid-click).
+  node.addEventListener('click', event => {
+    if (shiftNoticeShown && event.target.closest?.('.card')) clearShiftNotice(true);
+  });
   // Lazy-load the card builders (`final-tasks/cards.js`) on the first card a chat needs.
   let builders = null, loading = null, latest = null;
   // Codex's "Implement this plan?" answered "No, stay in Plan mode" (or Esc), by its card's id: closed, as Codex closes
   // its prompt, until the page is opened again; the plan's turn and the chat stay as they were.
   const dismissed = new Set();
   function dismissOffer(id) {
+    markResolved(id);
     dismissed.add(id);
     if (latest) update(latest);
     view.composer?.focus?.();
   }
-  const load = () => (loading ||= import('./final-tasks/cards.js').then(module => { builders = module.cardBuilders(view, { planActions, hooksRead, dismissOffer }); })
+  const load = () => (loading ||= import('./final-tasks/cards.js').then(module => { builders = module.cardBuilders(view, { planActions, hooksRead, dismissOffer, markResolved, unmarkResolved }); })
     .catch(error => { loading = null; throw error; }));
   // Review hooks card is drawn only when the chat's Codex reports hooks needing approval (enabled, unmanaged, untrusted,
   // or modified). Queried once via `hooks/list` through the running session (`reviewHooks`) the first time a Codex turn
@@ -121,7 +157,12 @@ export function createCards(view) {
     return dismissed.has(id) ? null : { id, kind: 'implement', agent: message.agent, sub: null, plan: typeof message.text === 'string' ? message.text : '' };
   }
   let opening = false;
-  function route() { opening = true; }
+  function route() {
+    opening = true;
+    clearShiftNotice(false);
+    resolvedLocally.clear();
+    held = null;
+  }
   // Label an asking sub-agent using its canonical `subagentName` from the chat's list so it matches its sidebar row and
   // tab header, falling back to the name on the request.
   function asked(request) {
@@ -151,9 +192,19 @@ export function createCards(view) {
     // takes it as Codex's own prompt takes its keys, so that its digits, ⏎ and Esc answer it.
     const idle = request => request === reply || ['auto-review', 'hooks'].includes(request.kind);
     const wanted = [...requests, ...[reply, offer, reviews, hooks].filter(Boolean)];
+    const chatId = chat?.id ?? null;
+    const sameChat = Boolean(chatId && chatId === lastChatId);
+    if (!sameChat) {
+      clearShiftNotice(false);
+      resolvedLocally.clear();
+      held = null;
+      lastChatId = chatId;
+    }
     latest = chat;
     if (!builders && wanted.some(request => !built.has(request.id))) { load().then(() => update(latest)).catch(view.fail); return; }
     const { hooksCard, approvalCard, questionCard, autoReviewCard, implementCard } = builders || {};
+    const prevBlocking = sameChat ? [...built.values()].filter(card => !idle(card.request)) : [];
+    const prevTop = prevBlocking.find(card => card.node.contains(document.activeElement)) || prevBlocking[0] || null;
     const next = new Map();
     let fresh = null;
     for (const request of wanted) {
@@ -168,20 +219,31 @@ export function createCards(view) {
       }
       next.set(request.id, card);
     }
+    const nextBlocking = [...next.values()].filter(card => !idle(card.request));
+    // External vanish while stacked: the previously top/focused blocking card disappeared without being answered from
+    // this page, promoting another blocking card into its slot. Re-arm the safety hold for 350 ms and show a brief notice.
+    const shifted = sameChat && prevBlocking.length > 1 && prevTop && !next.has(prevTop.request.id)
+      && !resolvedLocally.has(prevTop.request.id) && nextBlocking.length > 0;
+    for (const id of [...resolvedLocally]) if (!next.has(id)) resolvedLocally.delete(id);
+    if (shifted) showShiftNotice();
+    else if (!nextBlocking.length) clearShiftNotice(false);
     built = next;
-    view.setChildren(node, [...next.values()].map(card => card.node));
-    // Focus a newly appearing blocking card (and bind its keys) unless the user is typing, or when switching to a chat
-    // with an already-waiting card once its records load.
-    const target = fresh || (opening && chat ? [...next.values()].find(card => !idle(card.request)) : null);
+    view.setChildren(node, [...(shiftNoticeShown ? [shiftNotice] : []), ...[...next.values()].map(card => card.node)]);
+    // Focus a newly appearing blocking card (or a newly promoted one after an external resolution) unless the user is
+    // typing, or when switching to a chat with an already-waiting card once its records load.
+    const promoted = shifted ? nextBlocking[0] : null;
+    const target = promoted || fresh || (opening && chat ? nextBlocking[0] || null : null);
     if (chat) opening = false;
+    const holdMs = shifted ? SHIFT_HOLD_MS : HOLD_MS;
+    if (shifted && promoted) held = { card: promoted, at: performance.now(), ms: SHIFT_HOLD_MS };
     // Scroll any newly arriving prompt card into view even while typing so it cannot stay hidden below follow-ups or a
     // tall composer (`conversation.js` `reveal`).
     if (target) requestAnimationFrame(() => {
       if (!target.node.isConnected) return;
-      if (target === fresh) view.reveal?.(target.node);
+      if (target === fresh || shifted) view.reveal?.(target.node);
       if (typing()) return;
       target.focus();
-      held = { card: target, at: performance.now() };
+      held = { card: target, at: performance.now(), ms: holdMs };
     });
   }
   // Esc denies a waiting approval regardless of focus: the focused card if any, otherwise the first waiting approval.

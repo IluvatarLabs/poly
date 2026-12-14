@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PolyError } from '../contract.ts';
 import type { AcpFacts } from '../acp.ts';
+import { CUA_HELPER_APP } from '../final-machines/cua-mcp.ts';
 import type { Calls, Failure } from '../importer.ts';
 import { killProcessGroup } from '../platform/index.ts';
 
@@ -105,7 +106,7 @@ export class ReaderPool {
   };
   private readerSeq = 0;
   private readonly readerPending = new Map<number, { child: ChildProcess; resolve: (value: unknown) => void; reject: (error: Error) => void }>();
-  private readonly readCache = new Map<string, { at: number; value: unknown }>();
+  private readonly readCache = new Map<string, { at: number; wallAt: number; value: unknown }>();
   private readonly readInflight = new Map<string, Promise<unknown>>();
   private readonly keySeq = new Map<string, number>();
   private readonly diskWrites = new Map<string, Promise<void>>();
@@ -120,6 +121,10 @@ export class ReaderPool {
     }
     const env: NodeJS.ProcessEnv = { ...process.env };
     if (!env.UV_THREADPOOL_SIZE) env.UV_THREADPOOL_SIZE = '64';
+    // `cua-mcp.ts` drops `POLY_CUA_APP` from the engine's env at load so agents and shells never inherit it; hand it
+    // back only to the `reader` child (which handles `/api/integrations` CUA presets), whose top-level import drops it
+    // again before spawning any CLI or SDK child (`src/importer.ts`).
+    if (role === 'reader' && CUA_HELPER_APP) env.POLY_CUA_APP = CUA_HELPER_APP;
     const child = forkReader(env);
     slot.child = child;
     this.readers.add(child);
@@ -270,10 +275,11 @@ export class ReaderPool {
       const disk = options.disk;
       const cacheable = !disk?.shouldPersist || disk.shouldPersist(value);
       if (!this.closed && cacheable && epoch === this.cacheEpoch && this.keySeq.get(key) === seq) {
-        const at = Date.now();
-        this.readCache.set(key, { at, value: options.clone ? structuredClone(value) : value });
+        const at = performance.now();
+        const wallAt = Date.now();
+        this.readCache.set(key, { at, wallAt, value: options.clone ? structuredClone(value) : value });
         if (disk) {
-          void this.enqueueDiskWrite(disk, at, value, () => this.cacheEpoch !== epoch || this.keySeq.get(key) !== seq);
+          void this.enqueueDiskWrite(disk, wallAt, value, () => this.cacheEpoch !== epoch || this.keySeq.get(key) !== seq);
         }
       }
       return value;
@@ -293,7 +299,7 @@ export class ReaderPool {
     const deliver = (value: T): T => (clone ? structuredClone(value) : value);
     if (!fresh) {
       const hit = this.readCache.get(key);
-      const age = hit ? Date.now() - hit.at : Infinity;
+      const age = hit ? performance.now() - hit.at : Infinity;
       if (hit && age < ReaderPool.READ_CACHE_MS) {
         return deliver(hit.value as T);
       }
@@ -307,11 +313,16 @@ export class ReaderPool {
         const fromDisk = await readDiskCache(disk);
         if (fromDisk) {
           const newer = this.readCache.get(key);
-          if (newer && newer.at >= fromDisk.at && Date.now() - newer.at < ReaderPool.READ_CACHE_MS) {
+          if (newer && newer.wallAt >= fromDisk.at && performance.now() - newer.at < ReaderPool.READ_CACHE_MS) {
             return deliver(newer.value as T);
           }
           if (!this.closed && this.cacheEpoch === epochBeforeDisk) {
-            this.readCache.set(key, { at: fromDisk.at, value: clone ? structuredClone(fromDisk.value) : fromDisk.value });
+            const diskAge = Math.max(0, Date.now() - fromDisk.at);
+            this.readCache.set(key, {
+              at: performance.now() - diskAge,
+              wallAt: fromDisk.at,
+              value: clone ? structuredClone(fromDisk.value) : fromDisk.value,
+            });
             void this.startCachedLoad(key, load, { clone, disk, forceNew: false }).catch(() => {});
           }
           return deliver(fromDisk.value);
@@ -336,11 +347,12 @@ export class ReaderPool {
     const epoch = this.cacheEpoch;
     const seq = this.nextKeySeq(key);
     this.readInflight.delete(key);
-    const at = Date.now();
+    const at = performance.now();
+    const wallAt = Date.now();
     const clone = options.clone !== false;
-    this.readCache.set(key, { at, value: clone ? structuredClone(value) : value });
+    this.readCache.set(key, { at, wallAt, value: clone ? structuredClone(value) : value });
     if (disk) {
-      return this.enqueueDiskWrite(disk, at, value, () => this.cacheEpoch !== epoch || this.keySeq.get(key) !== seq);
+      return this.enqueueDiskWrite(disk, wallAt, value, () => this.cacheEpoch !== epoch || this.keySeq.get(key) !== seq);
     }
     return Promise.resolve();
   }

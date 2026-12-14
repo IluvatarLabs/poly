@@ -6,24 +6,26 @@ Open Settings anytime with `⌘,` (**Poly › Settings…**). Use the search fie
 
 | Group | Page | What you configure there |
 |---|---|---|
-| **AI Capabilities** | **Agents** | Default agent/model/effort, native starting permissions, limit takeover order, third-party providers & API keys, visible models, sub-agent defaults, chat-to-chat messaging, custom ACP agents |
-| **Set Up** | **General** | Send shortcut, follow-up behavior, side chat placement, plain text composer, file openers & auto save, storage inspection, dictation, scheduled tasks, Computer & Browser Use, optional local session-trace viewer (SITREP), Mac app preferences & updates |
+| **AI Capabilities** | **Agents** | Default agent/model/effort, native starting permissions, limit takeover order, per-agent providers & models, sub-agent defaults, chat-to-chat messaging, custom ACP agents |
+| **AI Capabilities** | **Providers** | Unified overview of connected providers across Claude Code, Codex, OpenCode, Kilo, and Pi, with saved key management and one-click setup |
+| **Set Up** | **General** | Send shortcut, follow-up behavior, side chat placement, **Split opens**, plain text composer, file openers & auto save, storage inspection, dictation, scheduled tasks, Computer & Browser Use, optional local session-trace viewer (SITREP), Mac app preferences & updates |
 | **Set Up** | **Extensions** | **MCP servers**, **Plugins**, **Customize** (skills, commands, sub-agents, hooks, instructions), and **Prompts** |
-| **Interface** | **Appearance & Keys** | 88 light/dark themes, contrast & custom colors, chat width, Sidebar (Pinned style/layout/order, tags, worktree line), status bar items, fonts, notifications, and keyboard shortcuts |
+| **Interface** | **Appearance & Keys** | 88 light/dark themes, contrast & custom colors, **Mark agents by** (*Logo* or *Color*), chat width, Sidebar (Pinned style/grouping/order, tags, worktree line), status bar items, fonts, notifications, and keyboard shortcuts |
 | **Workflows** | **Git & Worktrees** | `/review` delivery, PR draft/merge defaults, diff settings, branch prefix, worktree root, auto-cleanup, and managed worktrees |
 | **Workflows** | **Terminal** | Default shell, terminal placement, font, cursor, scrollback, Option as Meta, Copy on select, and OSC 52 clipboard |
 | **Remote Hosts** | **SSH hosts** | Add, import, connect, disconnect, color-tag, and troubleshoot remote SSH machines |
 
-## Configuring agents & native permissions
+## Configuring agents, permissions & plan approvals
 
 Every agent setting in Poly maps to the CLI's own native configuration:
 
 - **New chats start with:** choose the default **Agent, model and effort**, plus each installed first-class CLI's native starting permission mode (**Claude permissions**, **Codex permissions**, **Antigravity permissions**). Changing a starting permission writes directly to that CLI's own config file (`~/.claude/settings.json`, `~/.codex/config.toml`, or `~/.gemini/antigravity-cli/settings.json`).
-- **Allow choosing Full access:** off by default. Turning it on (after a confirmation prompt) reveals **Full access** in the composer's permissions menu without turning Full access on for any chat.
+- **Native permissions & Full access:** each CLI shows its own native permission modes and `⇧Tab` cycle in the composer. **Full access** (Claude's **Bypass permissions**, Codex's **Full Access**, Antigravity's **Full access**, and supported ACP agents including OpenCode and Kilo when not in Plan or Ask mode) is listed directly in the composer permissions menu and asks for a one-time confirmation the first time you turn it on, after which `⇧Tab` can also cycle into it.
+- **Plan approvals:** plan approval cards present each CLI's own choices with number-key shortcuts — including Codex's **Yes, clear context and implement** option to start implementing a plan in a fresh thread.
 - **Per-agent controls:**
   - **Program (`Change…`):** override the binary path if a CLI is installed outside your login shell's `PATH`, or revert with **Use the one found**.
-  - **Show in the model menu / `Edit models…`:** hide whole agents or untick individual models you do not use.
-  - **Default model & effort:** fallback model and effort used when that agent takes over a conversation.
+  - **Show in the model menu / `Manage models…`:** hide whole agents or untick individual models you do not use. For OpenCode, **Manage models…** toggles models directly in OpenCode's own configuration.
+  - **Default model & effort:** fallback model and effort used for new chats, switches, and takeovers.
   - **Sub-agent default:** set native default model and effort for Claude Code and Codex sub-agents.
   - **Configuration (`Edit config`):** open the CLI's own config file in Poly (or reveal it in Finder).
 - **Delete agent history when a chat is deleted:** off by default. When enabled, deleting a chat in Poly also removes its Claude Code, Codex, and Antigravity CLI sessions through each CLI's own mechanism.
@@ -32,6 +34,13 @@ Every agent setting in Poly maps to the CLI's own native configuration:
 
 Poly lets you configure third-party model providers directly in each CLI's native settings — no Poly proxy and no Poly account.
 
+### Unified Providers overview (`Settings › Providers`)
+
+Open **Settings › Providers** for a provider-first view across **Claude Code**, **Codex**, **OpenCode**, **Kilo**, and **Pi**:
+
+- See every provider you have keys for or are signed in to, along with which agents use each provider and any free no-key providers.
+- Click **Set up…** beside any compatible agent to connect that provider in one step, **Change key…** to add, switch, or reorder saved API keys, or **Add a provider…** to search and add a new provider across every agent that supports it.
+
 ### Claude Code providers
 
 Open **Settings › Agents › Claude › Provider › Change…** to configure:
@@ -39,7 +48,7 @@ Open **Settings › Agents › Claude › Provider › Change…** to configure:
 - **Claude account** (your normal `claude` sign-in)
 - **Amazon Bedrock** (AWS region and profile)
 - **Google Vertex AI** (Google Cloud project ID and region)
-- **Built-in named providers:** Alibaba Model Studio, DeepSeek, Kimi, MiniMax, OpenCode Go, OpenRouter, Synthetic, Vercel AI Gateway, and Z.ai
+- **Built-in named providers:** Alibaba Model Studio, DeepSeek, Kimi, MiniMax M Plan, OpenCode Go, OpenRouter, Synthetic, Vercel AI Gateway, and Z.AI Coding Plan
 - **LLM gateway:** any custom Anthropic-compatible Base URL, API key, and auth scheme (`Bearer` or `x-api-key`)
 
 Settings are saved directly to `~/.claude/settings.json`. Before replacing or removing any existing custom values in your file, Poly lists every affected key and asks for confirmation. When you configure a named provider for Claude Code and Codex is also installed with support for that provider, Poly offers to add it to Codex in one step.
@@ -48,12 +57,14 @@ Settings are saved directly to `~/.claude/settings.json`. Before replacing or re
 
 Open **Settings › Agents › Codex › Provider** to keep **OpenAI**, switch among configured providers, or click **Add…** to add:
 
-- **Built-in named providers:** Alibaba Model Studio, Cloudflare AI Gateway, DeepSeek, Kimi, MiniMax, OpenCode Go, OpenRouter, Vercel AI Gateway, and Z.ai
+- **Built-in named providers:** Alibaba Model Studio, Cloudflare AI Gateway, DeepSeek, Kimi, MiniMax M Plan, OpenCode Go, OpenRouter, Vercel AI Gateway, and Z.AI Coding Plan
 - **Custom providers:** define a `Provider id`, `Name`, `Base URL`, and `API key environment variable` written through Codex's native configuration API (`~/.codex/config.toml`).
+- When **OpenRouter** is configured for Codex, Poly lists OpenRouter's Codex model catalog natively in Codex's model menu.
 
 ### ACP agents with their own providers
 
-For agents that manage providers internally (such as OpenCode, DeepSeek Harness `dsh`, Kilo, Pi, Hermes Agent, and Autohand Code), click **Provider › Set up…** under the agent's section. Poly shows the agent's own login/setup command (such as `dsh web` for DeepSeek Harness) and runs it in a terminal tab so the agent stores your key itself.
+- **OpenCode, Kilo, and Pi:** paste API keys directly in Poly, manage multiple keys with automatic fallback, and add or remove providers from **Settings › Agents**, **Settings › Providers**, or the composer's model menu — saved through each agent's own login mechanism.
+- **Other multi-provider ACP agents** (such as DeepSeek Harness, Hermes Agent, Autohand Code, MiMo Code, goose, Cline, and OMP): click **Set up…** under the agent's section in **Settings › Agents** to run the agent's own login command in a terminal tab so the agent stores your credentials itself.
 
 ### Multiple API keys with automatic fallback
 
@@ -67,7 +78,7 @@ When you add more than one API key for the same provider in a provider dialog, P
 
 ## Extensions: MCP servers, Plugins, Customize, and Prompts
 
-Open **Settings › Extensions** to manage each CLI's native extensions across **Claude**, **Codex**, and **Antigravity**:
+Open **Settings › Extensions** to manage each CLI's native extensions across **Claude**, **Codex**, and **Antigravity** (plus **OpenCode**, **Kilo**, and **Pi** in **MCP servers** and **Plugins** when installed):
 
 - **MCP servers:** inspect configured `STDIO` and `HTTP` servers (filtered by project or user scope), add or edit servers, toggle them where supported, and remove them via each CLI's native config.
 - **Plugins:** browse marketplaces, add/update/remove marketplaces, and install, enable/disable, share, or uninstall plugins per CLI.
@@ -76,9 +87,11 @@ Open **Settings › Extensions** to manage each CLI's native extensions across *
 
 ## Appearance, notifications, and Mac app preferences
 
-- **Themes & colors (`Settings › Appearance & Keys`):** pick **System**, **Light**, or **Dark** mode across **88 built-in themes** (32 light, 56 dark), toggle **Increase contrast** or **Translucent sidebar**, open **Colors › Customize…** to override accent, background, text, and contrast per mode, adjust **Reduce motion**, and customize **UI font**, **Content font**, **Code font**, and font sizes in half-pixel steps: **UI font size**, **Chat font size** (the conversation's text alone; the UI font size's until set) and **Code font size**.
+- **Themes & colors (`Settings › Appearance & Keys`):** pick **System**, **Light**, or **Dark** mode across **88 built-in themes** (32 light, 56 dark), toggle **Increase contrast** or **Translucent sidebar**, open **Colors › Customize…** to override accent, background, text, and contrast per mode, choose **Mark agents by** (*Logo* or *Color*), adjust **Reduce motion**, and customize **UI font**, **Content font**, **Code font**, and font sizes in half-pixel steps: **UI font size**, **Chat font size** (the conversation's text alone; the UI font size's until set) and **Code font size**.
 - **Notifications (`Settings › Appearance & Keys › Notifications`):** check macOS notification permission, choose when turn-finished alerts fire (**When a turn ends**: *Never*, *When Poly is not in front*, *Always*), toggle **Permission notifications** and **Question notifications**, and pick or test a built-in or custom notification sound (Mac app).
 - **Mac app & General preferences (`Settings › General`):**
+  - **Split opens:** choose what a pane's **Split** button opens by default (*New terminal* unless changed, or *New chat*, *New side chat*, *New browser tab*, *New file*, *Open file…*, or *Show the menu*).
+  - **Open files in & File viewers by type:** set a default external editor or per-extension viewer defaults (for example, opening `.html` files in a **Browser tab (in Poly)** or **Default browser**, or `.md` in **Preview**, **Live preview**, **Side by side**, or **Source**). Right-click any file to open it in another view once without changing your defaults.
   - **Confirm before closing a window:** *Always*, *Close shortcut only*, or *Never*.
   - **Show in menu bar:** monochrome Poly menu-bar icon (on by default) with live Needs You / Running / Computer Use indicators and a dynamic menu to jump straight to waiting, running, or recent chats, start a new chat, open Search/Usage/Settings, check for updates, or quit.
   - **Hide Dock icon when window is closed:** keeps Poly in the menu bar when you close the main window without cluttering the Dock or `⌘Tab` (requires **Show in menu bar**).
@@ -86,7 +99,7 @@ Open **Settings › Extensions** to manage each CLI's native extensions across *
   - **Dock icon:** *Poly*, *Light*, or *Dark*.
   - **Search from anywhere with ⌥K:** opt-in global macOS hotkey to open Poly's Command Menu from any app.
   - **Keep the Mac awake while an agent works:** uses macOS `caffeinate` while turns are running.
-  - **Update automatically:** Sparkle 2 background downloads installed on Quit (release builds).
+  - **Update automatically:** Sparkle 2 background downloads; once ready, click **Restart to Update** in the status bar, **Poly** menu, or menu bar to install immediately, or let it install when you quit (release builds).
   - **Storage (`Inspect…`):** inspect disk usage across chats, archives, worktrees, and caches.
   - **SITREP (optional local session-trace viewer):** configure the URL of a local SITREP session-trace viewer server if you run one, enabling one-click links to open chat traces in your browser.
 

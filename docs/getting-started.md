@@ -21,10 +21,10 @@ See [Build from source](../README.md#build-from-source) for building with Xcode 
 Poly requires no Poly account and no Poly login. It runs whichever coding agent CLIs are already installed and signed in on your Mac:
 
 - **First-class agents:** [Claude Code](https://code.claude.com/docs), [Codex](https://github.com/openai/codex), and **Antigravity** (`agy acp`), with full model lists, effort selectors, and plan-usage readings.
-- **Built-in ACP recipes:** OpenCode, DeepSeek Harness (`dsh --profile acp`), GitHub Copilot CLI, Cursor, Pi, Hermes Agent, Kiro CLI, Junie, Kilo, Devin, Autohand Code, and siGit Code.
+- **31 built-in ACP agents:** OpenCode, DeepSeek Harness, GitHub Copilot CLI, Cursor, Grok Build, Pi, Hermes Agent, Kiro CLI, Junie, Kilo, Devin, Autohand Code, siGit Code, Kimi Code, Qwen Code, MiniMax Code, Qoder CLI, Qoder CLI CN, CodeBuddy Code, MiMo Code, Mistral Vibe, goose, Factory Droid, Auggie, Cline, Muse Code, Command Code, Poolside, OMP, GitLab Duo, and Cortex Code.
 - **Any custom ACP agent:** add any [Agent Client Protocol](https://agentclientprotocol.com) command under **Settings › Agents › Add an agent…**.
 
-If no agent is installed when you open a project, the new-chat view lists popular agents (including ones with free models such as OpenCode and Kilo) with one-click **Install** buttons that run each agent's official installer in a visible terminal tab. You can also click **Choose a provider…** to run Claude Code with a third-party API key and no subscription.
+If no agent is installed when you open a project, the new-chat view lists popular agents (highlighting ones with free models such as OpenCode, Kilo, and Cline) with one-click **Install** buttons that run each agent's official installer in a visible terminal tab. You can also click **Choose a provider…** to run Claude Code with a third-party API key and no subscription.
 
 Sign in to each CLI through its own terminal login command (`claude`, `codex`, `agy`, and so on). Poly never reads credential files, keychains, or `.env` files to sign in on your behalf.
 
@@ -46,11 +46,15 @@ While a turn is running, sending another message either **steers** the active tu
 
 - Choose your default in **Settings › General › Follow-up behavior** (**Steer** or **Queue**).
 - Press `Tab` in the message box to switch between steering and queuing for that single message.
-- Press `⇧←` in an empty message box to pull the last queued message back for editing.
+- Press `⇧←` in an empty message box to pull the last queued message back for editing, or click **Send now** on any queued message to interrupt the running step and send it immediately.
+- In Claude Code and Codex chats, start a line with `!` (such as `!git status`) to run a shell command directly in the chat's working folder.
 
 ## Open existing CLI sessions
 
-Choose **View › History** (or run `History` from `⌘K`) to browse your existing Claude Code, Codex, Antigravity, and ACP harness sessions (including OpenCode, Kilo, and DeepSeek Harness `dsh` when they expose ACP session listing). Opening a session lets you inspect its transcript or continue it in Poly without modifying or deleting the CLI's own session files.
+Choose **View › History** (or run `History` from `⌘K`) to search and browse your indexed Claude Code, Codex, Antigravity, and ACP agent sessions across local and connected machines, or open a project's menu and choose **Import session…** to jump straight to that project's CLI sessions.
+
+- Inspect a session transcript, open or continue it in Poly without modifying the CLI's own session files, or copy the CLI's native resume command.
+- Fork sessions or delete them through each CLI's own mechanism where supported (including Claude Code, Codex, Antigravity, and supported ACP agents).
 
 ## Next steps
 

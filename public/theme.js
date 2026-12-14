@@ -79,6 +79,80 @@
       customColors(mode);
     });
   }
+  // Parse a CSS colour (`#rgb`/`#rrggbb`, `rgb(...)`, `color(srgb ...)`, `color(display-p3 ...)`) to sRGB in [0, 1].
+  function parseRgb(raw) {
+    if (!raw) return null;
+    const v = raw.trim();
+    const hex = /^#([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.exec(v);
+    if (hex) {
+      let h = hex[1];
+      if (h.length === 3) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+      return [parseInt(h.slice(0, 2), 16) / 255, parseInt(h.slice(2, 4), 16) / 255, parseInt(h.slice(4, 6), 16) / 255];
+    }
+    const rgb = /^rgba?\(\s*([0-9.]+)\s*[,\s]\s*([0-9.]+)\s*[,\s]\s*([0-9.]+)/i.exec(v);
+    if (rgb) return [Number(rgb[1]) / 255, Number(rgb[2]) / 255, Number(rgb[3]) / 255];
+    const srgb = /^color\(\s*srgb\s+([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)/i.exec(v);
+    if (srgb) return [Number(srgb[1]), Number(srgb[2]), Number(srgb[3])];
+    const p3 = /^color\(\s*display-p3\s+([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)/i.exec(v);
+    if (p3) {
+      const lin = p3.slice(1, 4).map(Number).map(c => (c <= .04045 ? c / 12.92 : ((c + .055) / 1.055) ** 2.4));
+      return [
+        1.2249401 * lin[0] - .2249404 * lin[1],
+        -.0420569 * lin[0] + 1.0420571 * lin[1],
+        -.0196376 * lin[0] - .0786361 * lin[1] + 1.0982735 * lin[2],
+      ].map(c => Math.min(1, Math.max(0, c))).map(c => (c <= .0031308 ? 12.92 * c : 1.055 * c ** (1 / 2.4) - .055));
+    }
+    return null;
+  }
+  const luminance = rgb => {
+    const [r, g, b] = rgb.map(c => (c <= .04045 ? c / 12.92 : ((c + .055) / 1.055) ** 2.4));
+    return r * .2126 + g * .7152 + b * .0722;
+  };
+  const contrastRatio = (a, b) => {
+    const [l1, l2] = [luminance(a), luminance(b)];
+    return (Math.max(l1, l2) + .05) / (Math.min(l1, l2) + .05);
+  };
+  const mixRgb = (bg, text, pct) => {
+    const t = pct / 100;
+    return [bg[0] + (text[0] - bg[0]) * t, bg[1] + (text[1] - bg[1]) * t, bg[2] + (text[2] - bg[2]) * t];
+  };
+  const quantize8 = rgb => rgb.map(c => Math.round(Math.min(1, Math.max(0, c)) * 255) / 255);
+  function tokenRgb(name, override) {
+    if (override) return parseRgb(override);
+    if (typeof getComputedStyle !== 'function') return null;
+    const raw = getComputedStyle(root).getPropertyValue(name).trim();
+    const direct = parseRgb(raw);
+    if (direct || !raw || !document.body) return direct;
+    const probe = document.createElement('span');
+    probe.hidden = true;
+    probe.style.color = raw;
+    document.body.append(probe);
+    const resolved = parseRgb(getComputedStyle(probe).color);
+    probe.remove();
+    return resolved;
+  }
+  // Raise the mix share toward `--text` until `--muted`/`--faint` reaches WCAG AA (4.5:1) on both `--bg` and
+  // `--sidebar` (or 100% if even full `--text` falls short on a custom surface/ink pair).
+  function mutedMixPct(basePct, bg, sidebar, text) {
+    if (!bg || !text) return basePct;
+    const grounds = sidebar ? [bg, sidebar] : [bg];
+    const ok = pct => {
+      const exact = mixRgb(bg, text, pct);
+      const rounded = quantize8(exact);
+      return grounds.every(ground => contrastRatio(exact, ground) >= 4.5 && contrastRatio(rounded, ground) >= 4.5);
+    };
+    if (ok(basePct)) return basePct;
+    if (!ok(100)) return 100;
+    let lo = basePct;
+    let hi = 100;
+    for (let i = 0; i < 16; i += 1) {
+      const mid = (lo + hi) / 2;
+      if (ok(mid)) hi = mid; else lo = mid;
+    }
+    let out = Math.min(100, Math.ceil(hi * 10) / 10);
+    while (out < 100 && !ok(out)) out = Math.min(100, Math.round((out + .1) * 10) / 10);
+    return out;
+  }
   function customColors(mode) {
     const colors = stored(`poly:colors-${mode}`) || {};
     const tokens = ['bg', 'sidebar', 'panel-bg', 'overlay-bg', 'surface-raised', 'surface-input', 'surface-strong', 'bubble-bg', 'code-bg',
@@ -86,25 +160,38 @@
     for (const key of tokens) root.style.removeProperty(`--${key}`);
     const put = (key, value) => root.style.setProperty(`--${key}`, value);
     const valid = value => typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value);
-    if (valid(colors.surface)) {
-      for (const key of ['bg', 'sidebar', 'panel-bg', 'code-bg']) put(key, colors.surface);
+    const surface = valid(colors.surface) ? colors.surface : null;
+    const ink = valid(colors.ink) ? colors.ink : null;
+    if (surface) {
+      for (const key of ['bg', 'sidebar', 'panel-bg', 'code-bg']) put(key, surface);
       for (const key of ['overlay-bg', 'surface-raised', 'surface-input']) put(key, 'color-mix(in srgb, var(--bg), var(--text) 6%)');
       for (const key of ['surface-strong', 'bubble-bg']) put(key, 'color-mix(in srgb, var(--bg), var(--text) 12%)');
     }
-    if (valid(colors.ink)) for (const key of ['text', 'text-strong', 'syntax-text']) put(key, colors.ink);
+    if (ink) for (const key of ['text', 'text-strong', 'syntax-text']) put(key, ink);
     if (valid(colors.accent)) {
       for (const key of ['accent', 'accent-strong', 'focus']) put(key, colors.accent);
-      const rgb = colors.accent.slice(1).match(/../g).map(value => parseInt(value, 16) / 255).map(value => value <= .04045 ? value / 12.92 : ((value + .055) / 1.055) ** 2.4);
-      put('on-accent', rgb[0] * .2126 + rgb[1] * .7152 + rgb[2] * .0722 > .179 ? '#000000' : '#ffffff');
+      put('on-accent', luminance(parseRgb(colors.accent)) > .179 ? '#000000' : '#ffffff');
     }
+    const bgRgb = tokenRgb('--bg', surface);
+    const sidebarRgb = tokenRgb('--sidebar', surface);
+    const textRgb = tokenRgb('--text', ink);
     if (typeof colors.contrast === 'number' && colors.contrast >= 0 && colors.contrast <= 100) {
-      for (const key of ['muted', 'faint']) put(key, `color-mix(in srgb, var(--bg), var(--text) ${55 + colors.contrast * .45}%)`);
+      const pct = mutedMixPct(55 + colors.contrast * .45, bgRgb, sidebarRgb, textRgb);
+      for (const key of ['muted', 'faint']) put(key, `color-mix(in srgb, var(--bg), var(--text) ${pct}%)`);
       // The person's lines are written on the root, over every sheet, where Increase contrast's own blocks cannot reach
       // them; with it on, each is drawn at the stronger of theirs and its floor (`MORE_FLOOR`).
       const line = 10 + colors.contrast * .6;
       const floor = moreWanted() ? MORE_FLOOR[mode] || MORE_FLOOR.dark : { border: 0, edge: 0 };
       put('border', `color-mix(in srgb, var(--bg), var(--text) ${Math.max(line, floor.border)}%)`);
       for (const key of ['border-strong', 'input-border']) put(key, `color-mix(in srgb, var(--bg), var(--text) ${Math.max(line, floor.edge)}%)`);
+    } else if ((surface || ink) && bgRgb && textRgb) {
+      // When custom surface or ink overrides make the theme's own muted colour fall below 4.5:1, derive readable muted text.
+      const currentMuted = tokenRgb('--muted', null);
+      const grounds = sidebarRgb ? [bgRgb, sidebarRgb] : [bgRgb];
+      if (!currentMuted || !grounds.every(ground => contrastRatio(currentMuted, ground) >= 4.5)) {
+        const pct = mutedMixPct(77.5, bgRgb, sidebarRgb, textRgb);
+        for (const key of ['muted', 'faint']) put(key, `color-mix(in srgb, var(--bg), var(--text) ${pct}%)`);
+      }
     }
   }
   // Increase contrast over the Colors dialog's Contrast: the share of the text mixed into the page that draws a line at
@@ -188,7 +275,9 @@
     }
     for (const rule of motionRules) rule.media.mediaText = choice === 'on' ? 'all' : choice === 'off' ? 'not all' : '(prefers-reduced-motion: reduce)';
   }
-  document.addEventListener('DOMContentLoaded', appearance, { once: true });
+  const refreshColors = () => { if (root.dataset.theme) customColors(root.dataset.theme); };
+  document.addEventListener('DOMContentLoaded', () => { appearance(); refreshColors(); }, { once: true });
+  window.addEventListener('load', refreshColors, { once: true });
   paint(read(KEY));
   code();
   appearance();

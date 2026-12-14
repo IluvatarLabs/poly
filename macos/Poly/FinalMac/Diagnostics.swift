@@ -17,6 +17,51 @@ enum Diagnostics {
         let version: String?
     }
 
+    struct ProblemReport {
+        let body: String
+        let url: URL
+    }
+
+    /// Non-sensitive environment summary and pre-filled GitHub issue URL for `Help › Report a Problem…`.
+    /// Never includes logs, paths, usernames, hostnames, or chats.
+    static func problemReport() -> ProblemReport {
+        let info = Bundle.main.infoDictionary ?? [:]
+        let version = info["CFBundleShortVersionString"] as? String ?? "unknown"
+        let build = info["CFBundleVersion"] as? String ?? "unknown"
+        let flavor = EngineLaunch.bundled != nil ? "release (bundled Node)" : "source build"
+        let osVersion = ProcessInfo.processInfo.operatingSystemVersionString
+        let arch: String = {
+            #if arch(arm64)
+                return "arm64"
+            #elseif arch(x86_64)
+                return "x86_64"
+            #else
+                return "unknown"
+            #endif
+        }()
+        let body = [
+            "## Environment",
+            "- Poly: \(version) (\(build)) — \(flavor)",
+            "- macOS: \(osVersion) (\(arch))",
+            "",
+            "## What happened",
+            "",
+            "",
+            "## Steps to reproduce",
+            "1. ",
+            "",
+            "## Expected behavior",
+            "",
+        ].joined(separator: "\n")
+        var components = URLComponents(string: "https://github.com/IluvatarLabs/poly/issues/new")!
+        components.queryItems = [
+            URLQueryItem(name: "title", value: ""),
+            URLQueryItem(name: "body", value: body),
+        ]
+        let fallback = URL(string: "https://github.com/IluvatarLabs/poly/issues/new")!
+        return ProblemReport(body: body, url: components.url ?? fallback)
+    }
+
     static func build(engine: Engine) async -> String {
         let info = Bundle.main.infoDictionary ?? [:]
         let version = info["CFBundleShortVersionString"] as? String ?? "unknown"

@@ -37,7 +37,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import type { Engine } from '../src/index.ts';
+import type { Engine, RemoteMailboxRequest } from '../src/index.ts';
 import type { Body, Reply } from './routes.ts';
 
 // stdout carries protocol lines and nothing else. Whatever writes to stdout in JavaScript (`console.log`, `.info`,
@@ -158,6 +158,10 @@ async function main(): Promise<void> {
     }
   }
 
+  // Pending reverse mailbox RPCs sent from a `--remote` engine to the primary Mac engine over this stdio pipe.
+  const MAILBOX_RPC_MS = 15_000;
+  const pendingMailbox = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>();
+  let nextMailbox = 0;
   // The answers being made or sent, by id, so that the app's `{cancel}` stops one: one not yet made is dropped when it
   // is, and one being sent stops reading its file.
   const inflight = new Map<unknown, { cancelled: boolean; body: Readable | null }>();
@@ -181,6 +185,17 @@ async function main(): Promise<void> {
     if ('cancel' in request) {
       const entry = inflight.get(request.cancel);
       if (entry) { entry.cancelled = true; entry.body?.destroy(); }
+      return;
+    }
+    // Reverse mailbox RPC reply from the Mac engine (`src/remote.ts`, `handleMailbox`).
+    if (remote && typeof request.mailboxReply === 'number') {
+      const waiting = pendingMailbox.get(request.mailboxReply);
+      if (waiting) {
+        pendingMailbox.delete(request.mailboxReply);
+        clearTimeout(waiting.timer);
+        if (request.ok === true) waiting.resolve(request.data);
+        else waiting.reject(new Error(typeof request.error === 'string' ? request.error : 'The primary machine refused the mailbox request.'));
+      }
       return;
     }
     // The Mac's keepalive line every 5 s, which only keeps the host from its idle end.
@@ -236,6 +251,12 @@ async function main(): Promise<void> {
     if (closing) return;
     closing = true;
     if (idle) clearTimeout(idle);
+    engine.setRemoteMailboxBridge(null);
+    for (const waiting of pendingMailbox.values()) {
+      clearTimeout(waiting.timer);
+      waiting.reject(new Error('Connection to the primary machine closed.'));
+    }
+    pendingMailbox.clear();
     // A new engine there waits for this one to end rather than refusing (`src/lock.ts`, `endStaleHolder`).
     closingHolder(root);
     process.stdin.destroy();
@@ -250,6 +271,23 @@ async function main(): Promise<void> {
     setTimeout(() => process.exit(code), 3_000);
   };
 
+  if (remote) {
+    engine.setRemoteMailboxBridge({
+      call<T = unknown>(request: RemoteMailboxRequest): Promise<T> {
+        if (closing) return Promise.reject(new Error('Poly is shutting down.'));
+        const id = ++nextMailbox;
+        return new Promise<T>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            pendingMailbox.delete(id);
+            reject(new Error('The primary machine did not answer the mailbox request in time.'));
+          }, MAILBOX_RPC_MS);
+          timer.unref();
+          pendingMailbox.set(id, { resolve: resolve as (value: unknown) => void, reject, timer });
+          send({ mailbox: id, ...request });
+        });
+      },
+    });
+  }
   stdout.on('error', shutdown);
   engine.on(event => send({ event: event.type, data: JSON.stringify(event) }));
   // The lock is held and the engine is open: the app sends nothing before this.

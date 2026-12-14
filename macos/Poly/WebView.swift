@@ -58,6 +58,7 @@ enum WebView {
 
     /// The page goes: the engine stopped, and the window shows why.
     static func dismantle(_ view: PageView, coordinator: Coordinator) {
+        coordinator.browser.reset()
         coordinator.bridge.detach(view)
     }
 
@@ -104,6 +105,14 @@ enum WebView {
         init(bridge: Bridge, titled: @escaping @MainActor (String) -> Void) {
             self.bridge = bridge
             self.titled = titled
+            super.init()
+            browser.readStream = { [weak bridge] path, range, receive in
+                bridge?.readStream(path: path, range: range, receive)
+            }
+            browser.cancelStream = { [weak bridge] id in
+                bridge?.cancelStream(id)
+            }
+            browser.emit = { [weak bridge] event in bridge?.browserEvent(event) }
         }
 
         private func taskService(_ message: WKScriptMessage, window: NSWindow) async -> (Any?, String?) {
@@ -118,7 +127,7 @@ enum WebView {
             }
         }
 
-        private func isPoly(_ url: URL) -> Bool { url.scheme == Bridge.scheme }
+        private func isPoly(_ url: URL) -> Bool { url.scheme?.lowercased() == Bridge.scheme }
 
         private func mac(_ body: Any) async -> (Any?, String?) {
             guard let fields = body as? [String: Any], let action = fields["action"] as? String else {
@@ -128,9 +137,30 @@ enum WebView {
             return await delegate.macAction(action, fields: fields, bridge: bridge)
         }
 
-        /// A link outside Poly opens in the user's browser; a file link never does.
-        private func openOutside(_ url: URL) {
-            if !url.isFileURL { NSWorkspace.shared.open(url) }
+        /// Opens links outside Poly with a strict scheme allowlist: `http`, `https` and `mailto` open directly;
+        /// unsafe/inline schemes are silently rejected; any other external scheme with a registered macOS handler
+        /// prompts first with Cancel as the default button.
+        private func openOutside(_ url: URL, window: NSWindow?) {
+            switch url.scheme?.lowercased() ?? "" {
+            case "http", "https", "mailto":
+                NSWorkspace.shared.open(url)
+            case "", "file", "javascript", "data", "blob", "about", Bridge.scheme:
+                return
+            default:
+                guard let window, let app = NSWorkspace.shared.urlForApplication(toOpen: url) else { return }
+                let rawName = FileManager.default.displayName(atPath: app.path(percentEncoded: false))
+                let appName = (rawName as NSString).deletingPathExtension
+                Task { @MainActor in
+                    let alert = NSAlert()
+                    alert.messageText = "Open in “\(appName)”?"
+                    alert.informativeText = String(url.absoluteString.prefix(500))
+                    alert.addButton(withTitle: "Cancel")
+                    alert.addButton(withTitle: "Open")
+                    if await alert.beginSheetModal(for: window) == .alertSecondButtonReturn {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+            }
         }
 
         func webView(
@@ -142,15 +172,16 @@ enum WebView {
             if let url = action.request.url, isPoly(url), !action.sourceFrame.isMainFrame { return .cancel }
             // A download of the page's own (an `<a download>` of a `blob:` or `data:` address, or of Poly's): the save
             // panel.
-            if action.shouldPerformDownload, ["blob", "data", Bridge.scheme].contains(action.request.url?.scheme ?? "")
+            if action.shouldPerformDownload,
+                ["blob", "data", Bridge.scheme].contains(action.request.url?.scheme?.lowercased() ?? "")
             {
                 return .download
             }
-            guard let url = action.request.url, !isPoly(url), url.scheme != "about" else { return .allow }
+            guard let url = action.request.url, !isPoly(url), url.scheme?.lowercased() != "about" else { return .allow }
             // A frame other than the page (a previewed page, whose scripts run) opens an external URL only from a link
             // the person clicks; a navigation its script starts on its own opens nothing.
             if !action.sourceFrame.isMainFrame, action.navigationType != .linkActivated { return .cancel }
-            openOutside(url)
+            openOutside(url, window: webView.window)
             return .cancel
         }
 
@@ -170,8 +201,9 @@ enum WebView {
             _ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
             for action: WKNavigationAction, windowFeatures: WKWindowFeatures
         ) -> WKWebView? {
+            if !action.sourceFrame.isMainFrame, action.navigationType != .linkActivated { return nil }
             if let url = action.request.url, !isPoly(url) {
-                openOutside(url)
+                openOutside(url, window: webView.window)
             }
             return nil
         }
@@ -248,24 +280,11 @@ enum WebView {
             if message.name == "menuKeys" { return (nil, bridge.menuKeys.take(message.body)) }
             if message.name == "mac" { return await mac(message.body) }
             if message.name == "browser" { return await browserRequest(message) }
+            if message.name == "notify" { return await Self.handleNotify(message.body) }
             guard let window = message.webView?.window else { return (nil, "Poly has no window to ask in.") }
             if message.name == "taskServices" { return await taskService(message, window: window) }
             if message.name == "media" { return await mediaRequest(message) }
             switch message.name {
-            case "notify":
-                guard let fields = message.body as? [String: Any], let title = fields["title"] as? String else {
-                    return (nil, "A notification needs a title.")
-                }
-                // The sound the page names; macOS's alert sound where it names none.
-                let sound = fields["sound"] as? String ?? "default"
-                guard
-                    sound == "default" || sound == "none" || sound == "Classic"
-                        || TaskServices.customSound(sound) != nil || Self.sounds.contains(sound)
-                else {
-                    return (nil, "Poly has no sound named \(sound).")
-                }
-                let body = fields["body"] as? String ?? ""
-                return (nil, await Self.notify(title, body, chat: fields["chat"] as? String, sound: sound))
             case "startWindowDrag":
                 // The mouse-down the page answers: the drag starts from it, so the window moves with the pointer.
                 guard let event = (message.webView as? PageView)?.lastMouseDown else { return (nil, "No mouse-down.") }
@@ -371,11 +390,91 @@ enum WebView {
         /// (`TaskServices.soundName`).
         private static let sounds: Set<String> = ["Basso", "Glass", "Ping", "Pop", "Purr", "Tink"]
 
-        /// Posts a notification the page asked for, with the sound it named. The page decides when, by the user's
-        /// settings; macOS asks the user's permission the first time. The answer is nothing, or why macOS posted none.
-        private static func notify(_ title: String, _ body: String, chat: String?, sound: String) async
-            -> String?
+        /// Handles `notify` script messages: posting a deterministic notification (optionally with an approval category
+        /// and request ID) or withdrawing delivered notifications for a chat/identifier when a wait clears or is viewed.
+        private static func handleNotify(_ raw: Any) async -> (Any?, String?) {
+            guard let fields = raw as? [String: Any] else { return (nil, "A notification needs fields.") }
+            if fields["action"] as? String == "withdraw" {
+                await withdrawNotifications(
+                    id: fields["id"] as? String,
+                    identifiers: fields["identifiers"] as? [String],
+                    chat: fields["chat"] as? String,
+                    scope: fields["scope"] as? String
+                )
+                return (nil, nil)
+            }
+            guard let title = fields["title"] as? String else {
+                return (nil, "A notification needs a title.")
+            }
+            // The sound the page names; macOS's alert sound where it names none.
+            let sound = fields["sound"] as? String ?? "default"
+            guard
+                sound == "default" || sound == "none" || sound == "Classic"
+                    || TaskServices.customSound(sound) != nil || Self.sounds.contains(sound)
+            else {
+                return (nil, "Poly has no sound named \(sound).")
+            }
+            let body = fields["body"] as? String ?? ""
+            let chat = fields["chat"] as? String
+            let id = fields["id"] as? String
+            let requestId = fields["requestId"] as? String
+            let category = fields["category"] as? String
+            return (
+                nil,
+                await Self.notify(
+                    title, body, chat: chat, sound: sound, id: id, requestId: requestId, category: category)
+            )
+        }
+
+        /// Removes delivered and pending notifications matching explicit identifiers or a chat ID (optionally limited to
+        /// agent wait notifications when `scope == "wait"`, or terminal wait notifications when `scope == "terminal-wait"`).
+        static func withdrawNotifications(id: String?, identifiers: [String]?, chat: String?, scope: String? = nil)
+            async
         {
+            AppDelegate.current?.clearNotificationClaims(id: id, identifiers: identifiers, chat: chat, scope: scope)
+            let center = UNUserNotificationCenter.current()
+            var ids = Set<String>()
+            if let id, !id.isEmpty { ids.insert(id) }
+            if let identifiers {
+                for entry in identifiers where !entry.isEmpty { ids.insert(entry) }
+            }
+            if let chat, !chat.isEmpty {
+                let prefix = "chat:\(chat):"
+                let turnId = "chat:\(chat):turn"
+                let terminalWaitId = "chat:\(chat):terminal-wait"
+                let delivered = await center.deliveredNotifications()
+                for note in delivered {
+                    let req = note.request
+                    let noteChat = req.content.userInfo["chat"] as? String
+                    let matchesChat = noteChat == chat || req.identifier.hasPrefix(prefix)
+                    guard matchesChat else { continue }
+                    if scope == "terminal-wait", req.identifier != terminalWaitId { continue }
+                    if scope == "wait", req.identifier == turnId || req.identifier == terminalWaitId { continue }
+                    ids.insert(req.identifier)
+                }
+                if scope == "terminal-wait" {
+                    ids.insert(terminalWaitId)
+                } else if scope == "wait" {
+                    ids.insert("chat:\(chat):wait")
+                } else {
+                    ids.insert("chat:\(chat):wait")
+                    ids.insert(terminalWaitId)
+                    ids.insert(turnId)
+                }
+            }
+            guard !ids.isEmpty else { return }
+            let list = Array(ids)
+            center.removeDeliveredNotifications(withIdentifiers: list)
+            center.removePendingNotificationRequests(withIdentifiers: list)
+        }
+
+        /// Posts a notification the page asked for, with the sound it named and a deterministic identifier so repeats
+        /// replace rather than stack. The page decides when, by the user's settings; macOS asks the user's permission
+        /// the first time. The answer is nothing, or why macOS posted none.
+        private static func notify(
+            _ title: String, _ body: String, chat: String?, sound: String, id: String?, requestId: String?,
+            category: String?
+        ) async -> String? {
             let center = UNUserNotificationCenter.current()
             do {
                 guard try await center.requestAuthorization(options: [.alert, .sound]) else {
@@ -391,9 +490,30 @@ enum WebView {
                     default:
                         UNNotificationSound(named: UNNotificationSoundName(rawValue: try TaskServices.soundName(sound)))
                     }
-                if let chat { content.userInfo = ["chat": chat] }
+                var userInfo: [AnyHashable: Any] = [:]
+                if let chat, !chat.isEmpty {
+                    userInfo["chat"] = chat
+                    content.threadIdentifier = "chat:\(chat)"
+                }
+                if let requestId, !requestId.isEmpty {
+                    userInfo["requestId"] = requestId
+                }
+                if !userInfo.isEmpty { content.userInfo = userInfo }
+                if let category, category == AppDelegate.approvalCategory {
+                    content.categoryIdentifier = category
+                }
+                let identifier: String
+                if let id, !id.isEmpty {
+                    identifier = id
+                } else if let chat, !chat.isEmpty, let requestId, !requestId.isEmpty {
+                    identifier = "chat:\(chat):\(requestId)"
+                } else if let chat, !chat.isEmpty {
+                    identifier = "chat:\(chat):wait"
+                } else {
+                    identifier = UUID().uuidString
+                }
                 try await center.add(
-                    UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
+                    UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
                 return nil
             } catch {
                 return error.localizedDescription

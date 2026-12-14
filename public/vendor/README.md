@@ -13,8 +13,10 @@ used. Each is MIT-licensed; its licence is beside it.
 | `addon-fit.mjs` | `@xterm/addon-fit`, `lib/addon-fit.mjs` | 0.11.0 | MIT, the xterm.js authors |
 | `addon-web-links.mjs` | `@xterm/addon-web-links`, `lib/addon-web-links.mjs` | 0.12.0 | MIT, the xterm.js authors |
 | `addon-search.mjs` | `@xterm/addon-search`, `lib/addon-search.mjs` | 0.16.0 | MIT, the xterm.js authors |
+| `addon-unicode11.mjs` | `@xterm/addon-unicode11`, `lib/addon-unicode11.mjs` | 0.9.0 | MIT, the xterm.js authors |
 
-The fit addon sizes a terminal to its panel and the web-links addon makes addresses in a shell's output clickable.
+The fit addon sizes a terminal to its panel, the web-links addon makes addresses in a shell's output clickable, and the
+unicode11 addon provides Unicode 11 emoji and wide-character cell widths.
 
 The search addon (`@xterm/addon-search@0.16.0`, compatible with xterm.js 6.0.0) provides find-in-terminal. Its marks
 are xterm.js decorations (`src/DecorationManager.ts` in the package): a match's background is drawn by the renderer on

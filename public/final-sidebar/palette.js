@@ -6,7 +6,7 @@
 // look up GitHub issues/PRs or GitLab MRs via `gh`/`glab`. Loaded lazily by `palette.js` on first opening.
 import { poly, shell } from '../core.js';
 import { age, agentMark, machineName, projectMark, tagDots, tagNames } from '../projects.js';
-import { chatMark, runs, stateNode } from '../sidebar.js';
+import { activityRank, chatMark, planCountMark, stateNode } from '../sidebar.js';
 import { connectionMark } from './shared.js';
 
 const { el, icon } = poly.ui;
@@ -128,10 +128,20 @@ export function open() {
   const chatsOf = () => poly.state.projects.flatMap(project => (project.chats || []).filter(chat => !chat.empty).map(chat => ({ chat, project })));
   const unread = new Set(poly.store.get('unread', []) || []);
   const listed = chatsOf();
-  const rank = chat => (chat.waitingFor ? 0 : unread.has(chat.id) ? 1 : runs(chat) ? 2 : 3);
+  const rank = chat => activityRank(chat, unread);
   const newest = (a, b) => String(b.chat.updatedAt).localeCompare(String(a.chat.updatedAt));
+  const waitMs = chat => {
+    const since = typeof chat?.waitingSince === 'string' ? Date.parse(chat.waitingSince) : NaN;
+    if (Number.isFinite(since)) return since;
+    const updated = Date.parse(chat?.updatedAt || '');
+    return Number.isFinite(updated) ? updated : Infinity;
+  };
   const recent = listed.filter(entry => entry.chat.id !== poly.state.chatId || rank(entry.chat) < 3)
-    .sort((a, b) => (rank(a.chat) - rank(b.chat)) || newest(a, b)).slice(0, RECENT);
+    .sort((a, b) => {
+      const diff = rank(a.chat) - rank(b.chat);
+      if (diff) return diff;
+      return rank(a.chat) === 0 ? (waitMs(a.chat) - waitMs(b.chat)) || String(a.chat.updatedAt || '').localeCompare(String(b.chat.updatedAt || '')) : newest(a, b);
+    }).slice(0, RECENT);
   const pinned = listed.filter(entry => entry.chat.pinned && !recent.includes(entry)).sort(newest);
 
   function close() {
@@ -173,7 +183,7 @@ export function open() {
     if (state.classList.contains('age')) state.className = 'palette-age';
     return item({
       mark: chatMark(chat, true, unread), label: chat.title || 'New chat', detail: [connectionMark(project?.connection), detail],
-      end: [tagDots(chat.tags, 3), state, key ? el('kbd', { class: 'menu-key' }, key) : null],
+      end: [tagDots(chat.tags, 3), planCountMark(chat), state, key ? el('kbd', { class: 'menu-key' }, key) : null],
       run: () => poly.openChat(chat.id, { reveal: true, focus: true }),
     });
   }
@@ -297,6 +307,31 @@ export function open() {
         return button;
       })));
       parts.push(...group('Pinned chats', pinned.filter(entry => inFilter(entry.project.id)).map(entry => chatItem(entry))));
+      // Compact "This chat" section when a chat is open, showing only actions available for the current chat.
+      if (poly.state.chatId) {
+        const activeChat = shell.chatSummary(poly.state.chatId);
+        const side = Boolean(activeChat?.sideParent);
+        const allCommands = actions();
+        const currentActions = [];
+        const addCurrent = (id, label = null) => {
+          const command = allCommands.find(entry => entry.id === id);
+          if (!command || command.enabled === false) return;
+          currentActions.push(label ? item({
+            mark: icon('keyboard'), label,
+            end: keyOf(command.key) ? el('kbd', { class: 'menu-key' }, keyOf(command.key)) : null,
+            run: () => poly.commands.run(command.id),
+          }) : actionItem(command));
+        };
+        addCurrent('chat.rename');
+        addCurrent('chat.pin', activeChat?.pinned ? 'Unpin Chat' : 'Pin Chat');
+        if (!activeChat?.empty) {
+          addCurrent('copyConversationMarkdown');
+          addCurrent('downloadConversationMarkdown');
+        }
+        if (!activeChat?.empty && !side) addCurrent('chat.fork');
+        addCurrent('openSideChat');
+        parts.push(...group('This chat', currentActions));
+      }
       parts.push(...group('Quick actions', ['chat.new', 'project.add', 'view.history', 'settings.open']
         .map(id => actions().find(command => command.id === id)).filter(Boolean).map(actionItem)));
     } else if (ISSUE.test(typed)) {
@@ -479,8 +514,13 @@ export function open() {
       if (at >= 0 && recentRows[at]) { event.preventDefault(); choose(recentRows[at]); }
     }
   });
-  // Esc closes the project filter menu, then clears the search input, then closes the dialog without bubbling.
-  const escape = () => { if (filter) closeFilter(); else if (field.value) { field.value = ''; search(); } else close(); };
+  // Esc closes the project filter menu, then clears the search input, then resets a non-All scope, then closes the dialog without bubbling.
+  const escape = () => {
+    if (filter) closeFilter();
+    else if (field.value) { field.value = ''; search(); }
+    else if (scope !== 'All') setScope('All');
+    else close();
+  };
   dialog.addEventListener('cancel', event => { event.preventDefault(); escape(); });
   dialog.addEventListener('keydown', event => {
     if (event.key !== 'Escape' || event.defaultPrevented) return;

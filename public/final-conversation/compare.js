@@ -9,9 +9,12 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 const COMPARE_ICON_PATH = 'M4 5.5A1.5 1.5 0 0 1 5.5 4h13A1.5 1.5 0 0 1 20 5.5v13a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 18.5zM12 4v16M7 9h2.5M14.5 9H17M7 13h2.5M14.5 13H17';
 
 let globalMounted = false;
+let openingDialog = false;
 const banners = new Set();
 const groupStatusCache = new Map();
 const groupFetches = new Map();
+const groupRefetchQueued = new Map();
+const resolvingGroups = new Set();
 
 function compareIcon() {
   const svg = document.createElementNS(SVG_NS, 'svg');
@@ -61,10 +64,62 @@ function cleanModel(model) {
   return (at > 0 ? String(model).slice(0, at) : String(model)).trim();
 }
 
-function labelForTarget(target, project = null) {
+function effortOfTarget(target) {
+  if (typeof target?.effort === 'string' && target.effort.trim()) return target.effort.trim();
+  const opts = target?.options;
+  if (!opts || typeof opts !== 'object') return '';
+  for (const [key, value] of Object.entries(opts)) {
+    if (key === 'mode' || key === 'modes' || typeof value !== 'string' || !value.trim()) continue;
+    if (/effort|thought|thinking|reasoning|variant/i.test(key)) return value.trim();
+  }
+  for (const [key, value] of Object.entries(opts)) {
+    if (key === 'mode' || key === 'modes' || typeof value !== 'string' || !value.trim()) continue;
+    return value.trim();
+  }
+  return '';
+}
+
+function labelForTarget(target, project = null, disambiguateEffort = false) {
   const name = agentNameOf(target.agent, project);
   const model = cleanModel(target.model);
-  return model ? `${name} · ${model}` : name;
+  const base = model ? `${name} · ${model}` : name;
+  if (!disambiguateEffort) return base;
+  const effort = effortOfTarget(target);
+  return `${base} (${effort || 'default'})`;
+}
+
+function labelsForTargets(targets, project = null) {
+  const counts = new Map();
+  const hasEffort = new Set();
+  for (const target of targets) {
+    const key = `${target.agent}\0${cleanModel(target.model)}`;
+    counts.set(key, (counts.get(key) || 0) + 1);
+    if (effortOfTarget(target)) hasEffort.add(key);
+  }
+  return targets.map(target => {
+    const key = `${target.agent}\0${cleanModel(target.model)}`;
+    return labelForTarget(target, project, (counts.get(key) || 0) > 1 && hasEffort.has(key));
+  });
+}
+
+function liveBannerLabel(info, peerStatus) {
+  const agentId = info.agent || peerStatus?.agent || 'claude';
+  const model = info.model ?? peerStatus?.model ?? null;
+  const liveBase = labelForTarget({ agent: agentId, model }, info.project);
+  const saved = info.compare?.label || '';
+  const hasLiveSelection = Boolean(info.live?.selection || info.live?.turn || peerStatus);
+  if (!saved) return liveBase;
+  if (!hasLiveSelection) {
+    const agentName = agentNameOf(agentId, info.project);
+    return saved === agentName || saved.startsWith(`${agentName} · `) || saved.startsWith(`${agentName} (`) ? saved : liveBase;
+  }
+  if (saved === liveBase) return saved;
+  if (saved.startsWith(`${liveBase} (`)) {
+    if (!info.live?.selection && !info.live?.turn) return saved;
+    const liveEffort = effortOfTarget({ effort: info.effort, options: info.options });
+    return `${liveBase} (${liveEffort || 'default'})`;
+  }
+  return liveBase;
 }
 
 function projectForChat(chatId) {
@@ -129,7 +184,10 @@ function refreshGroupStatus(group, connection = null, force = false) {
   if (!group) return Promise.resolve(null);
   const cached = groupStatusCache.get(group);
   if (!force && cached && Date.now() - cached.at < 1500) return Promise.resolve(cached.data);
-  if (groupFetches.has(group)) return groupFetches.get(group);
+  if (groupFetches.has(group)) {
+    if (force) groupRefetchQueued.set(group, connection);
+    return groupFetches.get(group);
+  }
   const query = connection ? `?connection=${enc(connection)}` : '';
   const pending = page.get(`/api/compare/${enc(group)}${query}`)
     .then(data => {
@@ -138,7 +196,14 @@ function refreshGroupStatus(group, connection = null, force = false) {
       return data;
     })
     .catch(() => null)
-    .finally(() => { groupFetches.delete(group); });
+    .finally(() => {
+      groupFetches.delete(group);
+      if (groupRefetchQueued.has(group)) {
+        const nextConnection = groupRefetchQueued.get(group);
+        groupRefetchQueued.delete(group);
+        void refreshGroupStatus(group, nextConnection, true);
+      }
+    });
   groupFetches.set(group, pending);
   return pending;
 }
@@ -176,7 +241,7 @@ export async function openCompareLayout(chatIds, { group = null, connection = nu
 
 // ---- Resolution ("Keep this one") with Safe Dirty-Worktree Confirmation ---------------------------------------------
 
-async function confirmDirtyResolution(group, winnerId, result, connection, winnerLabel) {
+async function confirmDirtyResolution(result, winnerLabel) {
   let chosenDisposition = 'archive';
   const rows = (result.riskyLosers || result.losers || []).map(peer => el('div', { class: 'compare-confirm-row' },
     el('span', { class: 'compare-confirm-name' }, peer.label || peer.title || agentNameOf(peer.agent)),
@@ -206,48 +271,94 @@ async function confirmDirtyResolution(group, winnerId, result, connection, winne
     extra: [keepAllBtn],
     submit: 'Keep winner & archive others',
     danger: true,
-    onSubmit: async () => {
-      const query = connection ? `?connection=${enc(connection)}` : '';
-      return page.post(`/api/compare/${enc(group)}/resolve${query}`, {
-        winnerId,
-        disposition: chosenDisposition,
-        force: true,
-      });
+    onSubmit: () => {
+      const disposition = chosenDisposition;
+      chosenDisposition = 'archive';
+      return disposition;
     },
   });
 }
 
-async function resolveCompare(group, winnerId, { disposition = 'archive', connection = null, winnerLabel = 'this chat' } = {}) {
-  const query = connection ? `?connection=${enc(connection)}` : '';
-  let res = await page.post(`/api/compare/${enc(group)}/resolve${query}`, { winnerId, disposition });
-  if (res?.needsConfirm) {
-    const confirmed = await confirmDirtyResolution(group, winnerId, res, connection, winnerLabel);
-    if (!confirmed) return false;
-    res = confirmed;
-  }
-  if (!res?.resolved) return false;
+async function resolveCompare(group, winnerId, { disposition = 'archive', connection = null, winnerLabel = 'this chat', peers = null } = {}) {
+  if (!group || resolvingGroups.has(group)) return false;
+  resolvingGroups.add(group);
+  notifyBanners(group);
+  try {
+    const query = connection ? `?connection=${enc(connection)}` : '';
+    let effectiveDisposition = disposition;
+    let confirmedArchive = false;
 
-  groupStatusCache.delete(group);
-  const closedIds = Array.isArray(res.closedIds) ? res.closedIds : [];
-  for (const id of closedIds) {
-    if (tabRecords.has(`chat:${id}`)) await closeByOwner(`chat:${id}`);
-  }
-  // Close the winner's side tab unconditionally when archiving losers: capture pointerdown on "Keep this one"
-  // already focused its scope (`page.state.chatId === winnerId`), so `'chat:' + winnerId` must close before
-  // `openChat(winnerId)` promotes it into `scopes[0]` and replaces any archived loser still in the main chat tab.
-  if (closedIds.length > 0 && tabRecords.has(`chat:${winnerId}`)) {
-    await closeByOwner(`chat:${winnerId}`);
-  }
+    if (effectiveDisposition === 'archive') {
+      // Read live group status before settling any loser editors so cancelling or choosing "Keep all chats"
+      // on dirty/running worktrees never touches or discards unsaved editor tabs.
+      const status = await page.get(`/api/compare/${enc(group)}${query}`);
+      groupStatusCache.set(group, { data: status, at: Date.now() });
+      notifyBanners(group);
+      const activeLosers = (status?.peers || []).filter(peer => peer.id !== winnerId && !peer.archived);
+      const riskyLosers = activeLosers.filter(peer => peer.running || peer.hasUnreviewedWork);
+      if (riskyLosers.length > 0) {
+        const choice = await confirmDirtyResolution({ losers: activeLosers, riskyLosers }, winnerLabel);
+        if (!choice) return false;
+        effectiveDisposition = choice;
+        if (choice === 'archive') confirmedArchive = true;
+      }
+      if (effectiveDisposition === 'archive' && typeof shell.chatTabs?.settleUnsaved === 'function') {
+        const knownPeers = [
+          ...activeLosers.map(peer => peer.id),
+          ...(Array.isArray(peers) ? peers : []),
+          ...(shell.chatSummary(winnerId)?.compare?.peers || []),
+        ];
+        const loserIds = [...new Set(knownPeers)].filter(id => id && id !== winnerId && !shell.chatSummary(id)?.archived);
+        if (loserIds.length && !(await shell.chatTabs.settleUnsaved(loserIds))) return false;
+      }
+    }
 
-  await shell.readProjects();
-  if (closedIds.length > 0) {
-    await page.openChat(winnerId);
-  } else if (page.state.chatId === winnerId) {
-    await page.openChat(winnerId);
+    let res = await page.post(`/api/compare/${enc(group)}/resolve${query}`, {
+      winnerId,
+      disposition: effectiveDisposition,
+      ...(confirmedArchive || effectiveDisposition === 'keep-all' ? { force: true } : {}),
+    });
+    // Fallback if a peer became dirty or started running between status read and resolve (e.g. saved in settleUnsaved).
+    if (res?.needsConfirm) {
+      const choice = await confirmDirtyResolution(res, winnerLabel);
+      if (!choice) return false;
+      effectiveDisposition = choice;
+      res = await page.post(`/api/compare/${enc(group)}/resolve${query}`, {
+        winnerId,
+        disposition: effectiveDisposition,
+        force: true,
+      });
+    }
+    if (!res?.resolved) return false;
+
+    groupStatusCache.delete(group);
+    groupRefetchQueued.delete(group);
+    const closedIds = Array.isArray(res.closedIds) ? res.closedIds : [];
+    for (const id of closedIds) {
+      if (tabRecords.has(`chat:${id}`)) await closeByOwner(`chat:${id}`);
+    }
+    // Detach a side-pane winner without prompting on its unsaved editors so `openChat(winnerId)` promotes it into
+    // `scopes[0]` while `final-files/pane.js` carries its unsaved buffers and untitled docs across scopes.
+    if (closedIds.length > 0 && tabRecords.has(`chat:${winnerId}`)) {
+      shell.chatTabs.detachForPromote(winnerId);
+    }
+
+    await shell.readProjects();
+    if (closedIds.length > 0 || page.state.chatId === winnerId) {
+      await page.openChat(winnerId);
+    }
+    notifyBanners();
+    const warnings = Array.isArray(res.warnings) ? res.warnings.filter(Boolean) : [];
+    if (warnings.length) {
+      page.ui.toast(`Kept ${winnerLabel} · ${warnings.join('; ')}`, { error: true });
+    } else {
+      page.ui.toast(effectiveDisposition === 'keep-all' || !closedIds.length ? 'Compare ended · all chats kept' : `Kept ${winnerLabel}`);
+    }
+    return true;
+  } finally {
+    resolvingGroups.delete(group);
+    notifyBanners(group);
   }
-  notifyBanners();
-  page.ui.toast(disposition === 'keep-all' || !closedIds.length ? 'Compare ended · all chats kept' : `Kept ${winnerLabel}`);
-  return true;
 }
 
 // ---- Compare Setup Dialog -------------------------------------------------------------------------------------------
@@ -281,6 +392,7 @@ function defaultTargetsFor(project, sourceChatId) {
 }
 
 export async function openCompareDialog(options = {}) {
+  if (openingDialog) return false;
   const opts = options && typeof options === 'object' ? options : {};
   const sourceChatId = typeof opts.chatId === 'string' ? opts.chatId : activeChatId();
   const project = projectForChat(sourceChatId);
@@ -289,296 +401,338 @@ export async function openCompareDialog(options = {}) {
     return false;
   }
   const connection = project.connection || null;
+  if (connection) {
+    const conn = (page.state.connections || []).find(item => item.id === connection) || null;
+    if (conn?.state !== 'connected') {
+      page.ui.toast(`${conn?.name || connection} is disconnected.`);
+      return false;
+    }
+  }
   const initialPrompt = typeof opts.prompt === 'string' && opts.prompt.trim()
     ? opts.prompt.trim()
     : activeComposerDraft();
+  const activeSel = sourceChatId && page.state.chat?.id === sourceChatId ? page.state.chat.selection : null;
+  const sourceAgent = activeSel?.agent || null;
+  const sourceOptions = activeSel?.options && Object.keys(activeSel.options).length && isGenericAcp(sourceAgent, project)
+    ? { ...activeSel.options }
+    : null;
 
-  const [worktreeStart, branchPoints] = await Promise.all([
-    project.standalone
-      ? Promise.resolve({ available: false, repository: null })
-      : page.get(`/api/projects/${enc(project.id)}/worktree`).catch(() => ({ available: false, repository: null })),
-    sourceChatId
-      ? page.post(`/api/chats/${enc(sourceChatId)}/branch-points`, {}).catch(() => [])
-      : Promise.resolve([]),
-  ]);
+  openingDialog = true;
+  try {
+    const [worktreeStart, branchPoints] = await Promise.all([
+      project.standalone
+        ? Promise.resolve({ available: false, repository: null })
+        : page.get(`/api/projects/${enc(project.id)}/worktree`).catch(() => ({ available: false, repository: null })),
+      sourceChatId
+        ? page.post(`/api/chats/${enc(sourceChatId)}/branch-points`, {}).catch(() => [])
+        : Promise.resolve([]),
+    ]);
 
-  const worktreeAvailable = Boolean(!project.standalone && worktreeStart?.available);
-  const hasHistory = Array.isArray(branchPoints) && branchPoints.length > 0;
-  const latestPoint = hasHistory ? branchPoints[branchPoints.length - 1] : null;
-  const pickedPoint = opts.turn && hasHistory ? branchPoints.find(p => p.turn === opts.turn) || latestPoint : latestPoint;
+    const worktreeAvailable = Boolean(!project.standalone && worktreeStart?.available);
+    const hasHistory = Array.isArray(branchPoints) && branchPoints.length > 0;
+    const latestPoint = hasHistory ? branchPoints[branchPoints.length - 1] : null;
+    const pickedPoint = opts.turn && hasHistory ? branchPoints.find(p => p.turn === opts.turn) || latestPoint : latestPoint;
 
-  const { targets: initialTargets, orderedAgents, agentDefaults } = defaultTargetsFor(project, sourceChatId);
-  const slots = initialTargets.map(target => ({ value: { ...target }, control: null }));
+    const { targets: initialTargets, orderedAgents, agentDefaults } = defaultTargetsFor(project, sourceChatId);
+    const slots = initialTargets.map(target => ({ value: { ...target }, control: null }));
 
-  let contextMode = hasHistory ? 'fork' : 'fresh';
-  let isolationMode = worktreeAvailable ? 'worktree' : 'shared';
+    let contextMode = hasHistory ? 'fork' : 'fresh';
+    let isolationMode = worktreeAvailable ? 'worktree' : 'shared';
 
-  const slotsHost = el('div', { class: 'compare-slots' });
-  const addBtn = el('button', { type: 'button', class: 'compare-add-btn', onclick: () => addSlot() }, icon('plus'), 'Add 3rd agent');
+    const slotsHost = el('div', { class: 'compare-slots' });
+    const addBtn = el('button', { type: 'button', class: 'compare-add-btn', onclick: () => addSlot() }, icon('plus'), 'Add 3rd agent');
 
-  function disposeControls() {
-    for (const slot of slots) {
-      slot.control?.dispose?.();
-      slot.control = null;
+    function disposeControls() {
+      for (const slot of slots) {
+        slot.control?.dispose?.();
+        slot.control = null;
+      }
     }
-  }
 
-  function renderSlots() {
-    disposeControls();
-    slotsHost.replaceChildren(...slots.map((slot, idx) => {
-      const pickerHost = el('div', { class: 'compare-slot-picker' });
-      const removeBtn = slots.length > 2
-        ? el('button', {
-          type: 'button',
-          class: 'icon-btn compare-slot-remove',
-          title: 'Remove agent',
-          'aria-label': `Remove agent ${idx + 1}`,
-          onclick: () => {
-            slots.splice(idx, 1);
-            renderSlots();
-          },
-        }, icon('close'))
-        : null;
-      const row = el('div', { class: 'compare-slot' },
-        el('span', { class: 'compare-slot-badge' }, String(idx + 1)),
-        pickerHost,
-        ...(removeBtn ? [removeBtn] : []),
-      );
-      if (typeof page.models?.control === 'function') {
-        // `acpOptions`, `modes`: an ACP agent's own effort and mode, picked into `options` with its other picks; `full`: its
-        // launch Full access (OpenCode's, Kilo's) in the mode menu, sent as the target's `approval`.
-        slot.control = page.models.control(pickerHost, {
-          value: slot.value,
-          connection,
-          projectId: project.id,
-          acpOptions: true,
-          modes: true,
-          full: true,
-          onChange: next => {
-            // Another agent starts on its Settings picks where "When switching agents" says Settings defaults, as a side
-            // chat's switch does (`side.js` `selectModel`); the control starts it on none.
-            const seeded = next.agent !== slot.value.agent && page.store.get('switch-defaults', 'settings') !== 'cli' ? defaultOptionsFor(next.agent, project) : null;
-            slot.value = withOptions({ ...next }, seeded);
-            if (seeded) slot.control?.set(slot.value);
-            syncShared();
+    function syncSharedUi() {
+      slotsHost.classList.toggle('compare-mode-shared', isolationMode === 'shared');
+    }
+
+    function renderSlots() {
+      disposeControls();
+      slotsHost.replaceChildren(...slots.map((slot, idx) => {
+        const pickerHost = el('div', { class: 'compare-slot-picker' });
+        const removeBtn = slots.length > 2
+          ? el('button', {
+            type: 'button',
+            class: 'icon-btn compare-slot-remove',
+            title: 'Remove agent',
+            'aria-label': `Remove agent ${idx + 1}`,
+            onclick: () => {
+              slots.splice(idx, 1);
+              renderSlots();
+            },
+          }, icon('close'))
+          : null;
+        const row = el('div', { class: 'compare-slot' },
+          el('span', { class: 'compare-slot-badge' }, String(idx + 1)),
+          pickerHost,
+          ...(removeBtn ? [removeBtn] : []),
+        );
+        if (typeof page.models?.control === 'function') {
+          // `acpOptions`, `modes`: an ACP agent's own effort and mode, picked into `options` with its other picks; `full`: its
+          // launch Full access (OpenCode's, Kilo's) in the mode menu, sent as the target's `approval`.
+          slot.control = page.models.control(pickerHost, {
+            value: slot.value,
+            connection,
+            projectId: project.id,
+            acpOptions: true,
+            modes: true,
+            full: true,
+            onChange: next => {
+              // Another agent starts on its Settings picks where "When switching agents" says Settings defaults, as a side
+              // chat's switch does (`side.js` `selectModel`); the control starts it on none.
+              const seeded = next.agent !== slot.value.agent && page.store.get('switch-defaults', 'settings') !== 'cli' ? defaultOptionsFor(next.agent, project) : null;
+              slot.value = withOptions({ ...next }, seeded);
+              if (seeded) slot.control?.set(slot.value);
+              syncShared();
+            },
+          });
+        } else {
+          pickerHost.textContent = agentNameOf(slot.value.agent, project);
+        }
+        return row;
+      }));
+      addBtn.hidden = slots.length >= 3;
+      syncShared();
+      syncSharedUi();
+    }
+
+    function addSlot() {
+      if (slots.length >= 3) return;
+      const used = new Set(slots.map(s => s.value.agent));
+      const nextAgent = orderedAgents.find(id => !used.has(id)) || orderedAgents[0] || 'claude';
+      const def = agentDefaults?.[nextAgent];
+      slots.push({ value: withOptions({ agent: nextAgent, model: def?.model ?? null, effort: def?.effort ?? null }, defaultOptionsFor(nextAgent, project)), control: null });
+      renderSlots();
+    }
+
+    // Optional context toggle (Fork vs Fresh) shown only when starting from a chat with history.
+    const contextRadios = [];
+    let contextField = null;
+    const carryInput = el('input', { type: 'checkbox' });
+    const carryRow = el('label', { class: 'pick-row compare-carry-row', title: 'Copy uncommitted edits from the project folder into each new worktree' },
+      carryInput, el('span', { class: 'pick-name' }, 'Carry uncommitted local changes'));
+
+    function syncCarryVisibility() {
+      carryRow.hidden = !(isolationMode === 'worktree' && contextMode === 'fresh' && worktreeAvailable);
+    }
+
+    if (hasHistory) {
+      const makeCtx = (value, title, detail) => {
+        const radio = el('input', {
+          type: 'radio',
+          name: 'compare-context',
+          value,
+          checked: contextMode === value,
+          onchange: () => {
+            contextMode = value;
+            for (const item of contextRadios) item.card.classList.toggle('is-selected', item.value === contextMode);
+            syncCarryVisibility();
           },
         });
-      } else {
-        pickerHost.textContent = agentNameOf(slot.value.agent, project);
+        const card = el('label', { class: `compare-mode-card${contextMode === value ? ' is-selected' : ''}`, title: detail },
+          radio,
+          el('span', { class: 'compare-mode-copy' },
+            el('span', { class: 'compare-mode-title' }, title),
+            el('span', { class: 'compare-mode-desc' }, detail),
+          ),
+        );
+        contextRadios.push({ value, card });
+        return card;
+      };
+      const snippet = pickedPoint?.text ? `From “${pickedPoint.text.slice(0, 48).replace(/\s+/g, ' ')}”` : 'Branches from latest reply';
+      contextField = el('div', { class: 'field' },
+        el('span', null, 'Start from'),
+        el('div', { class: 'compare-mode-grid', role: 'radiogroup', 'aria-label': 'Start from' },
+          makeCtx('fork', 'Fork this chat', snippet),
+          makeCtx('fresh', 'Fresh chat', 'Clean context in this project'),
+        ),
+      );
+    }
+
+    // Workspace isolation selector (Isolated worktrees vs Shared folder).
+    const modeRadios = [];
+    const chooseMode = value => {
+      isolationMode = value;
+      for (const item of modeRadios) {
+        item.radio.checked = item.value === isolationMode;
+        item.card.classList.toggle('is-selected', item.value === isolationMode);
       }
-      return row;
-    }));
-    addBtn.hidden = slots.length >= 3;
-    syncShared();
-  }
-
-  function addSlot() {
-    if (slots.length >= 3) return;
-    const used = new Set(slots.map(s => s.value.agent));
-    const nextAgent = orderedAgents.find(id => !used.has(id)) || orderedAgents[0] || 'claude';
-    const def = agentDefaults?.[nextAgent];
-    slots.push({ value: withOptions({ agent: nextAgent, model: def?.model ?? null, effort: def?.effort ?? null }, defaultOptionsFor(nextAgent, project)), control: null });
-    renderSlots();
-  }
-
-  // Optional context toggle (Fork vs Fresh) shown only when starting from a chat with history.
-  const contextRadios = [];
-  let contextField = null;
-  const carryInput = el('input', { type: 'checkbox' });
-  const carryRow = el('label', { class: 'pick-row compare-carry-row', title: 'Copy uncommitted edits from the project folder into each new worktree' },
-    carryInput, el('span', { class: 'pick-name' }, 'Carry uncommitted local changes'));
-
-  function syncCarryVisibility() {
-    carryRow.hidden = !(isolationMode === 'worktree' && contextMode === 'fresh' && worktreeAvailable);
-  }
-
-  if (hasHistory) {
-    const makeCtx = (value, title, detail) => {
+      syncCarryVisibility();
+      syncSharedUi();
+    };
+    const makeMode = (value, title, desc, disabled, tooltip) => {
       const radio = el('input', {
         type: 'radio',
-        name: 'compare-context',
+        name: 'compare-mode',
         value,
-        checked: contextMode === value,
-        onchange: () => {
-          contextMode = value;
-          for (const item of contextRadios) item.card.classList.toggle('is-selected', item.value === contextMode);
-          syncCarryVisibility();
-        },
+        checked: isolationMode === value,
+        disabled,
+        onchange: () => chooseMode(value),
       });
-      const card = el('label', { class: `compare-mode-card${contextMode === value ? ' is-selected' : ''}`, title: detail },
+      const words = el('span', { class: 'compare-mode-desc' }, desc);
+      const card = el('label', {
+        class: `compare-mode-card${isolationMode === value ? ' is-selected' : ''}${disabled ? ' is-disabled' : ''}`,
+        title: tooltip,
+      },
         radio,
         el('span', { class: 'compare-mode-copy' },
           el('span', { class: 'compare-mode-title' }, title),
-          el('span', { class: 'compare-mode-desc' }, detail),
+          words,
         ),
       );
-      contextRadios.push({ value, card });
+      modeRadios.push({ value, card, radio, words, desc, tooltip });
       return card;
     };
-    const snippet = pickedPoint?.text ? `From “${pickedPoint.text.slice(0, 48).replace(/\s+/g, ' ')}”` : 'Branches from latest reply';
-    contextField = el('div', { class: 'field' },
-      el('span', null, 'Start from'),
-      el('div', { class: 'compare-mode-grid', role: 'radiogroup', 'aria-label': 'Start from' },
-        makeCtx('fork', 'Fork this chat', snippet),
-        makeCtx('fresh', 'Fresh chat', 'Clean context in this project'),
-      ),
-    );
-  }
-
-  // Workspace isolation selector (Isolated worktrees vs Shared folder).
-  const modeRadios = [];
-  const chooseMode = value => {
-    isolationMode = value;
-    for (const item of modeRadios) {
-      item.radio.checked = item.value === isolationMode;
-      item.card.classList.toggle('is-selected', item.value === isolationMode);
+    // Shared folder runs each agent read-only, which Poly keeps only where the agent has a read-only mode: Claude Code's
+    // and Codex's own, Antigravity's plan mode (`src/acp.ts` `antigravityModeFor`), another ACP agent's `AgentInfo.modes.read`.
+    // With an agent chosen that has none, the choice is off and names it, so that Shared never promises what an agent would
+    // not keep; an isolated worktree, where there is one, is chosen instead.
+    const readsOnly = id => id === 'claude' || id === 'codex' || id === 'antigravity'
+      || Boolean(agentsForProject(project).find(item => item.id === id)?.modes?.read);
+    const unshared = () => {
+      const lacking = [...new Set(slots.map(slot => slot.value.agent).filter(id => !readsOnly(id)))];
+      return lacking.length ? `${listed(lacking.map(id => agentNameOf(id, project)))} ${lacking.length === 1 ? 'has' : 'have'} no read-only mode` : '';
+    };
+    function syncShared() {
+      const shared = modeRadios.find(item => item.value === 'shared');
+      if (!shared) return;
+      const reason = unshared();
+      shared.radio.disabled = Boolean(reason);
+      shared.card.classList.toggle('is-disabled', Boolean(reason));
+      shared.words.textContent = reason || shared.desc;
+      shared.card.title = reason || shared.tooltip;
+      if (reason && isolationMode === 'shared' && worktreeAvailable) chooseMode('worktree');
+      syncSharedUi();
     }
-    syncCarryVisibility();
-  };
-  const makeMode = (value, title, desc, disabled, tooltip) => {
-    const radio = el('input', {
-      type: 'radio',
-      name: 'compare-mode',
-      value,
-      checked: isolationMode === value,
-      disabled,
-      onchange: () => chooseMode(value),
-    });
-    const words = el('span', { class: 'compare-mode-desc' }, desc);
-    const card = el('label', {
-      class: `compare-mode-card${isolationMode === value ? ' is-selected' : ''}${disabled ? ' is-disabled' : ''}`,
-      title: tooltip,
-    },
-      radio,
-      el('span', { class: 'compare-mode-copy' },
-        el('span', { class: 'compare-mode-title' }, title),
-        words,
+    const modeField = el('div', { class: 'field' },
+      el('span', null, 'Workspace isolation'),
+      el('div', { class: 'compare-mode-grid', role: 'radiogroup', 'aria-label': 'Workspace isolation' },
+        makeMode(
+          'worktree',
+          'Isolated worktrees',
+          worktreeAvailable ? 'Dedicated worktree per agent' : 'Needs a Git repo with a commit',
+          !worktreeAvailable,
+          worktreeAvailable
+            ? 'Creates a separate Git worktree per agent so parallel edits never collide'
+            : 'Isolated worktrees require a Git repository with at least one commit',
+        ),
+        makeMode(
+          'shared',
+          'Shared folder',
+          'Read-only / Q&A in this folder',
+          false,
+          'Shares the current folder in Read only mode for safe parallel Q&A and planning',
+        ),
       ),
+      carryRow,
     );
-    modeRadios.push({ value, card, radio, words, desc, tooltip });
-    return card;
-  };
-  // Shared folder runs each agent read-only, which Poly keeps only where the agent has a read-only mode: Claude Code's
-  // and Codex's own, Antigravity's plan mode (`src/acp.ts` `antigravityModeFor`), another ACP agent's `AgentInfo.modes.read`.
-  // With an agent chosen that has none, the choice is off and names it, so that Shared never promises what an agent would
-  // not keep; an isolated worktree, where there is one, is chosen instead.
-  const readsOnly = id => id === 'claude' || id === 'codex' || id === 'antigravity'
-    || Boolean(agentsForProject(project).find(item => item.id === id)?.modes?.read);
-  const unshared = () => {
-    const lacking = [...new Set(slots.map(slot => slot.value.agent).filter(id => !readsOnly(id)))];
-    return lacking.length ? `${listed(lacking.map(id => agentNameOf(id, project)))} ${lacking.length === 1 ? 'has' : 'have'} no read-only mode` : '';
-  };
-  function syncShared() {
-    const shared = modeRadios.find(item => item.value === 'shared');
-    if (!shared) return;
-    const reason = unshared();
-    shared.radio.disabled = Boolean(reason);
-    shared.card.classList.toggle('is-disabled', Boolean(reason));
-    shared.words.textContent = reason || shared.desc;
-    shared.card.title = reason || shared.tooltip;
-    if (reason && isolationMode === 'shared' && worktreeAvailable) chooseMode('worktree');
-  }
-  const modeField = el('div', { class: 'field' },
-    el('span', null, 'Workspace isolation'),
-    el('div', { class: 'compare-mode-grid', role: 'radiogroup', 'aria-label': 'Workspace isolation' },
-      makeMode(
-        'worktree',
-        'Isolated worktrees',
-        worktreeAvailable ? 'Dedicated worktree per agent' : 'Needs a Git repo with a commit',
-        !worktreeAvailable,
-        worktreeAvailable
-          ? 'Creates a separate Git worktree per agent so parallel edits never collide'
-          : 'Isolated worktrees require a Git repository with at least one commit',
-      ),
-      makeMode(
-        'shared',
-        'Shared folder',
-        'Read-only / Q&A in this folder',
-        false,
-        'Shares the current folder in Read only mode for safe parallel Q&A and planning',
-      ),
-    ),
-    carryRow,
-  );
-  syncCarryVisibility();
-  syncShared();
+    syncCarryVisibility();
+    syncShared();
 
-  const promptInput = el('textarea', {
-    class: 'input compare-prompt',
-    rows: 3,
-    placeholder: 'Prompt to send to all selected agents simultaneously…',
-    'aria-label': 'Comparison prompt',
-  });
-  promptInput.value = initialPrompt;
+    const promptInput = el('textarea', {
+      class: 'input compare-prompt',
+      rows: 3,
+      placeholder: 'Prompt to send to all selected agents simultaneously…',
+      'aria-label': 'Comparison prompt',
+    });
+    promptInput.value = initialPrompt;
 
-  const promptField = el('div', { class: 'field' }, el('span', null, 'Prompt'), promptInput);
+    const promptField = el('div', { class: 'field' }, el('span', null, 'Prompt'), promptInput);
 
-  return shell.dialog({
-    title: 'Compare agents',
-    className: 'dialog-wide compare-dialog',
-    body: [
-      el('div', { class: 'compare-dialog-stack' },
-        el('div', { class: 'field' }, el('span', null, 'Agents (2–3)'), slotsHost, addBtn),
-        ...(contextField ? [contextField] : []),
-        modeField,
-        promptField,
-      ),
-    ],
-    submit: 'Compare',
-    onOpen: () => {
-      renderSlots();
-      promptInput.focus();
-      promptInput.setSelectionRange(promptInput.value.length, promptInput.value.length);
-      promptInput.addEventListener('keydown', event => {
-        if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
-          event.preventDefault();
-          const form = promptInput.closest('form');
-          const primary = form?.querySelector('button[type="submit"]');
-          if (form && primary) form.requestSubmit(primary);
-        }
-      });
-    },
-    onSubmit: async () => {
-      const prompt = promptInput.value.trim();
-      if (!prompt) {
+    return await shell.dialog({
+      title: 'Compare agents',
+      className: 'dialog-wide compare-dialog',
+      body: [
+        el('div', { class: 'compare-dialog-stack' },
+          el('div', { class: 'field' }, el('span', null, 'Agents (2–3)'), slotsHost, addBtn),
+          ...(contextField ? [contextField] : []),
+          modeField,
+          promptField,
+        ),
+      ],
+      submit: 'Compare',
+      onOpen: () => {
+        renderSlots();
         promptInput.focus();
-        throw new Error('Enter a prompt to send to each agent.');
-      }
-      // No worktree to be had, and an agent chosen that cannot be kept read-only: said, and nothing is made.
-      const reason = isolationMode === 'shared' ? unshared() : '';
-      if (reason) throw new Error(`${reason}, so this folder can't be shared read-only. Choose another agent.`);
-      const targets = slots.map(slot => ({
-        agent: slot.value.agent,
-        model: slot.value.model ?? null,
-        effort: slot.value.effort ?? null,
-        access: isolationMode === 'shared' ? 'read' : 'edit',
-        label: labelForTarget(slot.value, project),
-        // An ACP agent's picks by selector id: its effort, its mode and its other choices.
-        ...(isGenericAcp(slot.value.agent, project) && slot.value.options && Object.keys(slot.value.options).length ? { options: slot.value.options } : {}),
-        ...(isGenericAcp(slot.value.agent, project) && slot.value.approval === 'full' ? { approval: 'full' } : {}),
-      }));
-      const query = connection ? `?connection=${enc(connection)}` : '';
-      const created = await page.post(`/api/compare${query}`, {
-        projectId: project.id,
-        ...(contextMode === 'fork' && sourceChatId ? { sourceChatId, ...(pickedPoint?.turn ? { turn: pickedPoint.turn } : {}) } : {}),
-        targets,
-        mode: isolationMode,
-        prompt,
-        ...(isolationMode === 'worktree' && contextMode === 'fresh' && carryInput.checked ? { carry: true } : {}),
-      });
-      clearActiveComposerIfMatches(initialPrompt);
-      await openCompareLayout(created.chats.map(c => c.id), { group: created.group, connection });
-      const failed = Object.entries(created.sends || {}).filter(([, info]) => !info?.ok);
-      if (failed.length) {
-        const names = failed.map(([id, info]) => {
-          const c = created.chats.find(item => item.id === id);
-          return `${c?.compare?.label || c?.title || 'Agent'}: ${info.error || 'failed to send'}`;
-        }).join('; ');
-        page.ui.toast(`Compare started with warnings: ${names}`, { error: true });
-      }
-      return true;
-    },
-  }).finally(() => { disposeControls(); });
+        promptInput.setSelectionRange(promptInput.value.length, promptInput.value.length);
+        promptInput.addEventListener('keydown', event => {
+          if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+            event.preventDefault();
+            const form = promptInput.closest('form');
+            const primary = form?.querySelector('button[type="submit"]');
+            if (form && primary) form.requestSubmit(primary);
+          }
+        });
+      },
+      onSubmit: async () => {
+        const prompt = promptInput.value.trim();
+        if (!prompt) {
+          promptInput.focus();
+          throw new Error('Enter a prompt to send to each agent.');
+        }
+        // No worktree to be had, and an agent chosen that cannot be kept read-only: said, and nothing is made.
+        const reason = isolationMode === 'shared' ? unshared() : '';
+        if (reason) throw new Error(`${reason}, so this folder can't be shared read-only. Choose another agent.`);
+        const slotLabels = labelsForTargets(slots.map(slot => slot.value), project);
+        const targets = slots.map((slot, idx) => {
+          const genericAcp = isGenericAcp(slot.value.agent, project);
+          let targetOptions = null;
+          if (genericAcp) {
+            const nextOpts = { ...(slot.value.options || {}) };
+            if (isolationMode === 'shared') {
+              delete nextOpts.mode;
+              delete nextOpts.modes;
+            }
+            if (contextMode === 'fork' && sourceChatId && slot.value.agent === sourceAgent && sourceOptions) {
+              for (const key of Object.keys(sourceOptions)) {
+                if (!(key in nextOpts)) nextOpts[key] = null;
+              }
+            }
+            if (Object.keys(nextOpts).length) targetOptions = nextOpts;
+          }
+          return {
+            agent: slot.value.agent,
+            model: slot.value.model ?? null,
+            effort: slot.value.effort ?? null,
+            access: isolationMode === 'shared' ? 'read' : 'edit',
+            label: slotLabels[idx],
+            // An ACP agent's picks by selector id: its effort, its mode and its other choices.
+            ...(targetOptions ? { options: targetOptions } : {}),
+            ...(isolationMode !== 'shared' && genericAcp && slot.value.approval === 'full' ? { approval: 'full' } : {}),
+          };
+        });
+        const query = connection ? `?connection=${enc(connection)}` : '';
+        const created = await page.post(`/api/compare${query}`, {
+          projectId: project.id,
+          ...(contextMode === 'fork' && sourceChatId ? { sourceChatId, ...(pickedPoint?.turn ? { turn: pickedPoint.turn } : {}) } : {}),
+          targets,
+          mode: isolationMode,
+          prompt,
+          ...(isolationMode === 'worktree' && contextMode === 'fresh' && carryInput.checked ? { carry: true } : {}),
+        });
+        clearActiveComposerIfMatches(initialPrompt);
+        await openCompareLayout(created.chats.map(c => c.id), { group: created.group, connection });
+        const failed = Object.entries(created.sends || {}).filter(([, info]) => !info?.ok);
+        if (failed.length) {
+          const names = failed.map(([id, info]) => {
+            const c = created.chats.find(item => item.id === id);
+            return `${c?.compare?.label || c?.title || 'Agent'}: ${info.error || 'failed to send'}`;
+          }).join('; ');
+          page.ui.toast(`Compare started with warnings: ${names}`, { error: true });
+        }
+        return true;
+      },
+    }).finally(() => { disposeControls(); });
+  } finally {
+    openingDialog = false;
+  }
 }
 
 // ---- Global Entry Points (Header Button, Chat Menu, ⌘K Command) -----------------------------------------------------
@@ -589,7 +743,7 @@ function installGlobalEntries() {
 
   page.commands.register('chat.compare', {
     title: 'Compare Agents…',
-    key: '⌥⇧⌘C',
+    key: '⌥⌘C',
     run: arg => openCompareDialog(typeof arg === 'object' && arg ? arg : {}),
   });
 
@@ -648,12 +802,6 @@ export function mountCompare(scopePoly) {
     'aria-label': 'Keep this one',
     title: 'Keep this chat and archive the other comparison chats',
   }, keepFull, keepShort, keepBusy);
-  const setKeepBusy = active => {
-    keepBtn.disabled = active;
-    keepFull.hidden = active;
-    keepShort.hidden = active;
-    keepBusy.hidden = !active;
-  };
   const moreBtn = el('button', {
     type: 'button',
     class: 'icon-btn compare-more-btn',
@@ -673,6 +821,14 @@ export function mountCompare(scopePoly) {
   let lastGroup = null;
   let wasRunning = false;
 
+  const syncKeepState = group => {
+    const groupBusy = Boolean(group && resolvingGroups.has(group));
+    keepBtn.disabled = busy || groupBusy;
+    keepFull.hidden = busy;
+    keepShort.hidden = busy;
+    keepBusy.hidden = !busy;
+  };
+
   const currentChat = () => {
     const id = scopePoly.state.chatId;
     if (!id) return null;
@@ -689,27 +845,32 @@ export function mountCompare(scopePoly) {
       waitingFor: summary?.waitingFor ?? null,
       agent: live?.turn?.agent ?? live?.selection?.agent ?? summary?.agent ?? null,
       model: live?.turn?.model ?? live?.selection?.model ?? null,
+      effort: live?.turn?.effort ?? live?.selection?.effort ?? null,
+      options: live?.selection?.options ?? null,
       project: scopePoly.state.project || projectForChat(id),
     };
   };
 
   keepBtn.addEventListener('click', async () => {
     const info = currentChat();
-    if (!info?.compare || busy) return;
+    if (!info?.compare || busy || resolvingGroups.has(info.compare.group)) return;
     busy = true;
-    setKeepBusy(true);
+    syncKeepState(info.compare.group);
     try {
-      const winnerLabel = info.compare.label || labelForTarget({ agent: info.agent, model: info.model }, info.project);
+      const cached = groupStatusCache.get(info.compare.group)?.data || null;
+      const peerStatus = cached?.peers?.find(p => p.id === info.id) || null;
+      const winnerLabel = liveBannerLabel(info, peerStatus);
       await resolveCompare(info.compare.group, info.id, {
         disposition: 'archive',
         connection: info.project?.connection || null,
         winnerLabel,
+        peers: info.compare.peers,
       });
     } catch (error) {
       shell.fail(error);
     } finally {
       busy = false;
-      setKeepBusy(false);
+      syncKeepState(currentChat()?.compare?.group || null);
     }
   });
 
@@ -729,10 +890,12 @@ export function mountCompare(scopePoly) {
       '-',
       {
         label: 'End compare (keep all)',
+        disabled: resolvingGroups.has(group),
         run: () => resolveCompare(group, info.id, {
           disposition: 'keep-all',
           connection,
           winnerLabel: info.compare.label || 'all chats',
+          peers: info.compare.peers,
         }).catch(shell.fail),
       },
     ]);
@@ -742,7 +905,11 @@ export function mountCompare(scopePoly) {
     statusHost.replaceChildren();
     if (info.status === 'running') {
       const spinner = el('span', { class: 'compare-spinner', 'aria-hidden': 'true' });
-      const text = info.waitingFor === 'approval' ? 'Waiting for approval' : info.waitingFor === 'question' ? 'Needs answer' : 'Working…';
+      const text = info.waitingFor === 'approval' ? 'Waiting for approval'
+        : info.waitingFor === 'question' ? 'Needs answer'
+        : info.waitingFor === 'setup' ? 'Needs setup'
+        : info.waitingFor === 'limit' ? 'At usage limit'
+        : 'Working…';
       statusHost.append(spinner, el('span', null, text));
       return;
     }
@@ -754,8 +921,17 @@ export function mountCompare(scopePoly) {
       if (typeof dirty === 'number' && dirty > 0) parts.push(plural(dirty, 'file'));
       const hasEdits = parts.length > 0;
       const gitUnknown = Boolean(peerStatus?.hasUnreviewedWork && (dirty === null || ahead === null) && !hasEdits);
-      const label = hasEdits ? parts.join(' · ') : info.last === 'failed' ? 'Failed' : gitUnknown ? 'Status unknown' : 'Clean';
-      const tone = info.last === 'failed' ? 'danger' : hasEdits ? 'ok' : gitUnknown ? 'warn' : '';
+      const label = hasEdits ? parts.join(' · ')
+        : info.waitingFor === 'setup' ? 'Needs setup'
+        : info.waitingFor === 'limit' ? 'At usage limit'
+        : info.last === 'failed' ? 'Failed'
+        : gitUnknown ? 'Status unknown'
+        : 'Clean';
+      const tone = info.waitingFor === 'setup' || info.last === 'failed' ? 'danger'
+        : info.waitingFor === 'limit' ? 'warn'
+        : hasEdits ? 'ok'
+        : gitUnknown ? 'warn'
+        : '';
       const tip = peerStatus?.changedPaths?.length
         ? `Open Changes\n${peerStatus.changedPaths.join('\n')}`
         : 'Open Changes for this worktree';
@@ -769,8 +945,16 @@ export function mountCompare(scopePoly) {
       statusHost.append(btn);
       return;
     }
-    const word = info.last === 'failed' ? 'Failed' : info.last === 'stopped' ? 'Stopped' : info.last === 'completed' ? 'Done' : 'Ready';
-    statusHost.append(el('span', { ...(info.last === 'failed' ? { style: 'color: var(--danger)' } : {}) }, word));
+    const word = info.waitingFor === 'setup' ? 'Needs setup'
+      : info.waitingFor === 'limit' ? 'At usage limit'
+      : info.last === 'failed' ? 'Failed'
+      : info.last === 'stopped' ? 'Stopped'
+      : info.last === 'completed' ? 'Done'
+      : 'Ready';
+    const style = info.waitingFor === 'setup' || info.last === 'failed' ? 'color: var(--danger)'
+      : info.waitingFor === 'limit' ? 'color: var(--warn)'
+      : '';
+    statusHost.append(el('span', { ...(style ? { style } : {}) }, word));
   }
 
   function draw() {
@@ -779,6 +963,7 @@ export function mountCompare(scopePoly) {
       banner.hidden = true;
       lastGroup = null;
       wasRunning = false;
+      syncKeepState(null);
       return;
     }
     banner.hidden = false;
@@ -796,7 +981,7 @@ export function mountCompare(scopePoly) {
     wasRunning = info.status === 'running';
 
     const agentId = info.agent || peerStatus?.agent || 'claude';
-    const label = info.compare.label || labelForTarget({ agent: agentId, model: info.model }, info.project);
+    const label = liveBannerLabel(info, peerStatus);
     markHost.replaceChildren(agentMark(agentId, agentNameOf(agentId, info.project)));
     nameNode.textContent = label;
     labelNode.title = `Compare · ${label}`;
@@ -807,6 +992,7 @@ export function mountCompare(scopePoly) {
       ? `Isolated worktree${peerStatus?.branch ? ` (${peerStatus.branch})` : ''}`
       : 'Shared folder (Read-only)';
 
+    syncKeepState(group);
     drawStatus(info, peerStatus);
   }
 

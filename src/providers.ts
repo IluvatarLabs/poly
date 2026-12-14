@@ -18,8 +18,30 @@ import { claudeProvider } from './final-machines/permissions.ts';
 import { readJson } from './log.ts';
 import { fetchedLists, makerListFile, makerModels, matchAddress } from './final-machines/provider-catalogue.ts';
 import { codexHome } from '../server/explorer.ts';
+import { withTccTimeoutHint } from './tcc-check.ts';
 import { POLY_VERSION } from './version.ts';
 import type { AgentCommand } from './worker-types.ts';
+
+/**
+ * Active-session nesting variables Claude Code sets on processes it spawns: stripped when Poly launches Claude Code
+ * so a Poly started inside a Claude Code terminal does not look like a nested child session. All other user
+ * configuration variables (e.g. `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS`, `ANTHROPIC_*`) are preserved untouched.
+ */
+const CLAUDE_NESTING_ENV = [
+  'CLAUDECODE',
+  'CLAUDE_CODE_CHILD_SESSION',
+  'CLAUDE_CODE_ENTRYPOINT',
+  'CLAUDE_CODE_EXECPATH',
+  'CLAUDE_CODE_SESSION_ID',
+  'CLAUDE_PID',
+  'CLAUDE_CODE_SHELL_PREFIX',
+] as const;
+
+export function cleanClaudeEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const next: NodeJS.ProcessEnv = { ...env };
+  for (const key of CLAUDE_NESTING_ENV) delete next[key];
+  return next;
+}
 
 const execFileAsync = promisify(execFile);
 
@@ -115,7 +137,7 @@ const HARNESSES: Harness[] = [
   // `--dangerously-skip-permissions` (`acp.ts` `wantsFull`), not a mode.
   { id: 'antigravity', name: 'Antigravity', commands: ['agy'], args: ['acp'], install: 'curl -fsSL https://antigravity.google/cli/install.sh | bash', freeAllowance: true,
     modes: { read: 'plan', plan: 'plan', manual: 'default', edits: 'accept-edits', auto: 'auto' }, resume: 'agy --resume {session}' },
-  { id: 'opencode', name: 'OpenCode', commands: ['opencode'], args: ['acp'], install: 'curl -fsSL https://opencode.ai/install | bash', freeAllowance: true, freeModels: true,
+  { id: 'opencode', name: 'OpenCode', commands: ['opencode', 'opencode2'], args: ['acp'], install: 'curl -fsSL https://opencode.ai/install | bash', freeAllowance: true, freeModels: true,
     connect: { line: 'opencode auth login' }, // https://opencode.ai/docs/cli/providers/
     settings: { list: 'opencode' }, // 1.x: `opencode models --verbose`, `opencode agent list` and its server; 2.x: its server alone (`acp-settings.ts` `LISTS`)
     // `build` and `plan` ("Plan mode. Disallows all edit tools.", its session's `mode` option, probe 2026-12-08).
@@ -395,6 +417,9 @@ const ERROR_CATEGORIES: [string, RegExp][] = [
   // "insufficient credit", Kimi's "balance is insufficient", Anthropic's "credit balance is too low", HTTP "402 Payment
   // Required", and Alibaba Cloud's `Arrearage` / "please make sure your account is in good standing".
   ['quota', /usage.?limit|rate.?limit|hit.*limit|limit.*reset|out of.*usage|quota|429|RESOURCE_EXHAUSTED|credits?.*(?:exhaust|deplet)|UsageLimitExceeded|insufficient (?:account )?(?:balance|credit)|balance (?:is )?(?:insufficient|too low|exhausted|empty)|\b402 Payment Required\b|Arrearage|please make sure your account is in good standing/i],
+  // Transient provider capacity/overload refusals (Codex `serverOverloaded` / "at capacity", Anthropic `overloaded_error`):
+  // distinct from quota exhaustion so a temporary capacity spike is not treated as an exhausted plan.
+  ['overloaded', /\bserverOverloaded\b|\bserver_overloaded\b|\bat capacity\b|\boverloaded(?:_error)?\b/i],
   // A program that is not there, in the words the CLIs and the SDK give it ("Claude Code executable not found at", "Codex's
   // CLI was not found", "command not found"); never a provider's "404 Not Found" or "model not found", which stay errors.
   ['installation', /ENOENT|\b(?:executable|binary|CLI|command)\b[^\n]{0,60}\b(?:not|could not be) found|not installed|Cannot find package/i],
@@ -436,7 +461,12 @@ const DIAGNOSES: [Diagnosis, [RegExp, number][]][] = [
     [/enotfound|getaddrinfo/i, 140], [/\bdns\b/i, 60], [/timed? out|timeout|deadline has elapsed/i, 110], [/econnreset|econnrefused|enetunreach|os error 51/i, 140],
     [/network error|network is unreachable|network unreachable|fetch failed/i, 80], [/certificate/i, 120], [/blocked host/i, 110], [/proxy|vpn/i, 60],
   ]],
-  ['quota_rate_limit', [[/\b429\b|too many requests/i, 130], [/rate limit|rate_limit|rate-limit/i, 120], [/quota|usage limit|limit exceeded/i, 110]]],
+  ['quota_rate_limit', [
+    [/\b429\b|too many requests/i, 130],
+    [/rate limit|rate_limit|rate-limit/i, 120],
+    [/\bserverOverloaded\b|\bserver_overloaded\b|\bat capacity\b|\boverloaded(?:_error)?\b/i, 115],
+    [/quota|usage limit|limit exceeded/i, 110],
+  ]],
   ['workspace_setup', [
     [/missing repo|repository [^\n]{0,120}not found|not a git repository/i, 120], [/missing dependency|module not found|command not found/i, 120],
     [/unsupported environment|config [^\n]{0,120}missing|enoent/i, 80],
@@ -578,7 +608,7 @@ interface Read {
 const USAGE_AGENT_NAMES: Record<string, string> = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity' };
 const usageAgentName = (provider: Agent): string => USAGE_AGENT_NAMES[provider] ?? capitalised(provider);
 const unreachableUsageMessage = (provider: Agent): string => `Couldn't reach ${usageAgentName(provider)}'s usage.`;
-const USAGE_TRANSPORT_ERROR = /error sending request|fetch failed|network|econnrefused|econnreset|enotfound|enetunreach|etimedout|getaddrinfo|timed?\s*out|\babort(?:ed)?\b|\bproxy\b|\b5\d\d\b|deadline_exceeded|\bunavailable\b/i;
+const USAGE_TRANSPORT_ERROR = /error sending request|fetch failed|network|econnrefused|econnreset|enotfound|enetunreach|etimedout|getaddrinfo|timed?\s*out|\babort(?:ed)?\b|\bproxy\b|\b5\d\d\b|deadline_exceeded|\bunavailable\b|\bserverOverloaded\b|\bserver_overloaded\b|\bat capacity\b|\boverloaded(?:_error)?\b/i;
 const USAGE_ACCOUNT_REFUSAL = /\bnot available for this account\b|only available for chatgpt|chatgpt account required|requires a chatgpt|\bno subscription\b|\bnot eligible\b|\bunauthenticated\b|\bunauthorized\b|\bauthentication required\b|\bnot logged in\b|\bsign in\b|\blogin required\b|\breauthenticate\b|\bpermission_denied\b|\b401\b|\b403\b/i;
 function usageFailure(provider: Agent, raw: string, account = false): Pick<Read, 'reason' | 'errorKind' | 'detail'> {
   const detail = raw.trim();
@@ -785,8 +815,9 @@ async function readUsage(provider: NativeAgent, bin: string | null, workspace: s
   if (provider === 'claude') {
     const { query } = await import('@anthropic-ai/claude-agent-sdk');
     const controller = new AbortController();
-    const stream = query({ prompt: silentPrompt(controller), options: { cwd: workspace, pathToClaudeCodeExecutable: bin, ...PROBE, abortController: controller } });
-    const timeout = setTimeout(() => controller.abort(), 10_000);
+    let timedOut = false;
+    const stream = query({ prompt: silentPrompt(controller), options: { cwd: workspace, pathToClaudeCodeExecutable: bin, ...PROBE, env: cleanClaudeEnv(), abortController: controller } });
+    const timeout = setTimeout(() => { timedOut = true; controller.abort(); }, 10_000);
     try {
       // Claude Code's report of its credential comes with its initialize reply, with no prompt sent (`sdk.d.ts:4809-4820`).
       // Only three fields are kept; e-mail and organization are dropped.
@@ -823,6 +854,8 @@ async function readUsage(provider: NativeAgent, bin: string | null, workspace: s
         offPlan,
         ...(makerOn ? { plan: makerOn } : {}),
       };
+    } catch (error) {
+      throw timedOut ? await withTccTimeoutHint(error, workspace) : error;
     } finally {
       clearTimeout(timeout);
       controller.abort();
@@ -926,13 +959,16 @@ export function claudeCommandsIn(workspace: string, bin: string | null = resolve
     const { query } = await import('@anthropic-ai/claude-agent-sdk');
     const { claudeCommands } = await import('./claude.ts');
     const controller = new AbortController();
+    let timedOut = false;
     const stream = query({ prompt: silentPrompt(controller), options: {
       cwd: workspace, pathToClaudeCodeExecutable: bin, settingSources: ['user', 'project', 'local'], settings: { disableAllHooks: true },
-      mcpServers: {}, strictMcpConfig: true, abortController: controller,
+      mcpServers: {}, strictMcpConfig: true, env: cleanClaudeEnv(), abortController: controller,
     } });
-    const timeout = setTimeout(() => controller.abort(), 6000);
+    const timeout = setTimeout(() => { timedOut = true; controller.abort(); }, 6000);
     try {
       return claudeCommands(await stream.supportedCommands(), []);
+    } catch (error) {
+      throw timedOut ? await withTccTimeoutHint(error, workspace) : error;
     } finally {
       clearTimeout(timeout);
       controller.abort();
@@ -1028,8 +1064,9 @@ async function readModels(provider: NativeAgent, bin: string | null, workspace: 
   if (provider === 'claude') {
     const { query } = await import('@anthropic-ai/claude-agent-sdk');
     const controller = new AbortController();
-    const stream = query({ prompt: silentPrompt(controller), options: { cwd: workspace, pathToClaudeCodeExecutable: bin, ...PROBE, abortController: controller } });
-    const timeout = setTimeout(() => controller.abort(), 6000);
+    let timedOut = false;
+    const stream = query({ prompt: silentPrompt(controller), options: { cwd: workspace, pathToClaudeCodeExecutable: bin, ...PROBE, env: cleanClaudeEnv(), abortController: controller } });
+    const timeout = setTimeout(() => { timedOut = true; controller.abort(); }, 6000);
     try {
       const models = await stream.supportedModels();
       const unserved = unmappedTiers();
@@ -1037,6 +1074,8 @@ async function readModels(provider: NativeAgent, bin: string | null, workspace: 
         models: models.filter(model => !unserved.has(model.value.replace(/\[1m\]$/i, '').toLowerCase())).map(model => ({ ...model, id: model.value, model: model.value })),
         source: 'provider', manualSelection: true,
       };
+    } catch (error) {
+      throw timedOut ? await withTccTimeoutHint(error, workspace) : error;
     } finally {
       clearTimeout(timeout);
       controller.abort();
@@ -1049,7 +1088,21 @@ async function readModels(provider: NativeAgent, bin: string | null, workspace: 
   let version: string | null;
   try {
     await client.initialize();
-    read = await client.request<{ data: unknown[]; nextCursor?: string | null }>('model/list', { limit: 100, includeHidden: false });
+    const codexModels: unknown[] = [];
+    const seenCursors = new Set<string>();
+    let cursor: string | null | undefined;
+    for (let pageIndex = 0; pageIndex < 50; pageIndex += 1) {
+      const page = await client.request<{ data?: unknown[]; nextCursor?: string | null }>(
+        'model/list',
+        { limit: 100, includeHidden: false, ...(cursor ? { cursor } : {}) },
+      );
+      if (Array.isArray(page?.data)) codexModels.push(...page.data);
+      const next = typeof page?.nextCursor === 'string' && page.nextCursor ? page.nextCursor : null;
+      cursor = next;
+      if (!next || seenCursors.has(next)) break;
+      seenCursors.add(next);
+    }
+    read = { data: codexModels, nextCursor: cursor ?? null };
     ({ config = {} } = await client.request<{ config?: Record<string, unknown> }>('config/read', { includeLayers: false, cwd: workspace }));
     // Codex's version, as its own user agent gives it ("poly/0.174.0 (Mac OS …)"), for a gateway's catalogue.
     version = /^[^/\s]+\/(\d+\.\d+\.\d+)/.exec(codexConfigUserAgent(client))?.[1] ?? null;
@@ -1113,12 +1166,16 @@ async function readFetchedList(gateway: { id: string; name: string; url: string 
       const rows: Record<string, unknown>[] = [];
       try {
         await client.initialize();
+        const seenCursors = new Set<string>();
         let cursor: string | null | undefined;
-        do {
-          const page = await client.request<{ data: Record<string, unknown>[]; nextCursor?: string | null }>('model/list', { limit: 100, includeHidden: false, ...(cursor ? { cursor } : {}) });
-          rows.push(...page.data);
-          cursor = page.nextCursor;
-        } while (cursor);
+        for (let pageIndex = 0; pageIndex < 50; pageIndex += 1) {
+          const page = await client.request<{ data?: Record<string, unknown>[]; nextCursor?: string | null }>('model/list', { limit: 100, includeHidden: false, ...(cursor ? { cursor } : {}) });
+          if (Array.isArray(page?.data)) rows.push(...page.data);
+          const next = typeof page?.nextCursor === 'string' && page.nextCursor ? page.nextCursor : null;
+          cursor = next;
+          if (!next || seenCursors.has(next)) break;
+          seenCursors.add(next);
+        }
       } finally {
         client.close();
       }

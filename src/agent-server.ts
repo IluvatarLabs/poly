@@ -36,8 +36,8 @@ const OPENCODE: Cli = { name: 'OpenCode', variable: 'OPENCODE_SERVER_PASSWORD', 
 const KILO: Cli = { name: 'Kilo', variable: 'KILO_SERVER_PASSWORD', minimum: '7.3.2' };
 /** Never given a password (above), so in neither map: only its `initialize` names it. */
 const MIMO: Cli = { name: 'MiMo Code', variable: 'MIMOCODE_SERVER_PASSWORD', minimum: '' };
-/** By Poly's agent id and by a program's name. `kilocode` is `@kilocode/cli`'s second name for `kilo`. */
-const PROGRAMS = new Map([['opencode', OPENCODE], ['kilo', KILO], ['kilocode', KILO]]);
+/** By Poly's agent id and by a program's name. `opencode2` is OpenCode 2's fallback command; `kilocode` is `@kilocode/cli`'s second name for `kilo`. */
+const PROGRAMS = new Map([['opencode', OPENCODE], ['opencode2', OPENCODE], ['kilo', KILO], ['kilocode', KILO]]);
 /** By the npm package a launcher runs (`npx -y opencode-ai acp`, `bunx`, `pnpm dlx`, `npx @kilocode/cli acp`). */
 const PACKAGES = new Map([['opencode-ai', OPENCODE], ['@kilocode/cli', KILO]]);
 
@@ -95,7 +95,7 @@ function reportOf(info: unknown, said: Cli | null): ServerAuth | null {
   const { name, version } = (info && typeof info === 'object' ? info : {}) as { name?: unknown; version?: unknown };
   if (typeof name !== 'string' || typeof version !== 'string') return null;
   const own = name.trim().toLowerCase();
-  const cli = own === 'kilo' ? KILO : own === 'opencode' ? (said === KILO ? KILO : OPENCODE) : own === 'mimocode' ? MIMO : null;
+  const cli = own === 'kilo' ? KILO : (own === 'opencode' || own === 'opencode2') ? (said === KILO ? KILO : OPENCODE) : own === 'mimocode' ? MIMO : null;
   const have = /^v?(\d+)\.(\d+)\.(\d+)(-\S+)?$/.exec(version.trim());
   if (!cli || !have || have.slice(1, 4).every(part => Number(part) === 0)) return null;
   return { name: cli.name, version: version.trim(), minimum: cli.minimum, on: Boolean(cli.minimum) && atLeast(have, cli.minimum) };

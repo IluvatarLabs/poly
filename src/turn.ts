@@ -10,7 +10,7 @@ import path from 'node:path';
 import { acpContext, contextReading } from './context-state.ts';
 import { checkRelative } from '../server/explorer.ts';
 import type {
-  Agent, CacheReading, ErrorCategory, FileChange, LiveTurn, OwnSettings, PlanStep, RecordBody, ReplyQuestion, ReviewFinding, Spend, StepKind, TurnErrorDetail,
+  Agent, CacheReading, ErrorCategory, FileChange, LiveTurn, OwnSettings, PlanProgress, PlanStep, RecordBody, ReplyQuestion, ReviewFinding, Spend, StepKind, TurnErrorDetail,
   TurnStatus, Usage,
 } from './contract.ts';
 import { claudeWindow, classifyError, diagnose } from './providers.ts';
@@ -38,10 +38,26 @@ function keepClaudePatch(turn: Turn, cwd: string, agent: Agent, event: ProviderE
 // deduplicated with counts), avoiding log bloat when user hooks fire frequently on every turn.
 type ConversationHookRun = import('./contract.ts').ConversationHookRun;
 const conversationHooks = new WeakMap<Turn, { agent: Agent; runs: ConversationHookRun[] }>();
-// `_written`: the record is written at the turn's end (`finishConversationPatch`), not here.
+// `_written`: completed hook runs are persisted at turn end (`finishConversationPatch`), while running hooks live on
+// `turn.live.hooks` and update in place on completion without duplicating persisted entries.
 function keepConversationHook(turn: Turn, agent: Agent, event: ProviderEvent, _written?: (body: RecordBody) => void): boolean {
   if (event.type !== 'conversation.hook' || !event.hook) return false;
-  const { event: name, name: handler, status, source, output } = event.hook;
+  const hook = event.hook;
+  const current = turn.live.hooks ?? [];
+  const at = current.findIndex(item => item.id === hook.id);
+  if (hook.status === 'running') {
+    const next = [...current];
+    if (at >= 0) next[at] = { ...hook };
+    else next.push({ ...hook });
+    turn.live.hooks = next;
+    return true;
+  }
+  if (at >= 0) {
+    const next = [...current];
+    next[at] = { ...hook };
+    turn.live.hooks = next;
+  }
+  const { event: name, name: handler, status, source, output } = hook;
   const run: ConversationHookRun = { event: name, name: handler, status, ...(source ? { source } : {}), ...(output ? { output } : {}) };
   const held = conversationHooks.get(turn) ?? { agent, runs: [] };
   const same = held.runs.find(item => item.event === run.event && item.name === run.name && item.status === run.status && item.source === run.source && item.output === run.output);
@@ -494,6 +510,39 @@ export const resultText = (content: unknown): string => {
   return JSON.stringify(content ?? '');
 };
 
+/** Maximum characters kept for the current task label on compact progress summaries (`planProgressOf`). */
+const PLAN_CURRENT_MAX = 80;
+function trimPlanCurrent(text: unknown): string | null {
+  if (typeof text !== 'string') return null;
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (!clean) return null;
+  return clean.length > PLAN_CURRENT_MAX ? `${clean.slice(0, PLAN_CURRENT_MAX - 1).trimEnd()}…` : clean;
+}
+
+/**
+ * Compact progress summary of an active/unfinished task list (`PlanStep[]`), for sidebar rows and ⌘K.
+ * Returns `null` when there are no steps or every step is already `done`.
+ */
+export function planProgressOf(plan: readonly PlanStep[] | null | undefined): PlanProgress | null {
+  if (!Array.isArray(plan) || !plan.length) return null;
+  const total = plan.length;
+  let done = 0;
+  let active: string | null = null;
+  let pending: string | null = null;
+  for (const step of plan) {
+    if (!step) continue;
+    if (step.status === 'done') {
+      done += 1;
+    } else if (step.status === 'active') {
+      if (active === null) active = trimPlanCurrent(step.text);
+    } else if (pending === null) {
+      pending = trimPlanCurrent(step.text);
+    }
+  }
+  if (done >= total) return null;
+  return { done, total, current: active ?? pending };
+}
+
 /** Error recorded when Poly stops while a turn is running (written on shutdown or on next startup for unfinished turns). */
 export const POLY_STOPPED: { category: ErrorCategory; message: string } = { category: 'restart', message: 'Poly stopped while this turn ran.' };
 
@@ -704,6 +753,7 @@ export class Turn {
       text: String(step.text).trim(),
       status: step.status === 'done' || step.status === 'active' ? step.status : 'pending',
     }));
+    this.live.plan = plan.some(step => step.status !== 'done') ? plan : null;
     this.o.append({
       type: 'step', id: randomUUID(), turn: this.o.id, agent: this.o.agent, kind: 'plan', title: 'plan', input: { steps: plan },
       output: null, status: 'ok', exitCode: null, files: [],

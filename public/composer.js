@@ -418,6 +418,25 @@ export function createIntake(view, { items, setItems, strip, form, dropHint, ins
         const image = make('img');
         image.src = item.url;
         image.alt = item.name;
+        const show = () => {
+          const preview = make('img', 'attachment-preview-img');
+          preview.src = item.url;
+          preview.alt = item.name;
+          const meta = make('p', 'attachment-preview-meta', item.path || item.name || '');
+          const updateMeta = () => {
+            if (!preview.naturalWidth || !preview.naturalHeight) return;
+            const dims = `${preview.naturalWidth} × ${preview.naturalHeight}`;
+            meta.textContent = item.path && item.path !== item.name ? `${dims} · ${item.path}` : dims;
+          };
+          preview.addEventListener('load', updateMeta);
+          if (preview.complete) updateMeta();
+          const body = make('div', 'attachment-preview');
+          body.append(preview, meta);
+          shell.dialog({ title: item.name || 'Image preview', body, submit: 'Done', cancel: null, className: 'dialog-wide' });
+        };
+        Object.assign(image, { tabIndex: 0, onclick: show, onkeydown: event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); show(); } } });
+        image.setAttribute('role', 'button');
+        image.setAttribute('aria-label', `Preview ${item.name || 'image'}`);
         box.append(image);
       } else if (typeof item.text === 'string') {
         // A long-paste chip renders like a file tile and opens its full text on click.

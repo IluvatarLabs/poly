@@ -14,14 +14,14 @@
 .wb-preview-editing { display: flex; }
 .wb-preview-editing > .cm-editor, .wb-preview-editing > .wb-markdown { flex: 1 1 50%; min-width: 0; width: 50%; }
 .wb-preview-editing > .wb-markdown { border-left: 1px solid var(--border); }
-.wb-blaming > .cm-editor, .wb-blaming > .wb-markdown, .wb-blaming > .wb-html, .wb-blaming > .wb-svg-stage, .wb-blaming > .wb-csv-wrap { display: none !important; }
+.wb-blaming > .cm-editor, .wb-blaming > .wb-markdown, .wb-blaming > .wb-html, .wb-blaming > .wb-html-preview, .wb-blaming > .wb-svg-stage, .wb-blaming > .wb-csv-wrap { display: none !important; }
 .wb-blame { border-collapse: collapse; width: 100%; font: var(--code-size)/1.5 var(--mono); }
 .wb-blame td { border-bottom: 1px solid var(--border); padding: 0 6px; }
 .wb-blame-who { color: var(--fg-muted); white-space: nowrap; }
 .wb-blame-text { white-space: pre; width: 100%; }
 .wb-media { display: block; width: 100%; max-height: 100%; }
-.wb-html { display: block; width: 100%; height: 100%; border: 0; background: white; }
-/* Placeholder for files exceeding the large-file confirmation limit: message and "Open Anyway" centred in the tab. */
+.wb-html, .wb-html-preview { display: block; width: 100%; height: 100%; border: 0; background: white; }
+/* Centred placeholder for file tab notices (non-text, oversized, decode/load failures) and their action button. */
 .wb-placeholder { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--space-3); height: 100%; padding: var(--space-6); text-align: center; }
 .wb-placeholder-words { margin: 0; max-width: 440px; color: var(--fg); font-size: var(--text-sm); overflow-wrap: anywhere; }
 .wb-tree, .wb-found { display: flex; flex-direction: column; }
@@ -78,10 +78,6 @@
 .wb-markdown > .find-bar { position: sticky; top: 0; z-index: 1; flex: none; }
 ::highlight(doc-find) { background-color: var(--search-match); }
 ::highlight(doc-find-current) { background-color: var(--search-match-current); color: var(--search-match-current-text); }
-/* A pinch zooms the image, a drag pans it once zoomed. */
-.wb-doc-body.wb-zoom { overflow: hidden; touch-action: none; }
-.wb-zoomed { cursor: grab; }
-.wb-zoomed.wb-dragging { cursor: grabbing; }
 .wb-doc-bar { display: flex; align-items: center; gap: 8px; flex: none; padding: 4px 12px 4px 20px; border-bottom: 1px solid var(--border); background: var(--bg-raised); }
 .wb-doc-bar[hidden] { display: none; }
 /* Hide a file tab's footer whenever explicitly hidden. */
@@ -146,7 +142,7 @@
 .wb-head-btn > .icon { flex: none; width: 14px; height: 14px; color: var(--fg-muted); }
 
 /* ---- SVG preview, CSV/TSV table, PDF zoom, and per-document zoom ----------------------------------------------------- */
-.wb-svg-stage { height: 100%; background: repeating-conic-gradient(var(--chip-bg) 0 25%, transparent 0 50%) 0 0 / 16px 16px; }
+.wb-doc-picture.wb-svg-stage { width: 100%; height: 100%; background: repeating-conic-gradient(var(--chip-bg) 0 25%, transparent 0 50%) 0 0 / 16px 16px; }
 .wb-csv-wrap { width: 100%; height: 100%; overflow: auto; background: var(--bg); }
 .wb-csv-note { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 12px; border-bottom: 1px solid var(--border); background: var(--bg-raised); color: var(--fg-muted); font-size: var(--text-sm); }
 .wb-csv-table { border-collapse: separate; border-spacing: 0; min-width: 100%; font-family: var(--mono); font-size: var(--text-sm); line-height: 1.5; color: var(--fg); }
@@ -157,12 +153,6 @@
 .wb-csv-table thead th.wb-csv-number { z-index: 2; background: var(--bg-raised); }
 .wb-pdf-stage { width: 100%; height: 100%; overflow: auto; background: var(--code-bg); }
 .wb-pdf-wrap { width: 100%; height: 100%; margin: 0 auto; }
-.wb-zoom-badge { font-variant-numeric: tabular-nums; }
-.wb-zoom-badge[hidden] { display: none; }
-/* A document's zoom at its foot's end: −, the level (a click resets it), +; the level keeps one width as it changes. */
-.wb-zoom-ctl { display: inline-flex; align-items: center; flex: none; gap: 2px; }
-.wb-zoom-ctl[hidden] { display: none; }
-.wb-zoom-ctl > .wb-zoom-badge { min-width: 52px; padding: 0 4px; text-align: center; }
 .wb-doc-body.wb-doc-zoomed .cm-editor.wb-md-live { font-size: var(--text-doc-body); }
 .wb-doc-body.wb-doc-zoomed .cm-editor.wb-md-live .cm-scroller { line-height: 1.54; }
 .wb-doc-body.wb-doc-zoomed .cm-editor.wb-md-live .wb-md-h1 { font-size: var(--text-doc-h1); }

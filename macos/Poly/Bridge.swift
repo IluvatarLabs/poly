@@ -142,6 +142,17 @@ final class Bridge: NSObject, WKURLSchemeHandler {
         if let id = asked.removeValue(forKey: key) { engine.cancel(id) }
     }
 
+    /// Read-only GET stream hook for `BrowserHost`'s isolated `poly-remote:` scheme handler, keeping `engine` private
+    /// to `Bridge` and guaranteeing no non-GET or body-carrying request passes through.
+    func readStream(path: String, range: String? = nil, _ receive: @escaping (Engine.Part) -> Void) -> Int? {
+        engine.stream(method: "GET", path: path, body: nil, range: range, receive)
+    }
+
+    /// Cancels an active `readStream` request when its browser tab or scheme task stops waiting.
+    func cancelStream(_ id: Int) {
+        engine.cancel(id)
+    }
+
     /// A refusal as the backup answers one: 403, with its words.
     private func refuse(_ task: any WKURLSchemeTask, _ url: URL, _ words: String) {
         let body = (try? JSONSerialization.data(withJSONObject: ["error": words])) ?? Data()
@@ -238,9 +249,16 @@ final class Bridge: NSObject, WKURLSchemeHandler {
                 browserEvent(["kind": "key", "id": browserView.tab, "key": zoomKey], answered: answered)
                 return
             }
-            // A command of the app's own (a menu item, the Dock's) acts in Poly's page, so the page takes the keys back from a
-            // browser tab's view that held them: what the command opens to type in (⌘K, a dialog) gets the typing.
-            if id != "browser.event" && id != "mac.update" {
+            // A command of the app's own (a menu item, the Dock's, or a foreground notification action) acts in Poly's
+            // page, so the page takes the keys back from a browser tab's view that held them: what the command opens to
+            // type in (⌘K, a dialog, an approval card) gets the typing. Background Deny stays non-focus-stealing.
+            var isBackgroundDeny = false
+            if id == "mac.notificationAction", let data = arg?.data(using: .utf8),
+                let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            {
+                isBackgroundDeny = payload["action"] as? String == "deny"
+            }
+            if !isBackgroundDeny && !["browser.event", "mac.update", "mac.whatsNew"].contains(id) {
                 window.makeFirstResponder(view)
             }
         }
@@ -259,6 +277,13 @@ final class Bridge: NSObject, WKURLSchemeHandler {
                 answered?(nil)
             }
         }
+    }
+
+    /// Restores keyboard focus to Poly's page web view (for example, when a foreground notification click or Allow
+    /// action reclaims focus from a split `BrowserPageView`).
+    func focusPage() {
+        guard let view else { return }
+        view.window?.makeFirstResponder(view)
     }
 
     /// A command that must reach the page however long it takes to load: now, or once it has.
@@ -352,6 +377,31 @@ final class Bridge: NSObject, WKURLSchemeHandler {
         func finish(_ value: Value?) {
             call?.resume(returning: value)
             call = nil
+        }
+    }
+
+    /// Waits just long enough for WebKit's async `localStorage` SQLite flush to finish when a composer draft was
+    /// written less than 600 ms ago; returns immediately when no page is loaded, idle, or the page does not answer.
+    func settleDraftStorage() async {
+        guard let view, loaded else { return }
+        let script =
+            "typeof window.__polyDraftWrittenAt === 'number' ? Math.max(0, performance.now() - window.__polyDraftWrittenAt) : null"
+        let once = Once<Double>()
+        let age: Double? = await withCheckedContinuation { call in
+            once.call = call
+            let timeout = Task {
+                try? await Task.sleep(for: .milliseconds(300))
+                once.finish(nil)
+            }
+            view.evaluateJavaScript(script) { value, _ in
+                timeout.cancel()
+                once.finish(value as? Double)
+            }
+        }
+        guard let age, age.isFinite, age < 600 else { return }
+        let waitMs = min(600, max(0, Int(ceil(600 - age))))
+        if waitMs > 0 {
+            try? await Task.sleep(for: .milliseconds(waitMs))
         }
     }
 

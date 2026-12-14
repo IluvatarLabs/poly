@@ -495,16 +495,24 @@ function createText(view, base = '', place = null) {
   // Open a file according to per-extension `file-viewers` overrides first, then Settings' "Open files in" (`open-files-in`).
   // Built-in modes (`''`, `'source'`, `'preview'`, `'live'`, `'split'`, `'browser'`, `'browser-external'`) delegate uniformly to
   // `openFile` (and explicit line jumps open in the text editor at that line).
+  const CANONICAL_EXT = { htm: 'html', markdown: 'md', mdx: 'md', tsv: 'csv' };
   const extOf = filePath => {
     const name = String(filePath || '').split('/').pop().toLowerCase();
     const dot = name.lastIndexOf('.');
     return dot > 0 ? name.slice(dot + 1) : '';
   };
-  const openPath = (path, line = null, other = null) => {
+  const viewerFor = filePath => {
     const viewers = poly.store.get('file-viewers', {});
-    const ext = extOf(path);
-    if (ext && viewers && typeof viewers === 'object' && !Array.isArray(viewers) && Object.hasOwn(viewers, ext)) {
-      const handler = viewers[ext];
+    if (!viewers || typeof viewers !== 'object' || Array.isArray(viewers)) return undefined;
+    const ext = extOf(filePath);
+    if (!ext) return undefined;
+    if (Object.hasOwn(viewers, ext)) return viewers[ext];
+    const canonical = CANONICAL_EXT[ext];
+    return canonical && Object.hasOwn(viewers, canonical) ? viewers[canonical] : undefined;
+  };
+  const openPath = (path, line = null, other = null) => {
+    const handler = viewerFor(path);
+    if (handler !== undefined) {
       if (!line && typeof handler === 'string' && handler.startsWith('external:')) {
         const app = handler.slice('external:'.length);
         const body = { target: 'editor', path, ...(app ? { app } : {}) };
@@ -1611,7 +1619,7 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
   const expandedPrompts = new Set();
   let nodes = new Map();
   let blocks = new Map();
-  function turnsOf(records) {
+  function turnsOf(records, chat = view.chat()) {
     const turns = new Map();
     const order = [];
     const turnOf = (id, agent) => {
@@ -1625,7 +1633,7 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
       return turn;
     };
     // Skip turns withdrawn by a rewind record along with all their messages, steps, answers, and end records.
-    const withdrawn = withdrawnTurns(records, view.chat());
+    const withdrawn = withdrawnTurns(records, chat);
     // The turn that wrote the latest task list, the only one the chat can hold over the box (`ChatState.plan`, which a
     // turn's start clears: `log-derive.ts`), marked `lastList` (`drawTurn`).
     let listed = null;
@@ -2018,6 +2026,48 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
   // Active turn steps in start order with stable DOM nodes: running sub-agents sit inline inside the turn fold alongside
   // regular steps (staying in place when completed and collapsing cleanly with the fold); the last non-sub-agent step
   // carries the shimmer highlight.
+  const HOOK_STATUS = { running: 'Running', completed: 'Completed', success: 'Completed', blocked: 'Blocked', failed: 'Failed', error: 'Failed', stopped: 'Stopped', cancelled: 'Stopped' };
+  // Active or recently completed hook run of the live turn: spinner while running, replaced in place on completion.
+  function liveHookLine(hook, opened, kept) {
+    const status = String(hook.status || 'unknown');
+    const running = status === 'running';
+    const failed = /^(blocked|failed|error)$/.test(status);
+    const eventLabel = hook.event ? hook.event[0].toUpperCase() + hook.event.slice(1) : 'Hook';
+    const output = String(hook.output || '').replace(/^(warning|feedback|error|stop): /gm, (_, kind) => `${{ warning: 'Message', feedback: 'Feedback', error: 'Error', stop: 'Stop reason' }[kind]}: `).trim();
+    const stateWord = HOOK_STATUS[status] || status;
+    const id = `hook:${hook.id}`;
+    const key = JSON.stringify([eventLabel, status, output]);
+    const old = kept.get(id);
+    if (old?.hook && old.key === key) return old;
+    const entry = make('div', `step step-hook${failed ? ' step-error' : ''}`);
+    const expandable = Boolean(output);
+    const line = make(expandable ? 'button' : 'div', 'step-line');
+    if (running) {
+      const spin = make('span', 'spinner');
+      spin.setAttribute('aria-hidden', 'true');
+      line.append(spin);
+    } else {
+      const glyph = svg(failed ? 'warning' : 'check');
+      glyph.classList.add('step-icon');
+      line.append(glyph);
+    }
+    line.append(make('span', 'step-verb', 'Hook'), make('span', 'step-detail', eventLabel), make('span', 'step-state', stateWord));
+    entry.append(line);
+    if (expandable) {
+      line.type = 'button';
+      const body = make('pre', 'step-output', output);
+      const open = opened.get(id) === true;
+      body.hidden = !open;
+      line.setAttribute('aria-expanded', String(open));
+      line.addEventListener('click', () => {
+        body.hidden = !body.hidden;
+        opened.set(id, !body.hidden);
+        line.setAttribute('aria-expanded', String(!body.hidden));
+      });
+      entry.append(body);
+    }
+    return { key, node: entry, hook: true };
+  }
   function liveStepLines(live) {
     const under = liveStepsOf(live);
     const shining = under.findLast(step => step.kind !== 'agent')?.id;
@@ -2028,6 +2078,13 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
       if (!line) continue;
       kept.set(step.id, line);
       lines.push({ id: step.id, node: line.node });
+    }
+    for (const hook of live?.hooks || []) {
+      if (!hook?.id) continue;
+      const id = `hook:${hook.id}`;
+      const line = liveHookLine(hook, opened, liveLines);
+      kept.set(id, line);
+      lines.push({ id, node: line.node });
     }
     liveLines = kept;
     return lines;
@@ -4175,15 +4232,16 @@ export function mount(poly) {
   poly.commands.register('openSideChat', { title: 'Open Side Chat', key: '⌥⌘S', enabled: sideAvailable, run: arg => view.openSide(arg?.agent || null, typeof arg === 'string' ? arg : arg?.from, null, arg?.where || null) });
   poly.commands.register('focusSideChat', { title: 'Focus Side Chat', enabled: () => Boolean(sideModule && poly.tabs.list().some(tab => tab.id.startsWith('side:'))),
     run: () => (sideModule ? sideModule.then(module => module.focusSideConversation(view)) : false) });
-  poly.commands.register('copyConversationMarkdown', {
-    title: 'Copy Chat as Markdown',
-    run: async () => {
-      const id = poly.state.chatId;
-      if (!id) return false;
-      await (await later()).copyMarkdown(view, id, turnsOf).catch(view.fail);
-      return true;
-    },
-  });
+  const exportChat = (action, full) => async arg => {
+    const id = typeof arg === 'string' && arg ? arg : poly.state.chatId;
+    if (!id) return false;
+    await (await later())[action](view, id, turnsOf, { full, stepView: steps.stepView }).catch(view.fail);
+    return true;
+  };
+  poly.commands.register('copyConversationMarkdown', { title: 'Copy Chat as Markdown', run: exportChat('copyMarkdown', false) });
+  poly.commands.register('downloadConversationMarkdown', { title: 'Download Chat as Markdown…', run: exportChat('downloadMarkdown', false) });
+  poly.commands.register('copyConversationTranscript', { title: 'Copy Full Transcript as Markdown', run: exportChat('copyMarkdown', true) });
+  poly.commands.register('downloadConversationTranscript', { title: 'Download Full Transcript as Markdown…', run: exportChat('downloadMarkdown', true) });
   // Open the checkpoint rewind timeline (also triggered by `/rewind`).
   poly.commands.register('chat.rewind', { title: 'Rewind…', enabled: () => Boolean(view.chat() && !view.chat().archived && view.chat().status !== 'running'),
     run: () => (here() && view.chat() ? rewinding().then(module => module.openTimeline(view)).catch(view.fail) : false) });

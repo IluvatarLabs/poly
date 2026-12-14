@@ -6,7 +6,7 @@
  *     - text: --fg and --fg-strong >= 4.5:1, and secondary text (--fg-muted, --fg-faint) >= 7:1, against --bg,
  *       --sidebar and --surface-raised; secondary text >= 4.5:1 on a selected row (--list-active); --link, --success,
  *       --warn and --danger >= 4.5:1; --accent >= 2.6:1 against --bg (preventing faint selection-color accents);
- *       Poly Dark's and Light's --syntax-* code colours >= 4.5:1 against --code-bg; each offered agent's --agent-* colour
+ *       every theme's --syntax-* code colours >= 4.5:1 against --code-bg; each offered agent's --agent-* colour
  *       square >= 3:1 against --bg, --sidebar and --surface-raised, with Increase contrast too, no two within 0.08 in OKLab;
  *     - lines, against --bg, --sidebar and --surface-raised: by default --border >= 1.15:1, --border-strong and
  *       --input-border >= 1.4:1, keeping dividers subtle without disappearing: 1.15 matches classic dark-theme hairlines
@@ -476,15 +476,20 @@ for (const [label, maps] of [['agent-colour', themeMaps], ['agent-colour-more', 
   }
 }
 
-// Poly Dark's and Light's code colours on their code blocks' ground (`chat.css` `.code-block`), each >= 4.5:1 as text is.
+// Every theme's code colours on its code blocks' ground (`chat.css` `.code-block`), each >= 4.5:1 as text is.
 const SYNTAX = ['text', 'keyword', 'string', 'comment', 'number', 'function', 'property'].map(name => `--syntax-${name}`);
-for (const id of ['poly-dark', 'poly-light']) for (const token of SYNTAX) {
+for (const id of EXPECTED_THEMES) {
   const tokens = themeMaps.get(id);
-  const [fgVal, bgVal] = [resolveVar(token, tokens), resolveVar('--code-bg', tokens)];
-  const ratio = fgVal && bgVal ? contrastRatio(fgVal, bgVal) : null;
-  checkedPairs += 1;
-  if (ratio === null) errors.push(`[syntax] ${id}: could not read ${token} (${fgVal}) on --code-bg (${bgVal})`);
-  else if (ratio < 4.5) errors.push(`[syntax] ${id}: ${token} (${fgVal}) on --code-bg (${bgVal}) = ${ratio.toFixed(2)}:1 (min 4.5:1)`);
+  if (!tokens) continue;
+  const bgVal = resolveColor('var(--code-bg)', tokens) ?? resolveVar('--code-bg', tokens)
+    ?? resolveColor('var(--bg)', tokens) ?? resolveVar('--bg', tokens);
+  for (const token of SYNTAX) {
+    const fgVal = resolveColor(`var(${token})`, tokens) ?? resolveVar(token, tokens);
+    const ratio = fgVal && bgVal ? contrastRatio(fgVal, bgVal) : null;
+    checkedPairs += 1;
+    if (ratio === null) errors.push(`[syntax] ${id}: could not read ${token} (${fgVal}) on --code-bg (${bgVal})`);
+    else if (ratio < 4.5) errors.push(`[syntax] ${id}: ${token} (${fgVal}) on --code-bg (${bgVal}) = ${ratio.toFixed(2)}:1 (min 4.5:1)`);
+  }
 }
 
 // Increase contrast over the Colors dialog's Contrast (`theme.js` `MORE_FLOOR`): a person's own lines are drawn at the
@@ -705,7 +710,7 @@ if (errors.length > 0) {
 }
 
 console.log(
-  `check:tokens OK: ${EXPECTED_THEMES.length} themes' tokens (${checkedPairs} pairs: text >= 4.5:1, secondary text >= 7:1, accent >= 2.6:1, lines >= 1.15:1 and 1.4:1, with Increase contrast >= 1.5:1 and 2:1); `
+  `check:tokens OK: ${EXPECTED_THEMES.length} themes' tokens (${checkedPairs} pairs: text >= 4.5:1, secondary text >= 7:1, syntax >= 4.5:1, accent >= 2.6:1, lines >= 1.15:1 and 1.4:1, with Increase contrast >= 1.5:1 and 2:1); `
   + `${EXPECTED_THEMES.length} theme cards with their three colours (--card-accent on --card-bg >= 4.5:1); Increase contrast's floor over Colors' Contrast on every theme; ${offeredAgents.length} agents' colours and the unknown agent's square >= 3:1 on every ground and ${agentPairs} pairs >= 0.08 apart; ${cssFiles.length} sheets' braces balanced; `
   + `${sizesChecked} font sizes written in ${cssFiles.length} sheets and ${jsFiles.length} scripts >= 12px or a token; ${captionRules} 12 px selectors, each on a caption; ${pendingSeen.size} pending 12 px exceptions. The page as drawn is not checked.`,
 );

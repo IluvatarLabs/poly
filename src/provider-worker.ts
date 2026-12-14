@@ -23,6 +23,8 @@ function autonomousEnded(failure: Error | null): void {
   send({ type: 'turn-end', self, failure: failure ? reported(failure) : null });
 }
 let started = false;
+/** Which agent this worker runs, set on `start`. */
+let provider = '';
 /** A turn is running: from `start`, `turn` or the agent's own start until the adapter says it is over. */
 let active = false;
 /** The running turn was started by the agent itself, and no prompt of Poly's has joined it. */
@@ -327,14 +329,38 @@ process.on('message', async (message: ParentMessage) => {
     case 'turn': {
       // The engine gives a turn only to a process that has reported the end of its last one. A turn the agent started by
       // itself in the same moment is the user's from now on: the prompt joins it as a note.
-      self = false;
+      const wasSelf = self;
+      const acpTakeover = wasSelf && Boolean(next) && provider !== 'claude' && provider !== 'codex';
       if (active) {
-        // Its message's record is the turn's, written already: the id is the worker's own, no `taken` the engine holds names
-        // it, and the adapter never withdraws it (`joined`).
+        // For Claude and Codex, clear `self` before awaiting `note()` so an in-flight turn-end closes the user's turn.
+        // For ACP autonomous turns that support fallback takeover, keep `self = true` during `note()` so any mid-steer
+        // `autonomousEnded` still emits `self: true` (ignored by `engine.ts`) while the takeover runs cleanly.
+        if (!acpTakeover) self = false;
+        // Its message's record is the turn's, written already: the id is the worker's own, no `taken` the engine holds
+        // names it, and the adapter never withdraws it (`joined`).
         const error = await note(String(message.turn.prompt), randomUUID(), true, message.turn.images ?? []);
-        if (error) send({ type: 'failure', ...reported(new Error(error)) });
+        if (!error) {
+          self = false;
+          if (acpTakeover && !active) send({ type: 'turn-end', self: false, failure: null });
+          return;
+        }
+        // For an ACP agent whose autonomous turn cannot be steered (no `_session/steering`, or already finished and only
+        // settling), hand the user's turn directly to the waiting adapter loop instead of dropping or failing it.
+        if (acpTakeover && next) {
+          const resolve = next;
+          next = null;
+          active = true;
+          self = false;
+          cancelled = false;
+          release();
+          resolve(message.turn);
+          return;
+        }
+        self = false;
+        send({ type: 'failure', ...reported(new Error(error)) });
         return;
       }
+      self = false;
       const resolve = next;
       if (!resolve) return;
       next = null;
@@ -353,6 +379,7 @@ process.on('message', async (message: ParentMessage) => {
     case 'start':
       if (started) return;
       started = true;
+      provider = message.config.provider;
       active = true;
       await runProcess(message.config);
   }

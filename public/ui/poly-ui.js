@@ -441,7 +441,10 @@ var Ce = {
 		screenRecording: null
 	},
 	startedAt: null,
-	updatedAt: null
+	updatedAt: null,
+	takeover: !1,
+	takenOver: !1,
+	killed: !1
 }, we = /\b(auth|sign[\s-]?in|log[\s-]?in|mfa|2fa|otp|captcha|payment|checkout|password|kill|esc)\b/i;
 function Te(e) {
 	return e.takenOver === !0 || e.takeover === !0 ? !0 : !e.paused || !e.pauseReason ? !1 : /\b(take\s*over|takeover|human|manual)\b/i.test(e.pauseReason);
@@ -453,9 +456,12 @@ function Ee(e, t) {
 	} : e.permissions;
 	return {
 		...Ce,
-		...e,
 		...t,
-		permissions: r
+		permissions: r,
+		takenOver: t.takenOver === !0,
+		takeover: t.takeover === !0,
+		killed: t.killed === !0,
+		available: t.available
 	};
 }
 function De(e) {
@@ -580,7 +586,7 @@ function ke({ api: e, host: t }) {
 		_,
 		n.active
 	]);
-	let v = Te(n), b = !n.active && (n.killed === !0 || n.paused), x = n.active ? v ? "takeover" : n.paused ? "paused" : "active" : b ? "stopped" : "idle", S = x === "active" ? "Active" : x === "takeover" ? "Human takeover" : x === "paused" ? "Paused" : x === "stopped" ? "Stopped" : "Idle", C = n.target || i?.target || null, w = n.lastAction || i?.action || null, T = De(i), E = u && n.permissions.accessibility === !1, D = u && n.permissions.screenRecording === !1, O = E || D, k = (e, t, r) => {
+	let v = Te(n), b = n.available !== !1 && !n.active && (n.killed === !0 || n.paused), x = n.active ? v ? "takeover" : n.paused ? "paused" : "active" : b ? "stopped" : "idle", S = x === "active" ? "Active" : x === "takeover" ? "Human takeover" : x === "paused" ? "Paused" : x === "stopped" ? "Stopped" : "Idle", C = n.target || i?.target || null, w = n.lastAction || i?.action || null, T = De(i), E = u && n.permissions.accessibility === !1, D = u && n.permissions.screenRecording === !1, O = E || D, k = (e, t, r) => {
 		let i = n.permissions[e];
 		return typeof i == "boolean" ? /* @__PURE__ */ Z("div", {
 			class: "poly-cua-perm-card",
@@ -804,12 +810,15 @@ function ke({ api: e, host: t }) {
 						}),
 						/* @__PURE__ */ Z("h2", {
 							class: "poly-cua-empty-title",
-							children: n.active ? "Waiting for live preview…" : "No active CUA session"
+							children: !A && b ? !n.killed && n.paused ? "Computer use paused" : "Computer use stopped" : n.active ? "Waiting for live preview…" : "No active CUA session"
 						}),
-						!n.active && A && /* @__PURE__ */ Z("p", {
+						!A && b ? /* @__PURE__ */ Z("p", {
+							class: "poly-cua-empty-desc",
+							children: "Click Resume Agent to allow actions again."
+						}) : !n.active && A ? /* @__PURE__ */ Z("p", {
 							class: "poly-cua-empty-desc",
 							children: "Turn on computer use in Settings › General."
-						}),
+						}) : null,
 						/* @__PURE__ */ Z("button", {
 							type: "button",
 							class: "btn",

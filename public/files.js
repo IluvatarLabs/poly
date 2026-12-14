@@ -28,13 +28,14 @@ export function otherFolders(poly, folder) {
 // showing the tab, opening a file, ⌘P, Find in files, or restoring a chat with open file tabs. Until then the panel
 // lists the tab, as `checks.js` lists Checks, and every shortcut is registered.
 let implementation = null;
+let loadedModule = null;
 function load() {
   implementation ||= Promise.all([import('./final-files/pane.js'), new Promise((resolve, reject) => {
     const sheet = Object.assign(document.createElement('link'), { rel: 'stylesheet', href: './final-files/files.css' });
     sheet.addEventListener('load', resolve);
     sheet.addEventListener('error', () => { sheet.remove(); reject(new Error('Files could not load its style sheet.')); });
     document.head.append(sheet);
-  })]).then(([module]) => module).catch(error => { implementation = null; throw error; });
+  })]).then(([module]) => { loadedModule = module; return module; }).catch(error => { implementation = null; throw error; });
   return implementation;
 }
 
@@ -123,7 +124,7 @@ export function files(poly, kit) {
   kit.on('route', () => {
     const key = kit.scope()?.key;
     // Files' code arrives where the chat on screen has file tabs to bring back, or untitled documents kept for it.
-    if (!pane && key && ((poly.store.get(`workbench.files.${key}`, []) || []).length || poly.store.keys(untitledKey(key, '')).length)) open().catch(say);
+    if (!pane && key && ((poly.store.get(`workbench.files.${key}`, []) || []).length || poly.store.keys(untitledKey(key, '')).length || loadedModule?.hasKept?.(key))) open().catch(say);
   });
   panel().add({ id: 'files', title: 'Files', order: 10, command: 'view.files', closable: false, mount: el => { open().then(files => files.mount(el)).catch(say); } });
   savers.add({

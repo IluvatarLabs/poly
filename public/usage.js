@@ -52,9 +52,37 @@ export function reported(chat, agent, connection = null) {
   const cost = !plan && state.spend?.cost && Number(state.spend.cost.amount) > 0 ? money(state.spend.cost) : null;
   return left !== null || plan || cost ? { left, figures: figures || '', plan, cost } : null;
 }
-// The one bar: what is left, in the level's colour (`.usage-bar`, styles.css).
-export const usageBar = window => el('span', { class: 'usage-bar', dataset: { level: level(window) }, role: 'img', 'aria-label': leftText(window) },
-  known(window) ? el('i', { style: { width: `${left(window)}%` } }) : null);
+// Duration of a quota window in ms from its label/name, or null when unknown.
+function windowDurationMs(window) {
+  const label = String(window?.label || window?.name || '');
+  if (!label) return null;
+  if (/\b(?:5[\s-]*(?:h|hrs?|hours?)|five_hour)\b/i.test(label)) return 5 * 60 * 60_000;
+  if (/\b(?:daily|24[\s-]*(?:h|hrs?|hours?)|1[\s-]*(?:d|day))\b/i.test(label)) return 24 * 60 * 60_000;
+  if (/\b(?:weekly|7[\s-]*(?:d|days?)|seven_day)\b/i.test(label)) return 7 * 24 * 60 * 60_000;
+  if (/\b(?:monthly|30[\s-]*(?:d|days?))\b/i.test(label)) return 30 * 24 * 60 * 60_000;
+  if (/\b(?:annual|yearly|365[\s-]*(?:d|days?))\b/i.test(label)) return 365 * 24 * 60 * 60_000;
+  return null;
+}
+// Steady-pace mark along the remaining-quota bar: percent of the window remaining before reset (matching the bar's
+// left-to-right remaining fill so fill past the mark means under pace and short of it means burning faster than pace).
+function paceLeft(window) {
+  if (!known(window) || !window?.resetsAt) return null;
+  const duration = windowDurationMs(window);
+  if (!duration) return null;
+  const resetMs = Date.parse(window.resetsAt);
+  if (!Number.isFinite(resetMs)) return null;
+  const remaining = resetMs - Date.now();
+  if (remaining <= 0 || remaining >= duration) return null;
+  const pct = Math.round((remaining / duration) * 100);
+  return pct > 1 && pct < 99 ? pct : null;
+}
+// The one bar: what is left, in the level's colour, with a subtle steady-pace tick when window duration is known (`.usage-bar`, styles.css).
+export const usageBar = window => {
+  const pace = paceLeft(window);
+  return el('span', { class: 'usage-bar', dataset: { level: level(window) }, role: 'img', 'aria-label': leftText(window) },
+    known(window) ? el('i', { style: { width: `${left(window)}%` } }) : null,
+    pace !== null ? el('b', { class: 'usage-pace', 'aria-hidden': 'true', style: { left: `${pace}%` } }) : null);
+};
 // The window with the most used, or null for none.
 export const tightest = windows => (windows || []).filter(known)
   .reduce((most, window) => (!most || window.used > most.used ? window : most), null);

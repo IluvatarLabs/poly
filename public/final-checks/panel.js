@@ -125,15 +125,29 @@ function mergeOf(pr, checks, host) {
   return { merge: reason === null, reason, auto, conflicts };
 }
 // Merge action spec with confirmation prompt and head SHA so the host rejects stale merges (`PrAction.head`).
-const mergeSpec = (pr, method, host) => ({
-  action: 'merge', number: pr.number, url: pr.url, method, head: pr.head,
-  ask: method === 'rebase'
-    ? { title: `Rebase and merge ${named(host, pr.number)}?`, body: `This will update the ${host.noun} on ${host.name}.`, confirm: 'Rebase and merge' }
-    : method === 'squash'
-    ? { title: `Squash and merge ${named(host, pr.number)}?`, body: `This will update the ${host.noun} on ${host.name}.`, confirm: 'Squash and merge' }
-    : { title: `Merge ${named(host, pr.number)} with a merge commit?`, body: `This will update the ${host.noun} on ${host.name}.`, confirm: 'Create merge commit' },
-  done: `${capital(host.noun)} merged`,
-});
+// Names any failing or still-running checks in the confirmation body so the user sees them before confirming.
+function mergeSpec(pr, method, host, checks = []) {
+  const failing = checks.filter(broken).length;
+  const pending = checks.filter(check => check.bucket === 'pending').length;
+  const warning = failing && pending
+    ? `${failing} ${failing === 1 ? 'check is' : 'checks are'} failing and ${pending} ${pending === 1 ? 'is' : 'are'} still running.`
+    : failing
+    ? `${failing} ${failing === 1 ? 'check is' : 'checks are'} failing.`
+    : pending
+    ? `${pending} ${pending === 1 ? 'check is' : 'checks are'} still running.`
+    : '';
+  const base = `This will update the ${host.noun} on ${host.name}.`;
+  const body = warning ? `${warning} ${base}` : base;
+  return {
+    action: 'merge', number: pr.number, url: pr.url, method, head: pr.head,
+    ask: method === 'rebase'
+      ? { title: `Rebase and merge ${named(host, pr.number)}?`, body, confirm: 'Rebase and merge' }
+      : method === 'squash'
+      ? { title: `Squash and merge ${named(host, pr.number)}?`, body, confirm: 'Squash and merge' }
+      : { title: `Merge ${named(host, pr.number)} with a merge commit?`, body, confirm: 'Create merge commit' },
+    done: `${capital(host.noun)} merged`,
+  };
+}
 // Close and Reopen action specs with confirmation prompts.
 const closeSpec = (pr, host) => ({ action: 'close', number: pr.number, url: pr.url, ask: { title: `Close ${named(host, pr.number)}?`, body: `This will close the ${host.noun}.`, confirm: 'Close', danger: true }, done: `${capital(host.noun)} closed` });
 const reopenSpec = (pr, host) => ({ action: 'reopen', number: pr.number, url: pr.url, ask: { title: `Reopen ${named(host, pr.number)}?`, body: `This will reopen the ${host.noun}.`, confirm: 'Reopen' }, done: `${capital(host.noun)} reopened` });
@@ -421,12 +435,12 @@ export function checks(poly, kit, host, repos = new Map()) {
       // Merge (disabled with the reason when neither is available).
       if (!merging.merge && auto) first = actButton(merging.auto, 'btn btn-primary', auto);
       else {
-        first = actButton(acting === 'merge' ? 'Merging…' : METHOD[method], 'btn btn-primary', mergeSpec(pr, method, words));
+        first = actButton(acting === 'merge' ? 'Merging…' : METHOD[method], 'btn btn-primary', mergeSpec(pr, method, words, reading.checks));
         if (!merging.merge) { first.disabled = true; first.title = `Merge unavailable: ${merging.reason}`; }
       }
       rest = [
         ...(auto ? [{ label: merging.auto, run: () => act(auto) }, '-'] : []),
-        ...Object.keys(METHOD).map(name => ({ label: METHOD[name], disabled: !merging.merge, title: merging.merge ? null : `Merge unavailable: ${merging.reason}`, run: () => act(mergeSpec(pr, name, words)) })),
+        ...Object.keys(METHOD).map(name => ({ label: METHOD[name], disabled: !merging.merge, title: merging.merge ? null : `Merge unavailable: ${merging.reason}`, run: () => act(mergeSpec(pr, name, words, reading.checks)) })),
         '-',
         { label: 'Convert to draft', run: () => act({ action: 'draft', number: pr.number, url: pr.url, done: 'Converted to draft' }) },
         { label: `Close ${words.noun}`, danger: true, run: () => act(closeSpec(pr, words)) },

@@ -13,8 +13,12 @@ import type { SessionMessage } from '@anthropic-ai/claude-agent-sdk';
 import { antigravityTranscriptPath, deleteAcpSession, forkAcpSession, listAcpSessions, onAcpFacts, readAcpSession, readAntigravityTranscript } from './acp.ts';
 import { findCommand, resolveBinary, NATIVE_NAMES as NAMES } from './binaries.ts';
 import { CodexClient, forkThread } from './codex.ts';
+import { cleanClaudeEnv } from './providers.ts';
 import { PolyError, type Agent, type CliSession, type ErrorCode, type FileChange, type ImportSources, type StepKind } from './contract.ts';
 import type { CodexMemories, CodexMemoriesInput, FolderTrust, Plugin } from './contract.ts';
+// Captures `POLY_CUA_APP` for `/api/integrations` (`cua.ts`) and immediately deletes it from `process.env` before this
+// reader child spawns any CLI, Codex app-server, ACP agent, or SDK subprocess.
+import './final-machines/cua-mcp.ts';
 import type { IntegrationInput } from './final-machines/integrations.ts';
 import { isLinkedWorktreeAsync, readHead, treeName, treeOf } from './worktree.ts';
 import { claudeHome, codexHome, refusedPaths } from '../server/explorer.ts';
@@ -1362,7 +1366,8 @@ async function claudeRewindFiles(bin: string, folder: string, session: string, c
   })() as AsyncIterable<never>;
   const stream = query({ prompt: silent, options: {
     cwd: folder, pathToClaudeCodeExecutable: bin, resume: session, enableFileCheckpointing: true,
-    settingSources: ['user', 'project', 'local'], settings: { disableAllHooks: true }, mcpServers: {}, strictMcpConfig: true, abortController: controller,
+    settingSources: ['user', 'project', 'local'], settings: { disableAllHooks: true }, mcpServers: {}, strictMcpConfig: true,
+    env: cleanClaudeEnv(), abortController: controller,
   } });
   try {
     return await stream.rewindFiles(checkpoint, { dryRun });

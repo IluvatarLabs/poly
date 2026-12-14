@@ -24,7 +24,11 @@ final class Updates {
     private(set) var canCheck = false
     /// Non-nil only while a downloaded update is staged to install on Quit.
     private(set) var pendingUpdate: PendingUpdate?
-    /// Invoked whenever `pendingUpdate` changes so the window bridge can update the status bar.
+    /// Last non-cancelled Sparkle update error, cleared on a new check or successful cycle.
+    private(set) var lastError: String?
+    /// Timestamp of the last completed update check cycle (or Sparkle's stored last check date on launch).
+    private(set) var lastCheckedAt: Date?
+    /// Invoked whenever `pendingUpdate`, `lastError`, or `lastCheckedAt` changes so the window bridge can update UI.
     @ObservationIgnored var onPendingUpdate: ((PendingUpdate?) -> Void)?
     @ObservationIgnored private var watch: NSKeyValueObservation?
     @ObservationIgnored private var delegate: UpdaterDelegate?
@@ -43,6 +47,7 @@ final class Updates {
         let controller = SPUStandardUpdaterController(
             startingUpdater: false, updaterDelegate: delegate, userDriverDelegate: nil)
         self.controller = controller
+        self.lastCheckedAt = controller.updater.lastUpdateCheckDate
         delegate.owner = self
         controller.startUpdater()
         // Sparkle changes it on the main thread.
@@ -52,7 +57,10 @@ final class Updates {
     }
 
     /// Check for Updates…: Sparkle's own check, with its window.
-    func check() { controller?.checkForUpdates(nil) }
+    func check() {
+        clearError()
+        controller?.checkForUpdates(nil)
+    }
 
     /// Installs the staged update and relaunches Poly (through `applicationShouldTerminate`, so Quit guards still run).
     func restartToUpdate() {
@@ -70,10 +78,18 @@ final class Updates {
         set { controller?.updater.automaticallyDownloadsUpdates = newValue }
     }
 
+    fileprivate func clearError() {
+        guard lastError != nil else { return }
+        lastError = nil
+        onPendingUpdate?(pendingUpdate)
+    }
+
     fileprivate func setPending(_ pending: PendingUpdate?, install: (() -> Void)?) {
         immediateInstall = install
-        if pendingUpdate != pending {
-            pendingUpdate = pending
+        let changed = pendingUpdate != pending || lastError != nil
+        pendingUpdate = pending
+        lastError = nil
+        if changed {
             onPendingUpdate?(pending)
         }
     }
@@ -81,20 +97,39 @@ final class Updates {
     fileprivate func didFinishCycle(error: (any Error)?) {
         // If a stalled automatic update cycle ends, its immediate install block is no longer backed by a live driver.
         immediateInstall = nil
-        guard let error else { return }
-        let nsError = error as NSError
-        let cancelled =
-            nsError.domain == SUSparkleErrorDomain && nsError.code == Int(SUError.installationCanceledError.rawValue)
-        if !cancelled, pendingUpdate != nil {
-            pendingUpdate = nil
-            onPendingUpdate?(nil)
+        lastCheckedAt = Date()
+        guard let error else {
+            lastError = nil
+            onPendingUpdate?(pendingUpdate)
+            return
         }
+        let nsError = error as NSError
+        let isSparkle = nsError.domain == SUSparkleErrorDomain
+        let nonFailureCodes: Set<Int> = [
+            Int(SUError.noUpdateError.rawValue),
+            Int(SUError.installationCanceledError.rawValue),
+            Int(SUError.installationAuthorizeLaterError.rawValue),
+        ]
+        if isSparkle, nonFailureCodes.contains(nsError.code) {
+            lastError = nil
+            onPendingUpdate?(pendingUpdate)
+            return
+        }
+        lastError = error.localizedDescription
+        if pendingUpdate != nil {
+            pendingUpdate = nil
+        }
+        onPendingUpdate?(pendingUpdate)
     }
 
     /// Bridges Sparkle's Objective-C delegate callbacks to `Updates` on the main actor.
     @MainActor
     private final class UpdaterDelegate: NSObject, SPUUpdaterDelegate {
         weak var owner: Updates?
+
+        func updater(_ updater: SPUUpdater, mayPerform updateCheck: SPUUpdateCheck) throws {
+            owner?.clearError()
+        }
 
         func updater(
             _ updater: SPUUpdater, willInstallUpdateOnQuit item: SUAppcastItem,

@@ -1,7 +1,7 @@
 // Interactive overlays loaded lazily on first use (`core.js` `hand`): modal dialogs, context menus, tab menus
 // (rename, pin, close all), pane + menus, tab drag helpers, and the ⌘/ shortcut sheet (`keys.js`).
-import { poly, shell, el, icon, keyLabel, place, state, commands, fail, focusBefore, returnFocus, chatOfTab, tabRecords, paneHolding, recordLayout, liveIn, splitTab, maximizePane, restorePanes, frontOf, closableIn, closeMany, chatMenuOf, chatRenameOf, keepTab, contentPins, toggleContentPin, closeByOwner, shownTitle, nameTab, drawItem, bringFront, currentLayout, leavesOf, placeTab, changed, openToSide, newChatToSide, openableChats, toast } from '../core.js';
-import { prefer, splitChoices, splitOpens } from '../settings.js';
+import { poly, shell, el, icon, keyLabel, place, state, commands, fail, focusBefore, returnFocus, chatOfTab, tabRecords, paneHolding, recordLayout, liveIn, splitTab, maximizePane, restorePanes, frontOf, closableIn, closeMany, chatMenuOf, chatRenameOf, keepTab, contentPins, toggleContentPin, closeByOwner, closeOwnChat, shownTitle, nameTab, drawItem, bringFront, currentLayout, leavesOf, placeTab, changed, openToSide, newChatToSide, openableChats, toast } from '../core.js';
+import { splitOpens } from '../settings.js';
 
 // Its look comes first: the module is handed out once its sheet has come (`hand.css`), so nothing it draws shows unstyled.
 await new Promise((resolve, reject) => {
@@ -324,10 +324,16 @@ export function tabMenu(event, id, { pane = false } = {}) {
     { label: 'Close all tabs', disabled: !closableIn(leaf, record.id, 'all').length, run: () => closeAllIn(leaf) },
   ];
   if (record.kind === 'chat') {
-    // A chat's own menu (`chatOfTab`), with Content width, Split right/down, and Close.
+    // A chat's own menu (`chatOfTab`), with Content width, Split right/down, and Close (or Hide chat tab for the
+    // primary chat when another visible tab is open, avoiding accidental closes into an empty workspace).
     const chatId = chatOfTab(record);
     const widthItem = shell.chatWidthItem ? [shell.chatWidthItem(chatId, record.body)] : [];
-    const close = record.closable ? [{ label: 'Close', key: '⌘W', run: () => closeByOwner(record.id) }] : [];
+    const hasOtherVisible = leavesOf(currentLayout().root).some(each => !each.hidden && liveIn(each).some(entry => entry.id !== 'chat'));
+    const close = record.closable
+      ? [{ label: 'Close', key: '⌘W', run: () => closeByOwner(record.id) }]
+      : record.id === 'chat' && hasOtherVisible
+        ? [{ label: 'Hide chat tab', run: () => closeOwnChat(record) }]
+        : [];
     // Pane-level items after the chat's (including Delete), matching how a file tab's menu ends.
     if (chatId && chatMenuOf) chatMenuOf(event, chatId, [...(widthItem.length ? ['-', ...widthItem] : []), '-', ...split, '-', ...close, ...closing], paneItems);
     else menu(event, [...widthItem, ...(widthItem.length ? ['-'] : []), ...split, '-', ...close, ...closing, ...paneItems]);
@@ -535,8 +541,7 @@ export function splitDefault(anchor, leaf, side = 'right') {
 }
 // The Split menu (its right-click at the pointer, its click where it asks): first what its click does there, with its key
 // (a terminal's or a browser tab's own split, the front tab moved to a new pane, or what "Split opens" names), then the
-// rest of what a new pane beside can open, then "Split opens by default ›", the choice of that click, as Orca's
-// right-click sets its Default Markdown View.
+// rest of what a new pane beside can open.
 export function splitMenu(anchor, leaf, side = 'right') {
   const items = splitItems(leaf, side);
   const record = tabRecords.get(frontOf(leaf));
@@ -552,9 +557,7 @@ export function splitMenu(anchor, leaf, side = 'right') {
   }
   // The list's own item for the same act goes, unless it lists more (New side chat's agents).
   const rest = first?.id ? items.filter(item => item?.id !== first.id || Array.isArray(item.items)) : items;
-  const opens = splitOpens();
-  const defaults = splitChoices().flatMap(([id, label]) => [...(id === 'menu' ? ['-'] : []), { label, checked: id === opens, run: () => prefer('split-opens', id) }]);
-  return menu(anchor, [...(first ? [first, '-'] : []), ...rest, '-', { label: 'Split opens by default', items: defaults }]);
+  return menu(anchor, [...(first ? [first, '-'] : []), ...rest]);
 }
 
 function pinTab(record, pinned) {

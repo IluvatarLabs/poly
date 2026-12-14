@@ -194,6 +194,11 @@ async function copyIgnored(top: string, root: string): Promise<string[]> {
   return [];
 }
 
+/** On macOS, use APFS copy-on-write clones when supported (automatically falls back to a regular copy otherwise). */
+const COPY_FLAGS = process.platform === 'darwin'
+  ? (fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE)
+  : fs.constants.COPYFILE_EXCL;
+
 /**
  * Copies each file from the repository's top folder `top` into the checkout `root` at the same path, used for
  * `.worktreeinclude` copies and carried untracked files. Untracked symlinks preserve their link target verbatim.
@@ -215,7 +220,7 @@ function copyFiles(top: string, root: string, files: string[]): void {
     if (!through) continue;
     try {
       if (stat.isSymbolicLink()) fs.symlinkSync(fs.readlinkSync(from, { encoding: 'buffer' }), path.join(root, file));
-      else fs.copyFileSync(from, path.join(root, file), fs.constants.COPYFILE_EXCL);
+      else fs.copyFileSync(from, path.join(root, file), COPY_FLAGS);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
     }
@@ -349,6 +354,17 @@ export async function removeCheckout(top: string, container: string, id: string,
   // A `.removing` still there is an earlier removal of this chat's, cut short, which the next start finishes.
   const aside = path.join(container, '.removing');
   if (fs.existsSync(aside)) return CLEANUP;
+  // Refuse removal of a Git-locked worktree before snapshotting or moving it to the Trash.
+  const realTop = (() => { try { return fs.realpathSync.native(top); } catch { return path.resolve(top); } })();
+  const listedTrees = await workingTrees(top).catch(() => null);
+  const lockedTree = listedTrees?.find(tree => {
+    try { return fs.realpathSync.native(tree.top) === realTop; } catch { return path.resolve(tree.top) === realTop; }
+  });
+  if (lockedTree?.locked) {
+    return lockedTree.lockReason
+      ? `This worktree is locked (${lockedTree.lockReason}). Unlock it in Git before removing it.`
+      : 'This worktree is locked. Unlock it in Git before removing it.';
+  }
   const git = async (args: string[], options: Parameters<typeof ownGit>[3] = {}) => {
     const result = await ownGit(top, args, LONG, options);
     if (result.status !== 0) throw refusal(result);
@@ -869,7 +885,7 @@ export function holderFinder(folders: readonly string[]): (folder: string) => st
 }
 
 /** One working tree of a repository, as `git worktree list --porcelain` gives it, with its one name (`treeName`). */
-export interface WorkingTree { top: string; branch: string | null; head: string | null; primary: boolean; name: string; prunable: boolean }
+export interface WorkingTree { top: string; branch: string | null; head: string | null; primary: boolean; name: string; prunable: boolean; locked: boolean; lockReason: string | null }
 
 /**
  * Computes a consistent display name for a working tree: its branch name; else, for a Poly-created chat worktree, that
@@ -908,7 +924,10 @@ export async function workingTrees(folder: string, made: (top: string) => string
     if (tree?.top && !tree.bare) {
       tree.top = asNamed(tree.top);
       const named = { top: tree.top, branch: tree.branch ?? null };
-      trees.push({ ...named, head: tree.head ?? null, primary: first, prunable: tree.prunable === true, name: treeName(named, made(tree.top)) });
+      trees.push({
+        ...named, head: tree.head ?? null, primary: first, prunable: tree.prunable === true,
+        locked: tree.locked === true, lockReason: tree.lockReason ?? null, name: treeName(named, made(tree.top)),
+      });
     }
     if (tree) first = false;
     tree = null;
@@ -920,6 +939,8 @@ export async function workingTrees(folder: string, made: (top: string) => string
     if (field.startsWith('HEAD ')) tree.head = field.slice('HEAD '.length);
     else if (field.startsWith('branch ')) tree.branch = field.slice('branch '.length).replace(/^refs\/heads\//, '');
     else if (field === 'bare') tree.bare = true;
+    else if (field === 'locked') { tree.locked = true; tree.lockReason = null; }
+    else if (field.startsWith('locked ')) { tree.locked = true; tree.lockReason = field.slice('locked '.length) || null; }
     else if (field.startsWith('prunable')) tree.prunable = true;
   }
   done();

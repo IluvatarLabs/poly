@@ -46,12 +46,12 @@
   --danger-bg: #ef72710f;
   --danger-border: #ef727140;
   --syntax-text: #5c6166;
-  --syntax-keyword: #fa8d3e;
-  --syntax-string: #86b300;
-  --syntax-comment: #abb0b6;
-  --syntax-number: #a37acc;
-  --syntax-function: #f2ad48;
-  --syntax-property: #3b9ee5;
+  --syntax-keyword: #aa5300;
+  --syntax-string: #577500;
+  --syntax-comment: #676b71;
+  --syntax-number: #8259a9;
+  --syntax-function: #936100;
+  --syntax-property: #0070b0;
   --backdrop: #5c61664c;
   --shadow-sm: 0 1px 2px #5c616614;
   --shadow-lg: 0 16px 48px #5c616630, 0 0 0 1px #5c61660f;

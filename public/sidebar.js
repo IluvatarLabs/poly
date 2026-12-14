@@ -232,7 +232,14 @@ const say = text => { speaker.textContent = ''; speaker.textContent = text; };
 // Shared running/waiting helpers (also imported by `palette.js`).
 export const runs = chat => chat.status === 'running' || (chat.subagents || 0) > 0;
 const WAIT_WORDS = { approval: 'Awaiting approval', question: 'Needs input', setup: 'Setup failed', limit: 'Usage limit' };
-export const waitWords = chat => (chat.waitingFor ? WAIT_WORDS[chat.waitingFor] || 'Needs input' : '');
+function terminalWaitWords(wait) {
+  if (!wait) return '';
+  const base = wait.kind === 'error' ? 'Terminal error' : 'Terminal waiting';
+  const parts = [wait.app, wait.detail].map(value => (typeof value === 'string' ? value.trim() : '')).filter(Boolean);
+  return parts.length ? `${base}: ${parts.join(' · ')}` : base;
+}
+export const waitWords = chat => (chat.waitingFor ? WAIT_WORDS[chat.waitingFor] || 'Needs input'
+  : chat.terminalWaiting ? terminalWaitWords(chat.terminalWaiting) : '');
 const isOpen = project => unfolded.has(project.id);
 const onScreen = id => poly.onScreen(id) && document.visibilityState === 'visible';
 // Hide empty chats with no messages unless currently open or holding open terminals.
@@ -245,7 +252,8 @@ function activeSidesOf(chat) {
   return (project?.sides || []).filter(side => side.sideParent === chat.id && !side.archived && !String(side.sideParent).startsWith('session:'));
 }
 const sideRollupFor = chat => (showWorkingSides || chat?.sideParent ? [] : activeSidesOf(chat));
-const chatWaits = chat => Boolean(chat.waitingFor) || sideRollupFor(chat).some(side => Boolean(side.waitingFor));
+const ownWaits = chat => Boolean(chat.waitingFor || chat.terminalWaiting);
+const chatWaits = chat => ownWaits(chat) || sideRollupFor(chat).some(ownWaits);
 const chatRuns = chat => runs(chat) || sideRollupFor(chat).some(runs);
 // Filter logic: OR within each category (agents, states; tags default Any or optional All for 2+ real tags), AND across categories.
 const STATE_TEST = { needs: chatWaits, running: chatRuns, unread: chat => unread.has(chat.id) };
@@ -273,9 +281,34 @@ function matches(chat) {
   if (filters.states.size && ![...filters.states].some(state => STATE_TEST[state]?.(chat))) return false;
   return typedIn(chat);
 }
-// Activity sort priority: waiting for user, running, background work, unread, then last updated.
-const activityRank = chat => (chatWaits(chat) ? 0 : chatRuns(chat) ? 1 : chat.background > 0 ? 2 : unread.has(chat.id) ? 3 : 4);
+// Activity sort priority: waiting for user (oldest-waiting-first), unread, running, background work, then last updated (shared with ⌘K).
+export const activityRank = (chat, read = unread) => (chatWaits(chat) ? 0 : read.has(chat.id) ? 1 : chatRuns(chat) ? 2 : chat.background > 0 ? 3 : 4);
 const newest = field => (a, b) => String(b[field]).localeCompare(String(a[field]));
+const validSince = value => (typeof value === 'string' && Number.isFinite(Date.parse(value)) ? value : null);
+function waitingSinceOf(chat) {
+  if (chat?.waitingFor) return validSince(chat.waitingSince);
+  let best = null;
+  let bestMs = Infinity;
+  for (const side of sideRollupFor(chat)) {
+    if (!side.waitingFor) continue;
+    const value = validSince(side.waitingSince);
+    if (!value) continue;
+    const ms = Date.parse(value);
+    if (ms < bestMs) { bestMs = ms; best = value; }
+  }
+  return best;
+}
+function oldestWaitingMs(chat) {
+  const since = waitingSinceOf(chat);
+  if (since) return Date.parse(since);
+  const sideFallback = !chat?.waitingFor
+    ? sideRollupFor(chat).filter(side => Boolean(side.waitingFor)).map(side => Date.parse(side.updatedAt || '')).filter(Number.isFinite).sort((a, b) => a - b)[0]
+    : undefined;
+  if (sideFallback !== undefined) return sideFallback;
+  const updated = Date.parse(chat?.updatedAt || '');
+  return Number.isFinite(updated) ? updated : Infinity;
+}
+const oldestWaiting = (a, b) => (oldestWaitingMs(a) - oldestWaitingMs(b)) || String(a.updatedAt || '').localeCompare(String(b.updatedAt || ''));
 // True if any listed sidebar chat is currently unread.
 export const anyUnread = () => poly.state.projects.some(project => (project.chats || []).some(chat => listed(chat) && unread.has(chat.id)));
 // Clear all unread badges across all projects.
@@ -319,7 +352,7 @@ function counts() {
     for (const chat of project.chats || []) {
       if (!listed(chat)) continue;
       const sides = showWorkingSides ? standingSides(chat) : [];
-      if (chatWaits(chat) || sides.some(side => side.waitingFor)) { activity.count += 1; activity.tone = 'warn'; attention.needs += 1; }
+      if (chatWaits(chat) || sides.some(ownWaits)) { activity.count += 1; activity.tone = 'warn'; attention.needs += 1; }
       else {
         if (chatRuns(chat) || unread.has(chat.id) || sides.length) { activity.count += 1; activity.tone ||= 'work'; }
         if (chatRuns(chat) || sides.some(runs)) attention.working += 1;
@@ -377,7 +410,11 @@ function bySort(key) {
     return (a, b) => (order.indexOf(a.id) - order.indexOf(b.id)) || newest('createdAt')(a, b);
   }
   if (sort === 'name') return (a, b) => (a.title || 'New chat').localeCompare(b.title || 'New chat', undefined, { sensitivity: 'base' });
-  if (sort === 'activity') return (a, b) => (activityRank(a) - activityRank(b)) || newest('updatedAt')(a, b);
+  if (sort === 'activity') return (a, b) => {
+    const rankDiff = activityRank(a) - activityRank(b);
+    if (rankDiff) return rankDiff;
+    return activityRank(a) === 0 ? oldestWaiting(a, b) : newest('updatedAt')(a, b);
+  };
   return newest(sort === 'created' ? 'createdAt' : 'updatedAt');
 }
 // Order pinned chats first in their persistent pin order (`manual[PINNED]`, appending newly pinned chats at the bottom
@@ -679,7 +716,6 @@ const startTicking = () => { if (!ticking && document.querySelector('.state-time
 // horizontal room, with full descriptions in the tooltip. When "Working side chats" is off, active/waiting side chats
 // roll up onto their parent row (main waiting > side waiting > main running > side running > failed/bg/age).
 const SHORT_WAIT = { approval: 'Approval', question: 'Input', setup: 'Setup failed', limit: 'Limited' };
-const validSince = value => (typeof value === 'string' && Number.isFinite(Date.parse(value)) ? value : null);
 function earliestSince(chats) {
   let best = null;
   let bestMs = Infinity;
@@ -691,18 +727,32 @@ function earliestSince(chats) {
   }
   return best;
 }
+const oldestWaitingSide = sides => [...sides].filter(ownWaits)
+  .sort((a, b) => ((Date.parse(validSince(a.waitingSince) || a.updatedAt || '') || Infinity) - (Date.parse(validSince(b.waitingSince) || b.updatedAt || '') || Infinity)))[0] || null;
 export function stateNode(chat) {
   // Its words are its tooltip too, for while the pointer is on the row and only its icon shows.
   const state = (tone, mark, words, extra = null, title = null) => el('span', { class: 'chat-state', dataset: { tone }, title: title || words }, mark, el('span', null, words), extra);
   const rollupSides = sideRollupFor(chat);
-  const waitingSide = rollupSides.find(side => Boolean(side.waitingFor)) || null;
+  const waitingSide = oldestWaitingSide(rollupSides);
   const runningSides = rollupSides.filter(runs);
-  if (chat.waitingFor) return state(chat.waitingFor === 'setup' ? 'danger' : 'warn', icon(chat.waitingFor === 'approval' ? 'approval' : chat.waitingFor === 'question' ? 'question' : 'warning'),
-    SHORT_WAIT[chat.waitingFor] || 'Input', null, waitWords(chat));
+  if (chat.waitingFor) {
+    const since = validSince(chat.waitingSince);
+    return state(chat.waitingFor === 'setup' ? 'danger' : 'warn', icon(chat.waitingFor === 'approval' ? 'approval' : chat.waitingFor === 'question' ? 'question' : 'warning'),
+      SHORT_WAIT[chat.waitingFor] || 'Input', since ? el('span', { class: 'state-time', dataset: { since } }, elapsed(since)) : null, waitWords(chat));
+  }
+  if (chat.terminalWaiting) {
+    const isErr = chat.terminalWaiting.kind === 'error';
+    return state(isErr ? 'danger' : 'warn', icon('terminal'), isErr ? 'Terminal error' : 'Terminal', null, terminalWaitWords(chat.terminalWaiting));
+  }
   if (waitingSide) {
+    const since = validSince(waitingSide.waitingSince);
     const tip = `Side chat (${waitingSide.title || 'Side chat'}): ${waitWords(waitingSide)}`;
-    return state(waitingSide.waitingFor === 'setup' ? 'danger' : 'warn', icon(waitingSide.waitingFor === 'approval' ? 'approval' : waitingSide.waitingFor === 'question' ? 'question' : 'warning'),
-      SHORT_WAIT[waitingSide.waitingFor] || 'Input', null, tip);
+    if (waitingSide.waitingFor) {
+      return state(waitingSide.waitingFor === 'setup' ? 'danger' : 'warn', icon(waitingSide.waitingFor === 'approval' ? 'approval' : waitingSide.waitingFor === 'question' ? 'question' : 'warning'),
+        SHORT_WAIT[waitingSide.waitingFor] || 'Input', since ? el('span', { class: 'state-time', dataset: { since } }, elapsed(since)) : null, tip);
+    }
+    const isErr = waitingSide.terminalWaiting?.kind === 'error';
+    return state(isErr ? 'danger' : 'warn', icon('terminal'), isErr ? 'Terminal error' : 'Terminal', null, tip);
   }
   // Running state: spinner + elapsed time, with "Working" in tooltip and screen-reader text so titles fit at 275 px.
   if (runs(chat)) {
@@ -745,6 +795,31 @@ function prMark(pr) {
   const words = (pr.state === 'open' ? OPEN_PR[checks] : SHUT_PR[pr.state]) || 'Open PR';
   return el('span', { class: 'chat-pr', title: words, dataset: { state: pr.state, checks } }, `#${pr.number}`, el('span', { class: 'sr-only' }, ` ${words}`));
 }
+// Compact task-list progress (`ChatSummary.planProgress`), shown only while tasks remain unfinished.
+function planProgressOf(chat) {
+  const progress = chat?.planProgress;
+  if (!progress || typeof progress.total !== 'number' || typeof progress.done !== 'number') return null;
+  if (progress.total <= 0 || progress.done >= progress.total) return null;
+  const done = Math.max(0, Math.floor(progress.done));
+  const total = Math.floor(progress.total);
+  const current = typeof progress.current === 'string' && progress.current.trim() ? progress.current.trim() : null;
+  return { done, total, current };
+}
+const planProgressTitle = progress => (progress.current ? `Tasks ${progress.done}/${progress.total} · ${progress.current}` : `Tasks ${progress.done}/${progress.total}`);
+// Inline compact progress indicator (`2/5`, tabular numerals) for single-line sidebar rows and ⌘K.
+export function planCountMark(chat) {
+  const progress = planProgressOf(chat);
+  if (!progress) return null;
+  const title = planProgressTitle(progress);
+  return el('span', { class: 'chat-plan-count', title }, icon('list'), el('span', null, `${progress.done}/${progress.total}`), el('span', { class: 'sr-only' }, ` ${title}`));
+}
+// Secondary-line progress detail (`2/5 · <current>`) for Tall pinned rows and regular rows that already show line 2.
+function planLinePart(chat) {
+  const progress = planProgressOf(chat);
+  if (!progress) return null;
+  const words = progress.current ? `${progress.done}/${progress.total} · ${progress.current}` : `${progress.done}/${progress.total}`;
+  return el('span', { class: 'chat-line-part chat-plan-line', title: planProgressTitle(progress) }, icon('list'), el('span', { class: 'chat-line-words' }, words));
+}
 // Return a project's emoji mark when set (reusing `projectMark`'s shared `.project-emoji` contract), or null.
 function emojiOf(project) {
   if (!project || project.standalone) return null;
@@ -752,7 +827,8 @@ function emojiOf(project) {
   return mark?.classList?.contains('project-emoji') ? mark : null;
 }
 // Optional second metadata line under a regular chat row: tags (when `rowTags` is on), project/machine name (in flat
-// List view so line 1 keeps room for the title), working tree label, and next scheduled run.
+// List view so line 1 keeps room for the title), working tree label, active task progress (when a second line is
+// already shown), and next scheduled run.
 function rowLine(chat, withTree, owner = null) {
   const parts = [];
   const tags = rowTags ? tagChips(chat.tags, { max: 3 }) : null;
@@ -763,6 +839,10 @@ function rowLine(chat, withTree, owner = null) {
   const tree = checkoutWords(chat, withTree);
   if (tree) parts.push(el('span', { class: 'chat-line-part' }, icon('branch'), el('span', { class: 'chat-line-words' }, tree)));
   parts.push(nextRunPart(chat));
+  if (parts.some(Boolean)) {
+    const plan = planLinePart(chat);
+    if (plan) parts.push(plan);
+  }
   return parts.some(Boolean) ? el('span', { class: 'chat-line' }, parts) : null;
 }
 function nextRunPart(chat) {
@@ -778,7 +858,7 @@ function agentsPart(chat) {
 }
 // Second metadata line under a Tall Pinned row (`pinned-style === 'tall'`): project/machine (when Flat and Show project
 // is on), tags (when Show tags is on), worktree/branch (respecting `row-worktree`, including `'off'`), working sub-agents,
-// and next scheduled run. Returns null cleanly when empty so no blank second row renders.
+// active task progress, and next scheduled run. Returns null cleanly when empty so no blank second row renders.
 function pinnedTallLine(chat, owner) {
   const parts = [];
   const grouped = !owner;
@@ -805,6 +885,7 @@ function pinnedTallLine(chat, owner) {
     if (treePart) parts.push(treePart);
   }
   parts.push(agentsPart(chat));
+  parts.push(planLinePart(chat));
   parts.push(nextRunPart(chat));
   return parts.some(Boolean) ? el('span', { class: 'chat-line' }, parts) : null;
 }
@@ -873,6 +954,7 @@ export function chatRow(chat, { project = false, line: withLine = rowWorktree, i
     compactPinned && pinnedTags ? tagDots(chat.tags, 3) : null,
     el('span', { class: 'row-gap' }),
     showPr ? prMark(chat.pr) : null,
+    second ? null : planCountMark(chat),
     compactPinned && !grouped && pinnedProject && owner ? placeMark(owner) : null,
     // Trailing status/age slot followed by hover tools at the right edge so clicks on the title never hit hover icons.
     // In Pinned with Show time off, omit idle ages while keeping active/waiting states.
@@ -892,7 +974,8 @@ export function chatRow(chat, { project = false, line: withLine = rowWorktree, i
 function foldedState(project) { return foldedOf([...(project.chats || []), ...(project.chats || []).flatMap(chat => standingSides(chat))], pinnedHere(project)); }
 function foldedOf(all, pinnedToo = includePinnedInProject()) {
   const chats = all.filter(chat => listed(chat) && (pinnedToo || !chat.pinned));
-  const waiting = chats.find(chat => chat.waitingFor) || chats.find(chatWaits);
+  const waitingList = chats.filter(chatWaits);
+  const waiting = waitingList.length ? [...waitingList].sort(oldestWaiting)[0] : null;
   if (waiting) return stateNode(waiting);
   if (chats.some(chatRuns)) return el('span', { class: 'spinner', title: 'Running' });
   if (chats.some(chat => unread.has(chat.id))) return el('span', { class: 'unread-dot', title: 'Unread' });
@@ -970,7 +1053,7 @@ const sideShown = side => document.visibilityState === 'visible' && Boolean(poly
 const standingSides = (chat, inPinned = false) => {
   if (!showWorkingSides) return [];
   const project = shell.projectById(chat.project);
-  return sidesFor(project).filter(side => side.sideParent === chat.id && !side.archived && (runs(side) || side.waitingFor || unread.has(side.id))
+  return sidesFor(project).filter(side => side.sideParent === chat.id && !side.archived && (runs(side) || ownWaits(side) || unread.has(side.id))
     && (!side.pinned || (!inPinned && pinnedHere(project))));
 };
 // Under a filter, a chat stands where one of its side chats that stands matches, so that Activity or a tag finds it.
@@ -1716,6 +1799,8 @@ function onSummary(summary, previous) {
       || previous.status !== summary.status
       || (previous.subagents || 0) !== (summary.subagents || 0)
       || (previous.waitingFor || null) !== (summary.waitingFor || null)
+      || JSON.stringify(previous.terminalWaiting || null) !== JSON.stringify(summary.terminalWaiting || null)
+      || (previous.waitingSince || null) !== (summary.waitingSince || null)
       || Boolean(previous.archived) !== Boolean(summary.archived)
       || (previous.since || null) !== (summary.since || null)
       || (previous.title || '') !== (summary.title || '');
@@ -2440,12 +2525,12 @@ function stepRecent(delta) {
   poly.openChat(id, { reveal: true });
   return true;
 }
-// ⌥⌘A: jump to the next chat needing attention (including a waiting side chat of the open chat when nested rows are
-// hidden), falling back to the next unread chat, in sidebar order.
+// ⌥⌘A: jump to the next chat needing attention (oldest-waiting-first, including a waiting side chat of the open chat
+// when nested rows are hidden), falling back to the next unread chat in sidebar order.
 function needsYou() {
   const current = poly.state.chatId ? shell.chatSummary(poly.state.chatId) : null;
-  if (!showWorkingSides && current && !current.waitingFor) {
-    const hiddenWait = activeSidesOf(current).find(side => Boolean(side.waitingFor) && !sideShown(side));
+  if (!showWorkingSides && current && !ownWaits(current)) {
+    const hiddenWait = oldestWaitingSide(activeSidesOf(current).filter(side => !sideShown(side)));
     if (hiddenWait) { openSide(hiddenWait, { reveal: true }); return true; }
   }
   const seen = new Set();
@@ -2454,19 +2539,28 @@ function needsYou() {
     seen.add(chat.id);
     return true;
   });
-  const at = all.findIndex(chat => chat.id === poly.state.chatId);
-  const after = [...all.slice(at + 1), ...all.slice(0, at + 1)];
-  const next = after.find(chat => chatWaits(chat) && chat.id !== poly.state.chatId) || after.find(chat => unread.has(chat.id) && chat.id !== poly.state.chatId);
+  const waiting = all.filter(chatWaits).sort(oldestWaiting);
+  let next = null;
+  if (waiting.length) {
+    const at = waiting.findIndex(chat => chat.id === poly.state.chatId);
+    const orderedWaiting = at >= 0 ? [...waiting.slice(at + 1), ...waiting.slice(0, at + 1)] : waiting;
+    next = orderedWaiting.find(chat => chat.id !== poly.state.chatId) || null;
+  }
   if (!next) {
-    if (!showWorkingSides && current && !current.waitingFor) {
-      const anyWait = activeSidesOf(current).find(side => Boolean(side.waitingFor));
+    const at = all.findIndex(chat => chat.id === poly.state.chatId);
+    const after = [...all.slice(at + 1), ...all.slice(0, at + 1)];
+    next = after.find(chat => unread.has(chat.id) && chat.id !== poly.state.chatId) || null;
+  }
+  if (!next) {
+    if (!showWorkingSides && current && !ownWaits(current)) {
+      const anyWait = oldestWaitingSide(activeSidesOf(current));
       if (anyWait) { openSide(anyWait, { reveal: true }); return true; }
     }
     return false;
   }
   if (isSide(next)) openSide(next, { reveal: true });
-  else if (!showWorkingSides && !next.waitingFor && chatWaits(next)) {
-    const sideWait = activeSidesOf(next).find(side => Boolean(side.waitingFor));
+  else if (!showWorkingSides && !ownWaits(next) && chatWaits(next)) {
+    const sideWait = oldestWaitingSide(activeSidesOf(next));
     if (sideWait) openSide(sideWait, { reveal: true });
     else poly.openChat(next.id, { reveal: true });
   } else poly.openChat(next.id, { reveal: true });
@@ -2633,7 +2727,7 @@ function sortMenu(anchor) {
   ]);
 }
 // Count how many sidebar-visible, non-archived chats (including pinned or shown working side chats) carry each tag.
-const sidebarSides = project => sidesFor(project).filter(side => !side.archived && (side.pinned || (showWorkingSides && (runs(side) || side.waitingFor || unread.has(side.id)))));
+const sidebarSides = project => sidesFor(project).filter(side => !side.archived && (side.pinned || (showWorkingSides && (runs(side) || ownWaits(side) || unread.has(side.id)))));
 const tagCounts = () => counts().tags;
 const untaggedCount = () => counts().untagged;
 function stateCounts() {
@@ -2647,7 +2741,7 @@ function stateCounts() {
       seen.add(chat.id);
       if (STATE_TEST.needs(chat)) {
         counts.needs += 1;
-        if (!showWorkingSides && !chat.waitingFor) for (const side of activeSidesOf(chat)) if (side.waitingFor) rolledUpNeeds.add(side.id);
+        if (!showWorkingSides && !ownWaits(chat)) for (const side of activeSidesOf(chat)) if (ownWaits(side)) rolledUpNeeds.add(side.id);
       }
       if (STATE_TEST.running(chat)) {
         counts.running += 1;

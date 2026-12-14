@@ -226,6 +226,9 @@
   flex-wrap: wrap;
   gap: var(--space-1);
 }
+.compare-mode-shared .model-control-mode {
+  display: none;
+}
 
 .compare-slot-remove {
   flex: none;

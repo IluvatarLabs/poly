@@ -47,11 +47,11 @@
   --danger-border: #c8405340;
   --syntax-text: #545464;
   --syntax-keyword: #624c83;
-  --syntax-string: #6f894e;
+  --syntax-string: #566e34;
   --syntax-comment: #43436c;
-  --syntax-number: #cc6d00;
-  --syntax-function: #4d699b;
-  --syntax-property: #4e8ca2;
+  --syntax-number: #9d5300;
+  --syntax-function: #4b6698;
+  --syntax-property: #2f6e83;
   --backdrop: #5454644c;
   --shadow-sm: 0 1px 2px #54546414;
   --shadow-lg: 0 16px 48px #54546430, 0 0 0 1px #5454640f;

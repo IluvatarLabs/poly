@@ -23,6 +23,7 @@ Open **Settings › Appearance & Keys › Keyboard shortcuts** to customize bind
 | Keyboard Shortcuts | `⌘/` |
 | Open Folder | `⌘O` |
 | Toggle Sidebar | `⌘B` |
+| Filter Chats | `⌥⌘F` |
 | Cycle Workspace Layout | `⇧⌘B` |
 | Full View / Maximize Pane | `⇧⌘F` |
 | Switch Between Chat and Tabs | `⌥⌘B` |
@@ -62,10 +63,13 @@ Open **Settings › Appearance & Keys › Keyboard shortcuts** to customize bind
 | Copy Last Code Block | `⇧⌘;` |
 | Find / Find Next / Find Previous in Chat | `⌘F` / `⌘G` / `⇧⌘G` |
 | Send / New Line *(default send mode)* | `⏎` / `⇧⏎` |
+| Send in Background *(new chat)* | `⌘⏎` |
+| Cycle Permission / Agent Mode *(or thinking level in Pi)* | `⇧Tab` |
 | Recall Last Sent Message | `↑` |
 | Queue or Steer While a Turn Runs | `⇥` (`Tab`) |
 | Edit Last Queued Message *(empty composer)* | `⇧←` |
 | Allow Once / Deny Approval | `⏎` / `Esc` |
+| Approval & Plan Choices *(1 = allow once, 2… = always-allow / plan options, last = deny)* | `1` … `9` |
 | Choose Question Option / Submit | `1` … `9` / `⏎` |
 
 ### Panes & tabs
@@ -89,7 +93,10 @@ Open **Settings › Appearance & Keys › Keyboard shortcuts** to customize bind
 | Search Files (Quick Open) | `⌘P` |
 | New File | `⌥⌘N` |
 | Save / Save As | `⌘S` / `⇧⌘S` |
+| Toggle File Preview *(Markdown & previewable files)* | `⇧⌘V` |
 | Go to Line *(focused file tab)* | `⌘L` |
+| Zoom Document In / Out / Reset *(files, Markdown, images, PDFs, folders, browser tabs)* | `⌃=` / `⌃-` / `⌃0` |
+| Find / Find Next / Find Previous in Markdown Preview | `⌘F` / `⌘G` / `⇧⌘G` |
 | Changes Panel (Git) | `⌃⇧G` |
 | Ports Panel | `⇧⌘I` |
 | Toggle Terminal | `` ⌃` ``, `⌘J` |
@@ -108,13 +115,14 @@ Open **Settings › Appearance & Keys › Keyboard shortcuts** to customize bind
 
 ## Built-in slash commands
 
-Type `/` in the composer to access Poly's built-in commands alongside each CLI's own slash commands and skills:
+Type `/` in the composer to access Poly's built-in commands alongside each CLI's own slash commands and skills (including `/compact` where supported, such as Claude Code, Codex, OpenCode, and Kilo). In Claude Code and Codex chats, you can also start a message with `!` (for example `!git status`) to run a shell command directly in the working folder.
 
 | Command | What it does |
 |---|---|
 | `/new` | Start a blank chat in the same workspace |
 | `/model`, `/reasoning`, `/fast` | Pick model, reasoning effort, or fast mode for the current chat |
-| `/plan` | Toggle plan mode (Codex and Antigravity) |
+| `/plan` | Toggle plan mode (Codex, Antigravity, and ACP agents with a plan mode) |
+| `/compare [prompt]` | Compare 2–3 agents or models side by side |
 | `/side [question]` | Start a side chat (optionally asking a question immediately) |
 | `/fork` | Fork the conversation into the same agent or another agent |
 | `/rewind` | Open the checkpoint timeline to restore code and/or conversation |
@@ -138,6 +146,11 @@ Poly reads your login shell environment once at launch (`$SHELL -l -i -c`). If a
 
 1. Open **Settings › Agents**, find the agent, and click **Change…** (or **Choose program…**) to set its full executable path.
 2. If you just installed a CLI in a terminal, click **Check again** or restart Poly so it picks up the updated `PATH`.
+3. **DeepSeek Harness** (`dsh`) requires **Node.js 24.9 or later** on your `PATH`.
+
+### A running turn will not stop
+
+Press `⌘.` or click **Stop** to interrupt a turn. If the agent does not finish stopping within 10 seconds, Poly offers **Force quit agent** to terminate the stuck agent process cleanly.
 
 ### Startup error reading login shell or Node.js (source builds)
 
@@ -151,7 +164,7 @@ Only one Poly engine can open a data folder (`~/.poly`) at a time. Quit the othe
 
 ### Closing the window vs. quitting
 
-Closing Poly's window leaves the engine and any running agent turns alive in the background; click the Dock icon to bring the window back. Quitting (`⌘Q`) prompts first if open files have unsaved changes or if chats or terminals are still running, then cleanly stops the engine, all agent workers, and `PolyCUA`.
+Closing Poly's window leaves the engine and any running agent turns alive in the background; click the Dock icon — or the menu bar icon if **Hide Dock icon when window is closed** is enabled — to bring the window back. Quitting (`⌘Q`) prompts first if open files have unsaved changes or if chats or terminals are still running, then cleanly stops the engine, all agent workers, and `PolyCUA`.
 
 ### SSH host fails to connect or asks to sign in
 
@@ -159,7 +172,7 @@ Poly passes `BatchMode=yes` so background SSH commands never hang on a passphras
 
 ### Automatic updates are not applying
 
-Sparkle 2 requires `Poly.app` to reside in a writable location such as `/Applications` (not inside a mounted archive or `~/Downloads` under macOS App Translocation). Move **Poly** to `/Applications`, reopen it, and choose **Poly › Check for Updates…**.
+Sparkle 2 requires `Poly.app` to reside in a writable location such as `/Applications` (not inside a mounted archive or `~/Downloads` under macOS App Translocation). Move **Poly** to `/Applications`, reopen it, and choose **Poly › Check for Updates…**. Once an update finishes downloading, **Restart to Update** appears in the status bar, **Poly** menu, and menu bar so you can install and relaunch right away (or let it install automatically when you quit).
 
 ## Data & log locations
 

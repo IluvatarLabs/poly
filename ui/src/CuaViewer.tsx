@@ -60,6 +60,9 @@ const DEFAULT_STATUS: CuaStatus = {
   permissions: { accessibility: null, screenRecording: null },
   startedAt: null,
   updatedAt: null,
+  takeover: false,
+  takenOver: false,
+  killed: false,
 };
 
 const SENSITIVE_RE = /\b(auth|sign[\s-]?in|log[\s-]?in|mfa|2fa|otp|captcha|payment|checkout|password|kill|esc)\b/i;
@@ -80,9 +83,12 @@ function mergeStatus(prev: CuaStatus, next: Partial<CuaStatus>): CuaStatus {
     : prev.permissions;
   return {
     ...DEFAULT_STATUS,
-    ...prev,
     ...next,
     permissions,
+    takenOver: next.takenOver === true,
+    takeover: next.takeover === true,
+    killed: next.killed === true,
+    available: next.available,
   };
 }
 
@@ -267,7 +273,7 @@ export function CuaViewer({ api, host }: CuaViewerProps) {
   }, [isVisible, sendControl, status.active]);
 
   const takeover = isTakeover(status);
-  const stoppedLocked = !status.active && (status.killed === true || status.paused);
+  const stoppedLocked = status.available !== false && !status.active && (status.killed === true || status.paused);
   const stateKey: 'active' | 'paused' | 'takeover' | 'stopped' | 'idle' = !status.active
     ? stoppedLocked
       ? 'stopped'
@@ -488,11 +494,19 @@ export function CuaViewer({ api, host }: CuaViewerProps) {
               <Icon path={status.mode === 'browser' ? ICONS.globe : ICONS.monitor} size={22} />
             </span>
             <h2 class="poly-cua-empty-title">
-              {status.active ? 'Waiting for live preview…' : 'No active CUA session'}
+              {!hostOffline && stoppedLocked
+                ? !status.killed && status.paused
+                  ? 'Computer use paused'
+                  : 'Computer use stopped'
+                : status.active
+                  ? 'Waiting for live preview…'
+                  : 'No active CUA session'}
             </h2>
-            {!status.active && hostOffline && (
+            {!hostOffline && stoppedLocked ? (
+              <p class="poly-cua-empty-desc">Click Resume Agent to allow actions again.</p>
+            ) : !status.active && hostOffline ? (
               <p class="poly-cua-empty-desc">Turn on computer use in Settings › General.</p>
-            )}
+            ) : null}
             <button
               type="button"
               class="btn"

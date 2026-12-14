@@ -20,8 +20,8 @@ const execFileAsync = promisify(execFile);
 
 /**
  * PolyCUA.app inside the Mac app, as the app gives it; none in the backup (`npm start`) or on another machine. Taken out
- * of the environment as the computer-use modules load, before the engine starts any process, so that no agent, shell or
- * reader inherits it (`cua-mcp.ts` `CUA_HELPER_APP`).
+ * of the environment as the computer-use modules load, before the engine starts any process, so that no agent or shell
+ * inherits it (`cua-mcp.ts` `CUA_HELPER_APP`; `reader-pool.ts` passes it only to the `reader` child, which drops it on load).
  */
 const HELPER_APP = CUA_HELPER_APP;
 
@@ -62,6 +62,9 @@ const DEFAULT_STATUS: CuaLiveStatus = {
   permissions: { accessibility: null, screenRecording: null },
   updatedAt: null,
   available: false,
+  takenOver: false,
+  killed: false,
+  chat: null,
 };
 
 const EMPTY_FRAME: CuaFrame = {
@@ -104,8 +107,8 @@ function normalizeStatus(raw: HostStatus | null | undefined, fallback: CuaLiveSt
     permissions: { accessibility, screenRecording },
     updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : null,
     available: raw.available !== false,
-    ...(typeof raw.takenOver === 'boolean' ? { takenOver: raw.takenOver } : {}),
-    ...(typeof raw.killed === 'boolean' ? { killed: raw.killed } : {}),
+    takenOver: raw.takenOver === true,
+    killed: raw.killed === true,
     chat: raw.active === true && driver.length ? chatOf(driver) : null,
   };
 }

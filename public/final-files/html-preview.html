@@ -1,0 +1,16 @@
+<!doctype html>
+<!-- Sandboxed HTML preview frame for the browser backup (npm start), with its own preview CSP (server/routes.ts,
+     HTML_PREVIEW_HEADERS) so user HTML styles and scripts execute inside an opaque-origin sandboxed srcdoc iframe. -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>HTML Preview</title>
+    <style>
+      html, body, #frame { margin: 0; padding: 0; width: 100%; height: 100%; border: 0; display: block; overflow: hidden; background: #fff; }
+    </style>
+  </head>
+  <body>
+    <iframe id="frame" sandbox="allow-scripts"></iframe>
+    <script src="./html-preview.js"></script>
+  </body>
+</html>

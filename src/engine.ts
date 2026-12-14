@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { antigravitySubagentInfo, antigravitySubagentsFor, messageAntigravitySubagent, modeFor, onAcpFacts, readAntigravitySubagent } from './acp.ts';
+import { antigravitySubagentInfo, antigravitySubagentsFor, messageAntigravitySubagent, modeFor, onAcpFacts, readAntigravitySubagent, type OfflineSubagentHandle } from './acp.ts';
 import { makerPlan, modelLabel, modelProvider, otherProviders, planOf } from './acp-settings.ts';
 import { resolveBinary } from './binaries.ts';
 import { brief, continueText, drawnOrder, PROMPT_LIMIT, readWorkspace, type Workspace } from './brief.ts';
@@ -21,13 +21,13 @@ import {
   type Checkpoint, type CloneRepoInput, type CommandsAnswer, type CompareCreateInput, type CompareCreateResult,
   type CompareGroupStatus, type CompareResolveInput, type CompareResolveResult, type ConnectionStatus,
   type ConversationNavigation, type CreateChatOptions,
-  type CuaControlInput, type CuaFrame, type CuaLiveStatus, type EditInput, type EndedSubagent, type Engine,
+  type CuaControlInput, type CuaFrame, type CuaLiveStatus, type EditInput, type EndedSubagent, type Engine, type ErrorCode,
   type CodexMemories, type CodexMemoriesInput, type EngineEvent, type FolderListing, type FolderTrust, type FollowUp, type FollowUpInput, type GitContents,
   type GitPatch, type GitPatchSource, type GithubRepository, type HandoffInput, type HistoryAgent, type HistoryList, type HistoryListParams, type HistorySession, type HookInventory,
-  type HookTrust, type HostAgent, type HunkInput, type ImportSources, type KeyAction, type KeyGroupRows, type AgentKeysView, type LimitState, type LogRecord, type McpServer,
+  type HookTrust, type HostAgent, type HunkInput, type ImportSources, type KeyAction, type KeyGroupRows, type AgentKeysView, type LimitState, type LogRecord, type MailboxDeliverResult, type MailboxSenderMeta, type McpServer,
   type NativeConfigAction, type NativeConfigResult, type OpenEngine, type PendingRequest, type PlanUsage, type Plugin,
   type PrAction, type PrActionResult, type PrComment, type PrInput, type Project, type ProjectAppearance,
-  type ProjectPorts, type ProjectTree, type PullRequestSummary, type RecordBody, type Remotes, type ReviewInput, type ReviewWrite,
+  type ProjectPorts, type ProjectTree, type PullRequestSummary, type RecordBody, type RelayReply, type RemoteMailboxBridge, type RemoteMailboxRequest, type Remotes, type ReviewInput, type ReviewWrite,
   type RewindAnswer, type RewindPreview, type SearchHit, type Selection, type SendInput, type Settings,
   type SettingsAnswer, type SettingsPatch, type SideChat, type SitrepStatus, type SourceFileActivity,
   type StartWithModel, type StorageReport, type SubagentRecord, type Terminals, type TurnCause, type Usage,
@@ -36,6 +36,7 @@ import {
 import { CODEX_INIT_PROMPT } from './final-compose/init.ts';
 import { acpMcpOn } from './final-machines/acp-mcp.ts';
 import { chatsOn, chatsServer } from './final-machines/chats.ts';
+import { MAILBOX_TEXT_LIMIT } from './final-machines/chats-mcp.ts';
 import { cuaServer } from './final-machines/cua.ts';
 import type { IntegrationInput } from './final-machines/integrations.ts';
 import { KeysUnreadable, keyFault, type ProviderKeys, type TurnKey } from './final-machines/keys.ts';
@@ -48,7 +49,7 @@ import { claudeCommandsIn, classifyError, codexCommands, harnessAcp, knownModels
 import { checkAnswers, cleanQuestions } from './questions.ts';
 import { Schedules, scheduledResult, type ScheduleInput } from './schedules.ts';
 import { openTerminals } from './terminal.ts';
-import { closeSubSteps, endSub, POLY_STOPPED, Turn } from './turn.ts';
+import { closeSubSteps, endSub, planProgressOf, POLY_STOPPED, Turn } from './turn.ts';
 import { unknownUsage } from './usage.ts';
 import type { ApprovalAnswer, ApprovalAsk, ChildMessage, ClaudeRewindFiles, ParentMessage, QuestionAsk, SendNowOutcome, WorkerConfig } from './worker-types.ts';
 import { CLEANUP } from './worktree.ts';
@@ -56,7 +57,7 @@ import { codexHome, refusedPaths } from '../server/explorer.ts';
 import { ChatBranchService } from './services/chat-branch-service.ts';
 import { CuaStreamService } from './services/cua-stream.ts';
 import {
-  IMAGE_BYTES, IMAGE_NAME, IMAGE_TYPES, SELECTION_FIELDS, TOO_LARGE, holdsWork, imageExtension, invalid, isDirectory,
+  IMAGE_BYTES, IMAGE_NAME, IMAGE_TYPES, SELECTION_FIELDS, TOO_LARGE, foldersOf, holdsWork, imageExtension, invalid, isDirectory,
   isNative, isTranscript, ofSession, primaryOf, running, subagentSide,
   type ChatEntry, type DeferredNote, type EngineWorkerConfig, type HeldNote, type Meta, type Of, type OwnRead, type OwnRecord, type Proc, type Run,
   type SendAnswer, type Setup,
@@ -64,7 +65,10 @@ import {
 import { FollowUpService } from './services/followup-service.ts';
 import { GitReviewService } from './services/git-review-service.ts';
 import { HistoryService } from './services/history-service.ts';
-import { MailboxService, type MailboxChat, type MailboxMessage } from './services/mailbox-service.ts';
+import {
+  CHAIN_LIMIT, MailboxService, type MailboxChat, type MailboxMessage, type MailboxStartInput, type MailboxStartResult,
+  type MailboxTurnOutcome, type MailboxWaitKind,
+} from './services/mailbox-service.ts';
 import {
   asked, carriedRecord, checkSelection, chosen, claudeServerName, codexProviderGone, copyFollowUp, decide, derive, followUpsOf, givenMode,
   storedFollowUp, gone, hidden, inPlace, keptRecord, lastOf, providerKey, providerKeys, providerOf, sameSelection, scopeMatches, sessionFor, shellOf, shown,
@@ -116,6 +120,10 @@ const MAILBOX_WAITING = 10;
  * escapes counted): each change of the queue writes it whole again, and again for each 64 KB the chat writes (`append`).
  */
 const MAILBOX_BYTES = 131_072;
+/** Per-remote timeout when fanning out `list_chats` so a sluggish remote never stalls local chat listing. */
+const REMOTE_MAILBOX_LIST_MS = 3_000;
+/** Timeout for a cross-machine `read_chat` or `send_to_chat` request over SSH stdio. */
+const REMOTE_MAILBOX_OP_MS = 12_000;
 
 class PolyEngine implements Engine {
   readonly terminals: Terminals;
@@ -141,8 +149,13 @@ class PolyEngine implements Engine {
   private readonly mailbox: MailboxService;
   /** Each queued message of another chat's place in its chain, by its id, until its turn begins (`mailboxDeliver`, `deliverOnce`). */
   private readonly mailboxHops = new Map<string, { chat: string; hop: number }>();
+  /** Reverse mailbox RPC channel wired by `server/stdio.ts --remote` back to the primary Mac engine. */
+  private remoteMailboxBridge: RemoteMailboxBridge | null = null;
+  /** Mac-side cache of remote chat id → connection id learned from `/api/mailbox/chats`. */
+  private readonly remoteChatOwners = new Map<string, string>();
   private readonly cuaStream: CuaStreamService;
-  private readonly subagentClients = new Set<{ close(): void; done: Promise<void> }>();
+  private readonly offlineSubs = new Map<string, { chatId: string; subId: string; title: string; cwd: string; startedAt: string; handle: OfflineSubagentHandle }>();
+  private readonly offlineSubLocks = new Map<string, Promise<void>>();
   private readonly entries = new Map<string, ChatEntry>();
   private readonly procs = new Set<Proc>();
   /** A chat whose Remote Control process is being started, while the note it is given is read (`remoteControl`). */
@@ -231,6 +244,8 @@ class PolyEngine implements Engine {
       runSetup: (entry, script) => this.runSetup(entry, script),
       stopRun: (entry, run) => this.stopRun(entry, run),
       retire: proc => this.retire(proc),
+      hasOfflineWork: chatId => this.hasOfflineWork(chatId),
+      stopOfflineWork: chatId => this.stopOfflineWork(chatId),
       emit: event => this.emit(event),
       touched: entry => this.touched(entry),
       markSummaryPending: entry => { this.pendingSummaries.add(entry); this.schedule(); },
@@ -294,7 +309,7 @@ class PolyEngine implements Engine {
       forkChat: (chatId, input) => this.forkChat(chatId, input),
       select: (chatId, input) => this.select(chatId, input),
       send: (chatId, input) => this.send(chatId, input),
-      updateChat: (chatId, patch) => this.updateChat(chatId, patch),
+      updateChat: (chatId, patch, onWorktreeRefused) => this.updateChat(chatId, patch, onWorktreeRefused),
       discardChat: id => this.discardChat(id),
     });
     this.historyService = new HistoryService({
@@ -369,7 +384,11 @@ class PolyEngine implements Engine {
       speaker: (chatId, token) => this.mailboxSpeaker(chatId, token),
       deliver: (sender, target, text, hop) => this.mailboxDeliver(sender, target, text, hop),
       move: (chatId, folder) => this.worktreeService.moveAsked(chatId, folder),
-      title: chatId => { const entry = this.entries.get(chatId); return entry ? this.title(entry) : ''; },
+      start: (sender, input, hop, onCreated) => this.mailboxStart(sender, input, hop, onCreated),
+      active: chatId => this.mailboxActive(chatId),
+      canReach: chatId => { const entry = this.entries.get(chatId); return Boolean(entry && this.reachable(entry)); },
+      title: chatId => this.mailboxTitle(chatId),
+      agentName: chatId => { const entry = this.entries.get(chatId); return entry ? this.agentOf(entry) : 'Agent'; },
     });
     this.settingsService.bind({
       reader: this.readerPool,
@@ -406,10 +425,12 @@ class PolyEngine implements Engine {
       exited: (id, chat, code) => this.setupEnded(id, chat, code),
     }));
     this.terminals.on(event => {
-      this.emit(event);
-      const entry = event.type === 'terminals' ? this.entries.get(event.chat) : undefined;
+      if (event.type !== 'terminal-wait') this.emit(event);
+      const entry = event.type === 'terminals' || event.type === 'terminal-wait' ? this.entries.get(event.chat) : undefined;
       if (entry) {
         this.pendingSummaries.add(entry);
+        const parent = event.type === 'terminal-wait' && entry.meta.sideParent ? this.entries.get(entry.meta.sideParent) : undefined;
+        if (parent) this.pendingSummaries.add(parent);
         this.schedule();
       }
     });
@@ -423,7 +444,10 @@ class PolyEngine implements Engine {
       onIndex: () => this.index(),
     });
     this.remotes = this.remoteService.remotes;
-    if (this.remote === null) this.syncRemoteTags();
+    if (this.remote === null) {
+      this.remotes.setMailboxHandler((connectionId, request) => this.handleRemoteMailbox(connectionId, request));
+      this.syncRemoteTags();
+    }
     this.unhear = onReading(folder => {
       for (const entry of this.entries.values()) if (path.resolve(this.cwd(entry)) === folder) this.pendingSummaries.add(entry);
       this.schedule();
@@ -495,7 +519,7 @@ class PolyEngine implements Engine {
     // A crash during the first record leaves nothing to read.
     if (!head.chat) return;
     // `folder`: the chat's folder by its newest hand-off (a `checkout` record, or a meta naming it via `metaRecord`).
-    const tail: { last?: LogRecord; active?: string; meta?: Of<'meta'>; metaAt?: number; end?: Of<'turn-end'>; turns: Of<'turn'>[]; folder?: { worktree: Worktree | null; project?: string } } = { turns: [] };
+    const tail: { last?: LogRecord; active?: string; meta?: Of<'meta'>; metaAt?: number; end?: Of<'turn-end'>; turns: Of<'turn'>[]; folder?: { worktree: Worktree | null; project?: string }; plan?: Of<'step'> } = { turns: [] };
     let size = 0;
     let lastBytes = 0;
     // A Continue begun by a provider's next key (the turn just after its `continued` line, `keyRefused`) carries on the
@@ -524,6 +548,9 @@ class PolyEngine implements Engine {
         }
       } else if (type === 'turn-end' && !tail.turns.length && !tail.end) {
         tail.end = parseLine(file, line) as Of<'turn-end'>;
+      } else if (type === 'step' && !tail.turns.length && !tail.plan && line.includes('"plan"')) {
+        const record = parseLine(file, line);
+        if (record.type === 'step' && record.kind === 'plan' && !record.sub) tail.plan = record;
       } else if (type === 'turn' && (!tail.turns.length || tail.turns.at(-1)?.cause === 'limit' || carried)) {
         tail.turns.push(parseLine(file, line) as Of<'turn'>);
         carried = false;
@@ -540,6 +567,10 @@ class PolyEngine implements Engine {
     const last = tail.last ?? head.chat;
     const lastTurn = tail.turns[0];
     const ended = lastTurn && tail.end?.turn === lastTurn.turn ? tail.end : null;
+    const planSteps = lastTurn && ended?.status !== 'completed' && tail.plan?.turn === lastTurn.turn
+      ? (tail.plan.input as { steps?: Parameters<typeof planProgressOf>[0] } | null)?.steps
+      : null;
+    const planProgress = planProgressOf(planSteps);
     const meta = tail.meta;
     // A side chat's own first message (including one later promoted to a main chat) is the first after its first `selection`
     // record: before it stand its parent's messages, copied, or its parent's session, imported (`ChatBranchService`).
@@ -580,6 +611,7 @@ class PolyEngine implements Engine {
         // No process lives at start, so no Remote Control does either.
       },
       lastTurn: lastTurn?.turn ?? null, end: ended ? { status: ended.status, category: ended.error?.category ?? null } : null,
+      planProgress,
       agent: lastTurn?.agent ?? null, chain: [...new Set([...tail.turns].reverse().map(turn => turn.agent))],
       // A review at its limit offers no takeover (`atLimit`).
       limited: ended?.status === 'failed' && ended.error?.category === 'limit' && lastTurn.cause !== 'review',
@@ -682,6 +714,14 @@ class PolyEngine implements Engine {
   private sidesEntries(chatId: string): ChatEntry[] {
     return this.branchService.sidesEntries(chatId);
   }
+  private hasOfflineWork(chatId: string): boolean {
+    return [...this.offlineSubs.values()].some(item => item.chatId === chatId);
+  }
+  private async stopOfflineWork(chatId: string): Promise<void> {
+    const offline = [...this.offlineSubs.values()].filter(item => item.chatId === chatId);
+    for (const item of offline) item.handle.close();
+    await Promise.all(offline.map(item => item.handle.done));
+  }
   /**
    * Work that archiving, deleting, or quitting would stop: a turn, a background command, a running sub-agent,
    * Claude's scheduled wake-ups and loops (`holdsWork`), a side chat's turn, Remote Control on, and (with `shells`) a shell running a command.
@@ -689,6 +729,7 @@ class PolyEngine implements Engine {
   private chatWork(entry: ChatEntry, shells = true): boolean {
     if (entry.run || this.remoteLive(entry)) return true;
     if ([...this.procs].some(proc => proc.chat === entry.id && !proc.exiting && holdsWork(proc))) return true;
+    if (this.hasOfflineWork(entry.id)) return true;
     if (this.sidesEntries(entry.id).some(side => side.run)) return true;
     return shells && Boolean(this.terminals?.busy(entry.id));
   }
@@ -701,8 +742,9 @@ class PolyEngine implements Engine {
     if (entry.meta.remote?.on) this.setMeta(entry, { remote: { on: false, url: null, state: null } });
     const procs = [...this.procs].filter(proc => proc.chat === entry.id);
     for (const proc of procs) this.retire(proc);
+    const offlineDone = this.stopOfflineWork(entry.id);
     if (this.terminals?.busy(entry.id)) await this.terminals.endFor(entry.id);
-    await Promise.all(procs.map(proc => proc.done));
+    await Promise.all([...procs.map(proc => proc.done), offlineDone]);
   }
   /** Saves the chat's scheduled tasks into its meta while it is archived or deleted. */
   private holdSchedules(entry: ChatEntry): void {
@@ -816,6 +858,7 @@ class PolyEngine implements Engine {
     }
     if (record.type === 'rewind' || record.type === 'rewind-undo') {
       this.named(entry, record.type === 'rewind' ? record.turn : null);
+      entry.planProgress = planProgressOf(derive(this.load(entry)).plan);
       // A record a note named holds no turn withdrawn since (`recordFile`).
       if (fs.existsSync(this.recordFile(entry))) this.writeRecord(entry);
     }
@@ -865,6 +908,7 @@ class PolyEngine implements Engine {
       entry.agent = record.agent;
       entry.lastTurn = record.turn;
       entry.end = null;
+      entry.planProgress = null;
       // An automatic switch carries on the chain of the turn before it, and so does the Continue a provider's next key began
       // (`keyRefused`); any other turn starts a new chain, and resets the keys its fallbacks have tried.
       if (record.cause === 'limit') entry.chain = [...entry.chain, record.agent];
@@ -877,6 +921,11 @@ class PolyEngine implements Engine {
     if (record.type === 'turn-end' && record.turn === entry.lastTurn) {
       entry.end = { status: record.status, category: record.error?.category ?? null };
       entry.limited = record.status === 'failed' && record.error?.category === 'limit';
+      if (record.status === 'completed') entry.planProgress = null;
+    }
+    if (record.type === 'step' && record.kind === 'plan' && !record.sub) {
+      const steps = (record.input as { steps?: Parameters<typeof planProgressOf>[0] } | null)?.steps ?? [];
+      entry.planProgress = planProgressOf(steps);
     }
     if (record.type === 'message' && record.role === 'user' && entry.first === null) {
       entry.first = titleOf(record.from?.text ?? record.text);
@@ -1397,34 +1446,80 @@ class PolyEngine implements Engine {
     const files = Array.isArray(images) ? images : [];
     if (!words.trim() && !files.length) throw invalid('Write a message.');
     const entry = this.entry(chatId);
-    const { agent } = this.subagentOf(entry, subId);
+    const { agent, name, session } = this.subagentOf(entry, subId);
     if (agent === 'claude') throw invalid('A Claude Code sub-agent is messaged in its own session.');
     if (agent !== 'codex' && agent !== 'antigravity') throw invalid(`${this.name(agent)} takes no message for its sub-agents.`);
     const paths = files.map(file => this.imageFile(entry, file));
     if (agent === 'antigravity') {
-      const live = [...this.procs].some(proc => proc.chat === chatId && proc.agent === 'antigravity' && !proc.exiting && !proc.closing && proc.child.connected);
-      if (live) {
-        await this.writeIn(chatId, () => this.control(chatId, 'message-subagent', { arg: subId, value: words, ...(paths.length ? { images: paths } : {}) }, 'antigravity'));
-      } else {
-        const info = this.infos.find(item => item.id === 'antigravity');
-        const bin = this.settingsService.program('antigravity') || info?.command;
-        if (!bin) throw new PolyError('not-installed', 'Antigravity\'s command was not found on the login shell\'s PATH.');
-        const selection = derive(this.load(entry)).selection;
-        const asked = new Set<string>();
-        const handle = await messageAntigravitySubagent(bin, info?.args ?? ['acp'], this.cwd(entry), subId, words, paths, {
-          approvalPolicy: selection?.approval,
-          mode: selection?.access,
-          plan: selection?.plan === true,
-          ask: request => this.offlineAsk(entry, request, asked),
+      const key = `${chatId}\0${subId}`;
+      const prev = this.offlineSubLocks.get(key) ?? Promise.resolve();
+      let release!: () => void;
+      const mine = new Promise<void>(resolve => { release = resolve; });
+      const chain = prev.then(() => mine);
+      this.offlineSubLocks.set(key, chain);
+      await prev;
+      try {
+        await this.writeIn(chatId, async () => {
+          let existing = this.offlineSubs.get(key);
+          const sameSession = session !== null && stateOf(derive(this.load(entry)), 'antigravity').session === session;
+          const live = !existing && sameSession && [...this.procs].some(proc => proc.chat === chatId && proc.agent === 'antigravity' && !proc.exiting && !proc.closing && proc.child.connected);
+          if (live) {
+            await this.control(chatId, 'message-subagent', { arg: subId, value: words, ...(paths.length ? { images: paths } : {}) }, 'antigravity');
+            return;
+          }
+          if (existing) {
+            if (existing.handle.stopping) {
+              await existing.handle.done;
+              existing = undefined;
+            } else {
+              try {
+                await existing.handle.prompt(words, paths);
+                this.touched(entry);
+                return;
+              } catch (error) {
+                if (!existing.handle.stopping && (error as Error).message !== 'The sub-agent process is closing; send again.') throw error;
+                await existing.handle.done;
+                existing = undefined;
+              }
+            }
+          }
+          if (this.closed || !this.holds(entry) || entry.meta.archived) return;
+          const info = this.infos.find(item => item.id === 'antigravity');
+          const bin = this.settingsService.program('antigravity') || info?.command;
+          if (!bin) throw new PolyError('not-installed', 'Antigravity\'s command was not found on the login shell\'s PATH.');
+          const selection = derive(this.load(entry)).selection;
+          const asked = new Set<string>();
+          const subWorkspace = session ? antigravitySubagentInfo(session, subId)?.workspace : null;
+          const subCwd = subWorkspace && isDirectory(subWorkspace) ? subWorkspace : this.cwd(entry);
+          let handle: OfflineSubagentHandle;
+          try {
+            handle = await messageAntigravitySubagent(bin, info?.args ?? ['acp'], subCwd, subId, words, paths, {
+              approvalPolicy: selection?.approval,
+              mode: selection?.access,
+              plan: selection?.plan === true,
+              ask: request => this.offlineAsk(entry, request, asked),
+            });
+          } catch (error) {
+            this.dropOfflineAsks(entry, asked);
+            throw error;
+          }
+          if (this.closed || !this.holds(entry) || entry.meta.archived) {
+            handle.close();
+            this.dropOfflineAsks(entry, asked);
+            return;
+          }
+          this.offlineSubs.set(key, { chatId, subId, title: name || subId.slice(0, 8), cwd: subCwd, startedAt: new Date().toISOString(), handle });
+          this.touched(entry);
+          void handle.done.finally(() => {
+            if (this.offlineSubs.get(key)?.handle === handle) this.offlineSubs.delete(key);
+            // What it asked and was not answered waits no more: its process has gone.
+            this.dropOfflineAsks(entry, asked);
+            if (!this.closed) this.touched(entry);
+          });
         });
-        this.subagentClients.add(handle);
-        this.touched(entry);
-        void handle.done.finally(() => {
-          this.subagentClients.delete(handle);
-          // What it asked and was not answered waits no more: its process has gone.
-          this.dropOfflineAsks(entry, asked);
-          if (!this.closed) this.touched(entry);
-        });
+      } finally {
+        release();
+        if (this.offlineSubLocks.get(key) === chain) this.offlineSubLocks.delete(key);
       }
       return;
     }
@@ -1436,7 +1531,7 @@ class PolyEngine implements Engine {
     const review = record?.type === 'message' ? record.autoReview : null;
     if (!review || review.status !== 'denied' || review.approved) throw invalid('This denial is no longer available for approval.');
     const session = stateOf(derive(this.load(entry)), 'codex').session;
-    const sub = this.tasks(entry).some(task => task.agent === 'codex' && task.id === review.threadId && task.canMessage === true);
+    const sub = this.openCodexSubagents(entry).has(review.threadId);
     if (session !== review.threadId && !sub) throw invalid('This denial belongs to an unavailable Codex session.');
     await this.writeIn(chatId, async () => {
       const live = [...this.procs].some(proc => proc.chat === chatId && proc.agent === 'codex' && !proc.exiting && !proc.closing);
@@ -1554,10 +1649,13 @@ class PolyEngine implements Engine {
     if (entry.run && (agent === undefined || entry.run.agent === agent)) return 'Stop the turn to resume it in a terminal.';
     const procs = [...this.procs].filter(proc => proc.chat === entry.id && !proc.exiting && (agent === undefined || proc.agent === agent));
     const work = procs.flatMap(proc => proc.tasks.filter(running));
+    const offlineCount = agent === undefined || agent === 'antigravity'
+      ? [...this.offlineSubs.values()].filter(item => item.chatId === entry.id && !work.some(task => task.id === item.subId)).length
+      : 0;
     const count = (n: number, one: string, many: string) => (n ? `${n} ${n === 1 ? one : many}` : '');
     const left = [
       count(work.filter(task => task.kind === 'command').length, 'background command', 'background commands'),
-      count(work.filter(task => task.kind === 'agent').length, 'sub-agent', 'sub-agents'),
+      count(work.filter(task => task.kind === 'agent').length + offlineCount, 'sub-agent', 'sub-agents'),
       count(work.filter(task => task.kind === 'task').length, 'background task', 'background tasks'),
       procs.some(proc => proc.scheduled !== 0) ? 'its scheduled wake-ups' : '',
     ].filter(Boolean);
@@ -1610,8 +1708,45 @@ class PolyEngine implements Engine {
 
   // ---- Chats --------------------------------------------------------------------------------------------------------
 
+  private openCodexSubagents(entry: ChatEntry): Map<string, import('./worker-types.ts').TaskInfo> {
+    const open = new Map<string, import('./worker-types.ts').TaskInfo>();
+    for (const proc of this.procs) {
+      if (proc.chat !== entry.id || proc.agent !== 'codex' || proc.exiting) continue;
+      for (const task of proc.tasks) {
+        if (task.kind === 'agent' && task.canMessage === true) open.set(task.id, task);
+      }
+    }
+    return open;
+  }
+
   private tasks(entry: ChatEntry): BackgroundTask[] {
-    return [...this.procs].filter(proc => proc.chat === entry.id && !proc.exiting).flatMap(proc => proc.tasks.map(task => ({ ...task, agent: proc.agent })));
+    const live: BackgroundTask[] = [...this.procs]
+      .filter(proc => proc.chat === entry.id && !proc.exiting)
+      .flatMap(proc => proc.tasks.filter(running).map(task => ({ ...task, agent: proc.agent })));
+    const liveIds = new Set(live.map(task => task.id));
+    const waitingSubs = new Set(
+      (this.offlineAsks.get(entry.id)?.turn.live.requests ?? [])
+        .map(request => request.sub?.id)
+        .filter((id): id is string => Boolean(id)),
+    );
+    for (const item of this.offlineSubs.values()) {
+      if (item.chatId !== entry.id || liveIds.has(item.subId)) continue;
+      live.push({
+        id: item.subId,
+        kind: 'agent',
+        agent: 'antigravity',
+        title: item.title,
+        cwd: item.cwd,
+        sub: null,
+        state: waitingSubs.has(item.subId) ? 'waiting' : 'running',
+        stoppable: true,
+        output: false,
+        startedAt: item.startedAt,
+        endedAt: null,
+        canMessage: true,
+      });
+    }
+    return live;
   }
 
   /** What waits for the user: the running turn's approvals and questions, and a sub-agent's from between turns. */
@@ -1647,6 +1782,7 @@ class PolyEngine implements Engine {
       held.replies.set(id, resolve);
       held.turn.live.requests.push(this.pending('antigravity', 'approval', request, id));
       this.touched(entry);
+      this.syncChildWaiting(entry);
     });
   }
   private dropOfflineAsks(entry: ChatEntry, asked: Set<string>): void {
@@ -1655,12 +1791,19 @@ class PolyEngine implements Engine {
     held.turn.live.requests = held.turn.live.requests.filter(request => !asked.has(request.id));
     for (const id of asked) held.replies.delete(id);
     if (!held.turn.live.requests.length) this.offlineAsks.delete(entry.id);
+    this.syncChildWaiting(entry);
   }
 
   private summary(entry: ChatEntry): ChatSummary {
     // A chat stopped at a limit waits for the user while its offer does.
     const offer = !entry.run && entry.limited && !entry.keying && this.current.atLimit !== 'stop' && this.takeover(derive(this.load(entry)), entry.chain) !== null;
     const requests = this.requests(entry);
+    const waitingSince = requests.length > 0
+      ? requests
+        .map(request => request.at)
+        .filter((at): at is string => typeof at === 'string' && at.length > 0 && !Number.isNaN(Date.parse(at)))
+        .sort((a, b) => Date.parse(a) - Date.parse(b) || a.localeCompare(b))[0]
+      : undefined;
     const work = this.tasks(entry).filter(running);
     // A turn held by its setup script waits for the user, as an approval does, once the script did not end with 0.
     const setup = entry.setup?.held?.failed === true;
@@ -1678,6 +1821,7 @@ class PolyEngine implements Engine {
       createdAt: entry.createdAt, updatedAt: entry.updatedAt, status: entry.run ? 'running' : 'idle', agent: entry.agent,
       waiting: requests.length + (setup ? 1 : 0) + (offer ? 1 : 0),
       waitingFor: requests.some(request => request.kind !== 'question') ? 'approval' : requests.length ? 'question' : setup ? 'setup' : offer ? 'limit' : null,
+      ...(waitingSince ? { waitingSince } : {}),
       queued: entry.run?.queued.map(item => ({ ...item })) ?? [],
       last: entry.run ? null : lastOf(entry.end),
       empty: this.unsent(entry), tags: this.tagsOf(entry), checkout: this.worktreeService.checkout(entry),
@@ -1688,12 +1832,20 @@ class PolyEngine implements Engine {
       ...(entry.meta.followUpsPaused && entry.meta.followUpsPausedReason ? { followUpsPausedReason: entry.meta.followUpsPausedReason } : {}),
       // The pull request of the chat's folder's branch as Checks last read it in this run (`prOf`: a lookup, no process).
       pr: prOf(this.cwd(entry), this.gitReviewService.prLink(entry.id)),
-      // Optional summary fields (terminal count, turn start time, fork source): included only when non-empty; absent reads as none.
+      // Optional summary fields (terminal count, turn start time, fork source, task progress, terminal wait): included only when non-empty.
       ...(shells ? { terminals: shells } : {}),
       ...(entry.run ? { since: entry.run.turn.live.startedAt } : {}),
       ...(forkedFrom ? { forkedFrom } : {}),
       ...(entry.meta.compare ? { compare: entry.meta.compare } : {}),
       ...(entry.meta.remote ? { remote: { on: entry.meta.remote.on, url: entry.meta.remote.url, state: entry.meta.remote.state } } : {}),
+      ...(() => {
+        const progress = entry.run ? planProgressOf(entry.run.turn.live.plan) : (entry.planProgress ?? null);
+        return progress ? { planProgress: progress } : {};
+      })(),
+      ...(() => {
+        const wait = this.terminals?.waitingFor(entry.id) ?? null;
+        return wait ? { terminalWaiting: wait } : {};
+      })(),
       // Single check for work still running, used by Archive and Delete confirmation prompts.
       ...(this.chatWork(entry) ? { holdsWork: true } : {}),
     };
@@ -1942,6 +2094,7 @@ class PolyEngine implements Engine {
     this.append(entry, {
       type: 'message', id: randomUUID(), turn: held.run.id, role: 'error', agent: null, text: `Worktree setup failed. The setup script ${ended}.`,
     });
+    this.syncChildWaiting(entry);
   }
 
   /** The turn the setup held starts its agent, and no turn of the chat waits for its setup again. */
@@ -1955,6 +2108,7 @@ class PolyEngine implements Engine {
     if (held.run.finished) return;
     held.run.turn.live.phase = 'starting';
     this.touched(entry);
+    this.syncChildWaiting(entry);
     try {
       held.go();
     } catch (error) {
@@ -1974,7 +2128,11 @@ class PolyEngine implements Engine {
    * refused unless `stop` is set (the page asks first). The chat is archived whether or not the removal went through; one that
    * stopped keeps the worktree, and the engine's log says which chat and why.
    */
-  async updateChat(chatId: string, patch: { title?: string; pinned?: boolean; archived?: boolean; tags?: string[]; stop?: boolean }): Promise<ChatSummary> {
+  async updateChat(
+    chatId: string,
+    patch: { title?: string; pinned?: boolean; archived?: boolean; tags?: string[]; stop?: boolean },
+    onWorktreeRefused?: (reason: string) => void,
+  ): Promise<ChatSummary> {
     const entry = this.entry(chatId);
     if (!patch || typeof patch !== 'object') throw invalid('Send an object.');
     const { title, pinned, archived, tags } = patch;
@@ -2003,10 +2161,15 @@ class PolyEngine implements Engine {
         for (const proc of procs) this.retire(proc);
         await this.stopWork(side);
         if (!side.meta.archived) this.setMeta(side, { archived: true });
+        this.mailbox.forget(side.id);
       }
+      this.mailbox.forget(entry.id);
       this.holdSchedules(entry);
       const stopped = await this.worktreeService.removeWorktree(entry.id, 'archive');
-      if (stopped !== null) this.worktreeService.worktreeNotice(entry.id, stopped);
+      if (stopped !== null) {
+        this.worktreeService.worktreeNotice(entry.id, stopped);
+        onWorktreeRefused?.(stopped);
+      }
       change.archived = true;
     } else if (archived === false && entry.meta.archived) {
       change.archived = false;
@@ -2062,6 +2225,8 @@ class PolyEngine implements Engine {
     this.entries.delete(chatId);
     clearTimeout(entry.liveTimer);
     this.rewindService.forget(chatId);
+    this.mailbox.forget(chatId);
+    for (const [id, kept] of this.mailboxHops) if (kept.chat === chatId) this.mailboxHops.delete(id);
     if (this.opened === entry) this.opened = null;
     // A deleted chat's sessions are held by no log: History reads the logs again when it is next entered.
     if (entry.lastTurn !== null) this.historyService.invalidateHeld();
@@ -2454,6 +2619,7 @@ class PolyEngine implements Engine {
       if (typeof text === 'string' && text.trim()) searches.push(text.trim());
     };
     const agySessions = new Set<string>();
+    const openCodex = this.openCodexSubagents(entry);
     for (const record of records) {
       if (record.type === 'session' && record.agent === 'antigravity' && record.id) {
         agySessions.add(record.id);
@@ -2464,16 +2630,24 @@ class PolyEngine implements Engine {
       if (record.type !== 'step') continue;
       if (record.kind === 'agent') {
         ended.delete(record.id);
-        // Its kind, task, counts and time as its CLI reported them (`src/turn.ts`, `subRecord`); no message goes to one that has ended.
+        // Its kind, task, counts and time as its CLI reported them (`src/turn.ts`, `subRecord`); Antigravity and
+        // still-open Codex sub-agent threads remain messageable after a turn stops or finishes.
         const input = record.input && typeof record.input === 'object' ? record.input as Record<string, unknown> : {};
         const text = (value: unknown) => (typeof value === 'string' && value ? value : null);
         const count = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) ? value : null);
         const ms = count((record as { ms?: unknown }).ms);
+        const liveCodex = record.agent === 'codex' ? openCodex.get(record.id) : undefined;
+        const codexState: EndedSubagent['state'] | null = liveCodex && !running(liveCodex)
+          ? (liveCodex.state === 'done' || liveCodex.state === 'failed' || liveCodex.state === 'stopped' ? liveCodex.state : null)
+          : null;
         ended.set(record.id, {
-          id: record.id, agent: record.agent, name: record.title, state: record.status === 'ok' ? 'done' : record.status === 'failed' ? 'failed' : 'stopped',
+          id: record.id, agent: record.agent, name: record.title,
+          state: codexState ?? (record.status === 'ok' ? 'done' : record.status === 'failed' ? 'failed' : 'stopped'),
           startedAt: ms === null ? null : new Date(Date.parse(record.at) - ms).toISOString(), endedAt: record.at,
           type: text(input.type) ?? text(input.path), task: text(input.task),
-          tokens: count(record.tokens) ?? count(input.tokens), tools: count(record.tools) ?? count(input.tools), latest: null, canMessage: record.agent === 'antigravity',
+          tokens: liveCodex?.tokens ?? count(record.tokens) ?? count(input.tokens),
+          tools: liveCodex?.tools ?? count(record.tools) ?? count(input.tools),
+          latest: null, canMessage: record.agent === 'antigravity' || Boolean(liveCodex),
         });
       } else if (record.kind === 'search' && record.agent === 'codex') {
         query(record.input);
@@ -2496,7 +2670,18 @@ class PolyEngine implements Engine {
     }
     for (const sessionId of agySessions) {
       for (const sub of antigravitySubagentsFor(sessionId)) {
-        if (!ended.has(sub.id)) ended.set(sub.id, sub);
+        const prev = ended.get(sub.id);
+        if (!prev) ended.set(sub.id, sub);
+        else if (sub.endedAt && (!prev.endedAt || Date.parse(sub.endedAt) >= Date.parse(prev.endedAt))) {
+          ended.set(sub.id, {
+            ...prev,
+            state: sub.state,
+            endedAt: sub.endedAt,
+            tokens: sub.tokens ?? prev.tokens,
+            tools: sub.tools ?? prev.tools,
+            canMessage: true,
+          });
+        }
       }
     }
     for (const [agent, list] of entry.mcp) {
@@ -4587,6 +4772,7 @@ class PolyEngine implements Engine {
           // A scheduled run with Important updates that waits for the user triggers a notification.
           this.scheduledTasks?.attention(entry.id);
           this.touched(entry);
+          this.syncChildWaiting(entry);
           return;
         }
       }
@@ -4710,6 +4896,7 @@ class PolyEngine implements Engine {
         type: 'answer', turn, agent: request.agent, kind: 'question', asked: questions.map(question => question.question).join(' / '),
         answered: answers ? answers.map((chosen, item) => (questions[item].secret ? '(hidden)' : chosen.length ? chosen.join(', ') : 'No answer')).join(' / ') : 'Skipped', ...sub,
       });
+      this.syncChildWaiting(entry);
       return;
     }
     const { allow, choice, note } = answer as { allow?: unknown; choice?: unknown; note?: unknown };
@@ -4754,6 +4941,7 @@ class PolyEngine implements Engine {
         proc.selection = { ...ran, access: 'edit' };
       }
     }
+    this.syncChildWaiting(entry);
   }
 
   /**
@@ -4890,11 +5078,34 @@ class PolyEngine implements Engine {
 
   async stopTask(chatId: string, taskId: string): Promise<void> {
     if (typeof taskId !== 'string' || !taskId) throw invalid('Name the work to stop.');
+    const entry = this.entry(chatId);
+    const offline = this.offlineSubs.get(`${chatId}\0${taskId}`);
+    if (offline) {
+      offline.handle.stop();
+      this.touched(entry);
+      return;
+    }
     await this.control(chatId, 'stop-task', { arg: taskId });
   }
 
   async stopAllTasks(chatId: string, options: { sub?: string; agents?: boolean; agent?: Agent } = {}): Promise<void> {
-    const via = options?.agent === 'claude' || options?.agent === 'codex' ? options.agent : undefined;
+    const entry = this.entry(chatId);
+    const via = typeof options?.agent === 'string' && options.agent ? options.agent : undefined;
+    let stoppedOffline = false;
+    for (const item of this.offlineSubs.values()) {
+      if (item.chatId !== chatId) continue;
+      const matches = typeof options?.sub === 'string' ? options.sub === item.subId : options?.agents === true && (!via || via === 'antigravity');
+      if (!matches) continue;
+      item.handle.stop();
+      stoppedOffline = true;
+    }
+    if (stoppedOffline) this.touched(entry);
+    const hasLiveSub = typeof options?.sub === 'string'
+      && [...this.procs].some(proc => proc.chat === entry.id && !proc.exiting && proc.child.connected && (via === undefined || proc.agent === via) && proc.tasks.some(task => task.id === options.sub));
+    const hasProc = typeof options?.sub === 'string'
+      ? hasLiveSub
+      : [...this.procs].some(proc => proc.chat === entry.id && !proc.exiting && proc.child.connected && (via === undefined || proc.agent === via));
+    if (stoppedOffline && !hasProc) return;
     await this.control(chatId, 'stop-all', { ...(typeof options?.sub === 'string' ? { sub: options.sub } : {}), ...(options?.agents === true ? { agents: true } : {}) }, via);
   }
 
@@ -5207,7 +5418,10 @@ class PolyEngine implements Engine {
       }
       this.procs.delete(proc);
       proc.resolve();
-      if (live) this.touched(entry);
+      if (live) {
+        this.touched(entry);
+        this.syncChildWaiting(entry);
+      }
     };
     wait();
   }
@@ -5273,6 +5487,8 @@ class PolyEngine implements Engine {
     }
     // The move its agent asked for during the turn (`move_chat`), now that its process is idle and before any next turn.
     if (!this.closed && this.holds(entry)) this.worktreeService.afterTurn(entry, run.turn.stopped);
+    // Read the turn's last assistant reply before letting go of records, for spawned child completion callbacks.
+    const reply = !this.closed && this.holds(entry) ? this.scheduleReply(entry, run.id) : null;
     // A chat the page does not have open lets go of its records once its turn is over.
     if (entry !== this.opened) entry.records = null;
     this.awake();
@@ -5312,6 +5528,11 @@ class PolyEngine implements Engine {
       this.followUpService.afterTurn(entry, run, outcome);
     } catch (error) {
       console.error(`Poly could not go on with the queue of chat ${entry.id}:`, (error as Error).message);
+    }
+    if (!this.closed && this.holds(entry) && !entry.run && !entry.switching && !keyed && !run.withdrawn) {
+      this.notifySpawnedTurnEnd(entry, run, outcome, reply);
+    } else if (!this.closed && this.holds(entry)) {
+      this.syncChildWaiting(entry);
     }
   }
 
@@ -5501,8 +5722,11 @@ class PolyEngine implements Engine {
     this.unheard();
     this.settingsService.close();
     this.cuaStream.close();
+    this.remoteMailboxBridge = null;
+    this.remotes.setMailboxHandler(null);
     this.mailbox.close();
-    for (const sub of this.subagentClients) sub.close();
+    const offline = [...this.offlineSubs.values()];
+    for (const sub of offline) sub.handle.close();
     this.scheduledTasks?.close();
     const readers = this.readerPool.close();
     this.unhear();
@@ -5521,7 +5745,7 @@ class PolyEngine implements Engine {
     this.awake();
     await Promise.all([
       ...[...this.procs].map(proc => proc.done),
-      ...[...this.subagentClients].map(sub => sub.done),
+      ...offline.map(sub => sub.handle.done),
       ...readers,
       this.terminals.endAll(),
       endGit(),
@@ -5561,8 +5785,91 @@ class PolyEngine implements Engine {
     return this.name(entry.run?.agent ?? entry.agent ?? this.resolve(entry, {}).agent);
   }
 
-  /** The chats another chat can reach, most recently active first. */
-  private mailboxChats(): MailboxChat[] {
+  setRemoteMailboxBridge(bridge: RemoteMailboxBridge | null): void {
+    this.remoteMailboxBridge = bridge;
+  }
+
+  private localMachineLabel(): string {
+    return process.platform === 'darwin' ? 'This Mac' : (os.hostname() || 'This machine');
+  }
+
+  private connectedRemotes(exclude?: string): ConnectionStatus[] {
+    if (this.remote !== null) return [];
+    return this.remotes.list().filter(conn => conn.state === 'connected' && conn.id !== exclude);
+  }
+
+  private async remoteMailboxRequest<T>(
+    connectionId: string,
+    request: { method: 'GET' | 'POST'; path: string; body?: string },
+    timeoutMs: number,
+  ): Promise<T> {
+    let timer: NodeJS.Timeout | null = null;
+    const timed = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new PolyError('unavailable', 'Remote machine did not answer in time.')), timeoutMs);
+      timer.unref();
+    });
+    let reply: RelayReply;
+    try {
+      reply = await Promise.race([this.remotes.request(connectionId, request), timed]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    const raw = typeof reply.body === 'string' ? reply.body : Buffer.isBuffer(reply.body) ? reply.body.toString('utf8') : '';
+    let parsed: unknown = null;
+    try { parsed = raw ? JSON.parse(raw) : null; } catch { /* handled below */ }
+    if (reply.status >= 300) {
+      const err = (parsed && typeof parsed === 'object' ? parsed : {}) as { error?: unknown; code?: unknown };
+      const message = typeof err.error === 'string' ? err.error : `Remote machine answered ${reply.status}.`;
+      if (typeof err.code === 'string') throw new PolyError(err.code as ErrorCode, message);
+      throw new Error(message);
+    }
+    return parsed as T;
+  }
+
+  private async fetchRemoteMailboxChats(conn: ConnectionStatus): Promise<MailboxChat[]> {
+    try {
+      const listed = await this.remoteMailboxRequest<MailboxChat[]>(
+        conn.id,
+        { method: 'GET', path: '/api/mailbox/chats' },
+        REMOTE_MAILBOX_LIST_MS,
+      );
+      if (!Array.isArray(listed)) return [];
+      const seen = new Set<string>();
+      const tagged = listed.map(chat => {
+        seen.add(chat.id);
+        this.remoteChatOwners.set(chat.id, conn.id);
+        return { ...chat, machine: conn.name };
+      });
+      for (const [chatId, owner] of this.remoteChatOwners) {
+        if (owner === conn.id && !seen.has(chatId)) this.remoteChatOwners.delete(chatId);
+      }
+      return tagged;
+    } catch {
+      return [];
+    }
+  }
+
+  private async findRemoteForChat(chatId: string, exclude?: string): Promise<ConnectionStatus | null> {
+    if (this.remote !== null) return null;
+    const hinted = this.remotes.machineOf({ chat: chatId }) ?? this.remoteChatOwners.get(chatId) ?? null;
+    if (hinted && hinted !== exclude) {
+      const conn = this.remotes.list().find(item => item.id === hinted);
+      if (conn) {
+        if (conn.state !== 'connected') throw new PolyError('unavailable', `${conn.name} is not connected.`);
+        return conn;
+      }
+      this.remoteChatOwners.delete(chatId);
+    }
+    const others = this.connectedRemotes(exclude);
+    if (!others.length) return null;
+    await Promise.all(others.map(conn => this.fetchRemoteMailboxChats(conn)));
+    const found = this.remoteChatOwners.get(chatId);
+    if (!found || found === exclude) return null;
+    return others.find(conn => conn.id === found) ?? null;
+  }
+
+  /** Local-only reachable chats, without querying remotes (`GET /api/mailbox/chats`). */
+  localMailboxChats(): MailboxChat[] {
     return [...this.entries.values()]
       .filter(entry => this.reachable(entry))
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
@@ -5576,8 +5883,26 @@ class PolyEngine implements Engine {
       });
   }
 
-  /** A chat's messages as its page shows them, without a withdrawn turn's, which no agent is given (`shown`). */
-  private mailboxMessages(chatId: string): { title: string; messages: MailboxMessage[] } {
+  /** The chats another chat can reach across this machine and connected remote machines, most recently active first. */
+  private async mailboxChats(): Promise<MailboxChat[]> {
+    const local = this.localMailboxChats();
+    if (this.remote === null) {
+      const remotes = this.connectedRemotes();
+      if (!remotes.length) return local;
+      const remoteLists = await Promise.all(remotes.map(conn => this.fetchRemoteMailboxChats(conn)));
+      return [...local, ...remoteLists.flat()];
+    }
+    if (!this.remoteMailboxBridge) return local;
+    try {
+      const peers = await this.remoteMailboxBridge.call<MailboxChat[]>({ op: 'list' });
+      return [...local, ...(Array.isArray(peers) ? peers : [])];
+    } catch {
+      return local;
+    }
+  }
+
+  /** Local-only chat messages (`GET /api/mailbox/messages`). */
+  localMailboxMessages(chatId: string): { title: string; messages: MailboxMessage[] } {
     const entry = this.reachableEntry(chatId);
     const records = this.load(entry);
     const messages = drawnOrder(shown(records, withdrawnOf(records))).flatMap((record): MailboxMessage[] => (
@@ -5585,6 +5910,40 @@ class PolyEngine implements Engine {
         ? [{ role: record.role, from: record.from?.name ?? null, agent: record.agent ? this.name(record.agent) : null, text: record.from?.text ?? record.text }]
         : []));
     return { title: this.title(entry) || 'New chat', messages };
+  }
+
+  /** A chat's messages as its page shows them, locally or on a connected remote machine, without withdrawn turns (`shown`). */
+  private async mailboxMessages(chatId: string): Promise<{ title: string; messages: MailboxMessage[] }> {
+    if (typeof chatId === 'string' && this.entries.has(chatId)) return this.localMailboxMessages(chatId);
+    if (this.remote === null) {
+      const conn = await this.findRemoteForChat(chatId);
+      if (!conn) throw new PolyError('not-found', `There is no chat ${chatId}. list_chats names them.`);
+      return this.remoteMailboxRequest<{ title: string; messages: MailboxMessage[] }>(
+        conn.id,
+        { method: 'GET', path: `/api/mailbox/messages?chat=${encodeURIComponent(chatId)}` },
+        REMOTE_MAILBOX_OP_MS,
+      );
+    }
+    if (!this.remoteMailboxBridge) throw new PolyError('not-found', `There is no chat ${chatId}. list_chats names them.`);
+    return this.remoteMailboxBridge.call<{ title: string; messages: MailboxMessage[] }>({ op: 'read', target: chatId });
+  }
+
+  private async mailboxTitle(chatId: string): Promise<string> {
+    const entry = this.entries.get(chatId);
+    if (entry) return this.title(entry);
+    try {
+      if (this.remote === null) {
+        const conn = await this.findRemoteForChat(chatId);
+        if (!conn) return '';
+        const listed = await this.fetchRemoteMailboxChats(conn);
+        return listed.find(chat => chat.id === chatId)?.title ?? '';
+      }
+      if (!this.remoteMailboxBridge) return '';
+      const title = await this.remoteMailboxBridge.call<string>({ op: 'title', target: chatId });
+      return typeof title === 'string' ? title : '';
+    } catch {
+      return '';
+    }
   }
 
   /**
@@ -5601,7 +5960,9 @@ class PolyEngine implements Engine {
   private async mailboxAccess(entry: ChatEntry): Promise<{ level: number | null; key: string }> {
     const selection = this.resolve(entry, {});
     const barred = ownPlanPicked(selection.agent, selection.options);
-    const key = JSON.stringify([selection.agent, selection.access, selection.plan === true, selection.approval,
+    // Include this engine's machine scope so two unknown-access chats on different machines never share `from.key === to.key`.
+    const machineScope = this.remote !== null ? `remote:${this.remote}` : 'local';
+    const key = JSON.stringify([machineScope, selection.agent, selection.access, selection.plan === true, selection.approval,
       selection.approval === 'cli' ? this.projectOf(entry) : null, barred]);
     // On the ladder the CLI's own settings are read on below: Claude's and Antigravity's Manual 1 and Accept edits 2; Codex's
     // Read Only 0 and Ask for approval 1; a Codex profile of the person's not known (Manual 1 for other agents).
@@ -5667,8 +6028,7 @@ class PolyEngine implements Engine {
    * the note holds none of its chat's half-done request (`forkBeforeRun`'s reason). Undefined otherwise.
    */
   private sideCut(side: ChatEntry): number | undefined {
-    const id = side.meta.sideParent ?? side.meta.promotedFrom;
-    const parent = id && !ofSession(side) ? this.entries.get(id) : undefined;
+    const parent = this.sideParent(side);
     if (!parent?.run || this.branchService.sideForked(side)) return undefined;
     const running = this.load(parent).findLast(record => record.type === 'turn' && record.turn === parent.run?.id);
     return running ? running.seq - 1 : undefined;
@@ -5699,33 +6059,56 @@ class PolyEngine implements Engine {
   }
 
   /**
-   * Another chat's message, queued in the target as the person's own are (`addFollowUp`): it starts the target's turn
-   * where the target is idle and its queue goes on, else waits for the running turn's end or the user's Resume, and
-   * never steers a running turn. From a chat with less access than the target, or where either's is not known, it
-   * is held for the user's Send (`FollowUp.held`). The target's agent reads it under a first line naming the
-   * target and the sender, with their ids, as Orca's chats read another agent's message under its sender
-   * (`formatMessageBannerWithContent`); the target's page shows the sender's words under its name (`from`), and the
-   * sender's page a line of its own, "To <target>: <words>" (`to`). At most `MAILBOX_WAITING` from other chats wait
-   * in one chat, together at most `MAILBOX_BYTES`, since each waits in its log (`metaRecord`). The sender is answered
-   * once it is queued, before the target's turn starts, which reads its folder first and can take longer than the tool
-   * waits.
+   * Queues an incoming chat-to-chat message on a local reachable target (for both same-machine and cross-machine sends),
+   * enforcing queue bounds (`MAILBOX_WAITING`, `MAILBOX_BYTES`), chain limit (`CHAIN_LIMIT`), access escalation gating
+   * (`FollowUp.held`), and hop tracking (`mailboxHops`). Returns `{ answer, targetTitle }` so the sending machine can
+   * append its `To …` notice.
    */
-  private async mailboxDeliver(senderId: string, targetId: string, text: string, hop: number): Promise<string> {
-    const sender = this.entry(senderId);
+  async mailboxDeliverIncoming(sender: MailboxSenderMeta, targetId: string, text: string, hop: number): Promise<MailboxDeliverResult> {
+    if (
+      !sender || typeof sender !== 'object'
+      || typeof sender.id !== 'string' || !sender.id.trim()
+      || typeof sender.title !== 'string'
+      || typeof sender.agent !== 'string' || !sender.agent.trim()
+      || typeof targetId !== 'string' || !targetId.trim()
+    ) {
+      throw new PolyError('invalid', 'Malformed mailbox delivery request.');
+    }
+    if (typeof text !== 'string' || !text.trim()) throw new PolyError('invalid', 'Write the message.');
+    if (typeof hop !== 'number' || !Number.isInteger(hop) || hop < 1) {
+      throw new PolyError('invalid', 'Malformed mailbox delivery request.');
+    }
+    if (sender.id === targetId) throw new Error('That is this chat.');
+    if (text.length > MAILBOX_TEXT_LIMIT) {
+      throw new Error(`The message is over the ${MAILBOX_TEXT_LIMIT.toLocaleString('en-US')} characters a message may hold. Put the bulk in a file the other chat can read, and send its path.`);
+    }
+    if (hop > CHAIN_LIMIT) {
+      throw new Error(`Not sent: this would be message ${hop} in a chain of chats messaging each other with no person writing in between, past the ${CHAIN_LIMIT} a chain may hold. Tell the person the chain reached its limit and what is left, and stop.`);
+    }
+    // Fail fast on nonexistent or unreachable targets before computing target access.
+    const initialTarget = this.reachableEntry(targetId);
+    const rawFrom = sender.access;
+    const validFromLevel = rawFrom && (rawFrom.level === null
+      || (typeof rawFrom.level === 'number' && Number.isInteger(rawFrom.level) && rawFrom.level >= 0 && rawFrom.level <= 3));
+    const from = validFromLevel && typeof rawFrom.key === 'string'
+      ? { level: rawFrom.level, key: rawFrom.key }
+      : { level: null, key: '' };
+    const to = await this.mailboxAccess(initialTarget);
+    // Re-verify target reachability and queue bounds synchronously after the async access lookup so concurrent
+    // cross-machine deliveries cannot bypass `MAILBOX_WAITING` or enqueue into an archived/deleted chat.
     const target = this.reachableEntry(targetId);
     const title = this.title(target) || 'New chat';
     const waiting = target.meta.followUps.filter(each => each.from).length;
     if (waiting >= MAILBOX_WAITING) {
       throw new Error(`Not sent: "${title}" has ${waiting} messages from other chats waiting, so its queue is full. Tell the person.`);
     }
-    const senderTitle = this.title(sender) || 'New chat';
-    const senderAgent = this.agentOf(sender);
-    const [from, to] = await Promise.all([this.mailboxAccess(sender), this.mailboxAccess(target)]);
     const held = from.key !== to.key && (from.level === null || to.level === null || from.level < to.level);
     // Claude Code's class of the sender (`SDKMessageOrigin.fromMode`): 'bypass' runs tools without asking, Full access.
     const mode = from.level === null ? undefined : from.level >= 3 ? 'bypass' as const : 'prompting' as const;
-    const words = `[Message to this chat "${title}" (id ${targetId}) from the chat "${senderTitle}" (${senderAgent}), id ${senderId}]\n\n${text}`;
-    const sent = { name: `${senderTitle} (${senderAgent})`, text, chat: senderId, ...(mode ? { mode } : {}) };
+    const senderTitle = sender.title || 'New chat';
+    const fromWhere = sender.machine ? `${sender.agent} on ${sender.machine}` : sender.agent;
+    const words = `[Message to this chat "${title}" (id ${targetId}) from the chat "${senderTitle}" (${fromWhere}), id ${sender.id}]\n\n${text}`;
+    const sent = { name: `${senderTitle} (${fromWhere})`, text, chat: sender.id, ...(mode ? { mode } : {}) };
     // What each message from another chat adds to the queue as the log keeps it: its record and the comma after it.
     const stored = (each: FollowUp) => Buffer.byteLength(JSON.stringify(storedFollowUp(each))) + 1;
     const own = stored({ id: randomUUID(), text: words, from: sent, ...(held ? { held: true as const } : {}), state: 'queued' });
@@ -5742,19 +6125,283 @@ class PolyEngine implements Engine {
     const item = await this.followUpService.addFollowUp(targetId, { text: words }, sent, {
       held, later: true, made: id => { this.mailboxHops.set(id, { chat: targetId, hop }); },
     });
-    if (this.holds(sender)) {
-      this.append(sender, { type: 'message', id: randomUUID(), turn: sender.run?.id ?? null, role: 'notice', agent: null, text: `To ${title}: ${text}`, to: { chat: targetId, name: title, text } });
-    }
     const now = this.entries.get(targetId);
     const queued = now?.meta.followUps.find(each => each.id === item.id);
-    if (!now || !queued) return `Sent to "${title}": its agent has it now.`;
-    if (item.held) return `Queued in "${title}" for its person to send: that chat has more access than this one, or its access is not known.`;
-    if (queued.state === 'failed') return `Queued in "${title}", but it could not start there: ${queued.error ?? 'no reason given'}. Its person can send it again.`;
-    if (now.run) return `Queued in "${title}": its agent is working, and gets it when its turn ends.`;
-    if (now.meta.followUpsPaused) return `Queued in "${title}": its queue is paused, so it waits for its person.`;
-    return now.meta.followUps.find(each => !each.held)?.id === item.id
-      ? `Sent to "${title}": its agent gets it now.`
-      : `Queued in "${title}": its agent gets it after the messages queued before it.`;
+    let answer: string;
+    if (!now || !queued) answer = `Sent to "${title}": its agent has it now.`;
+    else if (item.held) answer = `Queued in "${title}" for its person to send: that chat has more access than this one, or its access is not known.`;
+    else if (queued.state === 'failed') answer = `Queued in "${title}", but it could not start there: ${queued.error ?? 'no reason given'}. Its person can send it again.`;
+    else if (now.run) answer = `Queued in "${title}": its agent is working, and gets it when its turn ends.`;
+    else if (now.meta.followUpsPaused) answer = `Queued in "${title}": its queue is paused, so it waits for its person.`;
+    else {
+      answer = now.meta.followUps.find(each => !each.held)?.id === item.id
+        ? `Sent to "${title}": its agent gets it now.`
+        : `Queued in "${title}": its agent gets it after the messages queued before it.`;
+    }
+    return { answer, targetTitle: title };
+  }
+
+  /** Handles a reverse mailbox RPC sent by a connected `--remote` engine over its existing SSH stdio pipe. */
+  private async handleRemoteMailbox(connectionId: string, request: RemoteMailboxRequest): Promise<unknown> {
+    const source = this.remotes.list().find(conn => conn.id === connectionId);
+    const sourceName = source?.name ?? connectionId;
+    if (request.op === 'list') {
+      const localLabel = this.localMachineLabel();
+      const local = this.localMailboxChats().map(chat => ({ ...chat, machine: localLabel }));
+      const others = this.connectedRemotes(connectionId);
+      if (!others.length) return local;
+      const peerLists = await Promise.all(others.map(conn => this.fetchRemoteMailboxChats(conn)));
+      return [...local, ...peerLists.flat()];
+    }
+    if (request.op === 'read') {
+      if (this.entries.has(request.target)) return this.localMailboxMessages(request.target);
+      const conn = await this.findRemoteForChat(request.target, connectionId);
+      if (!conn) throw new PolyError('not-found', `There is no chat ${request.target}. list_chats names them.`);
+      return this.remoteMailboxRequest<{ title: string; messages: MailboxMessage[] }>(
+        conn.id,
+        { method: 'GET', path: `/api/mailbox/messages?chat=${encodeURIComponent(request.target)}` },
+        REMOTE_MAILBOX_OP_MS,
+      );
+    }
+    if (request.op === 'title') {
+      const entry = this.entries.get(request.target);
+      if (entry) return this.title(entry);
+      const conn = await this.findRemoteForChat(request.target, connectionId);
+      if (!conn) return '';
+      const listed = await this.fetchRemoteMailboxChats(conn);
+      return listed.find(chat => chat.id === request.target)?.title ?? '';
+    }
+    if (request.op === 'send') {
+      const rawSender = request.sender;
+      const rawAccess = rawSender?.access;
+      const validLevel = rawAccess && (rawAccess.level === null
+        || (typeof rawAccess.level === 'number' && Number.isInteger(rawAccess.level) && rawAccess.level >= 0 && rawAccess.level <= 3));
+      if (
+        !rawSender || typeof rawSender !== 'object'
+        || typeof rawSender.id !== 'string' || !rawSender.id.trim()
+        || typeof rawSender.title !== 'string'
+        || typeof rawSender.agent !== 'string' || !rawSender.agent.trim()
+        || !rawAccess || typeof rawAccess !== 'object' || !validLevel || typeof rawAccess.key !== 'string'
+        || typeof request.target !== 'string' || !request.target.trim()
+        || typeof request.text !== 'string' || !request.text.trim()
+        || typeof request.hop !== 'number' || !Number.isInteger(request.hop) || request.hop < 1 || request.hop > CHAIN_LIMIT
+      ) {
+        throw new PolyError('invalid', 'Malformed mailbox request.');
+      }
+      const level = rawAccess.level;
+      const rawKey = rawAccess.key;
+      // Authoritatively scope machine name & access key by `connectionId` so cross-machine unknown-access chats never match.
+      const sender: MailboxSenderMeta = {
+        id: rawSender.id,
+        title: rawSender.title || 'New chat',
+        agent: rawSender.agent,
+        machine: sourceName,
+        access: { level, key: JSON.stringify([`remote:${connectionId}`, rawKey]) },
+      };
+      if (this.entries.has(request.target)) {
+        const delivered = await this.mailboxDeliverIncoming(sender, request.target, request.text, request.hop);
+        return { ...delivered, targetMachine: this.localMachineLabel() };
+      }
+      const conn = await this.findRemoteForChat(request.target, connectionId);
+      if (!conn) throw new PolyError('not-found', `There is no chat ${request.target}. list_chats names them.`);
+      const delivered = await this.remoteMailboxRequest<MailboxDeliverResult>(
+        conn.id,
+        {
+          method: 'POST',
+          path: '/api/mailbox/deliver',
+          body: JSON.stringify({ sender, target: request.target, text: request.text, hop: request.hop }),
+        },
+        REMOTE_MAILBOX_OP_MS,
+      );
+      return { ...delivered, targetMachine: conn.name };
+    }
+    throw new Error('Malformed mailbox request.');
+  }
+
+  /**
+   * Another chat's message, queued in the target as the person's own are (`addFollowUp`), locally or across Poly's
+   * existing SSH stdio link: it starts the target's turn where the target is idle and its queue goes on, else waits for
+   * the running turn's end or the user's Resume, and never steers a running turn. From a chat with less access than the
+   * target, or where either's is not known, it is held for the user's Send (`FollowUp.held`). The sender's page gets
+   * a line of its own, "To <target>: <words>" (or "To <target> (<machine>): <words>" across machines).
+   */
+  private async mailboxDeliver(senderId: string, targetId: string, text: string, hop: number): Promise<string> {
+    const sender = this.entry(senderId);
+    const senderTitle = this.title(sender) || 'New chat';
+    const senderAgent = this.agentOf(sender);
+    const access = await this.mailboxAccess(sender);
+
+    let delivered: MailboxDeliverResult;
+    if (this.entries.has(targetId)) {
+      delivered = await this.mailboxDeliverIncoming(
+        { id: senderId, title: senderTitle, agent: senderAgent, access },
+        targetId,
+        text,
+        hop,
+      );
+    } else if (this.remote === null) {
+      const conn = await this.findRemoteForChat(targetId);
+      if (!conn) throw new PolyError('not-found', `There is no chat ${targetId}. list_chats names them.`);
+      const result = await this.remoteMailboxRequest<MailboxDeliverResult>(
+        conn.id,
+        {
+          method: 'POST',
+          path: '/api/mailbox/deliver',
+          body: JSON.stringify({
+            sender: { id: senderId, title: senderTitle, agent: senderAgent, machine: this.localMachineLabel(), access },
+            target: targetId,
+            text,
+            hop,
+          }),
+        },
+        REMOTE_MAILBOX_OP_MS,
+      );
+      delivered = { ...result, targetMachine: conn.name };
+    } else {
+      if (!this.remoteMailboxBridge) throw new PolyError('not-found', `There is no chat ${targetId}. list_chats names them.`);
+      delivered = await this.remoteMailboxBridge.call<MailboxDeliverResult>({
+        op: 'send',
+        sender: { id: senderId, title: senderTitle, agent: senderAgent, access },
+        target: targetId,
+        text,
+        hop,
+      });
+    }
+
+    if (this.holds(sender)) {
+      const label = delivered.targetMachine ? `${delivered.targetTitle} (${delivered.targetMachine})` : delivered.targetTitle;
+      this.append(sender, {
+        type: 'message', id: randomUUID(), turn: sender.run?.id ?? null, role: 'notice', agent: null,
+        text: `To ${label}: ${text}`, to: { chat: targetId, name: label, text },
+      });
+    }
+    return delivered.answer;
+  }
+
+  private waitingKind(entry: ChatEntry): MailboxWaitKind | null {
+    const requests = this.requests(entry);
+    if (requests.some(request => request.kind !== 'question')) return 'approval';
+    if (requests.length) return 'question';
+    if (entry.setup?.held?.failed === true) return 'setup';
+    return null;
+  }
+
+  private syncChildWaiting(entry: ChatEntry): void {
+    if (this.closed || !this.holds(entry)) return;
+    void this.mailbox.onWaitingChanged(entry.id, this.waitingKind(entry), entry.run?.id ?? entry.lastTurn ?? null);
+  }
+
+  private notifySpawnedTurnEnd(entry: ChatEntry, run: Run, outcome: ReturnType<Turn['end']> | null, reply: string | null): void {
+    let status: MailboxTurnOutcome | null = null;
+    if (outcome?.status === 'completed') status = 'completed';
+    else if (outcome?.status === 'failed') status = outcome.error?.category === 'limit' ? 'limit' : 'failed';
+    else if (outcome?.status === 'interrupted' && (!run.turn.stopped || outcome.error?.category === 'restart')) status = 'cut';
+    if (!status) {
+      this.syncChildWaiting(entry);
+      return;
+    }
+    void this.mailbox.onTurnFinished(entry.id, run.id, status, reply, outcome?.error?.message ?? null);
+  }
+
+  private mailboxActive(chatId: string): boolean {
+    const entry = this.entries.get(chatId);
+    if (!entry || entry.meta.archived) return false;
+    if (entry.run) return true;
+    if (entry.meta.followUps.some(each => each.state === 'queued')) return true;
+    return this.waitingKind(entry) !== null;
+  }
+
+  /**
+   * Starts a new worker chat requested by `start_chat`, nested under the calling chat's main chat in the same project.
+   * Always starts with the CLI's normal default permissions (`access: 'edit'`, `approval: 'cli'`, never inheriting Full
+   * Access or bypass permissions), validates any requested `agent` against installed agents and any `folder` against
+   * the project's folders or working trees (matching `move_chat`), and delivers the initial task via `mailboxDeliver`.
+   */
+  private async mailboxStart(
+    senderId: string,
+    input: MailboxStartInput,
+    hop: number,
+    onCreated?: (childId: string) => void,
+  ): Promise<MailboxStartResult> {
+    const caller = this.reachableEntry(senderId);
+    const available = this.settingsService.agents();
+    const installedIds = available.filter(info => info.installed).map(info => info.id);
+    const callerAgent = caller.run?.agent ?? caller.agent ?? this.resolve(caller, {}).agent;
+    const agentId = (input.agent ?? callerAgent) as Agent;
+    const info = available.find(item => item.id === agentId);
+    if (!info) {
+      throw new Error(`Unknown agent "${agentId}". Installed agents: ${installedIds.join(', ') || 'none'}.`);
+    }
+    if (!info.installed) {
+      throw new Error(`Agent "${info.name}" (${info.id}) is not installed on this machine. Installed agents: ${installedIds.join(', ') || 'none'}.`);
+    }
+    const project = this.projectService.project(this.projectOf(caller));
+    const callerCwd = this.cwd(caller);
+    let targetFolder = callerCwd;
+    let customFolder = false;
+    if (input.folder !== undefined) {
+      const raw = input.folder.trim();
+      const expanded = raw === '~' ? os.homedir() : raw.startsWith('~/') ? path.join(os.homedir(), raw.slice(2)) : raw;
+      if (!path.isAbsolute(expanded)) throw invalid('Give the folder as an absolute path.');
+      let real: string;
+      try { real = fs.realpathSync(expanded); } catch { throw new PolyError('unavailable', `There is no folder at ${raw}.`); }
+      if (!isDirectory(real)) throw new PolyError('unavailable', `${raw} is not a folder.`);
+      if (refusedPaths([expanded, real]).length) throw invalid(`${raw} is in a CLI’s own session store, which Poly leaves to its CLI.`);
+      if (this.projectService.holderFor(real) !== project && !foldersOf(project).includes(real) && !(project.standalone && real === callerCwd)) {
+        throw invalid("That folder is not one of this project's folders or working trees.");
+      }
+      targetFolder = real;
+      customFolder = real !== callerCwd;
+    }
+    const selection = settled(this.pick(derive([]), { agent: info.id, access: 'edit', approval: 'cli' }));
+    checkSelection(selection, agent => this.known(agent));
+
+    const uiParent = caller.meta.sideParent && !ofSession(caller) && this.entries.has(caller.meta.sideParent)
+      ? this.entries.get(caller.meta.sideParent)!
+      : caller;
+    const sides = this.sidesEntries(uiParent.id);
+    const sideNumber = Math.max(sides.length, ...sides.map(side => side.meta.sideNumber ?? 0)) + 1;
+    const callerProjectId = caller.meta.projectId !== undefined
+      ? caller.meta.projectId
+      : project.standalone ? null : this.projectService.idOf(project);
+    const inheritWorktree = !customFolder && caller.worktree && callerCwd === caller.worktree.path
+      ? { ...caller.worktree, owner: caller.worktree.owner ?? caller.id }
+      : null;
+    const child = this.newChat(inheritWorktree ? caller.project : targetFolder, inheritWorktree);
+    try {
+      const callerTitle = this.title(caller) || 'New chat';
+      const callerAgentName = this.agentOf(caller);
+      // Placed before `selection` so `sideOrigin` treats this worker as a fresh conversation rather than carrying the
+      // parent chat's transcript as a switch brief (`sideOrigin`, `sideFirst`), while `displayOnly` keeps it out of
+      // `read_chat` and future switch notes.
+      this.append(child, {
+        type: 'message', id: randomUUID(), turn: null, role: 'notice', agent: null, displayOnly: true,
+        text: `Started by "${callerTitle}" (${callerAgentName}).`,
+      });
+      this.append(child, { type: 'selection', ...selection });
+      const cleanTitle = input.title ? input.title.trim().slice(0, 200) : '';
+      this.setMeta(child, {
+        projectId: callerProjectId,
+        sideParent: uiParent.id,
+        sideNumber,
+        ...(cleanTitle ? { title: { text: cleanTitle, by: 'agent' } } : {}),
+        ...(customFolder || (!inheritWorktree && targetFolder !== this.ownFolder(caller)) ? { followed: null } : {}),
+      });
+      this.touched(uiParent);
+      this.touched(child);
+      this.index();
+      onCreated?.(child.id);
+      const delivered = await this.mailboxDeliver(senderId, child.id, input.text, hop);
+      const childTitle = this.title(child) || 'New chat';
+      const notifyNote = input.notify ? ' You will be notified when it finishes or waits on the user.' : '';
+      return {
+        chatId: child.id,
+        reply: `Started chat ${child.id} ("${childTitle}", ${info.name})${customFolder ? ` in ${targetFolder}` : ''}. ${delivered}${notifyNote}`,
+      };
+    } catch (error) {
+      await this.discardChat(child.id);
+      throw error;
+    }
   }
 
   /**

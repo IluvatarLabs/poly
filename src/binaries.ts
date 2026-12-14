@@ -55,9 +55,41 @@ function windowsScriptTarget(script: string, arch: string): string | null {
   return null;
 }
 
+/**
+ * Binaries that locate a sibling helper executable relative to argv[0] rather than resolving their own symlink:
+ * follow symlink hops (up to 8, via `readlinkSync` without `realpathSync`) ONLY when the invoked path's directory
+ * lacks the companion and a resolved hop's directory has an executable (`X_OK`) companion.
+ */
+const COMPANION_BINARIES: Record<string, string> = {
+  codex: 'codex-code-mode-host',
+  agy_acp_server: 'localharness_external',
+};
+const MAX_SYMLINK_HOPS = 8;
+
+export function resolveCompanionSymlink(file: string, platform: string = process.platform): string {
+  if (platform === 'win32' || !path.isAbsolute(file)) return file;
+  const name = path.basename(file);
+  const companion = Object.hasOwn(COMPANION_BINARIES, name) ? COMPANION_BINARIES[name] : null;
+  if (!companion) return file;
+  if (executableFile(path.join(path.dirname(file), companion))) return file;
+  let cur = file;
+  for (let hop = 0; hop < MAX_SYMLINK_HOPS; hop += 1) {
+    let link: string;
+    try {
+      link = fs.readlinkSync(cur);
+    } catch {
+      break;
+    }
+    cur = path.resolve(path.dirname(cur), link);
+    if (executableFile(cur) && executableFile(path.join(path.dirname(cur), companion))) return cur;
+  }
+  return file;
+}
+
 function runnable(file: string, platform: string, arch: string): string | null {
   if (!path.isAbsolute(file) || !executableFile(file)) return null;
-  return platform === 'win32' && /\.cmd$/i.test(file) ? windowsScriptTarget(file, arch) : file;
+  if (platform === 'win32' && /\.cmd$/i.test(file)) return windowsScriptTarget(file, arch);
+  return resolveCompanionSymlink(file, platform);
 }
 
 function firstRunnable(candidates: string[], platform: string = process.platform, arch: string = process.arch): string | null {
@@ -236,7 +268,7 @@ export function resolveBinary(provider: Agent, options: ResolveOptions = {}): st
   const chosen = override || namedProgram(provider, home) || env[`POLY_${provider.toUpperCase()}_BIN`];
   if (chosen) {
     const expanded = expandHome(chosen, home);
-    if (path.isAbsolute(expanded) || /[/\\]/.test(expanded)) return expanded;
+    if (path.isAbsolute(expanded) || /[/\\]/.test(expanded)) return resolveCompanionSymlink(expanded, platform);
     // A command chosen by name is never silently replaced by another tool.
     return firstRunnable(onPath(expanded), platform, arch) || expanded;
   }

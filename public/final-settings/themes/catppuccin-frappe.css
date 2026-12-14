@@ -47,6 +47,9 @@
   /* r1#21: the state colours drawn as text, at 4.5:1 on this palette's surfaces. */
   --success: #7dd39a;
   --danger: #ffa9b5;
+  /* Syntax colours at >= 4.5:1 on --code-bg. */
+  --syntax-keyword: #5ca3dd;
+  --syntax-comment: #7aa964;
 }
 /* Increase contrast (Settings › Appearance, or the system's; `theme.js` sets `data-contrast`): the lines at 1.5:1 and 2:1. */
 :root:root[data-palette="catppuccin-frappe"][data-contrast="more"] {

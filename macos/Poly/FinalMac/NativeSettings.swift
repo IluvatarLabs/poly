@@ -67,8 +67,9 @@ extension AppDelegate {
             guard let chat = fields["chat"] as? String, let signature = fields["signature"] as? String else {
                 return (nil, "A notification needs its chat update.")
             }
-            if notificationClaims[chat] == signature { return (false, nil) }
-            notificationClaims[chat] = signature
+            let claimKey = (fields["id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? chat
+            if notificationClaims[claimKey] == signature { return (false, nil) }
+            notificationClaims[claimKey] = signature
             return (true, nil)
         case "preferences": return (nativePreferences(), nil)
         case "preference":
@@ -124,9 +125,25 @@ extension AppDelegate {
             return (Self.appsToOpen(URL(filePath: path)), nil)
         case "pendingUpdate":
             return (pendingUpdatePayload(), nil)
+        case "checkForUpdates":
+            guard updates.controller != nil else { return (nil, "Updates are not available in this build.") }
+            activateApp()
+            updates.check()
+            return (true, nil)
         case "restartToUpdate":
             guard updates.pendingUpdate != nil else { return (nil, "No downloaded update is ready to install.") }
             updates.restartToUpdate()
+            return (true, nil)
+        case "show":
+            show()
+            return (true, nil)
+        case "withdrawNotification":
+            await WebView.Coordinator.withdrawNotifications(
+                id: fields["id"] as? String,
+                identifiers: fields["identifiers"] as? [String],
+                chat: fields["chat"] as? String,
+                scope: fields["scope"] as? String
+            )
             return (true, nil)
         case "copyDiagnostics":
             return (await copyDiagnosticsAsync(), nil)
@@ -134,6 +151,31 @@ extension AppDelegate {
             reloadWindow()
             return (true, nil)
         default: return (nil, "Unknown Mac action.")
+        }
+    }
+
+    func clearNotificationClaims(id: String?, identifiers: [String]?, chat: String?, scope: String? = nil) {
+        if let id, !id.isEmpty { notificationClaims.removeValue(forKey: id) }
+        if let identifiers {
+            for entry in identifiers where !entry.isEmpty { notificationClaims.removeValue(forKey: entry) }
+        }
+        guard let chat, !chat.isEmpty else { return }
+        let prefix = "chat:\(chat):"
+        let turnId = "chat:\(chat):turn"
+        let terminalWaitId = "chat:\(chat):terminal-wait"
+        switch scope {
+        case "terminal-wait":
+            notificationClaims.removeValue(forKey: terminalWaitId)
+        case "wait":
+            for key in notificationClaims.keys where key.hasPrefix(prefix) && key != turnId && key != terminalWaitId {
+                notificationClaims.removeValue(forKey: key)
+            }
+            notificationClaims.removeValue(forKey: "chat:\(chat):wait")
+        default:
+            notificationClaims.removeValue(forKey: chat)
+            for key in notificationClaims.keys where key.hasPrefix(prefix) {
+                notificationClaims.removeValue(forKey: key)
+            }
         }
     }
 
@@ -178,7 +220,13 @@ extension AppDelegate {
             values["launchAtLoginError"] = "Approve Poly in System Settings › General › Login Items."
         }
         // Update automatically, only in a build with the updater (`Updates.swift`).
-        if updates.controller != nil { values["autoUpdate"] = updates.automatically ? "on" : "off" }
+        if updates.controller != nil {
+            values["autoUpdate"] = updates.automatically ? "on" : "off"
+            if let error = updates.lastError, !error.isEmpty { values["autoUpdateError"] = error }
+            if let checkedAt = updates.lastCheckedAt {
+                values["autoUpdateCheckedAt"] = ISO8601DateFormatter().string(from: checkedAt)
+            }
+        }
         // Why ⌥K, when enabled, could not be held (another app holds it), shown beside its toggle.
         if let searchKeyError { values["searchKeyError"] = searchKeyError }
         return values

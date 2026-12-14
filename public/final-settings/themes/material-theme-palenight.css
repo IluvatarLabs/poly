@@ -46,6 +46,8 @@
   --term-bright-white: #ffffff;
   /* r1#21: the state colours drawn as text, at 4.5:1 on this palette's surfaces. */
   --danger: #ff95a5;
+  /* Syntax colours at >= 4.5:1 on --code-bg. */
+  --syntax-comment: #71a15c;
 }
 /* Increase contrast (Settings › Appearance, or the system's; `theme.js` sets `data-contrast`): the lines at 1.5:1 and 2:1. */
 :root:root[data-palette="material-theme-palenight"][data-contrast="more"] {

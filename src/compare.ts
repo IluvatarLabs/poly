@@ -28,7 +28,7 @@ const SKIP_FORK_RECORD_TYPES = new Set([
 export interface CompareHost {
   entries: Map<string, ChatEntry>;
   settings: SettingsService;
-  agents: () => { id: string; name: string; installed: boolean }[];
+  agents: () => { id: string; name: string; installed: boolean; modes?: { read?: string } }[];
   entry: (chatId: string) => ChatEntry;
   projectFolder: (projectId: string) => string;
   projectOf: (entry: ChatEntry) => string;
@@ -52,7 +52,11 @@ export interface CompareHost {
   forkChat: (chatId: string, input: BranchChatInput) => Promise<ChatSummary>;
   select: (chatId: string, input: Partial<Selection>) => Promise<unknown>;
   send: (chatId: string, input: SendInput) => Promise<SendAnswer>;
-  updateChat: (chatId: string, patch: { title?: string; pinned?: boolean; archived?: boolean; tags?: string[]; stop?: boolean }) => Promise<ChatSummary>;
+  updateChat: (
+    chatId: string,
+    patch: { title?: string; pinned?: boolean; archived?: boolean; tags?: string[]; stop?: boolean },
+    onWorktreeRefused?: (reason: string) => void,
+  ) => Promise<ChatSummary>;
   discardChat: (id: string) => Promise<void>;
 }
 
@@ -71,6 +75,23 @@ const shortPromptTitle = (text: string): string => {
 
 const validAccess = (value: unknown): Access | undefined => (value === 'read' || value === 'edit' ? value : undefined);
 const validApproval = (value: unknown): Approval | undefined => (isApproval(value) ? value : undefined);
+
+const effortOfTarget = (target: Pick<CompareTarget, 'effort' | 'options'>): string => {
+  if (typeof target.effort === 'string' && target.effort.trim()) return target.effort.trim();
+  const opts = target.options;
+  if (!opts || typeof opts !== 'object') return '';
+  for (const [key, value] of Object.entries(opts)) {
+    if (key === 'mode' || key === 'modes' || typeof value !== 'string' || !value.trim()) continue;
+    if (/effort|thought|thinking|reasoning|variant/i.test(key)) return value.trim();
+  }
+  for (const [key, value] of Object.entries(opts)) {
+    if (key === 'mode' || key === 'modes' || typeof value !== 'string' || !value.trim()) continue;
+    return value.trim();
+  }
+  return '';
+};
+
+const targetModelKey = (target: Pick<CompareTarget, 'agent' | 'model'>): string => `${target.agent}\0${cleanModelLabel(target.model)}`;
 
 async function readHeadCommit(folder: string): Promise<string | null> {
   if (!isDirectory(folder)) return null;
@@ -118,20 +139,24 @@ export function normalizeCompareMeta(raw: unknown): CompareMeta | null {
 
 export class CompareService {
   private readonly host: CompareHost;
+  private readonly resolving = new Set<string>();
 
   constructor(host: CompareHost) {
     this.host = host;
   }
 
-  private slotLabel(target: CompareTarget): string {
+  private slotLabel(target: CompareTarget, disambiguateEffort = false): string {
     const explicit = typeof target.label === 'string' ? target.label.trim() : '';
     if (explicit) return explicit.slice(0, 120);
     const agentName = this.host.settings.name(target.agent);
     const model = cleanModelLabel(target.model);
-    return model ? `${agentName} · ${model}` : agentName;
+    const base = model ? `${agentName} · ${model}` : agentName;
+    if (!disambiguateEffort) return base;
+    const effort = effortOfTarget(target);
+    return `${base} (${effort || 'default'})`;
   }
 
-  private validateTargets(raw: unknown): CompareTarget[] {
+  private validateTargets(raw: unknown, mode: CompareMode): CompareTarget[] {
     if (!Array.isArray(raw) || raw.length < MIN_TARGETS || raw.length > MAX_TARGETS) {
       throw invalid(`Choose ${MIN_TARGETS} or ${MAX_TARGETS} agents to compare.`);
     }
@@ -146,6 +171,9 @@ export class CompareService {
       if (info && !info.installed) {
         throw new PolyError('not-installed', `${info.name} is not installed on this machine.`);
       }
+      if (mode === 'shared' && target.agent !== 'claude' && target.agent !== 'codex' && target.agent !== 'antigravity' && !info?.modes?.read) {
+        throw invalid(`${info?.name ?? this.host.settings.name(target.agent)} has no read-only mode, so it can’t run in a shared folder.`);
+      }
       if (target.model !== undefined && target.model !== null && (typeof target.model !== 'string' || target.model.length > 200)) {
         throw invalid(`Target ${index + 1} has an invalid model name.`);
       }
@@ -155,17 +183,39 @@ export class CompareService {
       if (target.speed !== undefined && target.speed !== null && (typeof target.speed !== 'string' || target.speed.length > 200)) {
         throw invalid(`Target ${index + 1} has an invalid speed.`);
       }
+      if (target.plan !== undefined && typeof target.plan !== 'boolean') {
+        throw invalid(`Target ${index + 1} has an invalid plan setting.`);
+      }
+      let options: Record<string, string | null> | undefined;
+      if (target.options !== undefined) {
+        if (!target.options || typeof target.options !== 'object' || Array.isArray(target.options)) {
+          throw invalid(`Target ${index + 1} has invalid options.`);
+        }
+        const entries = Object.entries(target.options);
+        if (entries.length > 50 || !entries.every(([id, value]) => id.length <= 200 && (value === null || (typeof value === 'string' && value.length <= 1000)))) {
+          throw invalid(`Target ${index + 1} has invalid options.`);
+        }
+        const readMode = info?.modes?.read;
+        const cleaned: Record<string, string | null> = {};
+        for (const [key, value] of entries) {
+          if (mode === 'shared' && (key === 'mode' || key === 'modes') && value !== null && value !== readMode) continue;
+          cleaned[key] = value;
+        }
+        if (Object.keys(cleaned).length) options = cleaned;
+      }
       const model = typeof target.model === 'string' && target.model.trim() ? target.model.trim() : null;
       const speed = typeof target.speed === 'string' && target.speed.trim() ? target.speed.trim() : null;
+      const approval = validApproval(target.approval);
+      const safeApproval = mode === 'shared' && approval === 'full' ? undefined : approval;
       return {
         agent: target.agent,
         model,
         effort: target.effort ?? null,
-        access: validAccess(target.access),
-        approval: validApproval(target.approval),
+        access: mode === 'shared' ? 'read' : validAccess(target.access),
+        approval: safeApproval,
         speed,
-        plan: target.plan === true,
-        ...(target.options && typeof target.options === 'object' && !Array.isArray(target.options) ? { options: { ...target.options } } : {}),
+        ...(typeof target.plan === 'boolean' ? { plan: target.plan } : {}),
+        ...(options ? { options } : {}),
         ...(typeof target.label === 'string' && target.label.trim() ? { label: target.label.trim().slice(0, 120) } : {}),
       };
     });
@@ -219,10 +269,10 @@ export class CompareService {
 
   async create(input: CompareCreateInput): Promise<CompareCreateResult> {
     if (!input || typeof input !== 'object') throw invalid('Provide compare parameters.');
-    const targets = this.validateTargets(input.targets);
     const mode: CompareMode = input.mode === 'worktree' ? 'worktree' : input.mode === 'shared' ? 'shared' : (() => {
       throw invalid('Choose worktree or shared compare mode.');
     })();
+    const targets = this.validateTargets(input.targets, mode);
     const prompt = typeof input.prompt === 'string' ? input.prompt.trim() : '';
     const sourceEntry = typeof input.sourceChatId === 'string' && input.sourceChatId.trim()
       ? this.host.entry(input.sourceChatId.trim())
@@ -240,18 +290,31 @@ export class CompareService {
       }
     }
 
-    // Fork from a completed reply when sourceChatId has history; otherwise create fresh chats in the project.
+    // Fork from a completed reply when sourceChatId has history; reject an explicit unknown turn even on empty chats.
     let forkPoint: BranchPoint | null = null;
+    const wantedTurn = typeof input.turn === 'string' ? input.turn.trim() : '';
+    if (wantedTurn && !sourceEntry) throw invalid('Choose a chat to fork from.');
     if (sourceEntry) {
       const points = this.host.branchPoints(sourceEntry.id);
-      if (points.length) {
-        forkPoint = input.turn ? points.find(p => p.turn === input.turn) ?? null : points.at(-1) ?? null;
-        if (input.turn && !forkPoint) throw invalid('Choose a completed reply to fork from.');
+      if (wantedTurn) {
+        forkPoint = points.find(p => p.turn === wantedTurn) ?? null;
+        if (!forkPoint) throw invalid('Choose a completed reply to fork from.');
+      } else if (points.length) {
+        forkPoint = points.at(-1) ?? null;
       }
     }
 
+    const available = new Map(this.host.agents().map(item => [item.id, item]));
+    const modelCounts = new Map<string, number>();
+    const modelHasEffort = new Set<string>();
+    for (const target of targets) {
+      const key = targetModelKey(target);
+      modelCounts.set(key, (modelCounts.get(key) ?? 0) + 1);
+      if (effortOfTarget(target)) modelHasEffort.add(key);
+    }
+
     const group = randomUUID();
-    const created: { entry: ChatEntry; target: CompareTarget; label: string; baseCommit: string | null }[] = [];
+    const created: { entry: ChatEntry; target: CompareTarget; label: string; baseCommit: string | null; selectionPatch: Partial<Selection> }[] = [];
     const baseTitle = forkPoint && sourceEntry
       ? this.host.title(sourceEntry).slice(0, 120)
       : shortPromptTitle(prompt);
@@ -274,28 +337,46 @@ export class CompareService {
             worktree: mode === 'worktree',
             ...(mode === 'worktree' && typeof input.branch === 'string' && input.branch.trim() ? { branch: input.branch.trim() } : {}),
             ...(mode === 'worktree' && input.carry === true ? { carry: true } : {}),
+            ...(mode === 'worktree' && typeof input.setup === 'string' ? { setup: input.setup } : {}),
           });
         }
         const entry = this.host.entry(summary.id);
-        const label = this.slotLabel(target);
+        const key = targetModelKey(target);
+        const disambiguateEffort = (modelCounts.get(key) ?? 0) > 1 && modelHasEffort.has(key);
+        const label = this.slotLabel(target, disambiguateEffort);
         const baseCommit = mode === 'worktree' ? await readHeadCommit(this.host.cwd(entry)) : null;
-        created.push({ entry, target, label, baseCommit });
+        const inherited = derive(this.host.load(entry)).selection;
+        let options = target.options ? { ...target.options } : undefined;
+        let approval = target.approval;
+        if (mode === 'shared') {
+          const readMode = available.get(target.agent)?.modes?.read;
+          if (target.agent !== 'claude' && target.agent !== 'codex' && target.agent !== 'antigravity') {
+            // Clear any inherited or Settings `start`/`agentDefaults` write mode (`engine.ts` `pick()` strips null keys
+            // before validation and JSONL persistence).
+            for (const modeKey of ['mode', 'modes'] as const) {
+              if (!options || options[modeKey] !== readMode) {
+                options = { ...options, [modeKey]: null };
+              }
+            }
+          }
+          if (!approval && inherited?.approval === 'full') approval = 'manual';
+        }
+        const selectionPatch: Partial<Selection> = {
+          agent: target.agent,
+          model: target.model ?? null,
+          effort: target.effort ?? null,
+          access: mode === 'shared' ? 'read' : (target.access ?? 'edit'),
+          ...(approval ? { approval } : {}),
+          speed: target.speed ?? null,
+          ...(target.plan !== undefined ? { plan: target.plan } : {}),
+          ...(options ? { options: options as Record<string, string> } : {}),
+        };
+        created.push({ entry, target, label, baseCommit, selectionPatch });
       }
 
       const peerIds = created.map(item => item.entry.id);
       for (const item of created) {
-        const defaultAccess: Access = mode === 'shared' ? 'read' : 'edit';
-        const selectionPatch: Partial<Selection> = {
-          agent: item.target.agent,
-          model: item.target.model ?? null,
-          effort: item.target.effort ?? null,
-          access: item.target.access ?? defaultAccess,
-          ...(item.target.approval ? { approval: item.target.approval } : {}),
-          speed: item.target.speed ?? null,
-          plan: item.target.plan === true,
-          ...(item.target.options ? { options: item.target.options } : {}),
-        };
-        await this.host.select(item.entry.id, selectionPatch);
+        await this.host.select(item.entry.id, item.selectionPatch);
         const titleText = `${baseTitle} · ${item.label}`.slice(0, 200);
         const compareMeta: CompareMeta = {
           group,
@@ -324,18 +405,10 @@ export class CompareService {
     const sends: CompareCreateResult['sends'] = {};
     if (prompt) {
       await Promise.all(created.map(async item => {
-        const defaultAccess: Access = mode === 'shared' ? 'read' : 'edit';
         try {
           const answer = await this.host.send(item.entry.id, {
             text: prompt,
-            agent: item.target.agent,
-            model: item.target.model ?? null,
-            effort: item.target.effort ?? null,
-            access: item.target.access ?? defaultAccess,
-            ...(item.target.approval ? { approval: item.target.approval } : {}),
-            speed: item.target.speed ?? null,
-            plan: item.target.plan === true,
-            ...(item.target.options ? { options: item.target.options } : {}),
+            ...item.selectionPatch,
           });
           sends[item.entry.id] = { ok: true, turn: answer.turn };
         } catch (error) {
@@ -435,74 +508,89 @@ export class CompareService {
   }
 
   async resolve(group: string, input: CompareResolveInput): Promise<CompareResolveResult> {
+    if (typeof group !== 'string' || !group.trim()) throw invalid('Name the compare group.');
     if (!input || typeof input !== 'object' || typeof input.winnerId !== 'string' || !input.winnerId.trim()) {
       throw invalid('Choose which chat to keep.');
     }
-    const winnerId = input.winnerId.trim();
-    const disposition = input.disposition === 'keep-all' ? 'keep-all' : 'archive';
-    const current = await this.status(group);
-    if (!current.peers.some(peer => peer.id === winnerId)) {
-      throw new PolyError('not-found', 'That chat is not part of this compare group.');
+    const groupId = group.trim();
+    if (this.resolving.has(groupId)) {
+      throw new PolyError('running', 'This comparison is already being resolved.');
     }
-    const winner = this.host.entry(winnerId);
+    this.resolving.add(groupId);
+    try {
+      const winnerId = input.winnerId.trim();
+      const disposition = input.disposition === 'keep-all' ? 'keep-all' : 'archive';
+      const current = await this.status(groupId);
+      if (!current.peers.some(peer => peer.id === winnerId)) {
+        throw new PolyError('not-found', 'That chat is not part of this compare group.');
+      }
+      const winner = this.host.entry(winnerId);
 
-    if (disposition === 'keep-all') {
+      if (disposition === 'keep-all') {
+        for (const peer of current.peers) {
+          const entry = this.host.entries.get(peer.id);
+          if (!entry) continue;
+          this.host.setMeta(entry, { compare: null });
+          this.host.touched(entry);
+        }
+        this.host.index();
+        return {
+          resolved: true,
+          group: current.group,
+          winnerId,
+          winner: this.host.summary(winner),
+          closedIds: [],
+        };
+      }
+
+      const activeLosers = current.peers.filter(peer => peer.id !== winnerId && !peer.archived);
+      const riskyLosers = activeLosers.filter(peer => peer.running || peer.hasUnreviewedWork);
+      if (input.force !== true && riskyLosers.length > 0) {
+        return {
+          needsConfirm: true,
+          group: current.group,
+          winnerId,
+          losers: activeLosers,
+          riskyLosers,
+        };
+      }
+
+      const closedIds: string[] = [];
+      const losersToClear: ChatEntry[] = [];
+      const warnings: string[] = [];
       for (const peer of current.peers) {
+        if (peer.id === winnerId) continue;
         const entry = this.host.entries.get(peer.id);
         if (!entry) continue;
+        if (!entry.meta.archived) {
+          const peerName = entry.meta.compare?.label || this.host.title(entry);
+          await this.host.updateChat(entry.id, { archived: true, stop: true }, stopped => {
+            warnings.push(`${peerName}: worktree kept (${stopped})`);
+          });
+          closedIds.push(entry.id);
+        }
+        losersToClear.push(entry);
+      }
+
+      // Clear compare metadata only after archiving succeeds so a partial failure never leaves the group half-resolved.
+      for (const entry of losersToClear) {
         this.host.setMeta(entry, { compare: null });
         this.host.touched(entry);
       }
+      this.host.setMeta(winner, { compare: null });
+      this.host.touched(winner);
+
       this.host.index();
       return {
         resolved: true,
         group: current.group,
         winnerId,
         winner: this.host.summary(winner),
-        closedIds: [],
+        closedIds,
+        ...(warnings.length ? { warnings } : {}),
       };
+    } finally {
+      this.resolving.delete(groupId);
     }
-
-    const activeLosers = current.peers.filter(peer => peer.id !== winnerId && !peer.archived);
-    const riskyLosers = activeLosers.filter(peer => peer.running || peer.hasUnreviewedWork);
-    if (input.force !== true && riskyLosers.length > 0) {
-      return {
-        needsConfirm: true,
-        group: current.group,
-        winnerId,
-        losers: activeLosers,
-        riskyLosers,
-      };
-    }
-
-    const closedIds: string[] = [];
-    const losersToClear: ChatEntry[] = [];
-    for (const peer of current.peers) {
-      if (peer.id === winnerId) continue;
-      const entry = this.host.entries.get(peer.id);
-      if (!entry) continue;
-      if (!entry.meta.archived) {
-        await this.host.updateChat(entry.id, { archived: true, stop: true });
-        closedIds.push(entry.id);
-      }
-      losersToClear.push(entry);
-    }
-
-    // Clear compare metadata only after archiving succeeds so a partial failure never leaves the group half-resolved.
-    for (const entry of losersToClear) {
-      this.host.setMeta(entry, { compare: null });
-      this.host.touched(entry);
-    }
-    this.host.setMeta(winner, { compare: null });
-    this.host.touched(winner);
-
-    this.host.index();
-    return {
-      resolved: true,
-      group: current.group,
-      winnerId,
-      winner: this.host.summary(winner),
-      closedIds,
-    };
   }
 }

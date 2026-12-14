@@ -621,13 +621,15 @@ async function openCuaViewer({ chat, itself = false } = {}) {
 }
 function drawCuaTab() {
   if (!poly.tabs.has(CUA_TAB_ID)) return;
+  const online = cuaStatus?.available !== false;
   const active = Boolean(cuaStatus?.active);
   const paused = Boolean(cuaStatus?.paused);
+  const killed = Boolean(cuaStatus?.killed);
   poly.tabs.update(CUA_TAB_ID, {
     title: cuaTitle(),
     tooltip: cuaStatus?.pauseReason || cuaStatus?.lastAction || 'Live Computer & Browser Use',
-    busy: active && !paused,
-    warning: active && paused,
+    busy: online && active && !paused && !killed,
+    warning: online && (paused || killed),
   });
 }
 // Where a chat Poly started acts, the viewer comes beside that chat by itself: at a status while that chat is on screen,

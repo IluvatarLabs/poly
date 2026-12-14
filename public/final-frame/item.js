@@ -26,6 +26,7 @@ export function mountItem(context, host) {
     const listed = poly.state.chatId === chatId ? (view.chat()?.background || []).find(item => item.id === task.id) : null;
     if (listed) return (last = listed);
     const state = ['done', 'failed', 'stopped'].includes(last.state) ? last.state : stopped.has(task.id) ? 'stopped' : 'done';
+    if (state === 'stopped' && last.state !== 'stopped') last = { ...last, state };
     return { ...last, state, stoppable: false };
   };
   const live = () => ['running', 'waiting'].includes(current().state);

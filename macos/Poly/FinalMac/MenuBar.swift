@@ -11,6 +11,13 @@ final class MenuBar: NSObject, NSMenuDelegate {
         var chats: [ChatPayload]?
     }
 
+    private struct TerminalWaitingPayload: Decodable {
+        var id: String?
+        var kind: String?
+        var app: String?
+        var detail: String?
+    }
+
     private struct ChatPayload: Decodable {
         var id: String
         var project: String
@@ -19,10 +26,12 @@ final class MenuBar: NSObject, NSMenuDelegate {
         var archived: Bool?
         var empty: Bool?
         var background: Int?
+        var subagents: Int?
         var status: String?
         var agent: String?
         var waiting: Int?
         var waitingFor: String?
+        var terminalWaiting: TerminalWaitingPayload?
         var updatedAt: String?
         var sideParent: String?
     }
@@ -47,12 +56,14 @@ final class MenuBar: NSObject, NSMenuDelegate {
         var pinned: Bool
         var empty: Bool
         var background: Int
+        var subagents: Int
         var status: String
         var agent: String?
         var waiting: Int
         var waitingFor: String?
+        var terminalWaiting: TerminalWaitingPayload?
         var updatedAt: String
-        var isSide: Bool
+        var sideParent: String?
 
         init(from payload: ChatPayload) {
             id = payload.id
@@ -61,15 +72,19 @@ final class MenuBar: NSObject, NSMenuDelegate {
             pinned = payload.pinned == true
             empty = payload.empty == true
             background = payload.background ?? 0
+            subagents = payload.subagents ?? 0
             status = payload.status ?? "idle"
             agent = payload.agent
             waiting = payload.waiting ?? 0
             waitingFor = payload.waitingFor
+            terminalWaiting = payload.terminalWaiting
             updatedAt = payload.updatedAt ?? ""
-            isSide = payload.sideParent != nil
+            sideParent = payload.sideParent
         }
 
-        var isRunning: Bool { status == "running" || background > 0 }
+        var isSide: Bool { sideParent != nil }
+        var isRunning: Bool { status == "running" || subagents > 0 }
+        var isWaiting: Bool { waiting > 0 || terminalWaiting != nil }
     }
 
     private weak var app: AppDelegate?
@@ -216,25 +231,66 @@ final class MenuBar: NSObject, NSMenuDelegate {
 
     // MARK: Status Item Appearance
 
+    /// Groups side chats under their parent chat so MenuBar counts match the sidebar and status bar (each parent counts
+    /// at most once, waiting takes priority over running; orphan side chats whose parent is absent still surface).
+    private func rolledUpGroups() -> (waiting: [ChatEntry], running: [ChatEntry]) {
+        var sidesByParent: [String: [ChatEntry]] = [:]
+        var roots: [ChatEntry] = []
+        for chat in chats.values {
+            if let parent = chat.sideParent, chats[parent] != nil {
+                sidesByParent[parent, default: []].append(chat)
+            } else {
+                roots.append(chat)
+            }
+        }
+        var waiting: [ChatEntry] = []
+        var running: [ChatEntry] = []
+        for root in roots {
+            let sides = sidesByParent[root.id] ?? []
+            let waitingSides = sides.filter(\.isWaiting).sorted { $0.updatedAt > $1.updatedAt }
+            if root.isWaiting {
+                var entry = root
+                if let latest = waitingSides.first, latest.updatedAt > entry.updatedAt {
+                    entry.updatedAt = latest.updatedAt
+                }
+                waiting.append(entry)
+            } else if let topSide = waitingSides.first {
+                waiting.append(topSide)
+            } else if root.isRunning || sides.contains(where: \.isRunning) {
+                var entry = root
+                if let latest = sides.filter(\.isRunning).max(by: { $0.updatedAt < $1.updatedAt }),
+                    latest.updatedAt > entry.updatedAt
+                {
+                    entry.updatedAt = latest.updatedAt
+                }
+                running.append(entry)
+            }
+        }
+        waiting.sort { $0.updatedAt > $1.updatedAt }
+        running.sort { $0.updatedAt > $1.updatedAt }
+        return (waiting, running)
+    }
+
     private var waitingChats: [ChatEntry] {
-        chats.values.filter { $0.waiting > 0 }.sorted { $0.updatedAt > $1.updatedAt }
+        rolledUpGroups().waiting
     }
 
     private var runningChats: [ChatEntry] {
-        chats.values.filter { $0.isRunning && $0.waiting == 0 }.sorted { $0.updatedAt > $1.updatedAt }
+        rolledUpGroups().running
     }
 
     private var recentChats: [ChatEntry] {
         chats.values.filter {
-            (!$0.isSide || $0.pinned || $0.isRunning || $0.waiting > 0)
-                && (!$0.empty || $0.pinned || $0.isRunning || $0.waiting > 0)
+            (!$0.isSide || $0.pinned || $0.isRunning || $0.isWaiting)
+                && (!$0.empty || $0.pinned || $0.isRunning || $0.isWaiting)
         }.sorted { $0.updatedAt > $1.updatedAt }
     }
 
     private func updateButton() {
         guard let button = statusItem.button else { return }
-        let waiting = waitingChats.count
-        let running = runningChats.count
+        let groups = rolledUpGroups()
+        let waiting = groups.waiting.count
+        let running = groups.running.count
         let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
 
         if cuaActive {
@@ -284,8 +340,9 @@ final class MenuBar: NSObject, NSMenuDelegate {
             refreshCua()
         }
 
-        let waiting = waitingChats
-        let running = runningChats
+        let groups = rolledUpGroups()
+        let waiting = groups.waiting
+        let running = groups.running
         let activeIds = Set(waiting.map(\.id)).union(running.map(\.id))
         let recent = recentChats
         let otherRecent = recent.filter { !activeIds.contains($0.id) }
@@ -311,7 +368,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
             menu.addItem(.separator())
             menu.addItem(.sectionHeader(title: "Needs You"))
             for chat in waiting.prefix(6) {
-                menu.addItem(makeChatItem(chat, detail: waitingReason(chat.waitingFor)))
+                menu.addItem(makeChatItem(chat, detail: waitingDetail(for: chat)))
             }
             if waiting.count > 6 {
                 let more = NSMenuItem(
@@ -378,6 +435,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
                 menu.addItem(check)
             }
         }
+        menu.addItem(makeActionItem(title: "Report a Problem…", action: #selector(reportProblem)))
         menu.addItem(makeActionItem(title: "Quit Poly", action: #selector(quitApp)))
     }
 
@@ -415,6 +473,27 @@ final class MenuBar: NSObject, NSMenuDelegate {
         return item
     }
 
+    private func waitingDetail(for chat: ChatEntry) -> String {
+        if chat.waiting > 0 || chat.waitingFor != nil {
+            return waitingReason(chat.waitingFor)
+        }
+        if let term = chat.terminalWaiting {
+            let reason: String =
+                switch term.kind {
+                case "permission": "Needs approval"
+                case "question": "Question"
+                case "auth": "Sign-in required"
+                case "error": "Terminal error"
+                default: "Needs input"
+                }
+            if let app = agentLabel(term.app) {
+                return "\(app) in terminal — \(reason)"
+            }
+            return "Terminal — \(reason)"
+        }
+        return waitingReason(nil)
+    }
+
     private func waitingReason(_ reason: String?) -> String {
         switch reason {
         case "approval": "Needs approval"
@@ -427,9 +506,19 @@ final class MenuBar: NSObject, NSMenuDelegate {
 
     private func agentLabel(_ agent: String?) -> String? {
         switch agent {
-        case "claude": "Claude"
+        case "claude", "claude-code": "Claude"
         case "codex": "Codex"
-        case "antigravity": "Antigravity"
+        case "antigravity", "agy": "Antigravity"
+        case "opencode": "OpenCode"
+        case "kilo": "Kilo"
+        case "cursor", "cursor-agent": "Cursor"
+        case "kiro", "kiro-cli": "Kiro"
+        case "github-copilot-cli", "copilot": "Copilot"
+        case "hermes": "Hermes"
+        case "grok": "Grok"
+        case "kimi-code", "kimi": "Kimi"
+        case "qoder", "qodercli", "qoder-cn": "Qoder"
+        case "qwen-code", "qwen": "Qwen"
         case let other? where !other.isEmpty: other
         default: nil
         }
@@ -464,6 +553,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
         app?.activateApp()
         app?.updates.restartToUpdate()
     }
+    @objc private func reportProblem() { app?.reportProblem() }
     @objc private func quitApp() { NSApp.terminate(nil) }
 
     @objc private func openChatItem(_ sender: NSMenuItem) {

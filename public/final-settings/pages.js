@@ -380,58 +380,57 @@ function general() {
   const viewerOptionsFor = ext => {
     if (/^(?:html|htm)$/.test(ext)) {
       return [
-        ['', 'Text editor (Source)'],
-        ...(poly.browser?.available ? [['browser', 'Browser tab']] : []),
+        ['', 'Source (Text editor)'],
+        ['browser', poly.browser?.available ? 'Browser tab (in Poly)' : 'HTML preview (in Poly)'],
         ['browser-external', 'Default browser'],
-        ['external:', 'Default app'],
         ...externalApps,
       ];
     }
     if (/^(?:md|markdown|mdx)$/.test(ext)) {
       return [
-        ['', 'Built-in (Last used)'],
+        ['', 'Last used (in Poly)'],
         ['preview', 'Preview'],
         ['live', 'Live preview'],
         ['split', 'Side by side'],
         ['source', 'Source'],
-        ['external:', 'Default app'],
+        ['external:', 'System default app'],
         ...externalApps,
       ];
     }
     if (ext === 'svg') {
       return [
-        ['', 'Built-in'],
-        ['preview', 'Preview (Image)'],
-        ['source', 'Source (XML)'],
-        ['external:', 'Default app'],
+        ['', 'Preview'],
+        ['source', 'Source'],
+        ['external:', 'System default app'],
         ...externalApps,
       ];
     }
     if (/^(?:csv|tsv)$/.test(ext)) {
       return [
-        ['', 'Built-in'],
-        ['preview', 'Table'],
-        ['source', 'Source (Raw text)'],
-        ['external:', 'Default app'],
+        ['', 'Table'],
+        ['source', 'Source'],
+        ['external:', 'System default app'],
         ...externalApps,
       ];
     }
     return [
-      ['', 'Built-in'],
-      ['external:', 'Default app'],
+      ['', 'In Poly'],
+      ['external:', 'System default app'],
       ...externalApps,
     ];
   };
   const fallbackViewerLabel = value => ({
-    browser: 'Browser tab',
+    browser: poly.browser?.available ? 'Browser tab (in Poly)' : 'HTML preview (in Poly)',
     'browser-external': 'Default browser',
+    'external:': 'System default app',
     split: 'Side by side',
     preview: 'Preview',
     live: 'Live preview',
     source: 'Source',
-  }[value] || value.replace(/^external:/, '') || 'Default app');
+  }[value] || value.replace(/^external:/, '') || 'System default app');
   const fileViewers = {
     id: 'file-viewers', title: 'File viewers by type',
+    tip: 'Default view when opening a file type; right-click any file to open in another view once.',
     keywords: 'file viewers viewer type extension md markdown html htm svg csv tsv json pdf png source preview split table browser render open external app',
     controls: () => {
       const addBtn = el('button', {
@@ -453,7 +452,10 @@ function general() {
     },
     ...(activeTypes.length ? {
       body: () => el('div', { class: 'settings-viewers' }, ...activeTypes.map(ext => {
-        const value = Object.hasOwn(viewerChoices, ext) ? String(viewerChoices[ext] || '') : '';
+        const rawValue = Object.hasOwn(viewerChoices, ext) ? String(viewerChoices[ext] || '') : '';
+        const value = ((ext === 'svg' || /^(?:csv|tsv)$/.test(ext)) && rawValue === 'preview')
+          || (/^(?:html|htm)$/.test(ext) && rawValue === 'source')
+          ? '' : rawValue;
         const options = viewerOptionsFor(ext);
         if (value && !options.some(([key]) => key === value)) options.push([value, fallbackViewerLabel(value)]);
         options.push(['\u0000other', 'Other…']);
@@ -3731,6 +3733,45 @@ function addConnection() {
     afterConnect(connections().find(item => item.id === status.id));
   });
 }
+function formatUpdateCheckedAt(iso) {
+  if (!iso || typeof iso !== 'string') return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  const minutes = Math.round((Date.now() - date.getTime()) / 60000);
+  if (minutes < 1) return 'Last checked just now';
+  if (minutes < 60) return `Last checked ${minutes}m ago`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 24) return `Last checked ${hours}h ago`;
+  return `Last checked ${date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}`;
+}
+function applyUpdateMeta(row, { lastError = '', lastCheckedAt = '' } = {}) {
+  if (!row) return;
+  row.showError(lastError || '');
+  const textBox = row.querySelector('.setting-text');
+  if (!textBox) return;
+  let hint = textBox.querySelector('.setting-hint[data-update-checked]');
+  const label = formatUpdateCheckedAt(lastCheckedAt);
+  if (label) {
+    if (!hint) {
+      hint = el('span', { class: 'setting-hint', dataset: { updateChecked: '1' } });
+      const errorNode = textBox.querySelector('.setting-error');
+      if (errorNode) textBox.insertBefore(hint, errorNode);
+      else textBox.append(hint);
+    }
+    hint.textContent = label;
+  } else {
+    hint?.remove();
+  }
+}
+function refreshUpdateStatus() {
+  if (!macNative || !page) return;
+  const row = rowOf('mac-auto-update');
+  if (!row || row.hidden || row.dataset.unavailable === '1') return;
+  mac('pendingUpdate').then(status => {
+    if (!status || typeof status !== 'object' || !row.isConnected || row.dataset.unavailable === '1') return;
+    applyUpdateMeta(row, { lastError: status.lastError || '', lastCheckedAt: status.lastCheckedAt || '' });
+  }).catch(() => {});
+}
 function macRows() {
   if (!macNative) return [];
   // One reading of the app's settings for all these rows; where it fails, the first row says why, once.
@@ -3753,8 +3794,17 @@ function macRows() {
   // showing any registration error inline.
   { id: 'mac-search-key', title: 'Search from anywhere with ⌥K', keywords: 'global shortcut search option K', controls: onOff('searchKey', 'Search from anywhere with ⌥K') },
   // Sparkle's: on, updates download and install when Poly quits; off, Sparkle asks first. Only a release build has it.
-  { id: 'mac-auto-update', title: 'Update automatically', keywords: 'updates software update automatic install version',
-    controls: onOff('autoUpdate', 'Update automatically') }];
+  { id: 'mac-auto-update', title: 'Update automatically', keywords: 'updates software update automatic install version check error',
+    controls: () => [
+      nativeChoice(read, 'autoUpdate', [['off', 'Off'], ['on', 'On']], {}, false, 'Update automatically'),
+      button('Check now', async () => {
+        rowOf('mac-auto-update')?.showError('');
+        try {
+          await mac('checkForUpdates');
+          setTimeout(refreshUpdateStatus, 1500);
+        } catch (error) { rowOf('mac-auto-update')?.showError(error.message || String(error)); }
+      }),
+    ] }];
 }
 // `states`: a value the app reports that is no choice, as the choice it shows (none: no control) and the words for it.
 function nativeChoice(read, key, options, states = {}, saysFailure = false, switchLabel = '') {
@@ -3762,11 +3812,23 @@ function nativeChoice(read, key, options, states = {}, saysFailure = false, swit
   read.then(values => {
     const row = () => host.closest('.setting');
     // A choice this build of the app does not have (the updater, in a build with none): its row is not drawn.
-    if (!(key in values)) return queueMicrotask(() => { const node = row(); if (node) node.hidden = true; });
+    if (!(key in values)) {
+      return queueMicrotask(() => {
+        const node = row();
+        if (!node) return;
+        node.dataset.unavailable = '1';
+        node.hidden = true;
+      });
+    }
     const [shown, words] = states[values[key]] || [values[key]];
-    // Explain why an enabled global shortcut could not be registered on startup (e.g., held by another app).
+    // Explain why an enabled global shortcut could not be registered on startup (e.g., held by another app), or the
+    // last Sparkle update error alongside its last check timestamp.
     const why = words || values[`${key}Error`];
-    if (why) queueMicrotask(() => row()?.showError(why));
+    if (key === 'autoUpdate') {
+      queueMicrotask(() => applyUpdateMeta(row(), { lastError: why || '', lastCheckedAt: values.autoUpdateCheckedAt || '' }));
+    } else if (why) {
+      queueMicrotask(() => row()?.showError(why));
+    }
     if (shown === null) return;
     let current = shown;
     const change = async (value, set) => {
@@ -3774,15 +3836,26 @@ function nativeChoice(read, key, options, states = {}, saysFailure = false, swit
         values = await mac('preference', { key, value });
         const [now, said] = states[values[key]] || [values[key]];
         set(current = now ?? value);
-        row()?.showError(said || values[`${key}Error`] || '');
+        if (key === 'autoUpdate') {
+          applyUpdateMeta(row(), { lastError: said || values.autoUpdateError || '', lastCheckedAt: values.autoUpdateCheckedAt || '' });
+        } else {
+          row()?.showError(said || values[`${key}Error`] || '');
+        }
       } catch (error) { set(current); row()?.showError(error.message); }
     };
+    const focusIfMarked = () => queueMicrotask(() => {
+      const line = row();
+      if (line?.classList.contains('marked') && (!document.activeElement || document.activeElement === search || document.activeElement === document.body)) {
+        focusIn(line);
+      }
+    });
     if (switchLabel) {
       host.replaceChildren(toggle(shown === 'on', switchLabel, async (checked, node) => {
         node.disabled = true;
         await change(checked ? 'on' : 'off', value => { node.checked = value === 'on'; });
         node.disabled = false;
       }));
+      focusIfMarked();
       return;
     }
     host.replaceChildren(select(options, shown, async (value, node) => {
@@ -3790,12 +3863,18 @@ function nativeChoice(read, key, options, states = {}, saysFailure = false, swit
       await change(value, now => { node.value = now; });
       node.disabled = false;
     }, key));
+    focusIfMarked();
   }, error => {
     // Where the app gave no reading, its first row says why and the rest, with nothing to act on, are not drawn.
     if (saysFailure) queueMicrotask(() => {
       const row = host.closest('.setting');
       row?.showError(error.message);
-      for (const other of row?.parentElement?.querySelectorAll('.setting[data-row^="mac-"]') || []) if (other !== row) other.hidden = true;
+      for (const other of row?.parentElement?.querySelectorAll('.setting[data-row^="mac-"]') || []) {
+        if (other !== row) {
+          other.dataset.unavailable = '1';
+          other.hidden = true;
+        }
+      }
     });
   });
   return host;
@@ -3887,6 +3966,7 @@ function sitrepRows() {
 // ---- Computer & Browser Use (TCC permissions & poly-cua preset) -------------------------------------------------------
 const CUA_DEFAULTS = [
   { id: 'poly-cua', name: 'Poly Native macOS CUA', kind: 'mcp', description: 'Desktop apps in the background, through Poly’s helper PolyCUA; Esc stops it', keywords: 'cua computer use macos desktop poly-cua native swift background accessibility screen recording' },
+  { id: 'lightpanda', name: 'Lightpanda MCP', kind: 'mcp', description: 'Fast Zig headless browser over stdio MCP (lightpanda mcp), low RAM with no Chrome overhead', installCommand: 'brew install lightpanda-io/browser/lightpanda', keywords: 'cua browser lightpanda zig headless mcp computer use' },
   { id: 'agent-browser', name: 'agent-browser', kind: 'cli', description: 'Fast Chromium automation over Unix socket', installCommand: 'npm install -g agent-browser', keywords: 'cua browser agent-browser vercel chromium cli computer use' },
   { id: 'chrome-devtools', name: 'Chrome DevTools (Live Chrome)', kind: 'mcp', description: 'Live authenticated Chrome via --autoConnect', keywords: 'cua browser chrome devtools mcp autoconnect live computer use' },
   { id: 'playwright-cli', name: 'Playwright CLI', kind: 'cli', description: 'Cross-browser Chromium, WebKit and Firefox', installCommand: 'npm install -g @playwright/cli', keywords: 'cua browser playwright cli webkit firefox computer use' },
@@ -3907,7 +3987,7 @@ const cuaAddress = ({ fresh = false } = {}) => {
     ...(fresh ? { fresh: '1' } : {}),
   })}`;
 };
-function readCua({ fresh = false } = {}) {
+function readCua({ fresh = false, recheck = null } = {}) {
   if (settingsHost) return;
   const ticket = ++cuaTicket;
   cuaLoading = true;
@@ -3921,6 +4001,11 @@ function readCua({ fresh = false } = {}) {
     if (integrationsRes.status === 'fulfilled') {
       cuaState = integrationsRes.value || null;
       cuaError = null;
+      for (const preset of cuaState?.presets || []) {
+        if (preset.ready === true || (recheck === preset.id && preset.ready === false)) {
+          installingCua.delete(preset.id);
+        }
+      }
     } else {
       cuaError = integrationsRes.reason?.message || String(integrationsRes.reason);
     }
@@ -3966,7 +4051,7 @@ function cuaPresetList() {
   if (!backend.length) return CUA_DEFAULTS;
   const merged = backend.map(item => {
     const fallback = byId.get(item.id) || {};
-    const kind = item.kind || item.type || fallback.kind || (['chrome-devtools', 'playwright-mcp', 'peekaboo', 'poly-cua'].includes(item.id) ? 'mcp' : 'cli');
+    const kind = item.kind || item.type || fallback.kind || (['chrome-devtools', 'playwright-mcp', 'peekaboo', 'poly-cua', 'lightpanda'].includes(item.id) ? 'mcp' : 'cli');
     return {
       ...fallback, ...item, kind,
       name: item.name || item.title || fallback.name || item.id,
@@ -4012,7 +4097,7 @@ function cuaRows() {
   const prereqRow = {
     id: 'cua-prerequisites', title: 'Prerequisites',
     hint: cuaError || (!prereqs && cuaLoading ? 'Checking installed tools…' : ''),
-    keywords: 'cua browser chrome autoconnect agent-browser playwright npx prerequisites computer use',
+    keywords: 'cua browser chrome autoconnect lightpanda agent-browser playwright npx prerequisites computer use',
     controls: () => [
       cuaError ? button('Retry', () => readCua({ fresh: true })) : null,
       el('button', { type: 'button', class: 'icon-btn', title: 'Refresh', 'aria-label': 'Check prerequisites again',
@@ -4027,6 +4112,8 @@ function cuaRows() {
         el('span', { class: `cua-prereq${chromeTone ? ` ${chromeTone}` : ''}` }, el('i'), chromeLabel,
           chrome.installed ? el('span', { class: `badge ${chrome.autoConnect ? 'cua-badge-ok' : 'cua-badge-warn'}` },
             chrome.autoConnect ? '--autoConnect ready' : 'Chrome 144+ needed') : null),
+        el('span', { class: `cua-prereq${prereqs.lightpanda ? ' ok' : ''}` }, el('i'),
+          prereqs.lightpanda ? 'Lightpanda' : 'Lightpanda · Not installed'),
         el('span', { class: `cua-prereq${prereqs.agentBrowser ? ' ok' : ''}` }, el('i'),
           prereqs.agentBrowser ? 'agent-browser' : 'agent-browser · Not installed'),
         el('span', { class: `cua-prereq${prereqs.playwrightCli ? ' ok' : ''}` }, el('i'),
@@ -4064,9 +4151,62 @@ function cuaRows() {
     }),
   })) : [];
 
+  const installControl = preset => {
+    if (installingCua.has(preset.id)) return button('Check again', () => readCua({ fresh: true, recheck: preset.id }), { disabled: cuaLoading });
+    const cmd = preset.installCommand;
+    if (!cmd) return el('span', { class: 'setting-hint' }, 'Not installed');
+    return button('Install', async () => {
+      const ok = await shell.dialog({
+        title: `Install ${preset.name}?`, submit: 'Install', className: 'settings-dialog',
+        body: [el('pre', { class: 'settings-command' }, el('code', null, cmd)),
+          el('p', { class: 'setting-hint' }, 'Runs in a terminal tab, where you can follow it.')],
+      });
+      if (!ok) return;
+      installingCua.add(preset.id);
+      draw('general');
+      close();
+      try { await poly.workbench.terminal({ command: cmd }); }
+      catch (error) { installingCua.delete(preset.id); tell(error.message); draw('general'); }
+    }, { disabled: !here, title: here ? `Runs ${cmd}` : 'Open a project on this Mac first' });
+  };
+
+  const agentPills = (preset, rowId, { disableOff = false } = {}) =>
+    el('div', { class: 'cua-pills', role: 'group', 'aria-label': `${preset.name} agents` },
+      ...installedHarnesses.map(([agentId, label, full]) => {
+        const state = presetAgentState(preset, agentId);
+        const unavailable = state === null;
+        const enabled = state === true;
+        const blocked = disableOff && !enabled;
+        const check = enabled ? icon('check') : null;
+        if (check) check.classList.add('cua-pill-check');
+        const pill = el('button', {
+          type: 'button', class: 'btn cua-pill', 'aria-pressed': String(enabled),
+          title: unavailable ? `${full} configuration unavailable`
+            : blocked ? `Install ${preset.name} first`
+            : `${enabled ? 'Disable' : 'Enable'} ${preset.name} for ${full}`,
+          disabled: !cuaState || unavailable || blocked,
+          onclick: async () => {
+            rowOf(rowId)?.showError('');
+            pill.disabled = true;
+            try {
+              const answer = await poly.post(cuaAddress(), {
+                kind: 'cua', action: 'toggle-preset', preset: preset.id, agent: agentId, enabled: !enabled,
+              });
+              if (answer?.prerequisites) { cuaState = answer; draw('general'); }
+              else readCua({ fresh: true });
+            } catch (error) {
+              pill.disabled = false;
+              rowOf(rowId)?.showError(error.message);
+            }
+          },
+        }, agentMark(agentId, full), label, check);
+        return pill;
+      }));
+
   const presetRows = cuaPresetList().map(preset => {
     const rowId = `cua-preset:${preset.id}`;
     const isMcp = preset.kind === 'mcp';
+    const legacyAgents = preset.id === 'poly-cua' && Array.isArray(preset.legacyAgents) ? preset.legacyAgents : [];
     return {
       id: rowId, title: preset.name, tip: preset.description || '',
       // Why computer use's helper could not start, while it could not (`cua-stream.ts` `withStartFailure`).
@@ -4074,58 +4214,50 @@ function cuaRows() {
       keywords: preset.keywords,
       controls: () => {
         if (isMcp) {
+          if (!cuaState && preset.installCommand) return el('span', { class: 'setting-hint' }, cuaError ? 'Unavailable' : 'Checking…');
+          const needsInstall = Boolean(cuaState) && preset.ready === false && Boolean(preset.installCommand);
+          if (needsInstall) {
+            const anyEnabled = installedHarnesses.some(([id]) => presetAgentState(preset, id) === true);
+            const install = installControl(preset);
+            return anyEnabled ? [install, agentPills(preset, rowId, { disableOff: true })] : install;
+          }
           if (!installedHarnesses.length) return el('span', { class: 'setting-hint' }, 'No compatible agent installed');
-          return el('div', { class: 'cua-pills', role: 'group', 'aria-label': `${preset.name} agents` },
-            ...installedHarnesses.map(([agentId, label, full]) => {
-              const state = presetAgentState(preset, agentId);
-              const unavailable = state === null;
-              const enabled = state === true;
-              const check = enabled ? icon('check') : null;
-              if (check) check.classList.add('cua-pill-check');
-              const pill = el('button', {
-                type: 'button', class: 'btn cua-pill', 'aria-pressed': String(enabled),
-                title: unavailable ? `${full} configuration unavailable` : `${enabled ? 'Disable' : 'Enable'} ${preset.name} for ${full}`,
-                disabled: !cuaState || unavailable,
-                onclick: async () => {
-                  rowOf(rowId)?.showError('');
-                  pill.disabled = true;
-                  try {
-                    const answer = await poly.post(cuaAddress(), {
-                      kind: 'cua', action: 'toggle-preset', preset: preset.id, agent: agentId, enabled: !enabled,
-                    });
-                    if (answer?.prerequisites) { cuaState = answer; draw('general'); }
-                    else readCua({ fresh: true });
-                  } catch (error) {
-                    pill.disabled = false;
-                    rowOf(rowId)?.showError(error.message);
-                  }
-                },
-              }, agentMark(agentId, full), label, check);
-              return pill;
-            }));
+          return agentPills(preset, rowId);
         }
+        if (!cuaState && cuaLoading) return el('span', { class: 'setting-hint' }, 'Checking…');
         const installed = preset.installed === true
           || preset.ready === true
           || (preset.id === 'agent-browser' && prereqs?.agentBrowser === true)
           || (preset.id === 'playwright-cli' && prereqs?.playwrightCli === true);
         if (installed) return el('span', { class: 'badge cua-badge-ok' }, icon('check'), 'Installed');
-        if (installingCua.has(preset.id)) return button('Check again', () => readCua({ fresh: true }));
-        const cmd = preset.installCommand;
-        if (!cmd) return el('span', { class: 'setting-hint' }, 'Not installed');
-        return button('Install', async () => {
-          const ok = await shell.dialog({
-            title: `Install ${preset.name}?`, submit: 'Install', className: 'settings-dialog',
-            body: [el('pre', { class: 'settings-command' }, el('code', null, cmd)),
-              el('p', { class: 'setting-hint' }, 'Runs in a terminal tab, where you can follow it.')],
-          });
-          if (!ok) return;
-          installingCua.add(preset.id);
-          draw('general');
-          close();
-          try { await poly.workbench.terminal({ command: cmd }); }
-          catch (error) { installingCua.delete(preset.id); tell(error.message); draw('general'); }
-        }, { disabled: !here, title: here ? `Runs ${cmd}` : 'Open a project on this Mac first' });
+        return installControl(preset);
       },
+      ...(legacyAgents.length ? {
+        body: () => {
+          const legacyNames = legacyAgents.map(id => names[id] || agentName(id)).join(', ');
+          const upgradeBtn = button('Switch to native PolyCUA', async () => {
+            rowOf(rowId)?.showError('');
+            upgradeBtn.disabled = true;
+            try {
+              const answer = await poly.post(cuaAddress(), { kind: 'cua', action: 'upgrade-poly-cua' });
+              if (answer?.prerequisites) { cuaState = answer; draw('general'); }
+              else readCua({ fresh: true });
+            } catch (error) {
+              const msg = error?.message || String(error);
+              try {
+                const next = await poly.get(cuaAddress({ fresh: true }));
+                if (next?.prerequisites) cuaState = next;
+              } catch { /* keep current state */ }
+              draw('general');
+              rowOf(rowId)?.showError(msg);
+            }
+          });
+          return el('div', { class: 'cua-legacy-banner' },
+            el('span', { class: 'cua-legacy-text' },
+              `Using legacy Node bridge for ${legacyNames} (~60 MB/agent)`),
+            upgradeBtn);
+        },
+      } : {}),
     };
   });
 
@@ -4250,6 +4382,7 @@ function filter() {
     const extNode = sections.get('extensions');
     const extLabelMatch = extNode && words.every(word => extNode.dataset.label.toLowerCase().includes(word));
     const extRowMatch = extNode && [...extNode.querySelectorAll('.setting')].some(line => {
+      if (line.dataset.unavailable === '1') return false;
       const text = `${line.textContent} ${line.dataset.keywords || ''}`.toLowerCase();
       return words.every(word => text.includes(word));
     });
@@ -4280,12 +4413,14 @@ function filter() {
     if (bar && name === 'appearance') bar.hidden = words.length > 0;
     if (!words.length) {
       node.hidden = name !== pageName;
-      for (const part of node.querySelectorAll('.setting, .settings-section')) part.hidden = false;
+      for (const part of node.querySelectorAll('.setting')) part.hidden = part.dataset.unavailable === '1';
+      for (const part of node.querySelectorAll('.settings-section')) part.hidden = false;
       continue;
     }
     const pageMatch = words.every(word => node.dataset.label.toLowerCase().includes(word));
     let matches = 0;
     for (const line of node.querySelectorAll('.setting')) {
+      if (line.dataset.unavailable === '1') { line.hidden = true; continue; }
       const text = `${line.textContent} ${line.dataset.keywords || ''}`.toLowerCase();
       line.hidden = !pageMatch && !words.every(word => text.includes(word));
       if (!line.hidden) matches += 1;
@@ -4341,10 +4476,17 @@ function show(rawName, row = null) {
 }
 // Settings takes the keys whenever it opens, as VS Code's and a Mac app's settings window do: the control of the row it
 // opened at, else its search field; never the chat's box behind it, which would send what is typed here.
-const CONTROLS = 'input:not([type="hidden"]), select, textarea, button, [role="switch"], [tabindex]:not([tabindex="-1"])';
+const CONTROLS = 'input:not([type="hidden"]), select, button, textarea, [tabindex="0"], [role="switch"]';
+function firstControlIn(line) {
+  if (!line) return null;
+  const candidates = [
+    ...(line.querySelector('.setting-control')?.querySelectorAll(CONTROLS) || []),
+    ...line.querySelectorAll(CONTROLS),
+  ];
+  return candidates.find(node => !node.disabled && node.getAttribute('aria-disabled') !== 'true' && node.getClientRects().length > 0) || null;
+}
 function focusIn(line) {
-  const control = [...(line?.querySelector('.setting-control')?.querySelectorAll(CONTROLS) || [])]
-    .find(node => !node.disabled && node.getClientRects().length > 0);
+  const control = firstControlIn(line);
   (control || search).focus({ preventScroll: true });
 }
 function onEscape(event) {
@@ -4390,6 +4532,30 @@ function open(name = '', row = null, back = undefined) {
       el('div', { class: 'settings-search-row' }, search, hostPicker()), settingsNavigation()),
     el('div', { class: 'settings-main' }, el('div', { class: 'settings-main-top', 'data-drag': '' }), notice, el('div', { class: 'settings-content' }, content)));
   search.addEventListener('input', () => { unmark(); filter(); });
+  // Pressing Enter or ArrowDown in Settings search picks the first visible matching row and focuses its control.
+  search.addEventListener('keydown', event => {
+    if ((event.key !== 'Enter' && event.key !== 'ArrowDown') || !search.value.trim()) return;
+    const match = [...content.querySelectorAll('.settings-group:not([hidden]) .setting:not([hidden])')]
+      .find(line => line.getClientRects().length > 0);
+    if (!match) return;
+    event.preventDefault();
+    unmark();
+    match.classList.add('marked');
+    match.scrollIntoView({ block: 'center' });
+    focusIn(match);
+  });
+  // Picking a search result row by clicking its label/text focuses the row's first interactive control.
+  content.addEventListener('click', event => {
+    if (!search?.value.trim()) return;
+    const target = event.target instanceof Element ? event.target : null;
+    if (!target || target.closest(`${CONTROLS}, a, label, summary`)) return;
+    const line = target.closest('.setting:not([hidden])');
+    if (!line) return;
+    unmark();
+    line.classList.add('marked');
+    line.scrollIntoView({ block: 'center' });
+    focusIn(line);
+  });
   page.addEventListener('pointerdown', unmark);
   document.addEventListener('keydown', onEscape, true);
   document.body.append(page);
@@ -4451,7 +4617,7 @@ DRAW.general = () => {
     controls: () => app ? mediaChoice('media-microphone', 'microphones', 'media-microphone', 'Microphone', 'Disconnected microphone')
       : button('Choose…', () => chooseMicrophone().catch(error => rowOf('media-microphone')?.showError(error.message))) });
   if (capabilities.dictation && app) mediaRows.push(
-    { id: 'dictation-noise', title: 'Reduce background noise', tip: 'macOS voice processing: reduces noise and echo while you dictate. Control Center\'s Mic Mode can then switch it to Voice Isolation.',
+    { id: 'dictation-noise', title: 'Reduce background noise', tip: 'Apple neural voice isolation: removes background noise before transcription on any microphone.',
       keywords: 'noise reduction cancellation suppression voice isolation echo microphone dictation',
       controls: () => toggle(poly.store.get('media-noise-reduction', true) !== false, 'Reduce background noise', checked => prefer('media-noise-reduction', checked)) },
     { id: 'dictation-language', title: 'Language', tip: 'The languages this Mac recognizes on-device', keywords: 'language locale speech recognition dictation',
@@ -4502,7 +4668,7 @@ poly.on('usage', event => {
 poly.on('cua', event => {
   const status = event?.status || event;
   if (status && typeof status === 'object') {
-    cuaLiveStatus = { ...(cuaLiveStatus || {}), ...status };
+    cuaLiveStatus = { ...status };
     if (page && pageName === 'general') draw('general');
   }
 });
@@ -4516,7 +4682,11 @@ poly.on('prefs', ({ key } = {}) => {
 });
 poly.on('connection', data => { draw('connections'); afterConnect(data?.status); });
 window.addEventListener('focus', () => {
-  if (page && pageName === 'general' && !settingsHost) readCua({ fresh: false });
+  if (page && pageName === 'general' && !settingsHost) {
+    readCua({ fresh: false });
+    const updateRow = rowOf('mac-auto-update');
+    if (updateRow && updateRow.dataset.unavailable !== '1' && !updateRow.hidden) refreshUpdateStatus();
+  }
 });
 poly.on('route', close);
 export { open, rows, draw, tell };

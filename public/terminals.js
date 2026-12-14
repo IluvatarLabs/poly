@@ -1,15 +1,67 @@
 // Terminals: each chat's shells as tabs in the middle panes (`poly.tabs`), as many as the user opens. Shells live in
-// the engine, which keeps each one's last 256 KB of output; the page renders only the active chat's shells with
-// xterm.js (WebGL renderer) and replays buffered output when returning to a chat. Each shell is its own tab; splitting
-// opens a new shell tab in an adjacent pane (`split`). Tab placement and active tab state are managed by the frame.
+// the engine, which keeps each one's last 256 KB of output; live xterm.js instances are parked (up to 24, with WebGL
+// released while detached) across chat switches to preserve the exact screen and full scrollback, and re-synced from
+// the engine snapshot on initial mount or after a flood reset. Each shell is its own tab; splitting opens a new shell
+// tab in an adjacent pane (`split`). Tab placement and active tab state are managed by the frame.
+
+// Shared divider and window-resize tracker across all terminal instances so PTY resize RPCs are held while a drag is
+// active and coalesced into one resize once the drag settles.
+const resizeWaiters = new Set();
+let resizeTracked = false;
+let dragResizing = false;
+let windowResizeTimer = null;
+const isResizeHeld = () => dragResizing || windowResizeTimer !== null || Boolean(document.querySelector('.divider.dragging, .resize-cover'));
+function releaseResizeHold() {
+  if (isResizeHeld()) return;
+  requestAnimationFrame(() => {
+    if (isResizeHeld()) return;
+    for (const flush of resizeWaiters) flush();
+  });
+}
+function trackResizeDrags() {
+  if (resizeTracked) return;
+  resizeTracked = true;
+  const finishDrag = () => {
+    if (!dragResizing) return;
+    dragResizing = false;
+    requestAnimationFrame(() => releaseResizeHold());
+  };
+  document.addEventListener('pointerdown', event => {
+    if (event.button === 0 && event.target?.closest?.('.divider')) dragResizing = true;
+  }, true);
+  window.addEventListener('pointerup', finishDrag, true);
+  window.addEventListener('pointercancel', finishDrag, true);
+  document.addEventListener('lostpointercapture', finishDrag, true);
+  window.addEventListener('blur', finishDrag);
+  document.addEventListener('keydown', event => { if (event.key === 'Escape') finishDrag(); }, true);
+  window.addEventListener('resize', () => {
+    clearTimeout(windowResizeTimer);
+    windowResizeTimer = setTimeout(() => {
+      windowResizeTimer = null;
+      releaseResizeHold();
+    }, 180);
+  });
+}
+
+// POSIX single-quote shell escaping for Finder-dropped paths.
+const shellQuote = value => (/^[A-Za-z0-9@%_+=:,./-]+$/.test(value) ? value : `'${String(value).replace(/'/g, "'\\''")}'`);
+const POLY_DRAGS = ['application/x-poly-tab', 'application/x-poly-chat', 'application/x-poly-path'];
+const isFileDrop = event => {
+  const types = [...(event.dataTransfer?.types || [])];
+  return types.includes('Files') && !types.some(type => POLY_DRAGS.includes(type));
+};
 
 export function terminals(poly, kit) {
+  trackResizeDrags();
   const { make, iconButton } = kit;
   const enc = encodeURIComponent;
   let chatId = null;          // the chat whose terminals are drawn
   let tabs = [];              // { id, shell (its shell's id, null while `hold` waits for it), box, title }
   const infos = new Map();    // shell id → TerminalInfo, for that chat
-  const views = new Map();    // shell id → what is drawn of it
+  const views = new Map();    // shell id → what is drawn of it (active chat)
+  const PARK_LIMIT = 24;
+  const parked = new Map();   // shell id → detached live view (LRU, WebGL disposed while detached)
+  let wasConnected = true;
   let listing = null;         // the list being read for the chat
   let openWhenListed = null;  // { id, pane, beside, focus }: a shell just opened, whose tab comes to the front once listed
   const opening = new Map();  // chat id → how many shells this page has asked the engine to open there, not yet answered
@@ -42,8 +94,11 @@ export function terminals(poly, kit) {
     library = Promise.all([
       import('./vendor/xterm/xterm.mjs'), import('./vendor/xterm/addon-fit.mjs'),
       import('./vendor/xterm/addon-web-links.mjs'), import('./vendor/xterm/addon-webgl.mjs'),
-      import('./vendor/xterm/addon-search.mjs'),
-    ]).then(([xterm, fit, links, webgl, search]) => ({ Terminal: xterm.Terminal, FitAddon: fit.FitAddon, WebLinksAddon: links.WebLinksAddon, WebglAddon: webgl.WebglAddon, SearchAddon: search.SearchAddon }));
+      import('./vendor/xterm/addon-search.mjs'), import('./vendor/xterm/addon-unicode11.mjs'),
+    ]).then(([xterm, fit, links, webgl, search, unicode11]) => ({
+      Terminal: xterm.Terminal, FitAddon: fit.FitAddon, WebLinksAddon: links.WebLinksAddon,
+      WebglAddon: webgl.WebglAddon, SearchAddon: search.SearchAddon, Unicode11Addon: unicode11.Unicode11Addon,
+    }));
     library.catch(() => { library = null; });
     return library;
   }
@@ -130,7 +185,7 @@ export function terminals(poly, kit) {
     // have updated the root font custom property.
     queueMicrotask(() => {
       const family = font();
-      for (const view of views.values()) {
+      for (const view of [...views.values(), ...parked.values()]) {
         const term = view.term;
         if (!term) continue;
         if (term.options.fontFamily !== family) term.options.fontFamily = family;
@@ -140,7 +195,7 @@ export function terminals(poly, kit) {
         if (term.options.cursorStyle !== prefs.cursorStyle) term.options.cursorStyle = prefs.cursorStyle;
         if (term.options.cursorBlink !== prefs.cursorBlink) term.options.cursorBlink = prefs.cursorBlink;
         if (term.options.scrollback !== prefs.scrollback) term.options.scrollback = prefs.scrollback;
-        fit(view);
+        if (!view.parked) fit(view);
       }
     });
   });
@@ -164,7 +219,7 @@ export function terminals(poly, kit) {
   let blockedShown = false;  // show the blocked-OSC-52 notice at most once per run
   function osc52(view, data) {
     const text = osc52Text(data);
-    if (text === null || view.replaying) return true;
+    if (text === null || view.replaying || view.parked) return true;
     if (!prefs.osc52) {
       if (!blockedShown) {
         poly.ui.toast('Terminal clipboard write blocked', { action: 'Open Setting', run: () => poly.settings.open('terminal', 'terminal-osc52-clipboard') });
@@ -185,9 +240,130 @@ export function terminals(poly, kit) {
   }
 
   // ---- One shell, drawn -----------------------------------------------------------------------------------------------
+  const WEBGL_MAX_RETRIES = 3;
+  const WEBGL_HEALTHY_MS = 10_000;
+  function attachWebgl(view, xterm, recovering = false) {
+    if (view.gone || view.parked || !view.term) return;
+    clearTimeout(view.webglHealthyTimer);
+    view.webglHealthyTimer = null;
+    const retry = () => {
+      if (view.gone || view.parked || !view.term || view.webglRetries >= WEBGL_MAX_RETRIES) return;
+      view.webglRetries += 1;
+      const delay = 150 * view.webglRetries;
+      clearTimeout(view.webglRetryTimer);
+      view.webglRetryTimer = setTimeout(() => {
+        view.webglRetryTimer = null;
+        requestAnimationFrame(() => attachWebgl(view, xterm, true));
+      }, delay);
+    };
+    try {
+      const webgl = new xterm.WebglAddon();
+      view.webgl = webgl;
+      webgl.onContextLoss(() => {
+        if (view.webgl !== webgl) return;
+        view.webgl = null;
+        clearTimeout(view.webglHealthyTimer);
+        view.webglHealthyTimer = null;
+        try { webgl.dispose(); } catch { /* already disposed */ }
+        retry();
+      });
+      view.term.loadAddon(webgl);
+      if (recovering) view.term.refresh(0, view.term.rows - 1);
+      if (view.webglRetries > 0) {
+        view.webglHealthyTimer = setTimeout(() => {
+          view.webglHealthyTimer = null;
+          if (!view.gone && view.webgl === webgl) view.webglRetries = 0;
+        }, WEBGL_HEALTHY_MS);
+      }
+    } catch {
+      view.webgl = null;
+      if (recovering) retry();
+    }
+  }
+  function sendResize(view, cols, rows) {
+    if (view.gone || exited(view.id)) return;
+    if (view.lastSentSize && view.lastSentSize.cols === cols && view.lastSentSize.rows === rows) return;
+    view.lastSentSize = { cols, rows };
+    poly.post(`/api/terminals/${enc(view.id)}/resize`, { cols, rows }).catch(() => {
+      if (view.lastSentSize?.cols === cols && view.lastSentSize?.rows === rows) view.lastSentSize = null;
+    });
+  }
+  function flushPendingResizes() {
+    for (const view of views.values()) {
+      if (view.gone || !view.term || view.replaying || exited(view.id)) continue;
+      const hadPending = Boolean(view.fitPending || view.pendingResize);
+      if (view.fitPending) {
+        view.fitPending = false;
+        clearTimeout(view.fitTimer);
+        view.fitTimer = null;
+        fit(view);
+      }
+      if (!hadPending) continue;
+      view.pendingResize = null;
+      clearTimeout(view.resizeTimer);
+      view.resizeTimer = null;
+      sendResize(view, view.term.cols, view.term.rows);
+    }
+  }
+  resizeWaiters.add(flushPendingResizes);
+  poly.on('layout', () => releaseResizeHold());
+
+  // Warn before pasting multi-line text when the program is not in bracketed paste mode, so each line cannot run
+  // unintended commands without confirmation.
+  async function pasteText(view, text) {
+    if (!text || view.gone || !view.term || exited(view.id)) return;
+    if (/[\r\n]/.test(text) && !view.term.modes?.bracketedPasteMode) {
+      const parts = text.replace(/\r\n?/g, '\n').split('\n');
+      const count = parts[parts.length - 1] === '' ? parts.length - 1 : parts.length;
+      const title = count > 1 ? `Paste ${count} lines?` : 'Paste line with newline?';
+      const ok = await poly.ui.confirm({
+        title,
+        body: 'This program is not in bracketed paste mode, so each line may run immediately as a command.',
+        confirm: 'Paste',
+      });
+      if (!ok || view.gone || !view.term || exited(view.id)) { view.term?.focus(); return; }
+    }
+    view.term.paste(text);
+    view.term.focus();
+  }
+
+  function showLinkTip(view, event, target, isFile = false) {
+    if (view.gone || !event) return;
+    const label = isFile ? target : safeUrl(target)?.href;
+    if (!label) { hideLinkTip(view); return; }
+    const tip = view.linkTip;
+    tip.replaceChildren(
+      make('span', 'wb-term-link-tip-target', label),
+      make('span', 'wb-term-link-tip-hint', '⌘+Click to open'),
+    );
+    tip.hidden = false;
+    const box = view.pane.getBoundingClientRect();
+    const x = Math.max(8, event.clientX - box.left);
+    const maxX = Math.max(8, box.width - tip.offsetWidth - 8);
+    const above = event.clientY - box.top - tip.offsetHeight - 8;
+    const below = Math.min(box.height - tip.offsetHeight - 8, event.clientY - box.top + 18);
+    tip.style.setProperty('left', `${Math.min(x, maxX)}px`);
+    tip.style.setProperty('top', `${Math.max(8, above >= 8 ? above : below)}px`);
+  }
+  function hideLinkTip(view) {
+    if (view?.linkTip) view.linkTip.hidden = true;
+  }
+
   function viewFor(id) {
     let view = views.get(id);
     if (view) return view;
+    const cached = parked.get(id);
+    if (cached && !cached.gone) {
+      parked.delete(id);
+      cached.parked = false;
+      cached.justUnparked = true;
+      cached.chatId = chatId;
+      views.set(id, cached);
+      cached.observer.observe(cached.host);
+      showState(cached);
+      retitle(id);
+      return cached;
+    }
     const pane = make('div', 'wb-term-pane');
     const host = make('div', 'wb-term-host');
     const ended = make('div', 'wb-term-ended');
@@ -196,19 +372,84 @@ export function terminals(poly, kit) {
     failed.hidden = true;
     const warning = make('div', 'wb-term-warning');
     warning.hidden = true;
-    pane.append(warning, host, failed, ended);
-    view = { id, pane, host, ended, failed, command: null, warning, dismissedWorkspace: null, programTitle: '', records: new Map(), term: null, fit: null, find: null, base: 0, syncing: false, replaying: false, buffer: [], queue: '', sending: false, resizeTimer: null, fitTimer: null, drawing: false, gone: false };
+    const linkTip = make('div', 'wb-term-link-tip');
+    linkTip.hidden = true;
+    pane.append(warning, host, failed, ended, linkTip);
+    view = {
+      id, chatId, pane, host, ended, failed, command: null, warning, linkTip, dismissedWorkspace: null, programTitle: '', records: new Map(),
+      term: null, fit: null, find: null, webgl: null, webglRetries: 0, webglRetryTimer: null, webglHealthyTimer: null,
+      base: 0, syncing: false, replaying: false, buffer: [], queue: '', sending: false,
+      resizeTimer: null, fitTimer: null, fitPending: false, pendingResize: null, lastSentSize: null, drawing: false, gone: false,
+      parked: false, justUnparked: false, needsSync: false, resyncNeeded: false,
+    };
     views.set(id, view);
     // A shell is drawn once its place has a size, since xterm.js measures its cells when it opens; a resize refits it.
     view.observer = new ResizeObserver(() => {
-      if (!host.clientWidth || !host.clientHeight) return;
-      if (!view.term) draw(view);
-      else {
-        clearTimeout(view.fitTimer);
-        view.fitTimer = setTimeout(() => fit(view), 60);
+      if (view.parked || !host.clientWidth || !host.clientHeight) return;
+      if (!view.term) { draw(view); return; }
+      if (!view.webgl && lib && !view.webglRetryTimer && view.webglRetries < WEBGL_MAX_RETRIES) {
+        attachWebgl(view, lib, true);
       }
+      if (view.needsSync && !view.syncing) {
+        view.needsSync = false;
+        view.justUnparked = false;
+        void sync(view);
+        return;
+      }
+      if (view.justUnparked) {
+        view.justUnparked = false;
+        fit(view);
+        view.term.refresh(0, view.term.rows - 1);
+        return;
+      }
+      if (isResizeHeld()) view.fitPending = true;
+      clearTimeout(view.fitTimer);
+      view.fitTimer = setTimeout(() => fit(view), 60);
     });
     view.observer.observe(host);
+    // Intercept multi-line paste in capture phase before xterm.js reads clipboardData.
+    host.addEventListener('paste', event => {
+      if (!view.term || exited(view.id)) return;
+      const text = event.clipboardData?.getData('text/plain');
+      if (!text || !/[\r\n]/.test(text) || view.term.modes?.bracketedPasteMode) return;
+      event.preventDefault();
+      event.stopPropagation();
+      pasteText(view, text);
+    }, true);
+    host.addEventListener('mouseleave', () => hideLinkTip(view));
+    // Finder drag-and-drop: insert POSIX shell-quoted file paths separated by spaces with a trailing space (no Enter).
+    for (const type of ['dragenter', 'dragover']) {
+      pane.addEventListener(type, event => {
+        if (!isFileDrop(event)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        event.dataTransfer.dropEffect = 'copy';
+      });
+    }
+    pane.addEventListener('drop', async event => {
+      if (!isFileDrop(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!view.term || exited(view.id)) return;
+      const files = [...(event.dataTransfer?.files || [])];
+      const uriList = event.dataTransfer?.getData('text/uri-list') || '';
+      let paths = [];
+      try { paths = (await poly.app.droppedPaths()) || []; } catch { paths = []; }
+      if (!paths.length && uriList) {
+        paths = uriList.split(/\r?\n/)
+          .map(line => line.trim())
+          .filter(line => line && !line.startsWith('#') && /^file:\/\//i.test(line))
+          .map(line => { try { return decodeURIComponent(new URL(line).pathname); } catch { return ''; } })
+          .filter(Boolean);
+      }
+      if (!paths.length && files.length) {
+        paths = files.map(file => (typeof file.path === 'string' && file.path ? file.path : file.name)).filter(Boolean);
+      }
+      if (!paths.length || view.gone || !view.term || exited(view.id)) return;
+      input(view, `${paths.map(shellQuote).join(' ')} `);
+      seen(view);
+      view.term.focus();
+    });
     // Shell context menu; the find bar input keeps the native text context menu.
     pane.addEventListener('contextmenu', event => { if (!event.target.closest?.('.wb-term-find')) contextMenu(view, event); });
     return view;
@@ -226,6 +467,34 @@ export function terminals(poly, kit) {
   // Keys intercepted by the page while a shell has focus: ⌘ shortcuts, ⌃Tab / ⌃⇧Tab, ⌃` / ⌃⇧`, and any custom shortcut
   // bound in Settings. Every other key (including Esc) passes through to the shell.
   const forPage = event => event.metaKey || (event.ctrlKey && (event.key === 'Tab' || event.code === 'Backquote')) || Boolean(poly.commands.ownersKey?.(event));
+  // Standard Mac terminal editing keys while focused: ⌘A selects all, ⌘←/→/⌫ send ^A/^E/^U, and ⌥←/→/⌫ send ESC b/ESC f/^W.
+  // User-rebound shortcuts and all other ⌘ chords (⌘C, ⌘V, ⌘F, ⌘K, ⌘W, ⌘T, etc.) stay with the page.
+  function terminalKey(view, term, event) {
+    if (poly.commands.ownersKey?.(event)) return false;
+    if (!event.isComposing) {
+      if (event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
+        const key = event.key;
+        if (event.code === 'KeyA' || key === 'a' || key === 'A') {
+          if (event.type === 'keydown') { event.preventDefault(); event.stopPropagation(); term.selectAll(); }
+          return false;
+        }
+        const seq = key === 'ArrowLeft' ? '\x01' : key === 'ArrowRight' ? '\x05' : key === 'Backspace' ? '\x15' : null;
+        if (seq) {
+          if (event.type === 'keydown') { event.preventDefault(); event.stopPropagation(); input(view, seq); seen(view); }
+          return false;
+        }
+      }
+      if (event.altKey && !event.metaKey && !event.ctrlKey && !event.shiftKey) {
+        const key = event.key;
+        const seq = key === 'ArrowLeft' ? '\x1bb' : key === 'ArrowRight' ? '\x1bf' : key === 'Backspace' ? '\x17' : null;
+        if (seq) {
+          if (event.type === 'keydown') { event.preventDefault(); event.stopPropagation(); input(view, seq); seen(view); }
+          return false;
+        }
+      }
+    }
+    return !forPage(event);
+  }
   async function draw(view) {
     if (view.drawing || view.term) return;
     view.drawing = true;
@@ -239,17 +508,27 @@ export function terminals(poly, kit) {
     lib = xterm;
     const term = new xterm.Terminal({
       fontFamily: font(), fontSize: prefs.size, lineHeight: prefs.lineHeight, cursorStyle: prefs.cursorStyle, cursorBlink: prefs.cursorBlink, scrollback: prefs.scrollback,
-      macOptionIsMeta: prefs.meta, theme: theme(), minimumContrastRatio: minimumContrast(),
-      // Search match highlights use decorations, which require xterm.js 6's proposed API (`registerDecoration`).
+      macOptionIsMeta: prefs.meta, macOptionClickForcesSelection: true, theme: theme(), minimumContrastRatio: minimumContrast(),
+      // Search match highlights and Unicode 11 cell widths require xterm.js 6's proposed API.
       allowProposedApi: true,
-      linkHandler: { activate: (event, uri) => openLink(event, uri), allowNonHttpProtocols: false },
+      linkHandler: {
+        activate: (event, uri) => openLink(event, uri),
+        hover: (event, uri) => showLinkTip(view, event, uri),
+        leave: () => hideLinkTip(view),
+        allowNonHttpProtocols: false,
+      },
     });
     view.fit = new xterm.FitAddon();
     term.loadAddon(view.fit);
-    term.loadAddon(new xterm.WebLinksAddon((event, uri) => openLink(event, uri)));
-    // File paths in output (with optional `:line` and `:line:col`) open directly in the editor (`fileLinks`).
+    term.loadAddon(new xterm.Unicode11Addon());
+    term.unicode.activeVersion = '11';
+    term.loadAddon(new xterm.WebLinksAddon((event, uri) => openLink(event, uri), {
+      hover: (event, uri) => showLinkTip(view, event, uri),
+      leave: () => hideLinkTip(view),
+    }));
+    // File paths in output (with optional `:line` and `:line:col`) open in the editor on ⌘-click once verified (`fileLinks`).
     term.registerLinkProvider(fileLinks(view, term));
-    term.attachCustomKeyEventHandler(event => !forPage(event));
+    term.attachCustomKeyEventHandler(event => terminalKey(view, term, event));
     term.parser.registerOscHandler(52, data => osc52(view, data));
     // Track failed commands via shell integration marks (`commandMarks`).
     term.parser.registerOscHandler(133, data => commandMarks(view, data));
@@ -259,27 +538,31 @@ export function terminals(poly, kit) {
     term.parser.registerOscHandler(7501, data => programStatus(view, data));
     term.onKey(() => seen(view));
     term.open(view.host);
-    // WebGL renders onto a canvas; the default DOM renderer writes inline styles for 24-bit colours, which CSP blocks.
-    // Fall back to the default renderer only if WebGL is unavailable or its context is lost.
-    try {
-      const webgl = new xterm.WebglAddon();
-      webgl.onContextLoss(() => webgl.dispose());
-      term.loadAddon(webgl);
-    } catch { /* the default renderer draws */ }
     view.term = term;
     view.drawing = false;
+    // WebGL renders onto a canvas; the default DOM renderer writes inline styles for 24-bit colours, which CSP blocks.
+    // On context loss, retry WebGL up to 3 times before falling back to the DOM renderer.
+    attachWebgl(view, xterm);
     term.onData(data => input(view, data));
     term.onResize(({ cols, rows }) => {
-      // Ignore synthetic resize events during buffered output replay so we do not resize the live PTY.
-      if (view.replaying) return;
+      // Ignore synthetic resize events during buffered output replay or while parked so we do not resize the live PTY.
+      if (view.parked || view.replaying || exited(view.id)) return;
       clearTimeout(view.resizeTimer);
-      if (exited(view.id)) return;
-      view.resizeTimer = setTimeout(() => poly.post(`/api/terminals/${enc(view.id)}/resize`, { cols, rows }).catch(() => {}), 80);
+      view.resizeTimer = null;
+      if (isResizeHeld()) {
+        view.pendingResize = { cols, rows };
+        return;
+      }
+      view.pendingResize = null;
+      view.resizeTimer = setTimeout(() => {
+        view.resizeTimer = null;
+        sendResize(view, cols, rows);
+      }, 80);
     });
     // Copy on select: copy user selections to the clipboard on mouse release. Skip while the find bar is open because
     // search highlights also move xterm's selection.
     term.onSelectionChange(() => {
-      if (!prefs.copy || !term.hasSelection() || (view.find && !view.find.bar.hidden)) return;
+      if (view.parked || !prefs.copy || !term.hasSelection() || (view.find && !view.find.bar.hidden)) return;
       navigator.clipboard.writeText(term.getSelection()).catch(error => poly.ui.toast(error.message));
     });
     fit(view);
@@ -294,10 +577,13 @@ export function terminals(poly, kit) {
     const data = String(event.data ?? '');
     const skip = view.base - event.seq;
     if (skip >= data.length) return;
+    view.base = Math.max(view.base, event.seq + data.length);
     view.term.write(skip > 0 ? data.slice(skip) : data);
   };
   async function sync(view) {
     view.syncing = true;
+    view.needsSync = false;
+    view.resyncNeeded = false;
     view.buffer = [];
     try {
       const shot = await poly.get(`/api/terminals/${enc(view.id)}`);
@@ -317,30 +603,68 @@ export function terminals(poly, kit) {
         if (view.gone) return;
       }
       view.replaying = false;
-      fit(view);
+      // Initialize tab status from engine's authoritative `programStatus` so hidden-tab status shows immediately
+      // even if the OSC 7501 sequence scrolled past the 256 KB ring buffer (or was already cleared).
+      const engineStatus = shot.programStatus !== undefined ? shot.programStatus : shot.info?.programStatus;
+      if (engineStatus === null) {
+        view.records.clear();
+      } else if (engineStatus && view.records.size === 0) {
+        view.records.set('', {
+          state: engineStatus.state,
+          ...(engineStatus.kind ? { kind: engineStatus.kind } : {}),
+          ...(engineStatus.app ? { app: engineStatus.app } : {}),
+          ...(engineStatus.detail ? { msg: engineStatus.detail } : {}),
+        });
+      }
+      const lastSize = shot.sizes.at(-1);
+      view.lastSentSize = lastSize ? { cols: lastSize.cols, rows: lastSize.rows } : null;
+      if (!view.parked) fit(view);
       view.base = shot.seq;
       for (const event of view.buffer) after(view, event);
-      if (shot.info) infos.set(view.id, shot.info);
-      showState(view);
-      retitle(view.id);
+      if (shot.info && !view.parked) infos.set(view.id, shot.info);
+      if (!view.parked) {
+        showState(view);
+        retitle(view.id);
+      }
     } catch (error) {
-      if (!view.gone) showEnded(view, error.message);
+      if (!view.gone && !view.parked) showEnded(view, error.message);
     } finally {
       view.replaying = false;
       view.syncing = false;
       view.buffer = [];
+      if (view.resyncNeeded && !view.gone && !view.parked && view.term) {
+        view.resyncNeeded = false;
+        void sync(view);
+      }
     }
   }
   poly.on('terminal', event => {
-    const view = views.get(event?.id);
-    if (!view || !view.term) return;
+    const view = views.get(event?.id) || parked.get(event?.id);
+    if (!view || !view.term || view.needsSync) return;
     if (view.syncing) view.buffer.push(event);
     else if (typeof event.data === 'string') after(view, event);
+  });
+  poly.on('terminal-reset', event => {
+    const id = event?.id;
+    if (!id) return;
+    const active = views.get(id);
+    if (active) {
+      if (!active.term) return;
+      if (active.syncing) {
+        active.resyncNeeded = true;
+        active.buffer = [];
+      } else {
+        void sync(active);
+      }
+      return;
+    }
+    const cached = parked.get(id);
+    if (cached) cached.needsSync = true;
   });
   // Serialize outgoing keystrokes in order, batching input typed while a request is in flight. Ignore input generated
   // during replay (`sync`), such as xterm's replies to historical terminal query sequences.
   function input(view, data) {
-    if (exited(view.id) || view.replaying) return;
+    if (view.parked || exited(view.id) || view.replaying) return;
     view.queue += data;
     send(view);
   }
@@ -471,23 +795,84 @@ export function terminals(poly, kit) {
     }
     return found;
   }
+  // Cached file-existence verification for terminal path links: LRU up to 256 entries with short TTL and at most 4
+  // concurrent `/api/files/exists` checks so prose tokens like "and/or" never become clickable links.
+  const EXISTS_LIMIT = 256;
+  const EXISTS_TTL_MS = 15_000;
+  const EXISTS_CONCURRENT = 4;
+  const existsCache = new Map();
+  const existsInFlight = new Map();
+  const existsQueue = [];
+  let existsActive = 0;
+  function drainExistsQueue() {
+    while (existsActive < EXISTS_CONCURRENT && existsQueue.length) {
+      const next = existsQueue.shift();
+      next();
+    }
+  }
+  function checkFileExists(filePath, cwd) {
+    const key = `${chatId || ''}\0${cwd}\0${filePath}`;
+    const now = Date.now();
+    const cached = existsCache.get(key);
+    if (cached && now - cached.at < EXISTS_TTL_MS) {
+      existsCache.delete(key);
+      existsCache.set(key, cached);
+      return Promise.resolve(cached.exists);
+    }
+    if (cached) existsCache.delete(key);
+    if (existsInFlight.has(key)) return existsInFlight.get(key);
+    const url = kit.api('/api/files/exists', { path: filePath, ...(cwd ? { cwd } : {}) });
+    const pending = new Promise(resolve => {
+      const run = () => {
+        existsActive += 1;
+        poly.get(url)
+          .then(result => Boolean(result?.exists), () => false)
+          .then(exists => {
+            existsCache.delete(key);
+            existsCache.set(key, { exists, at: Date.now() });
+            if (existsCache.size > EXISTS_LIMIT) existsCache.delete(existsCache.keys().next().value);
+            resolve(exists);
+          })
+          .finally(() => {
+            existsInFlight.delete(key);
+            existsActive -= 1;
+            drainExistsQueue();
+          });
+      };
+      existsQueue.push(run);
+      drainExistsQueue();
+    });
+    existsInFlight.set(key, pending);
+    return pending;
+  }
   function fileLinks(view, term) {
     return {
       provideLinks(y, callback) {
         const line = term.buffer.active.getLine(y - 1);
         const text = line ? line.translateToString(true) : '';
-        const links = pathLinks(text).map(link => ({
-          range: { start: { x: link.start + 1, y }, end: { x: link.end, y } },
-          text: text.slice(link.start, link.end),
-          decorations: { underline: true, pointerCursor: true },
-          activate(event) {
-            if (event?.button !== undefined && event.button !== 0) return;
-            const cwd = String(infos.get(view.id)?.cwd || '').replace(/\/+$/, '');
-            const whole = /^~?\//.test(link.path) ? link.path : `${cwd}/${link.path}`;
-            poly.workbench?.openFile(whole, link.line ? { line: link.line } : {});
-          },
-        }));
-        callback(links.length ? links : undefined);
+        const candidates = pathLinks(text);
+        if (!candidates.length) { callback(undefined); return; }
+        const info = infos.get(view.id);
+        const cwd = String(info?.lastCwd || info?.cwd || '').replace(/\/+$/, '');
+        Promise.all(candidates.map(link => checkFileExists(link.path, cwd).then(ok => (ok ? link : null)))).then(results => {
+          if (view.gone) { callback(undefined); return; }
+          const links = results.filter(Boolean).map(link => {
+            const whole = /^~?\//.test(link.path) ? link.path : (cwd ? `${cwd}/${link.path}` : link.path);
+            const label = link.line ? `${link.path}:${link.line}` : link.path;
+            return {
+              range: { start: { x: link.start + 1, y }, end: { x: link.end, y } },
+              text: text.slice(link.start, link.end),
+              decorations: { underline: true, pointerCursor: true },
+              hover: event => showLinkTip(view, event, label, true),
+              leave: () => hideLinkTip(view),
+              activate(event) {
+                if (!event?.metaKey || (event.button !== undefined && event.button !== 0)) return;
+                poly.workbench?.openFile(whole, link.line ? { line: link.line } : {});
+              },
+            };
+          });
+          callback(links.length ? links : undefined);
+        });
       },
     };
   }
@@ -495,6 +880,7 @@ export function terminals(poly, kit) {
     try {
       const info = await poly.post(`/api/terminals/${enc(view.id)}/restart`, {});
       infos.set(view.id, info);
+      view.lastSentSize = null;
       hideFailed(view);
       showState(view);
       if (view.term) {
@@ -504,31 +890,128 @@ export function terminals(poly, kit) {
       }
     } catch (error) { poly.ui.toast(error.message); }
   }
-  function dropView(id) {
-    const view = views.get(id);
+  function disposeView(view) {
     if (!view) return;
+    if (wanted === view) wanted = null;
     view.gone = true;
+    view.parked = false;
     view.observer.disconnect();
     clearTimeout(view.resizeTimer);
     clearTimeout(view.fitTimer);
+    clearTimeout(view.webglRetryTimer);
+    clearTimeout(view.webglHealthyTimer);
+    if (view.webgl) {
+      const webgl = view.webgl;
+      view.webgl = null;
+      try { webgl.dispose(); } catch { /* already disposed */ }
+    }
+    hideLinkTip(view);
     view.term?.dispose();
     view.pane.remove();
+  }
+  function parkView(id) {
+    const view = views.get(id);
+    if (!view) return;
+    // Only park live, already-drawn, settled views; exited or mid-sync views dispose cleanly instead.
+    if (!view.term || view.gone || view.syncing || exited(id)) {
+      dropView(id);
+      return;
+    }
     views.delete(id);
+    if (wanted === view) wanted = null;
+    view.parked = true;
+    view.justUnparked = false;
+    view.observer.disconnect();
+    clearTimeout(view.resizeTimer);
+    view.resizeTimer = null;
+    clearTimeout(view.fitTimer);
+    view.fitTimer = null;
+    clearTimeout(view.webglRetryTimer);
+    view.webglRetryTimer = null;
+    clearTimeout(view.webglHealthyTimer);
+    view.webglHealthyTimer = null;
+    hideLinkTip(view);
+    // Detach DOM before disposing WebGL so the fallback DOM renderer never flashes on screen.
+    view.pane.remove();
+    if (view.webgl) {
+      const webgl = view.webgl;
+      view.webgl = null;
+      try { webgl.dispose(); } catch { /* already disposed */ }
+    }
+    view.webglRetries = 0;
+    parked.delete(id);
+    parked.set(id, view);
+    while (parked.size > PARK_LIMIT) {
+      const oldestId = parked.keys().next().value;
+      const oldest = parked.get(oldestId);
+      parked.delete(oldestId);
+      disposeView(oldest);
+    }
+  }
+  function dropView(id) {
+    const active = views.get(id);
+    if (active) {
+      views.delete(id);
+      disposeView(active);
+    }
+    const cached = parked.get(id);
+    if (cached) {
+      parked.delete(id);
+      disposeView(cached);
+    }
+  }
+  function pruneParkedForChat(targetChat) {
+    const ids = [...parked.entries()].filter(([, view]) => view.chatId === targetChat).map(([id]) => id);
+    if (!ids.length) return;
+    poly.get(`/api/chats/${enc(targetChat)}/terminals`).then(
+      shells => {
+        const live = new Set((Array.isArray(shells) ? shells : []).filter(info => info.exited === null || info.exited === undefined).map(info => info.id));
+        for (const id of ids) {
+          if (parked.has(id) && !live.has(id)) dropView(id);
+        }
+      },
+      () => {
+        for (const id of ids) {
+          if (parked.has(id)) dropView(id);
+        }
+      },
+    );
+  }
+  function pruneParkedOnIndex() {
+    if (!parked.size) return;
+    const projects = poly.state.projects || [];
+    if (!projects.length) return;
+    const activeChats = new Set();
+    for (const project of projects) {
+      for (const chat of project.chats || []) {
+        if (!chat.archived) activeChats.add(chat.id);
+      }
+    }
+    for (const [id, view] of [...parked]) {
+      if (view.chatId && !activeChats.has(view.chatId)) dropView(id);
+    }
   }
 
-  // Web links open in the user's browser.
-  function openLink(event, uri) {
-    if (event?.button !== undefined && event.button !== 0) return;
+  // Only http/https URLs without embedded credentials are opened, and only on ⌘-click so plain clicks focus/select.
+  function safeUrl(uri) {
     let url = null;
-    try { url = new URL(uri); } catch { return; }
-    if (url.protocol === 'http:' || url.protocol === 'https:') poly.open('browser', { url: url.href }).catch(error => poly.ui.toast(error.message));
+    try { url = new URL(uri); } catch { return null; }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    if (url.username || url.password) return null;
+    return url;
+  }
+  function openLink(event, uri) {
+    if (!event?.metaKey || (event.button !== undefined && event.button !== 0)) return;
+    const url = safeUrl(uri);
+    if (!url) return;
+    poly.open('browser', { url: url.href }).catch(error => poly.ui.toast(error.message));
   }
 
-  // The shell's menu, as VS Code's and Orca's terminals have theirs: Add to message, Copy, Paste, Select All; the tab's own
-  // Split right and Split down (core.js `splitTab`, a new shell in a new pane beside); Clear, xterm's own (the scrollback
-  // and the screen but the prompt's line, VS Code's Clear). Add to message and Copy are there off without a selection.
-  // Paste, Select All and Clear leave the keys in the terminal (`focus`), so that Return runs what was pasted there and ⌘C
-  // copies what was selected, even where the message box had them before the right-click.
+  // The shell's menu, as VS Code's and Orca's terminals have theirs: Add to message, Copy, Paste, Select All, Find;
+  // the tab's own Split right and Split down (core.js `splitTab`, a new shell in a new pane beside); Clear, xterm's own
+  // (the scrollback and the screen but the prompt's line, VS Code's Clear). Add to message and Copy are there off
+  // without a selection. Paste, Select All and Clear leave the keys in the terminal (`focus`), so that Return runs what
+  // was pasted there and ⌘C copies what was selected, even where the message box had them before the right-click.
   function contextMenu(view, event) {
     event.preventDefault();
     if (!view.term) return;
@@ -540,8 +1023,9 @@ export function terminals(poly, kit) {
     poly.ui.menu(event, [
       { label: 'Add to message', key: poly.commands.keyLabel('terminal.add-to-message'), disabled: !selected.trim(), run: () => addToMessage(selected) },
       { label: 'Copy', key: '⌘C', disabled: !selected, run: () => navigator.clipboard.writeText(selected).catch(error => poly.ui.toast(error.message)) },
-      { label: 'Paste', key: '⌘V', focus: here, run: () => navigator.clipboard.readText().then(text => { if (text) view.term.paste(text); here(); }, error => poly.ui.toast(error.message)) },
-      { label: 'Select All', focus: here, run: () => view.term.selectAll() },
+      { label: 'Paste', key: '⌘V', focus: here, run: () => navigator.clipboard.readText().then(text => { if (text) return pasteText(view, text); here(); }, error => poly.ui.toast(error.message)) },
+      { label: 'Select All', key: '⌘A', focus: here, run: () => view.term.selectAll() },
+      { label: 'Find', key: '⌘F', run: () => findCode().then(found => found.openFind(view)).catch(error => poly.ui.toast(error.message)) },
       '-', split('right'), split('down'),
       '-', { label: 'Clear', focus: here, run: () => view.term.clear() },
     ]);
@@ -638,22 +1122,22 @@ export function terminals(poly, kit) {
   // machine whose id or command's name it is. Names any other program could claim (`cmd`, `pool`, `duo`, `code-acp`) are
   // left to that fallback.
   const APP_MARKS = { 'claude-code': 'claude', claude: 'claude', codex: 'codex', agy: 'antigravity', antigravity: 'antigravity',
-    opencode: 'opencode', kilo: 'kilo', pi: 'pi-acp', 'pi-acp': 'pi-acp', kiro: 'kiro', 'kiro-cli': 'kiro', cursor: 'cursor', 'cursor-agent': 'cursor',
-    copilot: 'github-copilot-cli', 'github-copilot-cli': 'github-copilot-cli', hermes: 'hermes', devin: 'devin', grok: 'grok', autohand: 'autohand',
-    junie: 'junie', sigit: 'sigit', dsh: 'dsh', kimi: 'kimi-code', 'kimi-code': 'kimi-code', qwen: 'qwen-code', 'qwen-code': 'qwen-code',
+    opencode: 'opencode', kilo: 'kilo', kilocode: 'kilo', pi: 'pi-acp', 'pi-acp': 'pi-acp', kiro: 'kiro', 'kiro-cli': 'kiro', cursor: 'cursor', 'cursor-agent': 'cursor',
+    copilot: 'github-copilot-cli', 'github-copilot-cli': 'github-copilot-cli', hermes: 'hermes', devin: 'devin', grok: 'grok', 'grok-build': 'grok', autohand: 'autohand',
+    junie: 'junie', sigit: 'sigit', dsh: 'dsh', kimi: 'kimi-code', 'kimi-code': 'kimi-code', kimicodecli: 'kimi-code', qwen: 'qwen-code', 'qwen-code': 'qwen-code',
     mcode: 'minimax-code', 'minimax-code': 'minimax-code', qodercli: 'qoder', qoder: 'qoder', qoderclicn: 'qoder-cn', qodercn: 'qoder-cn',
     'qoder-cn': 'qoder-cn', codebuddy: 'codebuddy-code', 'codebuddy-code': 'codebuddy-code', mimo: 'mimo-code', 'mimo-code': 'mimo-code',
     vibe: 'mistral-vibe', 'vibe-acp': 'mistral-vibe', 'mistral-vibe': 'mistral-vibe', goose: 'goose', droid: 'factory-droid',
     'factory-droid': 'factory-droid', auggie: 'auggie', cline: 'cline', muse: 'muse-code', 'muse-code': 'muse-code',
-    'command-code': 'command-code', commandcode: 'command-code', cmdc: 'command-code', poolside: 'poolside', omp: 'omp',
+    'command-code': 'command-code', commandcode: 'command-code', cmdc: 'command-code', poolside: 'poolside', omp: 'omp', 'oh-my-pi': 'omp',
     'gitlab-duo': 'gitlab-duo', cortex: 'cortex-code', 'cortex-code': 'cortex-code' };
   const markOf = app => {
     if (!app) return null;
-    if (Object.hasOwn(APP_MARKS, app)) return APP_MARKS[app];
+    const key = String(app).toLowerCase();
+    if (Object.hasOwn(APP_MARKS, key)) return APP_MARKS[key];
     const agents = poly.agentsOf?.(poly.state.project?.id) || [];
-    return agents.find(agent => agent.installed && (agent.id === app || String(agent.command || '').split('/').pop() === app))?.id || null;
+    return agents.find(agent => agent.installed && (agent.id === app || agent.id === key || String(agent.command || '').split('/').pop() === app))?.id || null;
   };
-  const REPLY = '\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\';
   const bytes = text => new TextEncoder().encode(text).length;
   function text64(value, encoded, decoded) {
     if (value.length > encoded || !/^[A-Za-z0-9+/]*={0,2}$/.test(value)) return null;
@@ -668,11 +1152,8 @@ export function terminals(poly, kit) {
   }
   function programStatus(view, data) {
     const body = String(data);
-    if (body.trim() === '?') {
-      // A question put while the kept output is drawn again was answered long ago (`input` sends nothing then).
-      input(view, REPLY);
-      return true;
-    }
+    // The engine answers OSC 7501 `?` queries directly on the PTY so hidden tabs respond too; do not double-reply here.
+    if (body.trim() === '?') return true;
     // OSC, "7501;", the body and ST: 4096 bytes at most.
     if (bytes(body) + 9 > 4096) return true;
     const pairs = new Map();
@@ -736,20 +1217,27 @@ export function terminals(poly, kit) {
   const WAITING = { permission: 'Awaiting approval', question: 'Needs input', auth: 'Needs input' };
   // What the tab shows of its shell: its title, tooltip (full title, status, working folder), and status/app indicator.
   function lookOf(tab) {
-    const view = tab.shell ? views.get(tab.shell) : null;
+    const view = tab.shell ? (views.get(tab.shell) || parked.get(tab.shell)) : null;
     const info = infos.get(tab.shell);
     const title = view?.programTitle || titleOf(tab.shell);
     const entries = view ? [...view.records] : [];
     const first = state => entries.find(([, record]) => record.state === state);
     const lead = first('blocked') || first('working') || first('done') || first('error') || first('idle');
-    const record = lead?.[1];
+    const engineStatus = !lead && info?.programStatus ? info.programStatus : null;
+    const record = lead?.[1] || (engineStatus ? {
+      state: engineStatus.state,
+      ...(engineStatus.kind ? { kind: engineStatus.kind } : {}),
+      ...(engineStatus.app ? { app: engineStatus.app } : {}),
+      ...(engineStatus.detail ? { msg: engineStatus.detail } : {}),
+    } : null);
     const words = !record ? '' : record.state === 'blocked' ? WAITING[record.kind] || 'Needs input'
       : record.state === 'working' ? 'Working' : record.state === 'done' ? 'Done' : record.state === 'error' ? 'Failed' : '';
     const said = record?.msg ? record.msg.replace(HIDDEN, '') : '';
-    const app = lead ? appOf(view, lead[0]) || appOf(view, '') : null;
+    const oscApp = lead ? (appOf(view, lead[0]) || appOf(view, '')) : (engineStatus?.app || null);
+    const app = oscApp || info?.foregroundApp || null;
     return {
       title,
-      tooltip: [title, [words, said].filter(Boolean).join(': '), info?.cwd].filter(Boolean).join('\n'),
+      tooltip: [title, [words, said].filter(Boolean).join(': '), info?.lastCwd || info?.cwd].filter(Boolean).join('\n'),
       busy: record?.state === 'working',
       attention: record?.state === 'blocked' ? words : '',
       unread: record?.state === 'done',
@@ -848,11 +1336,14 @@ export function terminals(poly, kit) {
     infos.delete(tab.shell);
     dropView(tab.shell);
   }
-  // Detach a terminal tab without killing the shell when switching chats (preserving its slot), or forget its slot when
-  // the engine closed it.
-  function takeOut(tab, { forgetPlace = false } = {}) {
+  // Detach a terminal tab without killing the shell when switching chats (preserving its slot and optionally parking
+  // its live xterm instance), or forget its slot when the engine closed it.
+  function takeOut(tab, { forgetPlace = false, park = false } = {}) {
     tabs = tabs.filter(other => other !== tab);
-    if (tab.shell) dropView(tab.shell);
+    if (tab.shell) {
+      if (park) parkView(tab.shell);
+      else dropView(tab.shell);
+    }
     if (!poly.tabs.has(tab.id)) return;
     Promise.resolve(poly.tabs.close(tab.id, { forget: forgetPlace })).catch(error => poly.ui.toast(error.message));
   }
@@ -876,6 +1367,11 @@ export function terminals(poly, kit) {
     for (const tab of [...tabs]) if (!next.includes(tab)) takeOut(tab, { forgetPlace: true });
     tabs = next;
     for (const id of [...views.keys()]) if (!tabOf(id)) dropView(id);
+    for (const [id, view] of [...parked]) {
+      if (view.chatId !== chatId) continue;
+      const info = infos.get(id);
+      if (!info || (info.exited !== null && info.exited !== undefined)) dropView(id);
+    }
     if (waiting) openWhenListed = null;
     // A tab without a kept place opened before one with a kept place would have the frame drop that place as a closed
     // shell's (core.js `openTab`): a saved pair's second shell opens last.
@@ -906,28 +1402,44 @@ export function terminals(poly, kit) {
     reading.finally(() => { if (listing === reading) listing = null; });
     return reading;
   }
-  poly.on('terminals', event => { if (event?.chat && event.chat === chatId) list(); });
-  poly.on('chat', () => { for (const view of views.values()) showState(view); });
-  poly.on('index', () => { for (const view of views.values()) showState(view); });
+  poly.on('terminals', event => {
+    if (!event?.chat) return;
+    if (event.chat === chatId) list();
+    else pruneParkedForChat(event.chat);
+  });
+  poly.on('chat', () => {
+    if (!poly.state.connected) {
+      wasConnected = false;
+    } else if (!wasConnected) {
+      wasConnected = true;
+      for (const view of parked.values()) view.needsSync = true;
+      for (const view of views.values()) if (view.term && !view.syncing) void sync(view);
+    }
+    for (const view of views.values()) showState(view);
+  });
+  poly.on('index', () => {
+    pruneParkedOnIndex();
+    for (const view of views.values()) showState(view);
+  });
 
-  // On chat switch: keep running shells alive, detach their tabs while preserving layout slots, and tear down DOM
-  // views. The newly selected chat's tabs reopen with their ids in their saved positions.
+  // On chat switch: keep running shells alive, detach their tabs while preserving layout slots, and park live xterm
+  // instances (releasing WebGL) so returning restores the exact screen and full scrollback immediately.
   kit.on('route', () => {
     const id = poly.state.chatId || null;
     if (id === chatId) return;
     leaving = null;
-    for (const tab of [...tabs]) takeOut(tab);
+    for (const tab of [...tabs]) takeOut(tab, { park: true });
     tabs = [];
-    for (const id of [...views.keys()]) dropView(id);
+    for (const id of [...views.keys()]) parkView(id);
     infos.clear();
     chatId = id;
     list();
   });
-  // Update visible terminals and any open find decorations immediately on theme or mode changes.
+  // Update visible and parked terminals and any open find decorations immediately on theme or mode changes.
   poly.on('theme', () => {
     const colours = theme();
     const contrast = minimumContrast();
-    for (const view of views.values()) {
+    for (const view of [...views.values(), ...parked.values()]) {
       if (!view.term) continue;
       view.term.options.theme = colours;
       if (view.term.options.minimumContrastRatio !== contrast) view.term.options.minimumContrastRatio = contrast;

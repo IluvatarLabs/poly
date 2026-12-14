@@ -122,6 +122,80 @@ export function codexAnswers(params: CodexQuestionParams | null | undefined, ans
   })) };
 }
 
+export interface CursorQuestionOption { id: string; label: string }
+export interface CursorQuestion { id: string; prompt: string; options: CursorQuestionOption[]; allowMultiple?: boolean }
+export interface CursorAskQuestionParams { sessionId?: string; toolCallId?: string; questions?: CursorQuestion[] }
+
+/**
+ * Cursor's ACP `cursor/ask_question` extension: validates unique non-empty question/option ids and prompts, then
+ * maps onto Poly's shared question shape (`other: false` because Cursor's response carries `selectedOptionIds` alone).
+ * Returns null when the request params are malformed.
+ */
+export function cursorQuestions(params: CursorAskQuestionParams | null | undefined): Question[] | null {
+  if (typeof params?.toolCallId !== 'string' || !params.toolCallId.trim()) return null;
+  const asked = Array.isArray(params.questions) ? params.questions : [];
+  if (!asked.length) return null;
+  const questionIds = new Set<string>();
+  const raw: RawQuestion[] = [];
+  for (const item of asked) {
+    if (!item || typeof item !== 'object') return null;
+    if (typeof item.id !== 'string' || !item.id.trim() || questionIds.has(item.id)) return null;
+    if (typeof item.prompt !== 'string' || !item.prompt.trim()) return null;
+    if (!Array.isArray(item.options) || !item.options.length) return null;
+    const optionIds = new Set<string>();
+    const options: { label: string }[] = [];
+    for (const option of item.options) {
+      if (!option || typeof option !== 'object') return null;
+      if (typeof option.id !== 'string' || !option.id.trim() || optionIds.has(option.id)) return null;
+      if (typeof option.label !== 'string' || !option.label.trim()) return null;
+      optionIds.add(option.id);
+      options.push({ label: option.label });
+    }
+    questionIds.add(item.id);
+    raw.push({
+      id: item.id,
+      question: item.prompt,
+      options,
+      multiple: item.allowMultiple === true,
+      other: false,
+    });
+  }
+  const cleaned = cleanQuestions(raw);
+  return cleaned.length === asked.length && cleaned.every(item => item.options.length > 0) ? cleaned : null;
+}
+
+/**
+ * Formats Poly's answers back into Cursor's `cursor/ask_question` JSON-RPC result:
+ * `{ outcome: { outcome: 'answered', answers: [{ questionId, selectedOptionIds }] } }` or
+ * `{ outcome: { outcome: 'skipped', reason } }` when skipped/cancelled.
+ */
+export function cursorAnswers(
+  params: CursorAskQuestionParams | null | undefined,
+  answers: string[][] | null,
+): { outcome: { outcome: 'skipped'; reason: string } } | { outcome: { outcome: 'answered'; answers: { questionId: string; selectedOptionIds: string[] }[] } } {
+  if (!answers) {
+    return {
+      outcome: {
+        outcome: 'skipped',
+        reason: 'the question was cancelled or went unanswered',
+      },
+    };
+  }
+  const asked = Array.isArray(params?.questions) ? params.questions : [];
+  return {
+    outcome: {
+      outcome: 'answered',
+      answers: asked.map((item, index) => {
+        const picked = new Set(answers[index] || []);
+        const selectedOptionIds = (Array.isArray(item.options) ? item.options : [])
+          .filter(option => picked.has(option.label))
+          .map(option => option.id);
+        return { questionId: item.id, selectedOptionIds };
+      }),
+    },
+  };
+}
+
 /**
  * The user's answers, one list per question: the options' labels chosen, and their own words, beside a choice as its
  * note or alone where the question takes a free answer; an empty list leaves that question unanswered (Codex's

@@ -448,7 +448,7 @@ final class CuaHost {
         // Clear non-blocking inherited flag if any and install bounded read/write timeouts.
         let currentFlags = fcntl(fd, F_GETFL, 0)
         if currentFlags >= 0 { _ = fcntl(fd, F_SETFL, currentFlags & ~O_NONBLOCK) }
-        var timeout = timeval(tv_sec: 15, tv_usec: 0)
+        var timeout = timeval(tv_sec: 40, tv_usec: 0)
         _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
 
@@ -592,7 +592,8 @@ final class CuaHost {
             }
             semaphore.signal()
         }
-        let waitResult = semaphore.wait(timeout: .now() + .seconds(20))
+        let timeoutSeconds = method == "act" ? 40 : 20
+        let waitResult = semaphore.wait(timeout: .now() + .seconds(timeoutSeconds))
         if waitResult == .timedOut {
             // The caller is told it timed out, so the request does not go on acting unseen: input stops at its next
             // character or gesture (`CuaEngine.ensureRunning`).

@@ -33,12 +33,43 @@ final class BrowserPageView: WKWebView {
 
 @MainActor
 final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
+    /// Scheme for isolated remote HTML file tabs (`poly-remote://<token>/<relative-path>`), served over the engine's
+    /// SSH pipe with zero network ports or temp files.
+    static let remoteScheme = "poly-remote"
+
     /// The browser's one store: the window's host gives it the data folder's own (`WebView.make`,
     /// `WKWebsiteDataStore(forIdentifier:)`), so that sign-ins and storage stay across a quit, and a copy of the app on
     /// another data folder (`POLY_DATA`) never shares the user's default data. This one, with no data folder, the app
     /// never uses.
     var store = WKWebsiteDataStore.nonPersistent()
     var emit: (([String: Any]) -> Void)?
+    /// Read-only GET stream hooks wired to `Bridge` (`WebView.Coordinator`) for `poly-remote:` assets.
+    var readStream: ((_ path: String, _ range: String?, _ receive: @escaping (Engine.Part) -> Void) -> Int?)?
+    var cancelStream: ((Int) -> Void)?
+
+    private struct RemoteScope: Equatable {
+        let root: String
+        let singleFile: Bool
+        let scopeParam: String
+        let scopeValue: String
+        let folder: String?
+        let connection: String?
+        let hostName: String?
+    }
+
+    private final class RemoteTask {
+        let tabID: String
+        let task: any WKURLSchemeTask
+        var streamID: Int?
+        var stopped = false
+        var buffering404 = false
+        var bufferedHeaders: [String: String] = [:]
+        var bufferedData = Data()
+        init(tabID: String, task: any WKURLSchemeTask) {
+            self.tabID = tabID
+            self.task = task
+        }
+    }
 
     private final class Tab {
         let view: BrowserPageView
@@ -46,6 +77,10 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
         /// The folders this tab's file pages were opened with: a file page may go only inside one, also by Back and
         /// Forward after a web page between.
         var roots: [URL] = []
+        /// Remote file scopes belonging exclusively to this tab, keyed by opaque lowercase UUID host tokens.
+        var remoteScopes: [String: RemoteScope] = [:]
+        /// Last loaded `poly-remote:` URL so reload recovers after a failed first load or terminated content process.
+        var lastRemoteURL: URL?
         var error: [String: Any]?
         var watches: [NSKeyValueObservation] = []
         var queued = false
@@ -65,10 +100,34 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
         }
     }
     private var tabs: [String: Tab] = [:]
+    private var remoteTasks: [ObjectIdentifier: RemoteTask] = [:]
     private weak var parent: WKWebView?
     private var keyMonitor: Any?
     private let microphoneAvailable =
         Bundle.main.object(forInfoDictionaryKey: "NSMicrophoneUsageDescription") as? String != nil
+
+    @MainActor
+    private final class RemoteSchemeHandler: NSObject, WKURLSchemeHandler {
+        private weak var host: BrowserHost?
+        private let tabID: String
+
+        init(host: BrowserHost, tabID: String) {
+            self.host = host
+            self.tabID = tabID
+        }
+
+        func webView(_ webView: WKWebView, start task: any WKURLSchemeTask) {
+            guard let host, let tab = host.tabForRemote(id: tabID, view: webView) else {
+                task.didFailWithError(URLError(.cancelled))
+                return
+            }
+            host.startRemoteTask(task, in: tab)
+        }
+
+        func webView(_ webView: WKWebView, stop task: any WKURLSchemeTask) {
+            host?.stopRemoteTask(task)
+        }
+    }
 
     private func failure(_ text: String) -> NSError {
         NSError(domain: "PolyBrowser", code: 1, userInfo: [NSLocalizedDescriptionKey: text])
@@ -121,6 +180,365 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
         return holding.max { $0.path.count < $1.path.count }
     }
 
+    // MARK: Remote POSIX paths and `poly-remote:` URLs.
+
+    private static let queryValueAllowed = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~")
+
+    private static func encodeQueryValue(_ value: String) -> String {
+        value.addingPercentEncoding(withAllowedCharacters: queryValueAllowed) ?? value
+    }
+
+    /// Normalizes an absolute POSIX path by collapsing `.` and `..` without touching the local filesystem.
+    private static func normalizePosix(_ raw: String) -> String? {
+        guard raw.hasPrefix("/"), !raw.contains("\0") else { return nil }
+        var parts: [Substring] = []
+        for segment in raw.split(separator: "/", omittingEmptySubsequences: true) {
+            if segment == "." { continue }
+            if segment == ".." {
+                if !parts.isEmpty { parts.removeLast() }
+                continue
+            }
+            parts.append(segment)
+        }
+        return "/" + parts.joined(separator: "/")
+    }
+
+    /// Parent directory of a normalized absolute POSIX path.
+    private static func parentPosix(_ path: String) -> String {
+        guard path != "/" else { return "/" }
+        let cut = path.lastIndex(of: "/")
+        guard let cut, cut != path.startIndex else { return "/" }
+        return String(path[..<cut])
+    }
+
+    /// Whether normalized POSIX `item` lies strictly inside normalized POSIX `folder`.
+    private static func posixHolds(folder: String, item: String) -> Bool {
+        let prefix = folder.hasSuffix("/") ? folder : folder + "/"
+        return item.hasPrefix(prefix) && item.count > prefix.count
+    }
+
+    private func parseRemote(_ remote: [String: Any]) throws -> (scope: RemoteScope, file: String) {
+        guard let rawFile = remote["file"] as? String,
+            let file = Self.normalizePosix(rawFile), file != "/"
+        else { throw failure("Give the remote file's whole path.") }
+        guard let scopeParam = remote["scopeParam"] as? String,
+            scopeParam == "chatId" || scopeParam == "projectId",
+            let scopeValue = remote["scopeValue"] as? String, !scopeValue.isEmpty
+        else { throw failure("Remote file requires a chat or project scope.") }
+        var root = Self.parentPosix(file)
+        if let rawRoot = remote["root"] as? String, !rawRoot.isEmpty,
+            let normalizedRoot = Self.normalizePosix(rawRoot)
+        {
+            if normalizedRoot == file {
+                root = file
+            } else if normalizedRoot != "/", Self.posixHolds(folder: normalizedRoot, item: file) {
+                root = normalizedRoot
+            }
+        }
+        if root == "/" { root = file }
+        let singleFile = root == file
+        let folder = (remote["folder"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let connection = (remote["connection"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let hostName = (remote["hostName"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let scope = RemoteScope(
+            root: root, singleFile: singleFile, scopeParam: scopeParam, scopeValue: scopeValue, folder: folder,
+            connection: connection, hostName: hostName)
+        return (scope, file)
+    }
+
+    private func remoteURL(token: String, scope: RemoteScope, file: String) throws -> URL {
+        let relative: String
+        if scope.singleFile {
+            guard file == scope.root else {
+                throw failure("The remote file is outside its root folder.")
+            }
+            relative = String(file.split(separator: "/").last ?? "")
+            guard !relative.isEmpty else { throw failure("The remote file is outside its root folder.") }
+        } else {
+            guard Self.posixHolds(folder: scope.root, item: file) else {
+                throw failure("The remote file is outside its root folder.")
+            }
+            let prefix = scope.root.hasSuffix("/") ? scope.root : scope.root + "/"
+            relative = String(file.dropFirst(prefix.count))
+        }
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/?#")
+        let encodedPath =
+            "/"
+            + relative.split(separator: "/", omittingEmptySubsequences: false)
+            .map { String($0).addingPercentEncoding(withAllowedCharacters: allowed) ?? String($0) }
+            .joined(separator: "/")
+        var components = URLComponents()
+        components.scheme = Self.remoteScheme
+        components.host = token
+        components.percentEncodedPath = encodedPath
+        guard let url = components.url else { throw failure("Could not build remote page URL.") }
+        return url
+    }
+
+    /// Resolves a `poly-remote://<token>/<relative>` URL strictly inside that tab's `RemoteScope.root`, refusing
+    /// unknown/cross-tab tokens, NUL bytes, empty paths, and `..` traversal escaping `root`.
+    private static func resolveRemote(_ url: URL, in tab: Tab) -> (scope: RemoteScope, file: String)? {
+        guard url.scheme?.lowercased() == remoteScheme,
+            let token = url.host()?.lowercased(), !token.isEmpty,
+            let scope = tab.remoteScopes[token]
+        else { return nil }
+        let rawPath = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath ?? ""
+        guard let decoded = rawPath.removingPercentEncoding, !decoded.contains("\0") else { return nil }
+        var segments: [Substring] = []
+        for segment in decoded.split(separator: "/", omittingEmptySubsequences: true) {
+            if segment == "." { continue }
+            if segment == ".." {
+                if segments.isEmpty { return nil }
+                segments.removeLast()
+                continue
+            }
+            segments.append(segment)
+        }
+        guard !segments.isEmpty else { return nil }
+        if scope.singleFile {
+            guard segments.count == 1, let expected = scope.root.split(separator: "/").last, segments[0] == expected
+            else { return nil }
+            return (scope, scope.root)
+        }
+        let prefix = scope.root.hasSuffix("/") ? scope.root : scope.root + "/"
+        let full = prefix + segments.joined(separator: "/")
+        guard posixHolds(folder: scope.root, item: full) else { return nil }
+        return (scope, full)
+    }
+
+    private static func remoteQuery(scope: RemoteScope, file: String) -> String {
+        var items = ["\(scope.scopeParam)=\(encodeQueryValue(scope.scopeValue))"]
+        if let folder = scope.folder { items.append("folder=\(encodeQueryValue(folder))") }
+        if let connection = scope.connection { items.append("connection=\(encodeQueryValue(connection))") }
+        items.append("path=\(encodeQueryValue(file))")
+        items.append("root=\(encodeQueryValue(scope.root))")
+        return items.joined(separator: "&")
+    }
+
+    private static func remotePayload(for scope: RemoteScope, file: String) -> [String: Any] {
+        var payload: [String: Any] = [
+            "remoteFile": file,
+            "remoteRoot": scope.root,
+            "scopeParam": scope.scopeParam,
+            "scopeValue": scope.scopeValue,
+        ]
+        if let folder = scope.folder { payload["folder"] = folder }
+        if let connection = scope.connection { payload["connection"] = connection }
+        if let hostName = scope.hostName { payload["hostName"] = hostName }
+        return payload
+    }
+
+    private static func isHTMLPath(_ path: String) -> Bool {
+        let lower = path.lowercased()
+        return lower.hasSuffix(".html") || lower.hasSuffix(".htm")
+    }
+
+    /// Strips Poly's own app CSP and internal `X-Poly-*` metadata headers before handing bytes to an isolated
+    /// `BrowserPageView`, so remote HTML pages behave identically to local `loadFileURL` pages.
+    private static func responseHeaders(from raw: [String: String], contentTypeOverride: String? = nil)
+        -> [String: String]
+    {
+        var out: [String: String] = [:]
+        for (key, value) in raw {
+            if key.caseInsensitiveCompare("Content-Security-Policy") == .orderedSame { continue }
+            if key.lowercased().hasPrefix("x-poly-") { continue }
+            if contentTypeOverride != nil, key.caseInsensitiveCompare("Content-Type") == .orderedSame { continue }
+            out[key] = value
+        }
+        if let contentTypeOverride { out["Content-Type"] = contentTypeOverride }
+        return out
+    }
+
+    /// Whether a 404 response body came from an older remote engine without `/api/files/asset`
+    /// (`server/routes.ts`: `json(404, { error: 'Not found.' })`), as opposed to a missing file (`There is no …`).
+    private static func isUnknownRouteError(_ data: Data) -> Bool {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            object["code"] == nil,
+            let message = object["error"] as? String
+        else { return false }
+        return message == "Not found."
+    }
+
+    private func tabForRemote(id: String, view: WKWebView) -> Tab? {
+        guard let tab = tabs[id], tab.view === view else { return nil }
+        return tab
+    }
+
+    private func refuseRemote(_ task: any WKURLSchemeTask, url: URL, status: Int, words: String) {
+        let body = (try? JSONSerialization.data(withJSONObject: ["error": words])) ?? Data()
+        guard
+            let head = HTTPURLResponse(
+                url: url, statusCode: status, httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store"])
+        else {
+            task.didFailWithError(URLError(.badServerResponse))
+            return
+        }
+        task.didReceive(head)
+        task.didReceive(body)
+        task.didFinish()
+    }
+
+    private func startRemoteTask(_ task: any WKURLSchemeTask, in tab: Tab) {
+        guard let url = task.request.url else {
+            task.didFailWithError(URLError(.badURL))
+            return
+        }
+        let method = task.request.httpMethod ?? "GET"
+        guard method == "GET" else {
+            refuseRemote(task, url: url, status: 403, words: "Only GET requests are allowed.")
+            return
+        }
+        guard let resolved = Self.resolveRemote(url, in: tab) else {
+            refuseRemote(
+                task, url: url, status: 403,
+                words: "This page may open files only inside the folder it was opened from.")
+            return
+        }
+        guard readStream != nil else {
+            task.didFailWithError(URLError(.networkConnectionLost))
+            return
+        }
+        let key = ObjectIdentifier(task as AnyObject)
+        let active = RemoteTask(tabID: tab.view.tab, task: task)
+        remoteTasks[key] = active
+        let query = Self.remoteQuery(scope: resolved.scope, file: resolved.file)
+        let range = task.request.value(forHTTPHeaderField: "Range")
+        let fallbackQuery = Self.isHTMLPath(resolved.file) ? query : nil
+        streamRemote(
+            key: key, url: url, apiPath: "/api/files/asset?\(query)", fallbackQuery: fallbackQuery, range: range,
+            contentTypeOverride: nil)
+    }
+
+    private func streamRemote(
+        key: ObjectIdentifier, url: URL, apiPath: String, fallbackQuery: String?, range: String?,
+        contentTypeOverride: String?
+    ) {
+        guard let readStream else {
+            if let active = remoteTasks.removeValue(forKey: key) {
+                active.task.didFailWithError(URLError(.networkConnectionLost))
+            }
+            return
+        }
+        let streamID = readStream(apiPath, range) { [weak self] part in
+            guard let self, let active = self.remoteTasks[key], !active.stopped else { return }
+            switch part {
+            case .head(let status, let headers):
+                if status == 404, fallbackQuery != nil {
+                    active.buffering404 = true
+                    active.bufferedHeaders = headers
+                    active.bufferedData = Data()
+                    return
+                }
+                let overrideType: String?
+                if let contentTypeOverride, (200..<300).contains(status) {
+                    let encoding = headers.first(where: {
+                        $0.key.caseInsensitiveCompare("X-Poly-Encoding") == .orderedSame
+                    })?.value
+                    let charset = (encoding?.isEmpty == false) ? encoding! : "utf-8"
+                    overrideType =
+                        contentTypeOverride == "text/html" ? "text/html; charset=\(charset)" : contentTypeOverride
+                } else {
+                    overrideType = nil
+                }
+                let cleanHeaders = Self.responseHeaders(from: headers, contentTypeOverride: overrideType)
+                guard
+                    let head = HTTPURLResponse(
+                        url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: cleanHeaders)
+                else {
+                    self.dropRemoteTask(key)
+                    active.task.didFailWithError(URLError(.badServerResponse))
+                    return
+                }
+                guard !active.stopped else { return }
+                active.task.didReceive(head)
+            case .piece(let data):
+                if active.buffering404 {
+                    if active.bufferedData.count < 65_536 {
+                        active.bufferedData.append(data.prefix(65_536 - active.bufferedData.count))
+                    }
+                    return
+                }
+                guard !active.stopped else { return }
+                active.task.didReceive(data)
+            case .end(let failure):
+                if active.buffering404 {
+                    active.buffering404 = false
+                    active.streamID = nil
+                    if failure != nil {
+                        self.remoteTasks.removeValue(forKey: key)
+                        guard !active.stopped else { return }
+                        active.task.didFailWithError(URLError(.networkConnectionLost))
+                        return
+                    }
+                    if let fallbackQuery, Self.isUnknownRouteError(active.bufferedData) {
+                        active.bufferedHeaders = [:]
+                        active.bufferedData = Data()
+                        self.streamRemote(
+                            key: key, url: url, apiPath: "/api/files/read?\(fallbackQuery)", fallbackQuery: nil,
+                            range: nil, contentTypeOverride: "text/html")
+                        return
+                    }
+                    let cleanHeaders = Self.responseHeaders(from: active.bufferedHeaders)
+                    guard
+                        let head = HTTPURLResponse(
+                            url: url, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: cleanHeaders)
+                    else {
+                        self.remoteTasks.removeValue(forKey: key)
+                        guard !active.stopped else { return }
+                        active.task.didFailWithError(URLError(.badServerResponse))
+                        return
+                    }
+                    guard !active.stopped else {
+                        self.remoteTasks.removeValue(forKey: key)
+                        return
+                    }
+                    active.task.didReceive(head)
+                    guard !active.stopped else {
+                        self.remoteTasks.removeValue(forKey: key)
+                        return
+                    }
+                    if !active.bufferedData.isEmpty {
+                        active.task.didReceive(active.bufferedData)
+                        guard !active.stopped else {
+                            self.remoteTasks.removeValue(forKey: key)
+                            return
+                        }
+                    }
+                    self.remoteTasks.removeValue(forKey: key)
+                    active.task.didFinish()
+                    return
+                }
+                self.remoteTasks.removeValue(forKey: key)
+                guard !active.stopped else { return }
+                if failure == nil {
+                    active.task.didFinish()
+                } else {
+                    active.task.didFailWithError(URLError(.networkConnectionLost))
+                }
+            }
+        }
+        guard let streamID else {
+            if let active = remoteTasks.removeValue(forKey: key), !active.stopped {
+                active.task.didFailWithError(URLError(.networkConnectionLost))
+            }
+            return
+        }
+        remoteTasks[key]?.streamID = streamID
+    }
+
+    private func dropRemoteTask(_ key: ObjectIdentifier) {
+        guard let active = remoteTasks.removeValue(forKey: key) else { return }
+        active.stopped = true
+        if let streamID = active.streamID { cancelStream?(streamID) }
+    }
+
+    private func stopRemoteTask(_ task: any WKURLSchemeTask) {
+        dropRemoteTask(ObjectIdentifier(task as AnyObject))
+    }
+
     func request(_ body: Any, parent: WKWebView) async throws -> Any {
         self.parent = parent
         guard let input = body as? [String: Any], let action = input["action"] as? String else {
@@ -130,7 +548,7 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
         guard let id = input["id"] as? String, !id.isEmpty else { throw failure("Name a browser tab.") }
         if action == "open" {
             let tab = tabs[id] ?? make(id, in: parent)
-            if input["url"] != nil || input["file"] != nil { try load(tab, input) }
+            if input["url"] != nil || input["file"] != nil || input["remote"] != nil { try load(tab, input) }
             return [:]
         }
         guard let tab = tabs[id] else { throw failure("The browser tab is closed.") }
@@ -144,6 +562,15 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
             if tab.error?["crashed"] as? Bool == true, let url = view.url, let root = root(of: url, in: tab) {
                 tab.error = nil
                 view.loadFileURL(url, allowingReadAccessTo: root)
+            } else if tab.error?["crashed"] as? Bool == true,
+                let url = (view.url?.scheme?.lowercased() == Self.remoteScheme ? view.url : nil) ?? tab.lastRemoteURL,
+                Self.resolveRemote(url, in: tab) != nil
+            {
+                tab.error = nil
+                view.load(URLRequest(url: url))
+            } else if view.url == nil, let url = tab.lastRemoteURL, Self.resolveRemote(url, in: tab) != nil {
+                tab.error = nil
+                view.load(URLRequest(url: url))
             } else if view.url == nil, let failed = tab.error?["url"] as? String, let url = URL(string: failed) {
                 // A first load that failed has no page to reload: it is tried again.
                 tab.error = nil
@@ -186,6 +613,8 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
     private func make(_ id: String, in parent: WKWebView) -> Tab {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = store
+        // Isolated read-only handler for remote HTML files in this tab alone; never exposes `poly:` or message handlers.
+        config.setURLSchemeHandler(RemoteSchemeHandler(host: self, tabID: id), forURLScheme: Self.remoteScheme)
         // A new window only from the person's click, as in every browser: a script's `window.open` without one is
         // refused, so a page cannot flood Poly with tabs (`createWebViewWith` still opens a clicked link's).
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
@@ -226,11 +655,23 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
 
     private func load(_ tab: Tab, _ input: [String: Any]) throws {
         tab.error = nil
-        if input["file"] != nil {
+        if input["remote"] != nil {
+            guard let remote = input["remote"] as? [String: Any] else {
+                throw failure("Invalid remote file request.")
+            }
+            let (scope, file) = try parseRemote(remote)
+            let token = tab.remoteScopes.first(where: { $0.value == scope })?.key ?? UUID().uuidString.lowercased()
+            tab.remoteScopes[token] = scope
+            let url = try remoteURL(token: token, scope: scope, file: file)
+            tab.lastRemoteURL = url
+            tab.view.load(URLRequest(url: url))
+        } else if input["file"] != nil {
+            tab.lastRemoteURL = nil
             let (file, root) = try local(input["file"], root: input["root"])
             if !tab.roots.contains(root) { tab.roots.append(root) }
             tab.view.loadFileURL(file, allowingReadAccessTo: root)
         } else {
+            tab.lastRemoteURL = nil
             tab.view.load(URLRequest(url: try web(input["url"])))
         }
         changed(tab)
@@ -262,6 +703,10 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
 
     private func close(_ id: String) {
         guard let tab = tabs.removeValue(forKey: id) else { return }
+        let keys = remoteTasks.filter { $0.value.tabID == id }.map(\.key)
+        for key in keys { dropRemoteTask(key) }
+        tab.remoteScopes.removeAll()
+        tab.lastRemoteURL = nil
         if let window = tab.view.window, window.firstResponder === tab.view, let parent {
             window.makeFirstResponder(parent)
         }
@@ -319,6 +764,13 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
         guard let window = NSApp.window(withWindowNumber: number),
             let view = window.firstResponder as? BrowserPageView, let tab = tabs[view.tab], tab.view === view
         else { return false }
+        if modifiers == [.command, .shift], key == "v" {
+            let isFilePage = view.url?.isFileURL == true || view.url?.scheme?.lowercased() == Self.remoteScheme
+            guard isFilePage else { return false }
+            if let parent { window.makeFirstResponder(parent) }
+            emit?(["kind": "key", "id": view.tab, "key": "toggle-preview"])
+            return true
+        }
         if modifiers == .command {
             switch key {
             case "r": view.reload()
@@ -366,11 +818,19 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
         guard tabs[tab.view.tab] === tab else { return }
         let view = tab.view
         var event: [String: Any] = [
-            "kind": "state", "id": view.tab, "url": view.url?.absoluteString ?? "", "title": view.title ?? "",
+            "kind": "state", "id": view.tab, "title": view.title ?? "",
             "loading": view.isLoading, "progress": view.estimatedProgress, "back": view.canGoBack,
             "forward": view.canGoForward,
         ]
-        if let url = view.url, let root = root(of: url, in: tab) { event["root"] = root.path }
+        if let url = view.url, url.scheme?.lowercased() == Self.remoteScheme {
+            event["url"] = ""
+            if let resolved = Self.resolveRemote(url, in: tab) {
+                event.merge(Self.remotePayload(for: resolved.scope, file: resolved.file)) { _, new in new }
+            }
+        } else {
+            event["url"] = view.url?.absoluteString ?? ""
+            if let url = view.url, let root = root(of: url, in: tab) { event["root"] = root.path }
+        }
         if let error = tab.error { event["error"] = error }
         emit?(event)
     }
@@ -388,9 +848,16 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
         if error.domain == NSURLErrorDomain, error.code == NSURLErrorCancelled { return }
         if error.domain == "WebKitErrorDomain", [102, 204].contains(error.code) { return }
         let failing = url ?? (error.userInfo[NSURLErrorFailingURLErrorKey] as? URL) ?? view.url
+        let displayURL: String
+        if let failing, failing.scheme?.lowercased() == Self.remoteScheme {
+            tab.lastRemoteURL = failing
+            displayURL = Self.resolveRemote(failing, in: tab)?.file ?? ""
+        } else {
+            displayURL = failing?.absoluteString ?? ""
+        }
         tab.error = [
             "domain": error.domain, "code": error.code, "text": error.localizedDescription,
-            "url": failing?.absoluteString ?? "",
+            "url": displayURL,
         ]
         changed(tab)
     }
@@ -409,6 +876,19 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
             if action.targetFrame?.isMainFrame != false {
                 tab.error = [
                     "domain": "PolyBrowser", "code": 2, "url": url.absoluteString,
+                    "text": "This page may open files only inside the folder it was opened from.",
+                ]
+                changed(tab)
+            }
+            return .cancel
+        case Self.remoteScheme:
+            if Self.resolveRemote(url, in: tab) != nil {
+                return action.shouldPerformDownload ? .download : .allow
+            }
+            if action.targetFrame?.isMainFrame != false {
+                let scope = url.host().flatMap { tab.remoteScopes[$0.lowercased()] }
+                tab.error = [
+                    "domain": "PolyBrowser", "code": 2, "url": scope?.root ?? "",
                     "text": "This page may open files only inside the folder it was opened from.",
                 ]
                 changed(tab)
@@ -448,8 +928,16 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
     }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard let tab = tab(of: webView) else { return }
-        var event: [String: Any] = ["kind": "visited", "id": tab.view.tab, "url": webView.url?.absoluteString ?? ""]
-        if let url = webView.url, let root = root(of: url, in: tab) { event["root"] = root.path }
+        var event: [String: Any] = ["kind": "visited", "id": tab.view.tab]
+        if let url = webView.url, url.scheme?.lowercased() == Self.remoteScheme {
+            event["url"] = ""
+            if let resolved = Self.resolveRemote(url, in: tab) {
+                event.merge(Self.remotePayload(for: resolved.scope, file: resolved.file)) { _, new in new }
+            }
+        } else {
+            event["url"] = webView.url?.absoluteString ?? ""
+            if let url = webView.url, let root = root(of: url, in: tab) { event["root"] = root.path }
+        }
         emit?(event)
         changed(tab)
     }
@@ -461,8 +949,15 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
     }
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         guard let tab = tab(of: webView) else { return }
+        let displayURL: String
+        if let url = webView.url, url.scheme?.lowercased() == Self.remoteScheme {
+            tab.lastRemoteURL = url
+            displayURL = Self.resolveRemote(url, in: tab)?.file ?? ""
+        } else {
+            displayURL = webView.url?.absoluteString ?? ""
+        }
         tab.error = [
-            "domain": "PolyBrowser", "code": 3, "crashed": true, "url": webView.url?.absoluteString ?? "",
+            "domain": "PolyBrowser", "code": 3, "crashed": true, "url": displayURL,
             "text": "Its web content process ended.",
         ]
         changed(tab)
@@ -478,6 +973,10 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
             if let root = root(of: url, in: tab) {
                 emit?(["kind": "open", "from": tab.view.tab, "file": url.path, "root": root.path])
             }
+        } else if let resolved = Self.resolveRemote(url, in: tab) {
+            var event: [String: Any] = ["kind": "open", "from": tab.view.tab]
+            event.merge(Self.remotePayload(for: resolved.scope, file: resolved.file)) { _, new in new }
+            emit?(event)
         } else if (try? web(url.absoluteString)) != nil {
             emit?(["kind": "open", "from": tab.view.tab, "url": url.absoluteString])
         }
@@ -516,7 +1015,13 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
         if tab.quietDialogs { return false }
         tab.dialogs += 1
         let alert = NSAlert()
-        alert.messageText = title ?? view.url?.host ?? view.url?.lastPathComponent ?? "This page"
+        let fallbackTitle: String
+        if let url = view.url, let resolved = Self.resolveRemote(url, in: tab) {
+            fallbackTitle = (resolved.file as NSString).lastPathComponent
+        } else {
+            fallbackTitle = view.url?.host ?? view.url?.lastPathComponent ?? "This page"
+        }
+        alert.messageText = title ?? fallbackTitle
         alert.informativeText = text
         for name in buttons { alert.addButton(withTitle: name) }
         if tab.dialogs > 1 {

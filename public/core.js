@@ -24,6 +24,7 @@ const store = {
     try {
       if (value === undefined) localStorage.removeItem(PREFIX + key);
       else localStorage.setItem(PREFIX + key, JSON.stringify(value));
+      if (typeof key === 'string' && key.startsWith('draft:')) window.__polyDraftWrittenAt = performance.now();
       return true;
     } catch { return false; /* the page works without storage */ }
   },
@@ -376,11 +377,12 @@ function notice(host, text, { actions = [], error = false, gone = null, title = 
 // danger ink and announce to screen readers. Returns a dismiss handle.
 // Displayed as an unobtrusive stack in the lower-right corner over the page without shifting layout. Plain notices
 // auto-dismiss after 4 seconds, notices with an action (Undo, Open Setting) after 8 (T3 Code's undo notice goes after 5),
-// each pausing while hovered, focused, or window-inactive; only error notices stay until answered or dismissed. Newest
-// appears nearest the corner, capped at three (a fourth evicts the oldest auto-dismissing one, else the oldest). Cleared
-// on chat switch. Positioned clear of the composer's Send button and the right panel's Commit button.
+// and error/Retry notices after 12, each pausing while hovered, focused, or window-inactive. Newest appears nearest the
+// corner, capped at three (a fourth evicts the oldest auto-dismissing one, else the oldest). Cleared on chat switch.
+// Positioned clear of the composer's Send button and the right panel's Commit button.
 const TOAST_LIFE = 4000;
 const ACTION_TOAST_LIFE = 8000;
+const ERROR_TOAST_LIFE = 12000;
 const TOAST_MOST = 3;
 const toasts = [];
 let toastsHeld = false;
@@ -425,14 +427,15 @@ function placeToasts() {
 }
 window.addEventListener('resize', () => placeToasts());
 on('layout', () => placeToasts());
-function toast(text, { action = null, run = null, error = false, actions = null } = {}) {
+function toast(text, { action = null, run = null, error = false, actions = null, sticky = false } = {}) {
   const host = toastPlace();
   if (!host) return () => {};
   const buttons = [...(action && run ? [{ label: action, run }] : []), ...(Array.isArray(actions) ? actions : [])].filter(item => item?.label && item.run).slice(0, 2);
   const failure = error || action === 'Retry';
   const slot = el('div', { class: 'toast' });
   host.append(slot);
-  const entry = { slot, sticky: failure, left: buttons.length ? ACTION_TOAST_LIFE : TOAST_LIFE, timer: 0, started: 0, dismiss: null };
+  const life = failure ? ERROR_TOAST_LIFE : buttons.length ? ACTION_TOAST_LIFE : TOAST_LIFE;
+  const entry = { slot, sticky: sticky === true, left: life, timer: 0, started: 0, dismiss: null };
   entry.dismiss = notice(slot, text, { actions: buttons, error: failure, gone: () => {
     clearTimeout(entry.timer);
     slot.remove();
@@ -448,6 +451,76 @@ function toast(text, { action = null, run = null, error = false, actions = null 
 }
 const dismissToasts = () => { for (const entry of [...toasts]) entry.dismiss(); };
 const fail = error => toast(error?.message || String(error), { error: true });
+
+// Page-wide uncaught error catch: deduplicate distinct runtime errors/rejections per session, surface one concise
+// error toast, and fire-and-forget to `/api/client-error` for `engine.log` without ever looping on logger failures.
+const seenPageErrors = new Set();
+let reportingPageError = false;
+function stripQuery(text, { preserveStack = false } = {}) {
+  let out = String(text ?? '').replace(
+    /(?:\b(?:https?|wss?|poly):\/\/[^\s"'<>?#]+|(?<![\w/:])\/api\/[^\s"'<>?#]*)\?[^\s"'<>#]*/gi,
+    match => {
+      const tail = /[.,;:!?)}\]]+$/.exec(match)?.[0] || '';
+      const body = tail ? match.slice(0, -tail.length) : match;
+      const stackPos = preserveStack ? (/:\d+:\d+$/.exec(body)?.[0] || '') : '';
+      return `${match.slice(0, match.indexOf('?'))}${stackPos}${tail}`;
+    },
+  );
+  out = out.replace(/([?&]token=)[^&\s"'<>#)]+/gi, (match, prefix) => {
+    const tail = /[.,;:!?}\]]+$/.exec(match)?.[0] || '';
+    const body = tail ? match.slice(0, -tail.length) : match;
+    const stackPos = preserveStack ? (/:\d+:\d+$/.exec(body)?.[0] || '') : '';
+    return `${prefix}[redacted]${stackPos}${tail}`;
+  });
+  if (token) {
+    out = out.replaceAll(token, '[redacted]');
+    const encoded = enc(token);
+    if (encoded !== token) out = out.replaceAll(encoded, '[redacted]');
+  }
+  return out;
+}
+function reportPageError(kind, message, source, stack) {
+  if (reportingPageError || unloading.signal.aborted) return;
+  const cleanMessage = stripQuery(String(message || 'Unexpected error')).trim() || 'Unexpected error';
+  if (/^ResizeObserver loop (?:completed with undelivered notifications|limit exceeded)/i.test(cleanMessage)) return;
+  const cleanSource = stripQuery(String(source || ''), { preserveStack: true }).trim();
+  const key = `${kind}:${cleanMessage}\0${cleanSource}`;
+  if (seenPageErrors.has(key) || seenPageErrors.size >= 100) return;
+  seenPageErrors.add(key);
+  reportingPageError = true;
+  try {
+    const brief = cleanMessage.length > 140 ? `${cleanMessage.slice(0, 137)}…` : cleanMessage;
+    toast(`Unexpected page error: ${brief}`, { error: true });
+    const headers = { 'Content-Type': 'application/json', 'X-Poly': '1', ...(token ? { 'X-Poly-Token': token } : {}) };
+    fetch('/api/client-error', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        kind,
+        message: cleanMessage.slice(0, 1000),
+        source: cleanSource.slice(0, 500),
+        stack: stripQuery(String(stack || ''), { preserveStack: true }).slice(0, 4000),
+      }),
+    }).catch(() => {});
+  } catch { /* Never let error reporting itself throw. */ }
+  finally { reportingPageError = false; }
+}
+window.addEventListener('error', event => {
+  const err = event.error;
+  const message = err?.message || event.message;
+  if (!message && !err) return;
+  const source = [stripQuery(event.filename || ''), event.lineno, event.colno].filter(Boolean).join(':');
+  reportPageError('error', message || String(err), source, err?.stack || '');
+});
+window.addEventListener('unhandledrejection', event => {
+  const reason = event.reason;
+  if (reason?.aborted === true || reason?.name === 'AbortError') return;
+  const message = reason instanceof Error ? (reason.message || reason.name)
+    : typeof reason === 'string' ? reason : (reason?.message || String(reason || 'Unhandled promise rejection'));
+  const stack = typeof reason?.stack === 'string' ? reason.stack : '';
+  const source = stack.split('\n').find(line => /https?:\/\/|poly:\/\//.test(line))?.trim() || 'unhandledrejection';
+  reportPageError('unhandledrejection', message, source, stack);
+});
 
 // Lazily loaded interactive overlays (`final-frame/hand.js`): dialogs (`confirm`, `prompt`), context menus, tab menus
 // and inline tab renaming, and pane `+` menus. Dialogs resolve identically; menus open once the module loads.
@@ -1813,7 +1886,7 @@ function connect() {
   events.addEventListener('chat', event => { const data = parse(event); emit('chat-changed', data); if (data?.chat === state.chatId) scheduleRefresh(); });
   events.addEventListener('index', () => { indexSeq += 1; readProjects().catch(fail); });
   events.addEventListener('summary', event => applySummary(parse(event)?.summary));
-  for (const type of ['terminal', 'terminals', 'cua', 'agent-lists']) events.addEventListener(type, event => { const data = parse(event); if (data) emit(type, data); });
+  for (const type of ['terminal', 'terminals', 'terminal-reset', 'cua', 'agent-lists']) events.addEventListener(type, event => { const data = parse(event); if (data) emit(type, data); });
   events.addEventListener('usage', event => {
     const data = parse(event);
     if (data?.agent && data.reading) keepUsage(data.agent, data.reading, typeof data.connection === 'string' ? data.connection : null, false);
@@ -1885,8 +1958,9 @@ const paneById = (layout, id) => leavesOf(layout.root).find(leaf => leaf.id === 
 const paneHolding = (layout, id) => leavesOf(layout.root).find(leaf => holds(leaf, id)) || null;
 const chatPaneOf = layout => paneHolding(layout, ownChatTab()) || paneHolding(layout, 'chat');
 // A pane holding a chat's tab, which is never hidden and keeps a chat's minimum size.
-// The chat's own tab closes like any tab; its entry stays in place marked `closed` so clicking its sidebar row, ⇧⌘T,
-// or the empty state's Chat action restores it there (`reopenChat`). A closed entry is not an open tab of its pane.
+// The primary chat tab is non-closable by default (no ×, middle-click, or ⌘W); when explicitly hidden via its context
+// menu (`closeOwnChat`), its entry stays in place marked `closed` so clicking its sidebar row, ⇧⌘T, `+` → Chat, or the
+// empty state's Chat action restores it there (`reopenChat`). A closed entry is not an open tab of its pane.
 const isLive = entry => tabRecords.has(entry.id) && !entry.closed;
 const chatIn = leaf => leaf.tabs.some(entry => entry.kind === 'chat' && !entry.closed);
 const liveIn = leaf => leaf.tabs.filter(isLive);
@@ -1961,7 +2035,10 @@ function frontOf(leaf) {
 }
 function neighbour(leaf, at) { return leaf.tabs.slice(at + 1).find(isLive) || leaf.tabs.slice(0, at).reverse().find(isLive) || null; }
 // Panes ordered by most recent focus; the chat's pane stays first until the user focuses another.
-function touch(layout, leaf) { layout.recent = [leaf.id, ...layout.recent.filter(id => id !== leaf.id)]; }
+function touch(layout, leaf, preferred = null) {
+  layout.recent = [leaf.id, ...layout.recent.filter(id => id !== leaf.id)];
+  if (layout === currentLayout()) markFocusedPane(preferred);
+}
 function byRecency(layout) {
   const leaves = leavesOf(layout.root);
   const chat = chatPaneOf(layout);
@@ -2257,12 +2334,12 @@ function shortenPaths(paths) {
 }
 // Where the focus last was in a tab, for a key that brings the tab back to the front (`focusTab`).
 const keepFocus = record => record.body.addEventListener('focusin', event => { record.lastFocus = event.target; });
-// Chat tabs: the main chat and any side-by-side chat; closing a chat tab hides it without deleting the chat (clicking
-// its sidebar row restores it).
+// Chat tabs: the primary chat (`'chat'`, non-closable so ×/middle-click/⌘W cannot accidentally dismiss it) and
+// side-by-side chats (`chat:{id}`, closable without deleting the chat).
 // Chat tab tools (e.g. CLI button from `shell.js` `makeHeader`), given the host and the tab's chat.
 let chatTools = null;
 function makeChatRecord(id = 'chat') {
-  const record = { id, kind: 'chat', title: 'New chat', tooltip: null, closable: true, mount: null, closing: null, tools: null, menu: null, busy: false, warning: false, chat: '*', tree: '*', mounted: true, dispose: null, frontedAt: 0 };
+  const record = { id, kind: 'chat', title: 'New chat', tooltip: null, closable: id !== 'chat', mount: null, closing: null, tools: null, menu: null, busy: false, warning: false, chat: '*', tree: '*', mounted: true, dispose: null, frontedAt: 0 };
   record.tools = host => (chatTools ? chatTools(host, () => chatOfTab(record)) : null);
   record.body = el('div', { class: 'tab-body tab-chat', role: 'tabpanel', dataset: { kind: 'chat' } });
   keepFocus(record);
@@ -2468,6 +2545,7 @@ function bringFront(id) {
   const layout = recordLayout(record);
   if (layout.view === 'full') layout.fullPane = leaf.id;
   if (layout.view === 'chat' && record.kind !== 'chat') layout.view = 'split';
+  if (!focusedPane()) touch(layout, leaf);
   changed();
   return true;
 }
@@ -2853,7 +2931,11 @@ function partsOf(leaf) {
   const row = el('div', { class: 'pane-row' }, strip, el('div', { class: 'pane-end' }, tools, restore, split, more));
   const bodies = el('div', { class: 'pane-bodies' });
   const node = el('div', { class: 'pane', role: 'group', 'aria-label': 'Pane', dataset: { pane: leaf.id } }, row, bodies);
-  const noteFocus = () => { const layout = currentLayout(); if (leavesOf(layout.root).includes(leaf)) touch(layout, leaf); };
+  const noteFocus = event => {
+    const layout = currentLayout();
+    if (!leavesOf(layout.root).includes(leaf)) return;
+    touch(layout, leaf, event?.type === 'pointerdown' ? leaf : null);
+  };
   node.addEventListener('focusin', noteFocus);
   node.addEventListener('pointerdown', noteFocus, true);
   // Translate vertical wheel scrolling into horizontal scrolling across the tab strip.
@@ -3042,6 +3124,19 @@ function renderPanes() {
   putScrollsBack();
   drawNothingOpen(host, leaves.some(shownLeaf));
   rescueFocus();
+  markFocusedPane();
+}
+// Mark the active pane across all split panes (`panes-split` on `#panes`, `pane-focused` on the active `.pane`) so
+// split views always show which pane holds focus; single-pane views stay unmarked.
+function markFocusedPane(preferred = null) {
+  const host = hostOfPanes();
+  if (!host) return;
+  const layout = currentLayout();
+  const leaves = leavesOf(layout.root);
+  const split = leaves.filter(shownLeaf).length > 1;
+  host.classList.toggle('panes-split', split);
+  const active = split ? (preferred && shownLeaf(preferred) ? preferred : keyPane()) : null;
+  for (const leaf of leaves) paneParts.get(leaf)?.node.classList.toggle('pane-focused', Boolean(active && leaf === active));
 }
 // Empty center state when all tabs are closed: quick actions to reopen the chat, a terminal, or a file.
 let nothingOpen = null;
@@ -3766,14 +3861,26 @@ const focusedPane = () => {
   const node = document.activeElement?.closest?.('.pane');
   return node ? leavesOf(currentLayout().root).find(leaf => paneParts.get(leaf)?.node === node) || null : null;
 };
-// ⌘W closes the active tab in the focused pane (or most recently focused pane), returning false if none is closable so
-// the app can close the window. A chat tab closes only from its own pane, never from a different chat's composer, and
-// never falls back to closing a tab in another pane.
+// ⌘W closes the active tab in the focused pane (or most recently focused pane). When that tab is the non-closable
+// primary chat, close the most recently active visible secondary tab in another split pane instead (side chats first,
+// then any other closable tab), never closing hidden background tabs or the primary chat. Returns false when only the
+// primary chat is visible so macOS handles window close (honoring the close confirmation guard).
 function closeFront() {
+  const layout = currentLayout();
   const leaf = keyPane();
   const id = leaf ? frontOf(leaf) : null;
-  if (!id || !tabRecords.get(id)?.closable) return false;
-  closeByOwner(id);
+  const record = id ? tabRecords.get(id) : null;
+  if (record?.closable) {
+    closeByOwner(id);
+    return true;
+  }
+  const visibleOthers = byRecency(layout)
+    .filter(other => other !== leaf && shownLeaf(other))
+    .map(other => tabRecords.get(frontOf(other)))
+    .filter(otherRec => otherRec?.closable);
+  const target = visibleOthers.find(otherRec => otherRec.kind === 'agent' && otherRec.agentKind === 'side') || visibleOthers[0] || null;
+  if (!target) return false;
+  closeByOwner(target.id);
   return true;
 }
 // Split and move shortcuts: ⌘\ splits right, ⌥⌘\ splits down, each doing what the pane's Split does on a click (VS
@@ -4428,6 +4535,8 @@ function focusScope(scope, { reveal = false } = {}) {
   ({ route, loading, pendingRefresh, startAsk, removed } = scope.nav);
   for (const key of CHAT_FIELDS) state[key] = scope.own[key];
   chatRecord = scope.record;
+  const scopeLeaf = paneHolding(currentLayout(), scope.record.id);
+  if (scopeLeaf) touch(currentLayout(), scopeLeaf);
   // Display only the focused chat's right panel, preserving its open/closed state across focus switches.
   const open = from.panel.api.isOpen();
   from.panel.setAway(true);
@@ -4636,18 +4745,11 @@ on('chat', () => titleChatTabs());
 on('summary', () => {
   if (activeScope && syncChatTabs()) changed(); else titleChatTabs();
 });
-// User closes a side-by-side chat tab (×, ⌘W, menu): removes it from panes and drops any emptied pane.
-async function closeChatTab(record) {
-  const scope = scopes.find(each => each.record === record);
-  if (!scope?.enabled || !paneHolding(currentLayout(), record.id)) return false;
-  // Its file tabs with unsaved edits are asked about once, by name; a Save that fails keeps the chat open.
-  const files = scope.workbench?.unsavedFiles?.() || [];
-  if (files.length) {
-    const choice = await askToSave(files);
-    if (!choice || !scope.enabled) return false;
-    if (!(await scope.workbench.settleUnsaved(choice))) return false;
-  }
+// Detach a side-by-side chat tab from its leaf and disable its scope without prompting (used by `closeChatTab` after
+// settling unsaved files, and by `detachForPromote` when moving a chat to `scopes[0]` while keeping its unsaved state).
+function detachChatTab(scope) {
   const layout = currentLayout();
+  const record = scope.record;
   const leaf = paneHolding(layout, record.id);
   if (!scope.enabled || !leaf) return false;
   const focused = record.body.contains(document.activeElement) || record.item.contains(document.activeElement);
@@ -4660,6 +4762,19 @@ async function closeChatTab(record) {
   changed();
   if (focused) refocus(leaf);
   return true;
+}
+// User closes a side-by-side chat tab (×, ⌘W, menu): removes it from panes and drops any emptied pane.
+async function closeChatTab(record) {
+  const scope = scopes.find(each => each.record === record);
+  if (!scope?.enabled || !paneHolding(currentLayout(), record.id)) return false;
+  // Its file tabs with unsaved edits are asked about once, by name; a Save that fails keeps the chat open.
+  const files = scope.workbench?.unsavedFiles?.() || [];
+  if (files.length) {
+    const choice = await askToSave(files);
+    if (!choice || !scope.enabled) return false;
+    if (!(await scope.workbench.settleUnsaved(choice))) return false;
+  }
+  return detachChatTab(scope);
 }
 // User closes the main chat tab: keeps its closed slot in place so clicking its sidebar row, ⇧⌘T, or the empty-state
 // Chat action restores it without ending the chat.
@@ -4824,6 +4939,28 @@ const chatTabs = {
   openToSide,
   // Whether a chat is on screen in a chat's tab.
   onScreen: id => scopes.some(scope => scope.enabled && ownOf(scope).chatId === id),
+  // Detach a side chat tab without prompting on its unsaved editors so `openChat(id)` can promote it into `scopes[0]`
+  // while `final-files/pane.js` carries its unsaved buffers and untitled documents across scopes.
+  detachForPromote(id) {
+    const scope = scopes.find((each, index) => index > 0 && each.enabled && ownOf(each).chatId === id);
+    return scope ? detachChatTab(scope) : false;
+  },
+  // Prompt and settle unsaved editor tabs across the given on-screen chats before archiving or removing their worktrees.
+  async settleUnsaved(ids) {
+    const wanted = new Set((ids || []).filter(Boolean));
+    const dirty = scopes
+      .filter(scope => scope.enabled && wanted.has(ownOf(scope).chatId))
+      .map(scope => ({ scope, files: scope.workbench?.unsavedFiles?.() || [] }))
+      .filter(item => item.files.length > 0);
+    if (!dirty.length) return true;
+    const choice = await askToSave(dirty.flatMap(item => item.files));
+    if (!choice) return false;
+    for (const { scope } of dirty) {
+      if (!scope.enabled) continue;
+      if (!(await scope.workbench.settleUnsaved(choice))) return false;
+    }
+    return true;
+  },
   // The tabs of a chat on screen (the middle's own, or one beside it): a tab opened through them is that chat's and is
   // placed by its pane (`inPaneScope`), as one its own parts open; null where the chat is not on screen.
   tabsOf: id => scopes.find(scope => scope.enabled && ownOf(scope).chatId === id)?.api.tabs || null,
@@ -5021,4 +5158,4 @@ export const shell = {
 
 export { start };
 // Internal helpers passed to lazily loaded `final-frame/hand.js`.
-export { el, icon, keyLabel, place, state, commands, fail, focusBefore, returnFocus, chatOfTab, tabRecords, paneHolding, recordLayout, liveIn, splitTab, maximizePane, restorePanes, frontOf, closableIn, closeMany, chatMenuOf, chatRenameOf, keepTab, contentPins, toggleContentPin, closeByOwner, shownTitle, nameTab, drawItem, bringFront, currentLayout, leavesOf, placeTab, changed, openToSide, newChatToSide, openableChats, toast };
+export { el, icon, keyLabel, place, state, commands, fail, focusBefore, returnFocus, chatOfTab, tabRecords, paneHolding, recordLayout, liveIn, splitTab, maximizePane, restorePanes, frontOf, closableIn, closeMany, chatMenuOf, chatRenameOf, keepTab, contentPins, toggleContentPin, closeByOwner, closeOwnChat, shownTitle, nameTab, drawItem, bringFront, currentLayout, leavesOf, placeTab, changed, openToSide, newChatToSide, openableChats, toast };

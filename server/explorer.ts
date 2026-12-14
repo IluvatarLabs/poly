@@ -272,6 +272,7 @@ const CONFIRM_LOCAL = 1024 * 1024 * 1024;
 const CONFIRM_REMOTE = 10 * 1024 * 1024;
 /** `anyway`: the person said "Open Anyway"; `remote`: the read is for a Mac from another machine. */
 export interface OpenOptions { anyway?: boolean; remote?: boolean }
+export interface AssetOptions extends OpenOptions { root?: string }
 export const confirmAbove = (options: OpenOptions = {}): number => (options.anyway ? Infinity : options.remote ? CONFIRM_REMOTE : CONFIRM_LOCAL);
 // VS Code's `ByteSize.formatSize`.
 const sizeWords = (size: number): string => {
@@ -425,11 +426,8 @@ function imageMime(bytes: Buffer): string | null {
   return mime && ['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(mime) ? mime : null;
 }
 
-// A regular file's bytes, a link followed to the file it leads to, up to `limit`. O_NONBLOCK keeps a FIFO from hanging
-// the open.
-async function readRegular(folder: ExplorerFolder, relative: string, limit: number, tooLarge: string | ((size: number) => string)): Promise<{ target: string; bytes: Buffer; info: fs.Stats }> {
-  if (!relative) fail('Choose a file.');
-  const target = resolveInside(folder, relative);
+// A regular file's bytes from an already-resolved path, up to `limit`. O_NONBLOCK keeps a FIFO from hanging the open.
+async function readRegularTarget(target: string, limit: number, tooLarge: string | ((size: number) => string)): Promise<{ target: string; bytes: Buffer; info: fs.Stats }> {
   const handle = await fs.promises.open(target, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
   try {
     const info = await handle.stat();
@@ -444,6 +442,13 @@ async function readRegular(folder: ExplorerFolder, relative: string, limit: numb
   } finally {
     await handle.close();
   }
+}
+
+// A regular file's bytes, a link followed to the file it leads to, up to `limit`.
+async function readRegular(folder: ExplorerFolder, relative: string, limit: number, tooLarge: string | ((size: number) => string)): Promise<{ target: string; bytes: Buffer; info: fs.Stats }> {
+  if (!relative) fail('Choose a file.');
+  const target = resolveInside(folder, relative);
+  return readRegularTarget(target, limit, tooLarge);
 }
 
 // Each folder's files and folders, walked once and kept while they are used, as T3 Code keeps its workspace search
@@ -737,6 +742,110 @@ export async function readRaw(folder: ExplorerFolder, relative: string, options:
   const { bytes } = await readRegular(folder, relative, confirmAbove(options), veryLarge);
   const type = imageMime(bytes) ?? (bytes.subarray(0, 5).toString('latin1') === '%PDF-' ? 'application/pdf' : null);
   if (!type) fail('Only PNG, JPEG, GIF and WebP images and PDFs show here.', 415);
+  return { type, data: bytes };
+}
+
+const ASSET_IMAGE_TYPES: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.avif': 'image/avif',
+  '.bmp': 'image/bmp',
+  '.ico': 'image/x-icon',
+};
+
+const ASSET_TYPES: Record<string, string> = {
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.cjs': 'text/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.xml': 'application/xml; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+  '.md': 'text/plain; charset=utf-8',
+  '.csv': 'text/plain; charset=utf-8',
+  '.tsv': 'text/plain; charset=utf-8',
+  '.wasm': 'application/wasm',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+  '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
+  '.eot': 'application/vnd.ms-fontobject',
+  '.pdf': 'application/pdf',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+  '.oga': 'audio/ogg',
+  '.ogv': 'video/ogg',
+  '.m4a': 'audio/mp4',
+  '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+};
+
+const withinPath = (child: string, parent: string): boolean => {
+  const c = folded(child), p = folded(parent);
+  if (c === p) return true;
+  const prefix = p.endsWith(path.sep) ? p : `${p}${path.sep}`;
+  return c.startsWith(prefix);
+};
+
+const hasGitSegment = (value: string): boolean => value.split(/[/\\]/).some(part => part.toLowerCase() === '.git');
+const isEnvFilename = (name: string): boolean => {
+  const lower = name.toLowerCase();
+  return lower === '.env' || lower.startsWith('.env.');
+};
+
+/**
+ * A file's raw bytes with an accurate web MIME type for rendering remote HTML pages and their relative assets
+ * (`GET /api/files/asset`). Enforces regular-file, size, session-store, symlink confinement to `options.root` (or
+ * `folder.path`), home-directory non-expansion (matching `BrowserHost.local`), and `.git`/`.env` refusal guards.
+ */
+export async function readAsset(folder: ExplorerFolder, relative: string, options: AssetOptions = {}): Promise<{ type: string; data: Buffer }> {
+  if (!relative) fail('Choose a file.');
+  const target = resolveInside(folder, relative);
+  let realTarget: string;
+  try {
+    realTarget = fs.realpathSync(target);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') fail(`There is no ${relative}.`, 404);
+    throw error;
+  }
+  if (refusedPaths([target, realTarget]).length) fail(storeWords(relative), 403);
+  const rawRoot = options.root ? options.root : folder.path;
+  if (rawRoot.includes('\0')) fail('A file path cannot hold a NUL character.');
+  let realRoot: string;
+  try {
+    realRoot = fs.realpathSync(path.resolve(rawRoot));
+  } catch {
+    fail('This page may open files only inside the folder it was opened from.', 403);
+  }
+  if (!withinPath(realTarget, realRoot)) {
+    fail('This page may open files only inside the folder it was opened from.', 403);
+  }
+  let realHome = path.resolve(os.homedir());
+  try { realHome = fs.realpathSync(realHome); } catch { /* Fall back to resolved homedir. */ }
+  if (withinPath(realHome, realRoot) && folded(realTarget) !== folded(realRoot)) {
+    fail('This page may not read files across the home directory.', 403);
+  }
+  const relFromRoot = path.relative(realRoot, realTarget);
+  if (hasGitSegment(relFromRoot) || hasGitSegment(relative) || hasGitSegment(realTarget)
+    || isEnvFilename(path.basename(realTarget)) || isEnvFilename(path.basename(target))) {
+    fail('This file cannot be served to a web page.', 403);
+  }
+  const { bytes } = await readRegularTarget(realTarget, confirmAbove(options), veryLarge);
+  const ext = path.extname(relative).toLowerCase() || path.extname(realTarget).toLowerCase();
+  let type: string;
+  if (ext === '.html' || ext === '.htm') type = `text/html; charset=${pageEncoding(bytes)}`;
+  else if (Object.hasOwn(ASSET_IMAGE_TYPES, ext)) type = imageMime(bytes) ?? ASSET_IMAGE_TYPES[ext];
+  else if (Object.hasOwn(ASSET_TYPES, ext)) type = ASSET_TYPES[ext];
+  else type = imageMime(bytes) ?? 'application/octet-stream';
   return { type, data: bytes };
 }
 

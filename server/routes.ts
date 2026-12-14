@@ -13,6 +13,7 @@ import { checkLog, readChecks, sayReadFailure } from '../src/checks.ts';
 import { readImageFile } from '../src/engine.ts';
 import { openExternal, revealInFileManager } from '../src/platform/index.ts';
 import { destination, shellWord } from '../src/remote.ts';
+import { CHAIN_LIMIT } from '../src/services/mailbox-service.ts';
 import { isVSCode, remoteEditorAddress } from '../src/final-machines/editors.ts';
 import {
   gitAbort, gitBranch, gitBranches, gitDiff, gitDiffBase, gitForcePush, gitIn, gitPr, gitPull, gitRevert, gitStage, gitUnstage,
@@ -25,7 +26,7 @@ import type {
 } from '../src/index.ts';
 import type { CodexMemoriesInput, EditInput, FindOptions, FollowUpInput, GitPatchSource, GitView, HandoffInput, HunkInput, KeyAction, ReviewInput } from '../src/index.ts';
 import type { Readable } from 'node:stream';
-import { cliFolders, createFile, findInFiles, listFolder, makeFolder, openMedia, readRaw, readText, refusedPaths, renameEntry, verifyOpenable, writeText } from './explorer.ts';
+import { cliFolders, createFile, findInFiles, listFolder, makeFolder, openMedia, readAsset, readRaw, readText, refusedPaths, renameEntry, verifyOpenable, writeText } from './explorer.ts';
 import * as explorerModule from './explorer.ts';
 import * as gitModule from '../src/git.ts';
 import * as checksModule from '../src/checks.ts';
@@ -67,7 +68,7 @@ const FILES = [
   'final-review/review.css',
   'lower.js', 'usage.js', 'status-bar.js', 'history.js', 'checks.js', 'themes.css', 'sidebar.css', 'palette.css', 'terminals.css',
   'vendor/xterm/xterm.mjs', 'vendor/xterm/xterm.css', 'vendor/xterm/addon-webgl.mjs', 'vendor/xterm/addon-fit.mjs',
-  'vendor/xterm/addon-web-links.mjs', 'vendor/xterm/addon-search.mjs', 'vendor/codemirror/codemirror.js',
+  'vendor/xterm/addon-web-links.mjs', 'vendor/xterm/addon-search.mjs', 'vendor/xterm/addon-unicode11.mjs', 'vendor/codemirror/codemirror.js',
   'final-checks/panel.js',
   'browser.js', 'browser.css',
 ];
@@ -109,6 +110,9 @@ STATIC['/final-conversation/session.css'] = ['final-conversation/session.css', T
 STATIC['/final-conversation/diagram-frame.html'] = ['final-conversation/diagram-frame.html', 'text/html; charset=utf-8'];
 STATIC['/final-conversation/diagram-frame.js'] = ['final-conversation/diagram-frame.js', TYPES['.js']];
 const DIAGRAM_HEADERS = { 'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'self'; base-uri 'none'; form-action 'none'" };
+STATIC['/final-files/html-preview.html'] = ['final-files/html-preview.html', 'text/html; charset=utf-8'];
+STATIC['/final-files/html-preview.js'] = ['final-files/html-preview.js', TYPES['.js']];
+const HTML_PREVIEW_HEADERS = { 'Content-Security-Policy': "default-src 'self' 'unsafe-inline' 'unsafe-eval' https: http: data: blob:; frame-ancestors 'self'" };
 
 /**
  * Safely validates a `/ui/*` path for compiled Vite bundle assets (`.js`, `.mjs`, `.css`, `.map`) with strict
@@ -159,6 +163,7 @@ export const SECURITY_HEADERS: Record<string, string> = {
   'Content-Security-Policy': policy("'self'"),
 };
 const PDF_HEADERS = { 'Content-Security-Policy': policy("'self'", "'self'") };
+const ASSET_HEADERS = { 'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'; sandbox" };
 // A refused action's code as an HTTP status: a malformed request, a missing thing, or a state that does not allow it.
 const STATUS: Record<ErrorCode, number> = {
   invalid: 400, 'not-found': 404, running: 409, idle: 409, 'not-steerable': 409, 'reused-id': 409, unavailable: 409, 'not-installed': 409,
@@ -304,7 +309,7 @@ function place(poly: Engine, chatId: string | null, projectId: string | null, as
 const folderOf = (poly: Engine, url: URL): Place => place(poly, url.searchParams.get('chatId'), url.searchParams.get('projectId'), url.searchParams.get('folder'),
   /^\/api\/(?:files(?:\/|$)|open$)/.test(url.pathname));
 
-// For `/api/files`, `/api/files/read`, `/api/files/raw`, and `/api/files/media`: when `path` is an explicit absolute
+// For `/api/files`, `/api/files/read`, `/api/files/raw`, `/api/files/asset`, and `/api/files/media`: when `path` is an explicit absolute
 // or `~/` path and no project/chat scope is provided (or the chat/project folder is unavailable), synthesize a local
 // folder handle so browsing/opening outside-project paths still works cleanly while `explorer.ts` enforces session-store
 // and existence checks.
@@ -325,6 +330,45 @@ function fileRequestFolder(poly: Engine, url: URL): Place {
     return { where: { id: base, name: path.basename(base) || '/', path: base }, others: () => [] };
   }
   return folderOf(poly, url);
+}
+
+// Lightweight file existence check for terminal path links (`GET /api/files/exists`). Resolves `path` against `cwd` or
+// the scoped chat/project folder, refusing CLI session stores and returning `{ exists: boolean }`.
+async function fileExists(poly: Engine, url: URL): Promise<Reply> {
+  const query = url.searchParams;
+  const rawPath = (query.get('path') || '').trim();
+  if (!rawPath || rawPath.includes('\0')) return json(200, { exists: false });
+  let target: string;
+  if (rawPath === '~' || rawPath.startsWith('~/')) {
+    target = path.resolve(homeExpanded(rawPath) as string);
+  } else if (path.isAbsolute(rawPath)) {
+    target = path.resolve(rawPath);
+  } else {
+    const rawCwd = (query.get('cwd') || '').trim();
+    let base: string | null = null;
+    if (rawCwd && !rawCwd.includes('\0')) {
+      const expanded = homeExpanded(rawCwd) as string;
+      if (path.isAbsolute(expanded)) base = path.resolve(expanded);
+    }
+    if (!base) {
+      const chatId = query.get('chatId') || query.get('chat');
+      const projectId = query.get('projectId') || query.get('project');
+      const folder = query.get('folder');
+      if (chatId || projectId) {
+        try { base = place(poly, chatId, projectId, folder, true).where.path; } catch { base = null; }
+      }
+    }
+    if (!base) return json(200, { exists: false });
+    target = path.resolve(base, rawPath);
+  }
+  try {
+    const real = await fs.promises.realpath(target);
+    if (refusedPaths([target, real]).length) return json(200, { exists: false });
+    const stat = await fs.promises.stat(real);
+    return json(200, { exists: stat.isFile() });
+  } catch {
+    return json(200, { exists: false });
+  }
 }
 
 // Mutating Git operations (branch switch, pull, sync, abort) require no turn to be running in the target folder:
@@ -488,7 +532,7 @@ function machineFor(poly: Engine, url: URL): string | null {
  * File-opening options matching VS Code's confirmation behavior: `&anyway=1` bypasses the large-file warning;
  * `&remote=1` marks a cross-machine read so the remote engine applies the lower remote confirmation threshold.
  */
-const OPENED = new Set(['/api/files/read', '/api/files/raw', '/api/files/media']);
+const OPENED = new Set(['/api/files/read', '/api/files/raw', '/api/files/media', '/api/files/asset']);
 type OpenOptions = { anyway?: boolean; remote?: boolean };
 type Opening<F extends (...args: never[]) => unknown> = (folder: Folder, relative: string, options: OpenOptions) => ReturnType<F>;
 const opening = (query: URLSearchParams): OpenOptions => ({ anyway: query.get('anyway') === '1', remote: query.get('remote') === '1' });
@@ -514,7 +558,7 @@ async function carried(poly: Engine, machine: string, url: URL, body?: Body, ask
   }
   // Preserve text-file metadata headers (`X-Poly-*`) and HTTP range headers, streaming `pieces` when present.
   const kept = Object.fromEntries(Object.entries(reply.headers ?? {}).filter(([name]) => /^(?:x-poly-|content-range$|content-length$|accept-ranges$)/i.test(name)));
-  const policy = reply.type === 'application/pdf' ? PDF_HEADERS : {};
+  const policy = url.pathname === '/api/files/asset' ? ASSET_HEADERS : reply.type === 'application/pdf' ? PDF_HEADERS : {};
   const headers = { ...kept, ...policy };
   return { status: reply.status, type: reply.type, body: reply.pieces ?? reply.body, ...(Object.keys(headers).length ? { headers } : {}) };
 }
@@ -951,6 +995,7 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}): Promise<Re
   const query = url.searchParams;
   if (where === '/') return page();
   if (where === '/final-conversation/diagram-frame.html') return { status: 200, type: STATIC[where][1], body: fs.readFileSync(path.join(PUBLIC, STATIC[where][0]), 'utf8'), headers: DIAGRAM_HEADERS };
+  if (where === '/final-files/html-preview.html') return { status: 200, type: STATIC[where][1], body: fs.readFileSync(path.join(PUBLIC, STATIC[where][0]), 'utf8'), headers: HTML_PREVIEW_HEADERS };
   if (Object.hasOwn(STATIC, where)) {
     const [file, type] = STATIC[where];
     const full = path.join(PUBLIC, file);
@@ -1005,6 +1050,13 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}): Promise<Re
   if (where === '/api/editors') return json(200, availableEditors());
   // `ConnectionStatus[]`: configured remote SSH connections.
   if (where === '/api/connections') return json(200, poly.remotes.list());
+  // Internal local-only mailbox endpoints used by the Mac engine over SSH to reach this machine's chats without recursion.
+  if (where === '/api/mailbox/chats') return json(200, poly.localMailboxChats());
+  if (where === '/api/mailbox/messages') {
+    const chatId = query.get('chat') || '';
+    if (!chatId) throw invalid('Name the chat by its id.');
+    return json(200, poly.localMailboxMessages(chatId));
+  }
   // `ChatSummary[]`: chats for the History view.
   if (where === '/api/history/chats') return json(200, machine ? await theirChats(poly, machine) : poly.historyChats());
   // `?agent=<id>`: `HistorySession[]`, the sessions of that agent the listed chats hold (⌘K's lookup of an ID).
@@ -1071,6 +1123,14 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}): Promise<Re
     const projectId = query.get('projectId') || (folder ? poly.projects().find(item => item.path === folder || (item.folders ?? []).some(entry => entry.path === folder))?.id : undefined) || undefined;
     return json(200, await poly.integrations({ kind: 'permissions', agent, action: 'list' } as unknown as Parameters<Engine['integrations']>[0], projectId));
   }
+  if (where === '/api/files/exists') {
+    const remote = machine
+      || machineFor(poly, url)
+      || (query.get('chat') ? poly.remotes.machineOf({ chat: query.get('chat')! }) : null)
+      || (query.get('project') ? poly.projects().find(item => item.id === query.get('project'))?.connection ?? null : null);
+    if (remote) return carried(poly, remote, url);
+    return fileExists(poly, url);
+  }
   // Forward all remaining project-, chat-, and terminal-scoped GET requests to their owning remote machine.
   const there = machineFor(poly, url) || (machine && (where === '/api/files' || OPENED.has(where)) ? machine : null);
   if (there) return carried(poly, there, url, undefined, asked);
@@ -1123,6 +1183,11 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}): Promise<Re
   if (where === '/api/files/raw') {
     const file = await (readRaw as Opening<typeof readRaw>)(fileRequestFolder(poly, url).where, query.get('path') || '', opening(query));
     return file.type === 'application/pdf' ? { ...bytes(file), headers: PDF_HEADERS } : bytes(file);
+  }
+  if (where === '/api/files/asset') {
+    const root = query.get('root') || undefined;
+    const file = await readAsset(fileRequestFolder(poly, url).where, query.get('path') || '', { ...opening(query), ...(root ? { root } : {}) });
+    return { ...bytes(file), headers: ASSET_HEADERS };
   }
   // Session listing and preview live under `/api/history/*`, scoped by the session's folder.
   if (where === '/api/files/cli-folders') return json(200, cliFolders());
@@ -1240,6 +1305,14 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}): Promise<Re
 
 export async function post(poly: Engine, url: URL, body: Body): Promise<Reply> {
   const where = url.pathname;
+  if (where === '/api/client-error') {
+    const clean = (value: unknown, limit: number) => (typeof value === 'string' ? value.replace(/[\r\n]+/g, ' | ').trim().slice(0, limit) : '');
+    const message = clean(body.message, 2000);
+    const source = clean(body.source, 500);
+    const stack = clean(body.stack, 2000);
+    console.error(`[page-error] ${[message || 'Unknown error', source && `(${source})`, stack && `— ${stack}`].filter(Boolean).join(' ')}`);
+    return json(200, { ok: true });
+  }
   const connectionColor = /^\/api\/connections\/([^/]+)\/color$/.exec(where);
   if (connectionColor) return json(200, poly.setConnectionColor(segment(connectionColor[1]), body.color as string | null));
   if (where === '/api/native-config') {
@@ -1284,14 +1357,53 @@ export async function post(poly: Engine, url: URL, body: Body): Promise<Reply> {
     return json(200, await poly.moveChatProject(segment(moveProject[1]), body.project as string | null, body.folders as string[] | undefined));
   }
   if (where === '/api/standalone-chat') return json(201, poly.createStandaloneChat());
+  // Internal local-only mailbox delivery endpoint used over SSH for cross-machine `send_to_chat`.
+  if (where === '/api/mailbox/deliver') {
+    const sender = body.sender as Record<string, unknown> | undefined;
+    const access = sender?.access as Record<string, unknown> | undefined;
+    const target = typeof body.target === 'string' ? body.target : '';
+    const text = typeof body.text === 'string' ? body.text : '';
+    const hop = typeof body.hop === 'number' && Number.isInteger(body.hop) && body.hop >= 1 && body.hop <= CHAIN_LIMIT ? body.hop : -1;
+    const validLevel = access && (access.level === null
+      || (typeof access.level === 'number' && Number.isInteger(access.level) && access.level >= 0 && access.level <= 3));
+    if (
+      !sender || typeof sender !== 'object'
+      || typeof sender.id !== 'string' || !sender.id.trim()
+      || typeof sender.title !== 'string'
+      || typeof sender.agent !== 'string' || !sender.agent.trim()
+      || (sender.machine !== undefined && typeof sender.machine !== 'string')
+      || !access || typeof access !== 'object'
+      || !validLevel
+      || typeof access.key !== 'string'
+      || !target.trim() || !text.trim() || hop < 1
+    ) {
+      throw invalid('Malformed mailbox delivery request.');
+    }
+    return json(200, await poly.mailboxDeliverIncoming(
+      {
+        id: sender.id,
+        title: sender.title,
+        agent: sender.agent,
+        ...(typeof sender.machine === 'string' && sender.machine ? { machine: sender.machine } : {}),
+        access: { level: access.level as number | null, key: access.key },
+      },
+      target,
+      text,
+      hop,
+    ));
+  }
   if (where === '/api/compare') {
     const projectId = typeof body.projectId === 'string' ? body.projectId.trim() : '';
     const sourceChatId = typeof body.sourceChatId === 'string' ? body.sourceChatId.trim() : '';
+    const project = projectId ? poly.projects().find(p => p.id === projectId) ?? null : null;
     const remote = url.searchParams.get('connection')
-      || (projectId ? poly.projects().find(p => p.id === projectId)?.connection ?? null : null)
+      || project?.connection
       || (sourceChatId ? poly.remotes.machineOf({ chat: sourceChatId }) : null)
       || machineFor(poly, url);
-    if (remote) return carried(poly, remote, url, body);
+    if (remote) {
+      const setup = project?.setup;
+      return carried(poly, remote, url, setup && body.setup === undefined ? { ...body, setup } : body);
+    }
     return json(201, await poly.createCompare(body as unknown as Parameters<Engine['createCompare']>[0]));
   }
   const compareResolve = /^\/api\/compare\/([^/]+)\/resolve$/.exec(where);

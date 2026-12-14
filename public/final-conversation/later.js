@@ -3,7 +3,9 @@
 // diagnostics, a turn's hook stats, the project menu of the empty chat's line, the work of Copy Chat as Markdown, Copy
 // Last Code Block and Auto-fix. Each body but the hook stats' and the image tab's is the one `conversation.js` had.
 import { poly, shell } from '../core.js';
+import { taskNative } from '../notify.js';
 import { connectionMark, connectionOf, folderWords, localMark, machineName, machineState, newProject, newStandaloneChat, notConnected, openFolder, projectMark } from '../projects.js';
+import { copyImage, createImageStage, registerZoomTarget } from '../workbench.js';
 
 // Its look arrives with it (`later.css`), before anything is drawn.
 if (!document.getElementById('conversation-later-style')) {
@@ -42,10 +44,19 @@ const { make, button } = view;
   for (const [term, value] of [['Next step', step], ['Evidence checked', evidence], ['Occurred at (UTC)', at || 'Unavailable'], ['Chat/session ID', session], ['Turn ID', turn.id]]) {
     facts.append(make('dt', '', term), make('dd', '', value));
   }
+  const stripUrlQueries = text => String(text ?? '')
+    .replace(/(?:\b(?:https?|wss?|poly):\/\/[^\s"'<>?#]+|(?<![\w/:])\/api\/[^\s"'<>?#]*)\?[^\s"'<>#]*/gi, match => {
+      const tail = /[.,;:!?)}\]]+$/.exec(match)?.[0] || '';
+      return `${match.slice(0, match.indexOf('?'))}${tail}`;
+    })
+    .replace(/([?&]token=)[^&\s"'<>#)]+/gi, (match, prefix) => {
+      const tail = /[.,;:!?}\]]+$/.exec(match)?.[0] || '';
+      return `${prefix}[redacted]${tail}`;
+    });
   const handoff = [
     'Diagnostic handoff', `Diagnostic category: ${handoffCategory}`, `Chat/session ID: ${session}`, `Turn ID: ${turn.id}`,
-    `Timestamp (UTC): ${at || 'Unavailable'}`, 'Sanitized evidence:', ...(error.code ? [`- ${error.code}`] : []),
-    `- User-visible error: ${error.message}`, `Recommended next step: ${step}`,
+    `Timestamp (UTC): ${at || 'Unavailable'}`, 'Error details:', ...(error.code ? [`- ${error.code}`] : []),
+    `- User-visible error: ${stripUrlQueries(error.message)}`, `Recommended next step: ${step}`,
   ].join('\n');
   const copy = button('btn btn-small', 'Copy diagnostic details', async () => {
     try { await navigator.clipboard.writeText(handoff); view.announce('Copied'); }
@@ -55,72 +66,238 @@ const { make, button } = view;
   return panel;
 }
 
-// Open a conversation image in its own tab, matching the Files viewer (`files.js`, `fill`): centered image, dimensions
-// below, and an overflow menu with Copy image.
+// Open a conversation image in its own tab, sharing the Files image stage (`workbench.js` `createImageStage`): native
+// scrollable zoom (25%–1600%), click-and-drag pan when overflowing, pinch/Ctrl+wheel zoom, double-click Fit ↔ 100%/200%,
+// arrow-key pan, ⌃=/⌃-/⌃0 keyboard zoom, dimensions in the footer, and Copy image.
 export function openConversationImage(view, address, title) {
   const { poly, make, button, svg } = view;
   const id = `conversation-image:${address}`;
   const reopen = () => { openConversationImage(view, address, title); return id; };
-  poly.tabs.open({ id, kind: 'file', title, reopen, mount(host) {
-    const box = make('div', 'wb-doc');
-    const body = make('div', 'wb-doc-body wb-doc-picture');
-    const image = make('img', 'wb-image');
-    image.alt = title;
-    const foot = make('div', 'wb-foot');
-    const facts = make('span', 'wb-foot-facts');
-    let loaded = false;
-    const copy = async () => {
-      try {
-        const png = (async () => {
-          await image.decode();
-          const canvas = document.createElement('canvas');
-          canvas.width = image.naturalWidth; canvas.height = image.naturalHeight;
-          const context = canvas.getContext('2d');
-          if (!context) throw new Error('Could not copy image.');
-          context.drawImage(image, 0, 0);
-          return await new Promise((resolve, reject) => canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error('Could not copy image.')), 'image/png'));
-        })();
-        await navigator.clipboard.write([new ClipboardItem({ 'image/png': png })]);
-        view.announce('Copied image');
-      } catch (error) { view.fail(error); }
-    };
-    const more = button('icon-btn', '', () => poly.ui.menu(more, [{ label: 'Copy image', disabled: !loaded, run: copy }]));
-    more.title = 'More';
-    more.setAttribute('aria-label', 'More');
-    more.append(svg('more'));
-    image.addEventListener('load', () => { loaded = true; facts.textContent = `${image.naturalWidth} × ${image.naturalHeight}`; });
-    image.addEventListener('error', () => { loaded = false; body.replaceChildren(make('p', '', 'Image failed to load')); });
-    image.src = address;
-    body.append(image);
-    foot.append(facts, more);
-    box.append(body, foot);
-    host.append(box);
-    return () => box.remove();
-  } });
+  let stage = null;
+  let stageBody = null;
+  let stageImage = null;
+  const copy = async () => {
+    try {
+      await copyImage(stageImage);
+      view.announce('Copied image');
+    } catch (error) { view.fail(error); }
+  };
+  poly.tabs.open({
+    id, kind: 'file', title, reopen,
+    focus: () => stageBody?.focus({ preventScroll: true }),
+    menu: () => [{ label: 'Copy image', disabled: !stage?.state().loaded, run: copy }],
+    mount(host) {
+      const box = make('div', 'wb-doc');
+      const body = make('div', 'wb-doc-body wb-doc-picture');
+      const image = make('img', 'wb-image');
+      image.alt = title;
+      const foot = make('div', 'wb-foot');
+      const facts = make('span', 'wb-foot-facts');
+      stageBody = body;
+      stageImage = image;
+
+      const zoomOut = button('icon-btn', '', () => stage?.step(-1));
+      zoomOut.title = 'Zoom out (⌃-)';
+      zoomOut.setAttribute('aria-label', 'Zoom out');
+      zoomOut.append(svg('minus'));
+
+      const zoomPct = button('wb-link wb-zoom-badge', 'Fit', () => stage?.toggleActual());
+      zoomPct.title = 'Toggle 100% / Fit';
+
+      const zoomIn = button('icon-btn', '', () => stage?.step(1));
+      zoomIn.title = 'Zoom in (⌃=)';
+      zoomIn.setAttribute('aria-label', 'Zoom in');
+      zoomIn.append(svg('plus'));
+
+      const fitBtn = button('wb-link wb-zoom-fit', 'Fit', () => stage?.fit());
+      fitBtn.title = 'Fit image to tab (⌃0)';
+      fitBtn.setAttribute('aria-pressed', 'true');
+
+      const zoomBar = make('div', 'wb-zoom-ctl');
+      zoomBar.setAttribute('role', 'group');
+      zoomBar.setAttribute('aria-label', 'Image zoom');
+      zoomBar.append(zoomOut, zoomPct, zoomIn, fitBtn);
+
+      const syncControls = state => {
+        zoomOut.disabled = !state.canZoomOut;
+        zoomIn.disabled = !state.canZoomIn;
+        zoomPct.disabled = !state.loaded;
+        fitBtn.disabled = !state.loaded;
+        zoomPct.textContent = state.loaded ? `${state.pct}%` : 'Fit';
+        zoomPct.setAttribute('aria-label', state.loaded ? `Toggle 100% or Fit, now ${state.pct}%` : 'Toggle 100% / Fit');
+        fitBtn.setAttribute('aria-pressed', String(!state.loaded || state.mode === 'fit'));
+      };
+
+      const more = button('icon-btn', '', () => poly.ui.menu(more, [{ label: 'Copy image', disabled: !stage?.state().loaded, run: copy }]));
+      more.title = 'More';
+      more.setAttribute('aria-label', 'More');
+      more.append(svg('more'));
+
+      image.addEventListener('load', () => {
+        facts.textContent = `${image.naturalWidth} × ${image.naturalHeight}`;
+      });
+      image.addEventListener('error', () => {
+        facts.textContent = '';
+        body.replaceChildren(make('p', 'wb-held', 'Image failed to load'));
+      });
+
+      body.append(image);
+      foot.append(facts, zoomBar, more);
+      box.append(body, foot);
+      host.append(box);
+
+      stage = createImageStage(body, image, { onChange: syncControls });
+      const unzoom = registerZoomTarget(poly, id, box, step => stage.step(step));
+      image.src = address;
+
+      return () => {
+        unzoom();
+        stage?.dispose();
+        stage = null;
+        stageBody = null;
+        stageImage = null;
+        box.remove();
+      };
+    },
+  });
 }
 
-export async function copyMarkdown(view, id, turnsOf) {
-  const { poly } = view;
-  try {
-    const records = [];
-    let after = 0;
-    for (;;) {
-      const page = await poly.get(`${view.chatPath(id)}?after=${after}&limit=1000`);
-      records.push(...page.records);
-      if (!page.more) break;
-      const next = page.records.at(-1)?.seq;
-      if (!(next > after)) throw new Error('Could not read the complete conversation.');
-      after = next;
-    }
+async function fetchConversationRecords(view, id) {
+  const records = [];
+  let after = 0;
+  for (;;) {
+    const page = await view.poly.get(`${view.chatPath(id)}?after=${after}&limit=1000`);
+    records.push(...page.records);
+    if (!page.more) break;
+    const next = page.records.at(-1)?.seq;
+    if (!(next > after)) throw new Error('Could not read the complete conversation.');
+    after = next;
+  }
+  return records;
+}
+const escapeSummary = text => String(text || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\s+/g, ' ').trim();
+function fencedBlock(text, lang = '') {
+  const body = String(text || '').replace(/\r\n?/g, '\n').trimEnd();
+  let ticks = '```';
+  while (body.includes(ticks)) ticks += '`';
+  return `${ticks}${lang}\n${body}\n${ticks}`;
+}
+function formatMessageRecord(view, id, record) {
+  const heading = record.from ? record.from.name : record.role === 'user' ? 'You' : record.role === 'assistant' || (record.images?.length && record.generated) ? view.agentName(record.agent) : record.role;
+  return [
+    `## ${heading}`,
+    record.from?.text ?? record.text,
+    ...(record.images || []).map(file => `![${file}](attachments/${id}/${file})`),
+  ].filter(Boolean).join('\n\n');
+}
+function formatStepRecord(step, stepView) {
+  if (step.kind === 'plan' && Array.isArray(step.steps) && step.steps.length) {
+    const done = step.steps.filter(item => item.status === 'done').length;
+    const rows = step.steps.map(item => `- [${item.status === 'done' ? 'x' : ' '}] ${item.text}`);
+    return `<details>\n<summary>Tasks (${done}/${step.steps.length})</summary>\n\n${rows.join('\n')}\n\n</details>`;
+  }
+  const shown = stepView ? stepView(step) : null;
+  if (!shown || shown.skip) return null;
+  if (shown.thought) {
+    const body = String(shown.output || '').trim();
+    if (!body) return null;
+    const quoted = body.split('\n').map(line => (line ? `> ${line}` : '>')).join('\n');
+    return `<details>\n<summary>${escapeSummary(shown.verb || 'Thought')}</summary>\n\n${quoted}\n\n</details>`;
+  }
+  const header = [shown.verb, shown.detail, shown.state ? `(${shown.state})` : '', shown.duration ? `[${shown.duration}]` : ''].filter(Boolean).join(' ');
+  const output = String(shown.output || '').trim();
+  if (output) {
+    const lang = shown.diff ? 'diff' : shown.cmd ? 'sh' : '';
+    return `<details>\n<summary>${escapeSummary(header || shown.verb || 'Step')}</summary>\n\n${fencedBlock(output, lang)}\n\n</details>`;
+  }
+  const files = shown.files?.length ? ` ${shown.files.map(file => `\`${file.path}\``).join(', ')}` : '';
+  return `> **${shown.verb || 'Step'}**${shown.detail ? ` ${shown.detail}` : files}${shown.state ? ` (${shown.state})` : ''}`;
+}
+function formatAnswerRecord(record) {
+  const parts = [];
+  if (typeof record.choice === 'string' && record.choice) parts.push(record.choice);
+  if (typeof record.note === 'string' && record.note.trim()) parts.push(record.note.trim());
+  if (Array.isArray(record.answers)) {
+    const flat = record.answers.flat().filter(Boolean).join(', ');
+    if (flat) parts.push(flat);
+  }
+  if (!parts.length && typeof record.allow === 'boolean') parts.push(record.allow ? 'Allowed' : 'Denied');
+  return parts.length ? `> **Response:** ${parts.join(' — ')}` : null;
+}
+function formatConversationMarkdown(view, id, records, turnsOf, { full = false, stepView = null } = {}) {
+  const targetChat = id === view.poly.state.chatId ? view.chat() : null;
+  const entries = turnsOf(records, targetChat);
+  if (!full) {
     // The messages as the conversation draws them (`turnsOf`): no hook runs (a turn's fold), a generated image as its
     // agent's (the turn's images).
-    const drawn = turnsOf(records).flatMap(entry => (entry.loose ? [entry.loose] : [entry.prompt, ...entry.items, ...(entry.generated || [])]));
-    const text = drawn.filter(record => record?.type === 'message')
-      .map(record => [`## ${record.from ? record.from.name : record.role === 'user' ? 'You' : record.role === 'assistant' || record.images?.length && record.generated ? view.agentName(record.agent) : record.role}`, record.from?.text ?? record.text,
-        ...(record.images || []).map(file => `![${file}](attachments/${id}/${file})`)].filter(Boolean).join('\n\n')).join('\n\n');
+    const drawn = entries.flatMap(entry => (entry.loose ? [entry.loose] : [entry.prompt, ...entry.items, ...(entry.generated || [])]));
+    return drawn.filter(record => record?.type === 'message').map(record => formatMessageRecord(view, id, record)).join('\n\n');
+  }
+  const blocks = [];
+  for (const entry of entries) {
+    const items = entry.loose ? [entry.loose] : [entry.prompt, ...entry.items, ...(entry.generated || [])];
+    for (const record of items) {
+      if (!record) continue;
+      if (record.type === 'message') blocks.push(formatMessageRecord(view, id, record));
+      else if (record.type === 'step') {
+        const formatted = formatStepRecord(record, stepView);
+        if (formatted) blocks.push(formatted);
+      } else if (record.type === 'answer') {
+        const formatted = formatAnswerRecord(record);
+        if (formatted) blocks.push(formatted);
+      }
+    }
+  }
+  return blocks.join('\n\n');
+}
+function markdownFileName(view, id, full) {
+  const sideTitle = (view.poly.state.projects || []).flatMap(p => p.sides || []).find(s => s.id === id)?.title;
+  const raw = shell.chatSummary(id)?.title || sideTitle || (view.chat()?.id === id ? view.chat()?.title : '') || 'chat';
+  const clean = String(raw)
+    .replace(/[\\/:*?"<>|\u0000-\u001f]+/g, ' ')
+    .trim()
+    .replace(/\s+/g, '-')
+    .replace(/^\.+|\.+$/g, '')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 80);
+  return `${clean || 'chat'}${full ? '-transcript' : ''}.md`;
+}
+
+export async function copyMarkdown(view, id, turnsOf, options = {}) {
+  try {
+    const records = await fetchConversationRecords(view, id);
+    const text = formatConversationMarkdown(view, id, records, turnsOf, options);
     await navigator.clipboard.writeText(text);
-    view.announce('Copied conversation as Markdown');
+    view.announce(options.full ? 'Copied full transcript as Markdown' : 'Copied conversation as Markdown');
   } catch (error) { view.fail(error); }
+}
+
+export async function downloadMarkdown(view, id, turnsOf, options = {}) {
+  const { poly } = view;
+  const full = Boolean(options.full);
+  try {
+    const records = await fetchConversationRecords(view, id);
+    const text = formatConversationMarkdown(view, id, records, turnsOf, options);
+    const filename = markdownFileName(view, id, full);
+    if (poly.app.native && window.webkit?.messageHandlers?.taskServices) {
+      const saved = await taskNative('savePlan', {
+        text,
+        name: filename,
+        title: full ? 'Download Full Transcript' : 'Download Chat as Markdown',
+      });
+      if (!saved) return false;
+      view.announce(full ? 'Saved full transcript as Markdown' : 'Saved conversation as Markdown');
+      return true;
+    }
+    const url = URL.createObjectURL(new Blob([text], { type: 'text/markdown;charset=utf-8' }));
+    const link = view.make('a');
+    link.href = url;
+    link.download = filename;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    view.announce(full ? 'Downloaded full transcript as Markdown' : 'Downloaded conversation as Markdown');
+    return true;
+  } catch (error) { view.fail(error); return false; }
 }
 
 export async function copyLastCode(view, log, hasEarlier, loadEarlier) {

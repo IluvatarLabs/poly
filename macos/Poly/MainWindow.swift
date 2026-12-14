@@ -31,7 +31,9 @@ final class MainWindow {
     init(engine: Engine, bridge: Bridge) {
         self.engine = engine
         self.bridge = bridge
-        let size = NSRect(x: 0, y: 0, width: 1280, height: 820)
+        let minSize = NSSize(width: 480, height: 632)
+        let defaultSize = Self.defaultContentSize(minSize: minSize)
+        let size = NSRect(origin: .zero, size: defaultSize)
         window = NSWindow(
             contentRect: size, styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered, defer: false)
@@ -42,7 +44,7 @@ final class MainWindow {
         // Closed, it is ordered out and kept with its page, and the Dock icon brings it back (`AppDelegate.show`).
         window.isReleasedWhenClosed = false
         // Minimum window size: 480 by 600 under the top band.
-        window.contentMinSize = NSSize(width: 480, height: 632)
+        window.contentMinSize = minSize
         window.collectionBehavior = [.fullScreenPrimary, .primary]
         window.tabbingMode = .disallowed
         window.isExcludedFromWindowsMenu = true
@@ -53,12 +55,23 @@ final class MainWindow {
         window.center()
         _ = window.setFrameUsingName(Self.frameName)
         if !NSScreen.screens.contains(where: { $0.visibleFrame.contains(window.frame) }) {
-            window.setContentSize(size.size)
+            window.setContentSize(defaultSize)
             window.center()
         }
         _ = window.setFrameAutosaveName(Self.frameName)
         update()
         watch()
+    }
+
+    /// Default/fallback 1280 × 820 window size, clamped to the main screen's visible work area and floored by
+    /// `contentMinSize` so first launch on smaller or scaled displays fits cleanly on screen.
+    private static func defaultContentSize(minSize: NSSize) -> NSSize {
+        guard let visible = NSScreen.main?.visibleFrame.size else {
+            return NSSize(width: 1280, height: 820)
+        }
+        return NSSize(
+            width: max(minSize.width, min(1280, visible.width)),
+            height: max(minSize.height, min(820, visible.height)))
     }
 
     /// What the window shows follows the engine: the page while it is ready, else why not; and the engine's notice.
@@ -134,17 +147,55 @@ final class MainWindow {
 /// While there is no page: "Starting Poly…", or why Poly is not running.
 private struct StatusView: View {
     let engine: Engine
+    @State private var takingLong = false
+    @State private var copiedDiagnostics = false
 
     var body: some View {
         Group {
             switch engine.state {
             case .starting, .ready:
-                ProgressView("Starting Poly…")
+                VStack(spacing: 12) {
+                    ProgressView("Starting Poly…")
+                    if takingLong, engine.state == .starting {
+                        VStack(spacing: 8) {
+                            Text("Taking longer than usual…")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                            HStack(spacing: 8) {
+                                Button(copiedDiagnostics ? "Copied" : "Copy Diagnostics") {
+                                    AppDelegate.current?.copyDiagnostics()
+                                    copiedDiagnostics = true
+                                }
+                                Button("Show Log") {
+                                    NSWorkspace.shared.activateFileViewerSelecting([Engine.logFile])
+                                }
+                            }
+                            .controlSize(.small)
+                        }
+                        .padding(.top, 4)
+                    }
+                }
             case .failed(let failure):
                 FailureView(failure: failure) { Task { await engine.start() } }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task(id: engine.state) {
+            takingLong = false
+            copiedDiagnostics = false
+            guard engine.state == .starting else { return }
+            try? await Task.sleep(for: .seconds(5))
+            if !Task.isCancelled, engine.state == .starting {
+                takingLong = true
+            }
+        }
+        .task(id: copiedDiagnostics) {
+            guard copiedDiagnostics else { return }
+            try? await Task.sleep(for: .seconds(2))
+            if !Task.isCancelled {
+                copiedDiagnostics = false
+            }
+        }
     }
 }
 

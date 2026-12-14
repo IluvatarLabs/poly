@@ -507,7 +507,16 @@ function chatMenuItems(anchor, chatId, extra, tail = []) {
     { label: 'Copy', items: [
       { label: 'Resume command', disabled: Boolean(why), title: why, run: () => copyResumeCommand(chatId) },
       ...chatCopyItems(chatId).filter(item => !side || item.label !== 'Deep link'),
+      ...(!chat.empty ? [
+        '-',
+        { label: 'Chat as Markdown', run: () => poly.commands.run('copyConversationMarkdown', chatId) },
+        { label: 'Full transcript (with steps)', run: () => poly.commands.run('copyConversationTranscript', chatId) },
+      ] : []),
     ] },
+    ...(!chat.empty ? [{ label: 'Download', items: [
+      { label: 'Chat as Markdown…', run: () => poly.commands.run('downloadConversationMarkdown', chatId) },
+      { label: 'Full transcript (with steps)…', run: () => poly.commands.run('downloadConversationTranscript', chatId) },
+    ] }] : []),
     '-',
     ...extra.filter(item => !item?.danger),
     '-',

@@ -91,11 +91,14 @@ export function createBackground(view) {
   document.addEventListener('visibilitychange', follow);
 
   // On each `chat` event of its chat an open item's head says its state, and an item on screen is read again.
+  // Prune `stopped` entries that have left `active()` so resuming a previously stopped sub-agent does not stay stuck on "Stopping…".
   function update() {
+    const liveIds = new Set(active().map(task => task.id));
     for (const [id, tab] of tabs) {
       if (tab.chatId !== poly.state.chatId) continue;
       if (poly.tabs.isShown(id)) tab.read(); else tab.drawHead();
     }
+    for (const id of [...stopped]) if (!liveIds.has(id)) stopped.delete(id);
   }
   // Park a chat's open item tabs (sub-agents, command outputs) without forgetting their layout place when switching away,
   // and reopen them in the background (so `leaf.front` restores the active tab) when switching back to that chat.

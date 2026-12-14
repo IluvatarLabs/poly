@@ -123,31 +123,46 @@ enum CuaDenyList {
         "com.apple.keychainaccess",
         "com.apple.passwords",
         "com.apple.systempreferences",
+        "com.apple.settings.privacysecurity.extension",
+        "com.apple.preferences.security",
         "com.apple.securityagent",
         "com.apple.localauthentication.uiagent",
         "com.apple.authorizationhosthelper",
+        "com.apple.loginwindow",
+        "com.apple.appkit.xpc.openandsavepanelservice",
+        "com.apple.notificationcenterui",
         "org.keepassxc.keepassxc",
         "com.dashlane.dashlanephonefinal",
         "com.lastpass.lastpass",
         "me.proton.pass.electron",
+        "com.nordpass.macos",
+        "com.nordsec.nordpass",
     ]
 
     private static let bundlePrefixes: [String] = [
         "com.1password.",
         "com.agilebits.onepassword",
         "com.bitwarden.",
+        "com.nordpass.",
+        "com.nordsec.nordpass",
         "com.apple.security.",
     ]
 
     private static let deniedNames: Set<String> = [
+        "poly",
+        "polytest",
+        "polycua",
         "keychain access",
         "1password",
         "bitwarden",
         "keepassxc",
+        "nordpass",
         "system settings",
         "system preferences",
         "securityagent",
         "passwords",
+        "loginwindow",
+        "notification center",
     ]
 
     private static let terminalBundleIDs: Set<String> = [
@@ -278,13 +293,17 @@ final class ScreenRecordingGrant: @unchecked Sendable {
 private struct RefTarget: Sendable {
     let ref: String
     let pid: pid_t
+    let ownerPid: pid_t
     let windowId: CGWindowID
+    let elementWindowId: CGWindowID
     let windowTitle: String
     let windowFrame: CGRect
+    let elementWindowFrame: CGRect
     let frame: CGRect
     let role: String
     let title: String
     let isSecure: Bool
+    let isRemoteSheet: Bool
     let element: AXElementBox
 }
 
@@ -294,6 +313,7 @@ private struct RunningAppInfo: Sendable {
     let name: String
     let active: Bool
     let hidden: Bool
+    let isRegular: Bool
 }
 
 private struct WindowRecord: Sendable {
@@ -301,10 +321,12 @@ private struct WindowRecord: Sendable {
     let pid: pid_t
     let title: String
     let frame: CGRect
+    let layer: Int
 }
 
 private struct SnapshotElementData: Sendable {
     let key: String
+    let stableKey: String
     let role: String
     let title: String
     let value: String
@@ -313,6 +335,10 @@ private struct SnapshotElementData: Sendable {
     let focused: Bool
     let frame: CGRect
     let isSecure: Bool
+    var ownerPid: pid_t
+    let elementWindowId: CGWindowID
+    let elementWindowFrame: CGRect
+    var isRemoteSheet: Bool
     let element: AXElementBox
 }
 
@@ -361,7 +387,20 @@ private final class EscapeKillMonitor {
     private static func isPlainEscape(_ event: NSEvent) -> Bool {
         guard event.keyCode == UInt16(kVK_Escape) else { return false }
         let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
-        return mods.isEmpty
+        guard mods.isEmpty else { return false }
+        if let cgEvent = event.cgEvent {
+            // Never trip the kill switch on PolyCUA's own synthetic Escape events, while letting real HID and
+            // remote desktop (VNC/Screen Sharing) Escape presses stop automation immediately.
+            if cgEvent.getIntegerValueField(.eventSourceUserData) == InputTransport.syntheticEventUserData {
+                return false
+            }
+            if cgEvent.getIntegerValueField(.eventSourceUnixProcessID)
+                == Int64(ProcessInfo.processInfo.processIdentifier)
+            {
+                return false
+            }
+        }
+        return true
     }
 }
 
@@ -374,6 +413,7 @@ private final class BackgroundSymbols: Sendable {
         ) -> Int32
     typealias GetProcessForPID = @convention(c) (pid_t, UnsafeMutablePointer<ProcessSerialNumber>) -> OSStatus
     typealias AXGetWindow = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
+    typealias AXGetActualPid = @convention(c) (AXUIElement, UnsafeMutablePointer<pid_t>) -> AXError
 
     static let shared = BackgroundSymbols()
 
@@ -381,6 +421,7 @@ private final class BackgroundSymbols: Sendable {
     let postEventRecordTo: PostEventRecordTo?
     let getProcessForPID: GetProcessForPID?
     let axGetWindow: AXGetWindow?
+    let axGetActualPid: AXGetActualPid?
 
     private init() {
         let skyLight = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)
@@ -395,19 +436,32 @@ private final class BackgroundSymbols: Sendable {
         postEventRecordTo = load(skyLight, "SLPSPostEventRecordTo", as: PostEventRecordTo.self)
         getProcessForPID = load(appServices, "GetProcessForPID", as: GetProcessForPID.self)
         axGetWindow = load(appServices, "_AXUIElementGetWindow", as: AXGetWindow.self)
+        axGetActualPid = load(appServices, "_AXUIElementGetActualPid", as: AXGetActualPid.self)
     }
 }
 
-/// Non-focus-stealing background event delivery via `CGEvent.postToPid` with window stamping.
-/// Uses cooperative `Task.sleep` pauses instead of blocking `usleep()` so Swift's cooperative thread pool never stalls.
-private enum BackgroundInput {
-    struct Target: Sendable {
+/// Unified input delivery over window-stamped background `CGEvent.postToPid` (non-focus-stealing default) or
+/// foreground `.cghidEventTap` (with activation verification, z-order point guard, keyboard focus guard, and
+/// pointer/focus restoration). Uses cooperative `Task.sleep` pauses so Swift's cooperative thread pool never stalls.
+private enum InputTransport {
+    struct BackgroundTarget: Sendable {
         let pid: pid_t
         let windowId: CGWindowID
         let windowFrame: CGRect
+        let needsKeyScope: Bool
     }
 
-    private struct KeyStep: Sendable {
+    struct ForegroundContext: Sendable {
+        let appPid: pid_t
+        let targetOwnerPid: pid_t
+        let toOwnerPid: pid_t?
+        let bundleId: String
+        let axWindow: AXElementBox?
+        let targetElement: AXElementBox?
+        let toElement: AXElementBox?
+    }
+
+    struct KeyStep: Sendable {
         let keyCode: CGKeyCode
         let keyDown: Bool
         let flagsRaw: UInt64
@@ -417,70 +471,577 @@ private enum BackgroundInput {
     /// taken over or stopped computer use, or the request was cancelled (`CuaEngine.ensureRunning`), so nothing more is
     /// posted after that. A press and its release are never split, so no key or button is left held down in the target.
     typealias Checkpoint = @Sendable () async throws -> Void
+    typealias ShouldRestore = @Sendable () async -> Bool
 
-    private static let pressPauseNanos: UInt64 = 28_000_000
-    private static let typePauseNanos: UInt64 = 6_000_000
+    /// Distinct marker stamped onto every synthetic CGEvent posted by PolyCUA so `EscapeKillMonitor` ignores it.
+    static let syntheticEventUserData: Int64 = 0x504F_4C59_4355_4101
+
+    case background(BackgroundTarget)
+    case foreground(ForegroundContext, ShouldRestore)
+
+    private final class PointTracker: @unchecked Sendable {
+        var lastPoint: CGPoint?
+    }
+
+    private var backgroundNeedsKeyScope: Bool {
+        if case .background(let target) = self { return target.needsKeyScope }
+        return false
+    }
+
+    private enum Mode {
+        case background(BackgroundTarget)
+        case foreground(ForegroundContext, PointTracker)
+
+        var isForeground: Bool {
+            if case .foreground = self { return true }
+            return false
+        }
+
+        var clickHoldNanos: UInt64 { isForeground ? fgClickHoldNanos : bgPressPauseNanos }
+        var typePauseNanos: UInt64 { isForeground ? fgTypePauseNanos : bgTypePauseNanos }
+        var clickBeforeTypePauseNanos: UInt64 { isForeground ? 30_000_000 : 25_000_000 }
+
+        private func post(_ event: CGEvent, at point: CGPoint? = nil, trackCursor: Bool = false) {
+            event.setIntegerValueField(.eventSourceUserData, value: InputTransport.syntheticEventUserData)
+            switch self {
+            case .background(let target):
+                if let point { InputTransport.stamp(event, target: target, at: point) }
+                event.postToPid(target.pid)
+            case .foreground(_, let tracker):
+                if let point { event.location = point }
+                event.post(tap: .cghidEventTap)
+                if trackCursor, let point { tracker.lastPoint = point }
+            }
+        }
+
+        func postMouse(
+            _ type: CGEventType, at point: CGPoint, button: CGMouseButton, clickState: Int64, flags: CGEventFlags
+        ) throws {
+            guard
+                let event = CGEvent(
+                    mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: button)
+            else { throw CuaError.actionFailed("Could not create mouse event.") }
+            event.flags = flags
+            if clickState > 0 { event.setIntegerValueField(.mouseEventClickState, value: clickState) }
+            post(event, at: point, trackCursor: true)
+        }
+
+        func postUnicodeKey(utf16: [UInt16]?, keyDown: Bool) throws {
+            guard let event = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: keyDown) else {
+                throw CuaError.actionFailed("Could not create keyboard event.")
+            }
+            // Set Unicode string on key-down only to avoid duplicate insertion in Chromium/Electron apps.
+            if keyDown, var chars = utf16 {
+                event.keyboardSetUnicodeString(stringLength: chars.count, unicodeString: &chars)
+            }
+            post(event)
+        }
+
+        func postKeyStep(_ step: KeyStep) throws {
+            guard let event = CGEvent(keyboardEventSource: nil, virtualKey: step.keyCode, keyDown: step.keyDown) else {
+                throw CuaError.actionFailed("Could not create key chord event.")
+            }
+            event.flags = CGEventFlags(rawValue: step.flagsRaw)
+            post(event)
+        }
+
+        func postScroll(at point: CGPoint, deltaY: Int32, deltaX: Int32) throws {
+            guard
+                let event = CGEvent(
+                    scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: deltaY, wheel2: deltaX,
+                    wheel3: 0)
+            else { throw CuaError.actionFailed("Could not create scroll wheel event.") }
+            post(event, at: point)
+        }
+
+        func guardMousePoint(_ point: CGPoint, useDestinationOwner: Bool = false) async throws {
+            guard case .foreground(let ctx, _) = self else { return }
+            let ownerPid = useDestinationOwner ? (ctx.toOwnerPid ?? ctx.targetOwnerPid) : ctx.targetOwnerPid
+            try await InputTransport.verifyForegroundPoint(point, allowedPids: [ctx.appPid, ownerPid])
+        }
+
+        func prepareForegroundMouse(
+            at point: CGPoint,
+            endPoint: CGPoint? = nil,
+            button: CGMouseButton = .left,
+            flags: CGEventFlags = [],
+            checkpoint: Checkpoint
+        ) async throws {
+            guard isForeground else { return }
+            try await guardMousePoint(point)
+            if let endPoint { try await guardMousePoint(endPoint, useDestinationOwner: true) }
+            try postMouse(.mouseMoved, at: point, button: button, clickState: 0, flags: flags)
+            try? await Task.sleep(nanoseconds: InputTransport.fgMovePauseNanos)
+            try await checkpoint()
+            try await guardMousePoint(point)
+            if let endPoint { try await guardMousePoint(endPoint, useDestinationOwner: true) }
+        }
+
+        func guardKeyboard() async throws {
+            guard case .foreground(let ctx, _) = self else { return }
+            try await InputTransport.verifyForegroundKeyboard(context: ctx)
+        }
+    }
+
+    private static let bgPressPauseNanos: UInt64 = 28_000_000
+    private static let fgMovePauseNanos: UInt64 = 25_000_000
+    private static let fgClickHoldNanos: UInt64 = 50_000_000
+    private static let fgMultiClickGapNanos: UInt64 = 35_000_000
+    private static let dragStepPauseNanos: UInt64 = 16_000_000
+    private static let dragSteps = 12
+    private static let bgTypePauseNanos: UInt64 = 6_000_000
+    private static let fgTypePauseNanos: UInt64 = 10_000_000
     private static let keyPauseNanos: UInt64 = 8_000_000
     private static let focusPauseNanos: UInt64 = 18_000_000
-    private static let settlePauseNanos: UInt64 = 40_000_000
+    private static let bgSettlePauseNanos: UInt64 = 40_000_000
+    private static let fgSettlePauseNanos: UInt64 = 120_000_000
+    private static let activationPollSliceNanos: UInt64 = 25_000_000
+    private static let activationPollMaxSlices = 14
+    private static let pointerRestoreTolerancePt: CGFloat = 6.0
     private static let windowIDField = CGEventField(rawValue: 51)!
 
-    static func click(
-        target: Target,
-        at point: CGPoint,
-        button: CGMouseButton,
-        clickCount: Int,
-        flags: CGEventFlags,
-        needsKeyScope: Bool,
+    func click(
+        at point: CGPoint, button: CGMouseButton, clickCount: Int, flags: CGEventFlags,
         checkpoint: @escaping Checkpoint
-    ) async throws {
-        let downType: CGEventType =
-            switch button {
-            case .right: .rightMouseDown
-            case .center: .otherMouseDown
-            default: .leftMouseDown
-            }
-        let upType: CGEventType =
-            switch button {
-            case .right: .rightMouseUp
-            case .center: .otherMouseUp
-            default: .leftMouseUp
-            }
-        let deliver: () async throws -> Void = {
-            // A click, or a double-click, is one gesture: posted whole, so a stop never turns it into a single click.
-            try await checkpoint()
-            for state in 1...max(1, min(clickCount, 3)) {
-                try postMouseEvent(
-                    downType, target: target, at: point, button: button, clickState: Int64(state), flags: flags)
-                try? await Task.sleep(nanoseconds: pressPauseNanos)
-                try postMouseEvent(
-                    upType, target: target, at: point, button: button, clickState: Int64(state), flags: flags)
-                try? await Task.sleep(nanoseconds: pressPauseNanos)
-            }
-        }
-        if needsKeyScope {
-            try await withTemporaryKeyScope(target, deliver)
-        } else {
-            try await deliver()
+    ) async throws -> (point: CGPoint, endPoint: CGPoint?) {
+        try await run(point: point, needsKeyScope: backgroundNeedsKeyScope, checkpoint: checkpoint) { mode, live, _ in
+            try await Self.deliverClick(
+                mode: mode, at: live, button: button, clickCount: clickCount, flags: flags, checkpoint: checkpoint)
         }
     }
 
-    static func typeText(_ text: String, target: Target, checkpoint: Checkpoint) async throws {
+    func drag(
+        from startPoint: CGPoint, to endPoint: CGPoint, checkpoint: @escaping Checkpoint
+    ) async throws -> (point: CGPoint, endPoint: CGPoint?) {
+        try await run(
+            point: startPoint, endPoint: endPoint, needsKeyScope: backgroundNeedsKeyScope, checkpoint: checkpoint
+        ) { mode, liveStart, liveEnd in
+            let finalEnd = liveEnd ?? endPoint
+            try await checkpoint()
+            try await mode.prepareForegroundMouse(at: liveStart, endPoint: finalEnd, checkpoint: checkpoint)
+            try mode.postMouse(.leftMouseDown, at: liveStart, button: .left, clickState: 1, flags: [])
+            var currentPoint = liveStart
+            var mouseDown = true
+            do {
+                for step in 1...Self.dragSteps {
+                    try? await Task.sleep(nanoseconds: Self.dragStepPauseNanos)
+                    try await checkpoint()
+                    let progress = CGFloat(step) / CGFloat(Self.dragSteps)
+                    currentPoint = CGPoint(
+                        x: liveStart.x + (finalEnd.x - liveStart.x) * progress,
+                        y: liveStart.y + (finalEnd.y - liveStart.y) * progress)
+                    try mode.postMouse(.leftMouseDragged, at: currentPoint, button: .left, clickState: 1, flags: [])
+                }
+                try? await Task.sleep(nanoseconds: Self.dragStepPauseNanos)
+                try mode.postMouse(.leftMouseUp, at: finalEnd, button: .left, clickState: 1, flags: [])
+                mouseDown = false
+            } catch {
+                if mouseDown {
+                    try? mode.postMouse(.leftMouseUp, at: currentPoint, button: .left, clickState: 1, flags: [])
+                }
+                throw error
+            }
+        }
+    }
+
+    func typeText(
+        _ text: String, at point: CGPoint, clickFirst: Bool, checkpoint: @escaping Checkpoint
+    ) async throws -> (point: CGPoint, endPoint: CGPoint?) {
         let chunks = text.map { Array(String($0).utf16) }
-        try await withTemporaryKeyScope(target) {
+        return try await run(point: point, needsKeyScope: true, checkpoint: checkpoint) { mode, livePoint, _ in
+            if clickFirst {
+                try await Self.deliverClick(
+                    mode: mode, at: livePoint, button: .left, clickCount: 1, flags: [], checkpoint: checkpoint)
+                try? await Task.sleep(nanoseconds: mode.clickBeforeTypePauseNanos)
+            }
             for utf16 in chunks {
                 try await checkpoint()
-                try postUnicodeKey(utf16: utf16, keyDown: true, pid: target.pid)
-                try? await Task.sleep(nanoseconds: typePauseNanos)
-                try postUnicodeKey(utf16: nil, keyDown: false, pid: target.pid)
-                try? await Task.sleep(nanoseconds: typePauseNanos)
+                try await mode.guardKeyboard()
+                try mode.postUnicodeKey(utf16: utf16, keyDown: true)
+                try? await Task.sleep(nanoseconds: mode.typePauseNanos)
+                try mode.postUnicodeKey(utf16: nil, keyDown: false)
+                try? await Task.sleep(nanoseconds: mode.typePauseNanos)
             }
         }
     }
 
-    static func pressKey(
-        named keyName: String, modifierNames: [String], target: Target, checkpoint: Checkpoint
+    func pressKey(
+        named keyName: String, modifierNames: [String], at point: CGPoint, checkpoint: @escaping Checkpoint
+    ) async throws -> (point: CGPoint, endPoint: CGPoint?) {
+        let steps = try Self.buildKeySteps(named: keyName, modifierNames: modifierNames)
+        return try await run(point: point, needsKeyScope: true, checkpoint: checkpoint) { mode, _, _ in
+            // A chord is posted whole: a stop inside it would leave a modifier held down.
+            try await checkpoint()
+            try await mode.guardKeyboard()
+            for step in steps {
+                try mode.postKeyStep(step)
+                try? await Task.sleep(nanoseconds: Self.keyPauseNanos)
+            }
+        }
+    }
+
+    func scroll(
+        at point: CGPoint, deltaY: Int32, deltaX: Int32, checkpoint: @escaping Checkpoint
+    ) async throws -> (point: CGPoint, endPoint: CGPoint?) {
+        try await run(point: point, needsKeyScope: false, checkpoint: checkpoint) { mode, livePoint, _ in
+            try await checkpoint()
+            try await mode.prepareForegroundMouse(at: livePoint, checkpoint: checkpoint)
+            try mode.postScroll(at: livePoint, deltaY: deltaY, deltaX: deltaX)
+        }
+    }
+
+    private func run(
+        point: CGPoint, endPoint: CGPoint? = nil, needsKeyScope: Bool, checkpoint: @escaping Checkpoint,
+        body: (Mode, CGPoint, CGPoint?) async throws -> Void
+    ) async throws -> (point: CGPoint, endPoint: CGPoint?) {
+        switch self {
+        case .background(let target):
+            let mode = Mode.background(target)
+            if needsKeyScope {
+                try await Self.withTemporaryKeyScope(target) { try await body(mode, point, endPoint) }
+            } else {
+                try await body(mode, point, endPoint)
+            }
+            return (point, endPoint)
+        case .foreground(let context, let shouldRestore):
+            return try await Self.withForegroundSession(
+                context: context, fallbackStart: point, fallbackEnd: endPoint,
+                checkpoint: checkpoint, shouldRestore: shouldRestore
+            ) { liveStart, liveEnd, tracker in
+                try await body(.foreground(context, tracker), liveStart, liveEnd)
+                return (liveStart, liveEnd)
+            }
+        }
+    }
+
+    private static func mouseTypes(for button: CGMouseButton) -> (down: CGEventType, up: CGEventType) {
+        switch button {
+        case .right: (.rightMouseDown, .rightMouseUp)
+        case .center: (.otherMouseDown, .otherMouseUp)
+        default: (.leftMouseDown, .leftMouseUp)
+        }
+    }
+
+    private static func deliverClick(
+        mode: Mode, at point: CGPoint, button: CGMouseButton, clickCount: Int, flags: CGEventFlags,
+        checkpoint: Checkpoint
     ) async throws {
+        let (downType, upType) = mouseTypes(for: button)
+        // A click, or a double-click, is one gesture: posted whole, so a stop never turns it into a single click.
+        try await checkpoint()
+        try await mode.prepareForegroundMouse(at: point, button: button, flags: flags, checkpoint: checkpoint)
+        let count = max(1, min(clickCount, 3))
+        for state in 1...count {
+            try mode.postMouse(downType, at: point, button: button, clickState: Int64(state), flags: flags)
+            try? await Task.sleep(nanoseconds: mode.clickHoldNanos)
+            try mode.postMouse(upType, at: point, button: button, clickState: Int64(state), flags: flags)
+            if !mode.isForeground {
+                try? await Task.sleep(nanoseconds: bgPressPauseNanos)
+            } else if state < count {
+                try? await Task.sleep(nanoseconds: fgMultiClickGapNanos)
+            }
+        }
+    }
+
+    private static func setAXFrontmost(pid: pid_t) async {
+        await Task.detached(priority: .userInitiated) {
+            let axApp = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(axApp, 1.0)
+            _ = AXUIElementSetAttributeValue(axApp, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        }.value
+    }
+
+    private static func verifyForegroundPoint(_ point: CGPoint, allowedPids: Set<pid_t>) async throws {
+        try await Task.detached(priority: .userInitiated) {
+            let windows = CuaEngine.fetchOnScreenWindows(maxLayer: Int.max)
+            guard
+                let targetIdx = windows.firstIndex(where: {
+                    allowedPids.contains($0.pid) && $0.frame.contains(point)
+                })
+            else {
+                throw CuaError.actionFailed(
+                    "Target point is outside any visible target window; refusing foreground click.")
+            }
+
+            // Layer (a): Deny-list guard across all layers above the target window (immediately refuses Poly,
+            // 1Password, Keychain, System Settings, SecurityAgent, LocalAuthentication, or denied Powerbox dialogs
+            // at any layer without false-rejecting click-through overlays like Magnet/Rectangle/Menubar).
+            for win in windows[..<targetIdx] where win.frame.contains(point) {
+                try CuaEngine.validatePidAllowed(win.pid)
+            }
+
+            // Layer (b): True WindowServer click hit-test — ignores `ignoresMouseEvents = true` overlays (`Magnet`,
+            // `Dock`, `Rectangle`, etc.) and returns the real element receiving the click.
+            var hitElement: AXUIElement?
+            let err = AXUIElementCopyElementAtPosition(
+                AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hitElement)
+            try CuaEngine.checkAPIDisabled(err)
+            if err == .success, let hitElement {
+                let actualPid = CuaEngine.actualPid(of: hitElement, fallback: 0)
+                var axPid: pid_t = 0
+                _ = AXUIElementGetPid(hitElement, &axPid)
+                if actualPid > 0 { try CuaEngine.validatePidAllowed(actualPid) }
+                if axPid > 0, axPid != actualPid { try CuaEngine.validatePidAllowed(axPid) }
+                guard allowedPids.contains(actualPid) || allowedPids.contains(axPid) else {
+                    let occluder = actualPid != 0 ? actualPid : axPid
+                    throw CuaError.actionFailed(
+                        "Target point is occluded by another app's window (pid \(occluder)); refusing foreground click."
+                    )
+                }
+                return
+            }
+
+            // Fallback for non-AX surfaces: check normal/floating/modal windows (`layer < dockLayer`) above target.
+            let dockLayer = Int(CGWindowLevelForKey(.dockWindow))
+            if let occluder = windows[..<targetIdx].first(where: {
+                $0.layer < dockLayer && $0.frame.contains(point) && !allowedPids.contains($0.pid)
+            }) {
+                throw CuaError.actionFailed(
+                    "Target point is occluded by another app's window (pid \(occluder.pid)); refusing foreground click."
+                )
+            }
+        }.value
+    }
+
+    private static func verifyForegroundKeyboard(context: ForegroundContext) async throws {
+        let (frontPid, secureInput): (pid_t?, Bool) = await MainActor.run {
+            let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            let secure =
+                CuaDenyList.isTerminalApp(bundleId: context.bundleId)
+                ? IsSecureEventInputEnabled()
+                : false
+            return (front, secure)
+        }
+        if secureInput,
+            let refusal = CuaDenyList.terminalPromptRefusal(
+                windowTitle: nil, textSample: nil, secureInputActive: true)
+        {
+            throw CuaError.deniedApp(refusal)
+        }
+        if let frontPid {
+            try CuaEngine.validatePidAllowed(frontPid)
+        }
+        guard frontPid == context.appPid || frontPid == context.targetOwnerPid else {
+            throw CuaError.actionFailed(
+                "Target window lost focus before foreground keyboard input; aborting so keystrokes never hit another app."
+            )
+        }
+    }
+
+    private static func withForegroundSession<T: Sendable>(
+        context: ForegroundContext,
+        fallbackStart: CGPoint,
+        fallbackEnd: CGPoint?,
+        checkpoint: @escaping Checkpoint,
+        shouldRestore: @escaping ShouldRestore,
+        body: (CGPoint, CGPoint?, PointTracker) async throws -> T
+    ) async throws -> T {
+        try CuaEngine.validatePidAllowed(context.appPid)
+        try CuaEngine.validatePidAllowed(context.targetOwnerPid)
+        if let toOwnerPid = context.toOwnerPid {
+            try CuaEngine.validatePidAllowed(toOwnerPid)
+        }
+        if CuaEngine.isScreenLocked() {
+            throw CuaError.actionFailed("macOS screen is locked; unlock the Mac before running computer use.")
+        }
+        try await checkpoint()
+
+        let previousAppPid: pid_t? = await MainActor.run {
+            NSWorkspace.shared.frontmostApplication?.processIdentifier
+        }
+        let savedMouseLocation = CGEvent(source: nil)?.location
+        let tracker = PointTracker()
+
+        let initialFrontMatches: Bool = await MainActor.run {
+            if let running = NSRunningApplication(processIdentifier: context.appPid) {
+                if running.isHidden { running.unhide() }
+                _ = running.activate(options: [])
+            }
+            let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            return front == context.appPid || front == context.targetOwnerPid
+        }
+        if !initialFrontMatches {
+            await setAXFrontmost(pid: context.appPid)
+        }
+        if let axWindow = context.axWindow {
+            await Task.detached(priority: .userInitiated) {
+                let role = CuaEngine.axString(axWindow.element, kAXRoleAttribute)
+                let raiseErr = AXUIElementPerformAction(axWindow.element, kAXRaiseAction as CFString)
+                if role == kAXSheetRole || raiseErr != .success {
+                    var current = axWindow.element
+                    for _ in 0..<4 {
+                        var parentRef: CFTypeRef?
+                        guard
+                            AXUIElementCopyAttributeValue(current, kAXParentAttribute as CFString, &parentRef)
+                                == .success,
+                            let parentRef, CFGetTypeID(parentRef) == AXUIElementGetTypeID()
+                        else { break }
+                        let parent = parentRef as! AXUIElement
+                        let parentRole = CuaEngine.axString(parent, kAXRoleAttribute)
+                        if parentRole == kAXApplicationRole { break }
+                        if AXUIElementPerformAction(parent, kAXRaiseAction as CFString) == .success,
+                            parentRole == kAXWindowRole
+                        {
+                            break
+                        }
+                        current = parent
+                    }
+                }
+            }.value
+        }
+
+        var activated = false
+        for slice in 0...activationPollMaxSlices {
+            try await checkpoint()
+            let frontPid: pid_t? = await MainActor.run {
+                NSWorkspace.shared.frontmostApplication?.processIdentifier
+            }
+            if frontPid == context.appPid || frontPid == context.targetOwnerPid {
+                activated = true
+                break
+            }
+            if slice < activationPollMaxSlices {
+                try? await Task.sleep(nanoseconds: activationPollSliceNanos)
+            }
+        }
+        guard activated else {
+            throw CuaError.actionFailed(
+                "Could not activate target window for foreground input; aborting so events never hit another app.")
+        }
+        try await checkpoint()
+
+        func refreshPoint(_ element: AXElementBox?, fallback: CGPoint?) async -> CGPoint? {
+            guard let element else { return fallback }
+            let fresh = await Task.detached(priority: .userInitiated) {
+                CuaEngine.axFrame(of: element.element)
+            }.value
+            if let fresh, fresh.width >= 2, fresh.height >= 2 {
+                return CGPoint(x: fresh.midX, y: fresh.midY)
+            }
+            return fallback
+        }
+
+        let refreshedStart = await refreshPoint(context.targetElement, fallback: fallbackStart) ?? fallbackStart
+        let refreshedEnd = await refreshPoint(context.toElement, fallback: fallbackEnd)
+
+        let restoreAfter: () async -> Void = {
+            try? await Task.sleep(nanoseconds: fgSettlePauseNanos)
+            guard await shouldRestore() else { return }
+            if let saved = savedMouseLocation, let synthetic = tracker.lastPoint,
+                let current = CGEvent(source: nil)?.location
+            {
+                if hypot(current.x - synthetic.x, current.y - synthetic.y) <= pointerRestoreTolerancePt {
+                    CGWarpMouseCursorPosition(saved)
+                    CGAssociateMouseAndMouseCursorPosition(1)
+                }
+            }
+            if let previousAppPid, previousAppPid != context.appPid {
+                let needAXFallback: Bool = await MainActor.run {
+                    let currentFrontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+                    let stillOnTarget = currentFrontPid == context.appPid || currentFrontPid == context.targetOwnerPid
+                    guard stillOnTarget,
+                        let prevApp = NSRunningApplication(processIdentifier: previousAppPid),
+                        !prevApp.isTerminated
+                    else { return false }
+                    let activated = prevApp.activate(options: [])
+                    return !activated || NSWorkspace.shared.frontmostApplication?.processIdentifier != previousAppPid
+                }
+                if needAXFallback {
+                    await setAXFrontmost(pid: previousAppPid)
+                }
+            }
+        }
+
+        do {
+            let result = try await body(refreshedStart, refreshedEnd, tracker)
+            await restoreAfter()
+            return result
+        } catch {
+            await restoreAfter()
+            throw error
+        }
+    }
+
+    private static func stamp(_ event: CGEvent, target: BackgroundTarget, at point: CGPoint) {
+        event.location = point
+        event.setIntegerValueField(windowIDField, value: Int64(target.windowId))
+        if let setWindowLocation = BackgroundSymbols.shared.setWindowLocation {
+            let local = CGPoint(x: point.x - target.windowFrame.minX, y: point.y - target.windowFrame.minY)
+            setWindowLocation(event, local)
+        }
+    }
+
+    /// Sends focus-without-raise / makeKey records to an inactive window for the duration of key/WebKit delivery,
+    /// falling back to plain `postToPid` if SkyLight symbols are unavailable. Never activates or raises the app.
+    private static func withTemporaryKeyScope(_ target: BackgroundTarget, _ body: () async throws -> Void) async throws
+    {
+        let symbols = BackgroundSymbols.shared
+        guard let getPSN = symbols.getProcessForPID, let postRecord = symbols.postEventRecordTo else {
+            try await body()
+            return
+        }
+        var psn = ProcessSerialNumber()
+        guard getPSN(target.pid, &psn) == noErr else {
+            try await body()
+            return
+        }
+        let isFrontmost = await MainActor.run { NSRunningApplication(processIdentifier: target.pid)?.isActive == true }
+        if isFrontmost {
+            try await body()
+            return
+        }
+        var focus = makeFocusRecord(windowId: target.windowId, focus: true)
+        var makeKey1 = makeKeyWindowRecord(windowId: target.windowId, kind: 0x01)
+        var makeKey2 = makeKeyWindowRecord(windowId: target.windowId, kind: 0x02)
+        var defocus = makeFocusRecord(windowId: target.windowId, focus: false)
+        let focused = postRecord(&psn, &focus) == noErr
+        if focused {
+            try? await Task.sleep(nanoseconds: focusPauseNanos)
+            _ = postRecord(&psn, &makeKey1)
+            _ = postRecord(&psn, &makeKey2)
+            try? await Task.sleep(nanoseconds: bgSettlePauseNanos)
+        }
+        do {
+            try await body()
+        } catch {
+            if focused {
+                try? await Task.sleep(nanoseconds: bgSettlePauseNanos)
+                _ = postRecord(&psn, &defocus)
+            }
+            throw error
+        }
+        if focused {
+            try? await Task.sleep(nanoseconds: bgSettlePauseNanos)
+            _ = postRecord(&psn, &defocus)
+        }
+    }
+
+    private static func makeFocusRecord(windowId: CGWindowID, focus: Bool) -> [UInt8] {
+        var bytes = [UInt8](repeating: 0, count: 0xF8)
+        bytes[0x04] = 0xF8
+        bytes[0x08] = 0x0D
+        writeWindowId(windowId, into: &bytes)
+        bytes[0x8A] = focus ? 0x01 : 0x02
+        return bytes
+    }
+
+    private static func makeKeyWindowRecord(windowId: CGWindowID, kind: UInt8) -> [UInt8] {
+        var bytes = [UInt8](repeating: 0, count: 0xF8)
+        bytes[0x04] = 0xF8
+        bytes[0x08] = kind
+        bytes[0x3A] = 0x10
+        writeWindowId(windowId, into: &bytes)
+        for idx in 0x20..<0x30 { bytes[idx] = 0xFF }
+        return bytes
+    }
+
+    private static func writeWindowId(_ windowId: CGWindowID, into bytes: inout [UInt8]) {
+        withUnsafeBytes(of: windowId.littleEndian) { raw in
+            for (offset, byte) in raw.enumerated() { bytes[0x3C + offset] = byte }
+        }
+    }
+
+    static func buildKeySteps(named keyName: String, modifierNames: [String]) throws -> [KeyStep] {
         guard let keyCode = Self.keyCode(for: keyName) else {
             throw CuaError.invalidArgument("Unsupported key name: \(keyName).")
         }
@@ -511,151 +1072,7 @@ private enum BackgroundInput {
             activeFlags.remove(mod.flag)
             steps.append(KeyStep(keyCode: mod.keyCode, keyDown: false, flagsRaw: activeFlags.rawValue))
         }
-        try await withTemporaryKeyScope(target) {
-            // A chord is posted whole: a stop inside it would leave a modifier held down.
-            try await checkpoint()
-            for step in steps {
-                try postKeyStep(step, pid: target.pid)
-                try? await Task.sleep(nanoseconds: keyPauseNanos)
-            }
-        }
-    }
-
-    static func scroll(target: Target, at point: CGPoint, deltaY: Int32, deltaX: Int32) throws {
-        guard
-            let event = CGEvent(
-                scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: deltaY, wheel2: deltaX, wheel3: 0)
-        else { throw CuaError.actionFailed("Could not create scroll wheel event.") }
-        stamp(event, target: target, at: point)
-        event.postToPid(target.pid)
-    }
-
-    private static func postMouseEvent(
-        _ type: CGEventType,
-        target: Target,
-        at point: CGPoint,
-        button: CGMouseButton,
-        clickState: Int64,
-        flags: CGEventFlags
-    ) throws {
-        let event = try makeMouseEvent(
-            type, target: target, at: point, button: button, clickState: clickState, flags: flags)
-        event.postToPid(target.pid)
-    }
-
-    private static func postUnicodeKey(utf16: [UInt16]?, keyDown: Bool, pid: pid_t) throws {
-        guard let event = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: keyDown) else {
-            throw CuaError.actionFailed("Could not create keyboard event.")
-        }
-        // Set Unicode string on key-down only to avoid duplicate insertion in Chromium/Electron apps.
-        if keyDown, var chars = utf16 {
-            event.keyboardSetUnicodeString(stringLength: chars.count, unicodeString: &chars)
-        }
-        event.postToPid(pid)
-    }
-
-    private static func postKeyStep(_ step: KeyStep, pid: pid_t) throws {
-        guard let event = CGEvent(keyboardEventSource: nil, virtualKey: step.keyCode, keyDown: step.keyDown) else {
-            throw CuaError.actionFailed("Could not create key chord event.")
-        }
-        event.flags = CGEventFlags(rawValue: step.flagsRaw)
-        event.postToPid(pid)
-    }
-
-    private static func makeMouseEvent(
-        _ type: CGEventType,
-        target: Target,
-        at point: CGPoint,
-        button: CGMouseButton,
-        clickState: Int64,
-        flags: CGEventFlags
-    ) throws -> CGEvent {
-        guard
-            let event = CGEvent(
-                mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: button)
-        else { throw CuaError.actionFailed("Could not create mouse event.") }
-        event.flags = flags
-        event.setIntegerValueField(.mouseEventClickState, value: clickState)
-        stamp(event, target: target, at: point)
-        return event
-    }
-
-    private static func stamp(_ event: CGEvent, target: Target, at point: CGPoint) {
-        event.location = point
-        event.setIntegerValueField(windowIDField, value: Int64(target.windowId))
-        if let setWindowLocation = BackgroundSymbols.shared.setWindowLocation {
-            let local = CGPoint(x: point.x - target.windowFrame.minX, y: point.y - target.windowFrame.minY)
-            setWindowLocation(event, local)
-        }
-    }
-
-    /// Sends focus-without-raise / makeKey records to an inactive window for the duration of key/WebKit delivery,
-    /// falling back to plain `postToPid` if SkyLight symbols are unavailable. Never activates or raises the app.
-    private static func withTemporaryKeyScope(_ target: Target, _ body: () async throws -> Void) async throws {
-        let symbols = BackgroundSymbols.shared
-        guard let getPSN = symbols.getProcessForPID, let postRecord = symbols.postEventRecordTo else {
-            try await body()
-            return
-        }
-        var psn = ProcessSerialNumber()
-        guard getPSN(target.pid, &psn) == noErr else {
-            try await body()
-            return
-        }
-        let isFrontmost = await MainActor.run { NSRunningApplication(processIdentifier: target.pid)?.isActive == true }
-        if isFrontmost {
-            try await body()
-            return
-        }
-        var focus = makeFocusRecord(windowId: target.windowId, focus: true)
-        var makeKey1 = makeKeyWindowRecord(windowId: target.windowId, kind: 0x01)
-        var makeKey2 = makeKeyWindowRecord(windowId: target.windowId, kind: 0x02)
-        var defocus = makeFocusRecord(windowId: target.windowId, focus: false)
-        let focused = postRecord(&psn, &focus) == noErr
-        if focused {
-            try? await Task.sleep(nanoseconds: focusPauseNanos)
-            _ = postRecord(&psn, &makeKey1)
-            _ = postRecord(&psn, &makeKey2)
-            try? await Task.sleep(nanoseconds: settlePauseNanos)
-        }
-        do {
-            try await body()
-        } catch {
-            if focused {
-                try? await Task.sleep(nanoseconds: settlePauseNanos)
-                _ = postRecord(&psn, &defocus)
-            }
-            throw error
-        }
-        if focused {
-            try? await Task.sleep(nanoseconds: settlePauseNanos)
-            _ = postRecord(&psn, &defocus)
-        }
-    }
-
-    private static func makeFocusRecord(windowId: CGWindowID, focus: Bool) -> [UInt8] {
-        var bytes = [UInt8](repeating: 0, count: 0xF8)
-        bytes[0x04] = 0xF8
-        bytes[0x08] = 0x0D
-        writeWindowId(windowId, into: &bytes)
-        bytes[0x8A] = focus ? 0x01 : 0x02
-        return bytes
-    }
-
-    private static func makeKeyWindowRecord(windowId: CGWindowID, kind: UInt8) -> [UInt8] {
-        var bytes = [UInt8](repeating: 0, count: 0xF8)
-        bytes[0x04] = 0xF8
-        bytes[0x08] = kind
-        bytes[0x3A] = 0x10
-        writeWindowId(windowId, into: &bytes)
-        for idx in 0x20..<0x30 { bytes[idx] = 0xFF }
-        return bytes
-    }
-
-    private static func writeWindowId(_ windowId: CGWindowID, into bytes: inout [UInt8]) {
-        withUnsafeBytes(of: windowId.littleEndian) { raw in
-            for (offset, byte) in raw.enumerated() { bytes[0x3C + offset] = byte }
-        }
+        return steps
     }
 
     private static let namedKeyCodes: [String: CGKeyCode] = [
@@ -713,7 +1130,12 @@ actor CuaEngine {
     private static let maxScreenshotBytes = 750_000
     private static let maxCachedWindows = 64
     private static let autoIdleNanoseconds: UInt64 = 45_000_000_000
+    private static let frameMinIntervalSeconds: TimeInterval = 0.45
+    private static let staleAccessibilityMessage =
+        "Accessibility permission is stale or disabled (AXError .apiDisabled). Toggle PolyCUA off and back on in "
+        + "System Settings > Privacy & Security > Accessibility."
 
+    private let launchedAt = Date()
     private var active = false
     private var mode: String?
     private var paused = false
@@ -722,25 +1144,34 @@ actor CuaEngine {
     private var pauseReason: String?
     private var targetLabel: String?
     private var targetPid: pid_t?
+    private var lastTargetWindowId: CGWindowID?
+    private var lastTargetWindowFrame: CGRect?
+    private var lastFrameCapturedAt: Date?
     private var lastAction: String?
     private var startedAt: String?
     /// See `CuaStatusSnapshot.driver`.
     private var driver: [Int]?
     private var updatedAt: String?
     private var lastFrame: CuaFrameSnapshot = .empty
+    private var capturingFrame = false
     private var inFlightActions = 0
     private var autoIdleTask: Task<Void, Never>?
     private var cacheTouchSeq: UInt64 = 0
     private var onStatusChange: (@Sendable (CuaStatusSnapshot) -> Void)?
+    private var foregroundBusy = false
+    private var foregroundWaiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
 
     /// Cached `@eN` refs from the most recent snapshot per target PID.
     private var refsByPid: [pid_t: [String: RefTarget]] = [:]
     /// Per-window stable ref history for deterministic numbering and snapshot diffing.
     private var snapshotCache: [String: WindowSnapshotCache] = [:]
+    /// PIDs for which the `AXEnhancedUserInterface` fallback has already been attempted.
+    private var enhancedUIPids: Set<pid_t> = []
 
     private let escapeMonitor: EscapeKillMonitor
 
     init() {
+        _ = AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 2.0)
         escapeMonitor = MainActor.assumeIsolated { EscapeKillMonitor() }
     }
 
@@ -778,7 +1209,7 @@ actor CuaEngine {
         case "state", "status":
             return statusDictionary()
         case "frame":
-            return lastFrame.dictionary
+            return await currentFrame()
         case "control":
             return try await control(params: params, fromApp: fromApp)
         default:
@@ -786,20 +1217,85 @@ actor CuaEngine {
         }
     }
 
+    /// On-demand preview capture for the Live CUA Viewer when computer use is active, at zero agent token cost.
+    private func currentFrame() async -> [String: Any] {
+        guard !capturingFrame else { return lastFrame.dictionary }
+        if active, !paused, !takenOver, !killed, ScreenRecordingGrant.shared.granted,
+            let wid = lastTargetWindowId, let frame = lastTargetWindowFrame,
+            lastFrame.image == nil
+                || (lastFrameCapturedAt.map { Date().timeIntervalSince($0) >= Self.frameMinIntervalSeconds } ?? true)
+        {
+            capturingFrame = true
+            defer { capturingFrame = false }
+            lastFrameCapturedAt = Date()
+            let label = targetLabel
+            let action = lastAction
+            if let encoded = await Self.captureWindowJPEG(windowId: wid, bounds: frame),
+                active, !paused, !takenOver, !killed, lastTargetWindowId == wid
+            {
+                lastFrameCapturedAt = Date()
+                lastFrame = CuaFrameSnapshot(
+                    image: encoded.base64, mime: "image/jpeg", width: encoded.width, height: encoded.height,
+                    target: label, action: action, at: Self.isoNow())
+            }
+        }
+        return lastFrame.dictionary
+    }
+
     func shutdown() async {
-        autoIdleTask?.cancel()
-        autoIdleTask = nil
-        active = false
-        mode = nil
-        targetLabel = nil
-        targetPid = nil
-        startedAt = nil
-        driver = nil
+        resetSessionState(clearIdentity: true)
+        wakeForegroundWaitersForStop()
         await syncEscapeMonitor()
         notifyStatusChange()
     }
 
-    // MARK: Permissions
+    // MARK: Permissions & Lock-Screen Checks
+
+    nonisolated static func isScreenLocked() -> Bool {
+        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        if let locked = dict["CGSSessionScreenIsLocked"] as? Bool { return locked }
+        if let locked = (dict["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue { return locked }
+        return false
+    }
+
+    fileprivate nonisolated static func checkAPIDisabled(_ error: AXError) throws {
+        if error == .apiDisabled {
+            throw CuaError.permissionDenied(staleAccessibilityMessage)
+        }
+    }
+
+    /// Lightweight non-prompting startup settling poll for Accessibility trust propagation (up to 1.5 s).
+    func settleAccessibilityTrust() async {
+        guard !AXIsProcessTrusted() else { return }
+        for _ in 0..<15 {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            if Task.isCancelled { return }
+            if AXIsProcessTrusted() {
+                notifyStatusChange()
+                return
+            }
+        }
+    }
+
+    private func ensureAccessibilityTrusted() async throws {
+        if AXIsProcessTrusted() { return }
+        let elapsed = Date().timeIntervalSince(launchedAt)
+        if elapsed < 2.0 {
+            let remaining = min(1.5, max(0.0, 2.0 - elapsed))
+            let deadline = Date().addingTimeInterval(remaining)
+            while Date() < deadline {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                try Task.checkCancellation()
+                if AXIsProcessTrusted() {
+                    notifyStatusChange()
+                    return
+                }
+            }
+        }
+        throw CuaError.permissionDenied(
+            "Accessibility permission is required. Allow PolyCUA in System Settings > Privacy & Security > Accessibility."
+        )
+    }
 
     nonisolated static func readPermissions() -> CuaPermissionsSnapshot {
         CuaPermissionsSnapshot(
@@ -908,15 +1404,37 @@ actor CuaEngine {
         }
     }
 
-    private func handleAutoIdleTimeout() async {
-        guard active, !paused, !killed, inFlightActions == 0 else { return }
+    private func resetSessionState(clearIdentity: Bool) {
+        autoIdleTask?.cancel()
         autoIdleTask = nil
         active = false
         mode = nil
-        targetLabel = nil
-        targetPid = nil
-        startedAt = nil
         driver = nil
+        lastTargetWindowId = nil
+        lastTargetWindowFrame = nil
+        lastFrameCapturedAt = nil
+        if clearIdentity {
+            targetLabel = nil
+            targetPid = nil
+            startedAt = nil
+        }
+    }
+
+    private func applyKill(reason: String) async {
+        resetSessionState(clearIdentity: false)
+        paused = true
+        takenOver = false
+        killed = true
+        pauseReason = reason
+        updatedAt = Self.isoNow()
+        wakeForegroundWaitersForStop()
+        await syncEscapeMonitor()
+        notifyStatusChange()
+    }
+
+    private func handleAutoIdleTimeout() async {
+        guard active, !paused, !killed, inFlightActions == 0 else { return }
+        resetSessionState(clearIdentity: true)
         updatedAt = Self.isoNow()
         await syncEscapeMonitor()
         notifyStatusChange()
@@ -929,21 +1447,15 @@ actor CuaEngine {
         }
         let reason = (params["reason"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         switch action {
-        case "pause":
+        case "pause", "takeover":
             autoIdleTask?.cancel()
             autoIdleTask = nil
             paused = true
-            pauseReason = (reason?.isEmpty == false ? reason : nil) ?? "Paused by user"
+            if action == "takeover" { takenOver = true }
+            let defaultReason = action == "takeover" ? "Human takeover active" : "Paused by user"
+            pauseReason = (reason?.isEmpty == false ? reason : nil) ?? defaultReason
             updatedAt = Self.isoNow()
-            await syncEscapeMonitor()
-            notifyStatusChange()
-        case "takeover":
-            autoIdleTask?.cancel()
-            autoIdleTask = nil
-            paused = true
-            takenOver = true
-            pauseReason = (reason?.isEmpty == false ? reason : nil) ?? "Human takeover active"
-            updatedAt = Self.isoNow()
+            wakeForegroundWaitersForStop()
             await syncEscapeMonitor()
             notifyStatusChange()
         case "resume":
@@ -962,18 +1474,7 @@ actor CuaEngine {
             scheduleAutoIdleIfNeeded()
             notifyStatusChange()
         case "kill":
-            autoIdleTask?.cancel()
-            autoIdleTask = nil
-            active = false
-            mode = nil
-            driver = nil
-            paused = true
-            takenOver = false
-            killed = true
-            pauseReason = (reason?.isEmpty == false ? reason : nil) ?? "Stopped by kill switch"
-            updatedAt = Self.isoNow()
-            await syncEscapeMonitor()
-            notifyStatusChange()
+            await applyKill(reason: (reason?.isEmpty == false ? reason : nil) ?? "Stopped by kill switch")
         case "open-permissions":
             let kind = (params["kind"] as? String) ?? "accessibility"
             try await openPermissions(kind: kind)
@@ -986,18 +1487,7 @@ actor CuaEngine {
 
     private func triggerEscapeKillSwitch() async {
         guard active else { return }
-        autoIdleTask?.cancel()
-        autoIdleTask = nil
-        active = false
-        mode = nil
-        driver = nil
-        paused = true
-        killed = true
-        takenOver = false
-        pauseReason = "Stopped by Esc kill switch"
-        updatedAt = Self.isoNow()
-        await syncEscapeMonitor()
-        notifyStatusChange()
+        await applyKill(reason: "Stopped by Esc kill switch")
     }
 
     private func syncEscapeMonitor() async {
@@ -1045,6 +1535,85 @@ actor CuaEngine {
         notifyStatusChange()
     }
 
+    private func setTarget(
+        pid: pid_t, label: String, windowId: CGWindowID? = nil, windowFrame: CGRect? = nil, action: String? = nil
+    ) {
+        if targetPid != pid {
+            lastTargetWindowId = nil
+            lastTargetWindowFrame = nil
+        }
+        targetPid = pid
+        targetLabel = label
+        if let windowId { lastTargetWindowId = windowId }
+        if let windowFrame { lastTargetWindowFrame = windowFrame }
+        if let action { lastAction = action }
+    }
+
+    /// FIFO async serializer ensuring concurrent foreground actions never interleave focus or cursor state,
+    /// while leaving the actor free for `control`, `state`, and `frame` requests.
+    private func acquireForegroundSlot() async throws {
+        try ensureRunning("Action refused")
+        if !foregroundBusy {
+            foregroundBusy = true
+            return
+        }
+        let waiterId = UUID()
+        let acquired = await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                if Task.isCancelled || paused || takenOver || killed {
+                    continuation.resume(returning: false)
+                } else if !foregroundBusy {
+                    foregroundBusy = true
+                    continuation.resume(returning: true)
+                } else {
+                    foregroundWaiters.append((waiterId, continuation))
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelForegroundWaiter(id: waiterId) }
+        }
+        do {
+            try ensureRunning("Action refused")
+            guard acquired else {
+                throw CuaError.paused("Action stopped while waiting for foreground input.")
+            }
+        } catch {
+            if acquired { releaseForegroundSlot() }
+            throw error
+        }
+    }
+
+    private func releaseForegroundSlot() {
+        if !foregroundWaiters.isEmpty {
+            let next = foregroundWaiters.removeFirst()
+            next.continuation.resume(returning: true)
+        } else {
+            foregroundBusy = false
+        }
+    }
+
+    private func cancelForegroundWaiter(id: UUID) {
+        if let idx = foregroundWaiters.firstIndex(where: { $0.id == id }) {
+            let waiter = foregroundWaiters.remove(at: idx)
+            waiter.continuation.resume(returning: false)
+        }
+    }
+
+    private func wakeForegroundWaitersForStop() {
+        guard !foregroundWaiters.isEmpty else { return }
+        let waiters = foregroundWaiters
+        foregroundWaiters.removeAll()
+        for waiter in waiters {
+            waiter.continuation.resume(returning: false)
+        }
+    }
+
+    private func withForegroundSlot<T: Sendable>(_ body: () async throws -> T) async throws -> T {
+        try await acquireForegroundSlot()
+        defer { releaseForegroundSlot() }
+        return try await body()
+    }
+
     private nonisolated static func isProcessAlive(_ pid: pid_t) -> Bool {
         kill(pid, 0) == 0 || errno != ESRCH
     }
@@ -1054,6 +1623,7 @@ actor CuaEngine {
         for pid in deadPids {
             refsByPid.removeValue(forKey: pid)
         }
+        enhancedUIPids = enhancedUIPids.filter { Self.isProcessAlive($0) }
         let deadKeys = snapshotCache.keys.filter { key in
             guard let pidText = key.split(separator: ":").first, let pid = pid_t(pidText) else { return true }
             return !Self.isProcessAlive(pid)
@@ -1078,19 +1648,49 @@ actor CuaEngine {
 
     func listApps() async -> [[String: Any]] {
         pruneDeadCaches()
-        let apps = await Self.fetchRegularApps()
+        let (apps, allRunning) = await Self.fetchRunningApps()
         let windows = Self.fetchOnScreenWindows()
         let windowsByPid = Dictionary(grouping: windows, by: \.pid)
-        var rows: [[String: Any]] = []
-        for app in apps {
-            if CuaDenyList.refusalReason(bundleId: app.bundleId, name: app.name, pid: app.pid) != nil { continue }
-            let appWindows = (windowsByPid[app.pid] ?? []).map { win -> [String: Any] in
-                [
-                    "windowId": Int(win.windowId),
-                    "title": win.title,
-                    "bounds": Self.rectDictionary(win.frame),
-                ]
+        let allowedApps = apps.filter {
+            CuaDenyList.refusalReason(bundleId: $0.bundleId, name: $0.name, pid: $0.pid) == nil
+        }
+
+        // Associate any on-screen macOS Powerbox (NSOpenPanel/NSSavePanel) panels strictly with their verified host
+        // app (by Powerbox host name + z-order with no intervening window; never attached to denied apps).
+        var powerboxByHostPid: [pid_t: [WindowRecord]] = [:]
+        for win in windows where Self.isPowerboxProcess(win.pid) {
+            guard Self.powerboxDeniedHostReason(for: win.pid, runningApps: allRunning) == nil else { continue }
+            if let host = allowedApps.first(where: {
+                Self.powerboxBelongsToHost(
+                    pbWindow: win, allWindows: windows, hostPid: $0.pid, hostName: $0.name, runningApps: allRunning)
+            }) {
+                powerboxByHostPid[host.pid, default: []].append(win)
             }
+        }
+
+        func windowDict(_ win: WindowRecord, remoteSheet: Bool = false) -> [String: Any] {
+            var entry: [String: Any] = [
+                "windowId": Int(win.windowId),
+                "title": remoteSheet && win.title.isEmpty ? "Open/Save Panel" : win.title,
+                "bounds": Self.rectDictionary(win.frame),
+            ]
+            if remoteSheet {
+                entry["isRemoteSheet"] = true
+                entry["ownerPid"] = Int(win.pid)
+            }
+            if win.layer != 0 { entry["layer"] = win.layer }
+            return entry
+        }
+
+        var rows: [[String: Any]] = []
+        for app in allowedApps {
+            let ownWindows = windowsByPid[app.pid] ?? []
+            let existingIds = Set(ownWindows.map(\.windowId))
+            let appWindows =
+                ownWindows.map { windowDict($0) }
+                + (powerboxByHostPid[app.pid] ?? [])
+                .filter { !existingIds.contains($0.windowId) }
+                .map { windowDict($0, remoteSheet: true) }
             rows.append([
                 "pid": Int(app.pid),
                 "bundleId": app.bundleId,
@@ -1114,16 +1714,42 @@ actor CuaEngine {
 
     func snapshot(params: [String: Any], caller: [Int] = []) async throws -> [String: Any] {
         try ensureRunning("Snapshot refused")
+        if Self.isScreenLocked() {
+            throw CuaError.actionFailed("macOS screen is locked; unlock the Mac before running computer use.")
+        }
         pruneDeadCaches()
         let app = try await resolveTargetApp(params: params)
         if let reason = CuaDenyList.refusalReason(bundleId: app.bundleId, name: app.name, pid: app.pid) {
             throw CuaError.deniedApp(reason)
         }
-        guard AXIsProcessTrusted() else {
-            throw CuaError.permissionDenied(
-                "Accessibility permission is required. Allow PolyCUA in System Settings > Privacy & Security > Accessibility."
-            )
+        try Self.validatePidAllowed(app.pid)
+        try await ensureAccessibilityTrusted()
+
+        let requestedWindowId = Self.parseWindowId(params["windowId"])
+        let rawQuery = (params["query"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let queryFilter: String? = (rawQuery?.isEmpty == false) ? rawQuery : nil
+        let rawRootRef = (params["rootRef"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rootRefNormalized: String? =
+            (rawRootRef?.isEmpty == false)
+            ? (rawRootRef!.hasPrefix("@") ? rawRootRef! : "@\(rawRootRef!)")
+            : nil
+
+        var rootRefTarget: RefTarget?
+        if let rootRefNormalized {
+            guard let entry = refsByPid[app.pid]?[rootRefNormalized] else {
+                throw CuaError.targetNotFound(
+                    "rootRef \(rootRefNormalized) not found for \(app.name). Run cua_snapshot first to refresh element refs."
+                )
+            }
+            if let requestedWindowId, entry.windowId != requestedWindowId, entry.elementWindowId != requestedWindowId {
+                throw CuaError.targetNotFound(
+                    "rootRef \(rootRefNormalized) belongs to window \(entry.windowId), not window \(requestedWindowId). Run cua_snapshot first to refresh element refs."
+                )
+            }
+            try Self.validateOwnerPid(entry.ownerPid, hostPid: app.pid)
+            rootRefTarget = entry
         }
+
         try await beginActivity("Snapshot refused", caller: caller)
         defer { endActivity() }
 
@@ -1137,21 +1763,29 @@ actor CuaEngine {
             CuaDenyList.isTerminalApp(bundleId: bundleId)
             ? await MainActor.run { IsSecureEventInputEnabled() }
             : false
+        let alreadyTriedEnhancedUI = enhancedUIPids.contains(pid)
+        let rootTargetSnapshot = rootRefTarget
 
         // Checked again after the awaits above, right before the window is read.
         try ensureRunning("Snapshot refused")
         let collected = try await Task.detached(priority: .userInitiated) {
             try Self.collectWindowSnapshot(
                 pid: pid, appName: appName, bundleId: bundleId, maxElements: maxElements,
-                secureInputActive: secureInputActive)
+                secureInputActive: secureInputActive, requestedWindowId: requestedWindowId,
+                query: queryFilter, rootTarget: rootTargetSnapshot, alreadyTriedEnhancedUI: alreadyTriedEnhancedUI)
         }.value
+        if collected.triedEnhancedUI {
+            enhancedUIPids.insert(pid)
+        }
         try ensureRunning("Snapshot stopped")
 
         // Stable `@eN` refs: an element keeps its index while the app keeps it (`AXElementBox`), and one the app made anew
         // takes the index of its like (role, title, place among those alike), never one by its position, which a scroll
-        // changes. The tree is the elements' lines alone, no position unless asked (`boxes`), as Playwright MCP's
-        // `browser_snapshot` gives its tree; what changed since this window's last snapshot is counted, not repeated.
+        // changes. When `rootRef` is set, look up ONLY by `AXElementBox` and never merge subtree keys into `indexByKey`
+        // so subtree `#0/#1` indices cannot collide with or corrupt full-window refs.
         let boxes = (params["boxes"] as? Bool) ?? false
+        let isSubtree = rootRefNormalized != nil
+        let isFiltered = queryFilter != nil || isSubtree
         let cacheKey = "\(pid):\(collected.windowId)"
         cacheTouchSeq &+= 1
         let touchSeq = cacheTouchSeq
@@ -1163,16 +1797,12 @@ actor CuaEngine {
         var assignedIndices: [Int] = []
         var nextIndexByElement: [AXElementBox: Int] = [:]
         var nextIndexByKey: [String: Int] = [:]
-        var alike: [String: Int] = [:]
         for item in collected.elements {
-            let base = item.key
-            let place = alike[base, default: 0]
-            alike[base] = place + 1
-            let key = "\(base)#\(place)"
+            let key = item.stableKey
             let index: Int
             if let known = cache.indexByElement[item.element], claimed.insert(known).inserted {
                 index = known
-            } else if let known = cache.indexByKey[key], claimed.insert(known).inserted {
+            } else if !isSubtree, let known = cache.indexByKey[key], claimed.insert(known).inserted {
                 index = known
             } else {
                 index = cache.nextIndex
@@ -1181,7 +1811,9 @@ actor CuaEngine {
             }
             assignedIndices.append(index)
             nextIndexByElement[item.element] = index
-            nextIndexByKey[key] = index
+            if !isSubtree {
+                nextIndexByKey[key] = index
+            }
         }
 
         var refMap: [String: RefTarget] = [:]
@@ -1189,14 +1821,16 @@ actor CuaEngine {
         var currentLinesByRef: [String: String] = [:]
         var added = 0
         var changed = 0
-        let hadPrevious = !cache.linesByRef.isEmpty
+        let hadPrevious = !isFiltered && !cache.linesByRef.isEmpty
 
         for (offset, item) in collected.elements.enumerated() {
             let ref = "@e\(assignedIndices[offset])"
             refMap[ref] = RefTarget(
-                ref: ref, pid: pid, windowId: collected.windowId, windowTitle: collected.windowTitle,
-                windowFrame: collected.windowFrame, frame: item.frame, role: item.role, title: item.title,
-                isSecure: item.isSecure, element: item.element)
+                ref: ref, pid: pid, ownerPid: item.ownerPid, windowId: collected.windowId,
+                elementWindowId: item.elementWindowId, windowTitle: collected.windowTitle,
+                windowFrame: collected.windowFrame, elementWindowFrame: item.elementWindowFrame, frame: item.frame,
+                role: item.role, title: item.title, isSecure: item.isSecure, isRemoteSheet: item.isRemoteSheet,
+                element: item.element)
             let line = Self.formatElementLine(ref: ref, item: item)
             lines.append(boxes ? "\(line) \(Self.boxText(item.frame))" : line)
             currentLinesByRef[ref] = line
@@ -1206,27 +1840,51 @@ actor CuaEngine {
         }
         let removed = hadPrevious ? cache.linesByRef.keys.filter { currentLinesByRef[$0] == nil }.count : 0
 
-        cache.indexByElement = nextIndexByElement
-        cache.indexByKey = nextIndexByKey
-        cache.linesByRef = currentLinesByRef
-        cache.lastTouched = touchSeq
-        snapshotCache[cacheKey] = cache
-        refsByPid[pid] = refMap
+        if isFiltered {
+            for (el, idx) in nextIndexByElement { cache.indexByElement[el] = idx }
+            if !isSubtree {
+                for (k, idx) in nextIndexByKey { cache.indexByKey[k] = idx }
+            }
+            cache.lastTouched = touchSeq
+            snapshotCache[cacheKey] = cache
+            var mergedRefs = refsByPid[pid] ?? [:]
+            for (ref, target) in refMap { mergedRefs[ref] = target }
+            refsByPid[pid] = mergedRefs
+        } else {
+            cache.indexByElement = nextIndexByElement
+            cache.indexByKey = nextIndexByKey
+            cache.linesByRef = currentLinesByRef
+            cache.lastTouched = touchSeq
+            snapshotCache[cacheKey] = cache
+            refsByPid[pid] = refMap
+        }
         pruneDeadCaches()
 
         let label = collected.windowTitle.isEmpty ? appName : "\(appName) — \(collected.windowTitle)"
-        targetLabel = label
-        targetPid = pid
+        setTarget(pid: pid, label: label, windowId: collected.windowId, windowFrame: collected.windowFrame)
         updatedAt = Self.isoNow()
         notifyStatusChange()
 
         var head =
             "\(appName) (\(bundleId.isEmpty ? "no bundle id" : bundleId), pid \(pid)) · window \(collected.windowId)"
         if !collected.windowTitle.isEmpty { head += " \"\(collected.windowTitle)\"" }
+        if collected.isSheet { head += collected.isRemoteSheet ? " [remote sheet]" : " [sheet]" }
         head += " \(Self.boxText(collected.windowFrame)) · \(lines.count) elements"
+        if let rootRefNormalized { head += " · subtree \(rootRefNormalized)" }
+        if let queryFilter { head += " · query \"\(queryFilter)\"" }
         if hadPrevious {
             head += "\nSince this window's last snapshot: \(added) new, \(changed) changed, \(removed) gone; refs kept."
         }
+
+        var textParts = [head] + lines
+        if collected.truncated {
+            let truncLine =
+                collected.omittedCount > 0
+                ? "… truncated (\(collected.omittedCount) more controls omitted; pass query, rootRef, or higher maxElements to narrow)"
+                : "… truncated (snapshot limit reached; pass query, rootRef, or higher maxElements to narrow)"
+            textParts.append(truncLine)
+        }
+
         var response: [String: Any] = [
             "pid": Int(pid),
             "bundleId": bundleId,
@@ -1235,10 +1893,15 @@ actor CuaEngine {
             "windowTitle": collected.windowTitle,
             "windowBounds": Self.rectDictionary(collected.windowFrame),
             "elementCount": lines.count,
+            "truncated": collected.truncated,
+            "omittedCount": collected.omittedCount,
             "tree": lines.joined(separator: "\n"),
             "diff": ["hasPrevious": hadPrevious, "added": added, "changed": changed, "removed": removed],
-            "text": ([head] + lines).joined(separator: "\n"),
+            "text": textParts.joined(separator: "\n"),
         ]
+        if collected.isRemoteSheet {
+            response["isRemoteSheet"] = true
+        }
 
         if includeScreenshot {
             if ScreenRecordingGrant.shared.granted {
@@ -1246,10 +1909,12 @@ actor CuaEngine {
                 // A stop that came during the capture: the picture is neither kept nor given out.
                 try ensureRunning("Snapshot stopped")
                 if let encoded = captured {
-                    let now = Self.isoNow()
-                    lastFrame = CuaFrameSnapshot(
-                        image: encoded.base64, mime: "image/jpeg", width: encoded.width, height: encoded.height,
-                        target: label, action: lastAction ?? "Snapshot \(appName)", at: now)
+                    if lastTargetWindowId == collected.windowId {
+                        lastFrameCapturedAt = Date()
+                        lastFrame = CuaFrameSnapshot(
+                            image: encoded.base64, mime: "image/jpeg", width: encoded.width, height: encoded.height,
+                            target: label, action: lastAction ?? "Snapshot \(appName)", at: Self.isoNow())
+                    }
                     response["screenshot"] = encoded.base64
                     response["screenshotMime"] = "image/jpeg"
                     response["screenshotWidth"] = encoded.width
@@ -1272,7 +1937,7 @@ actor CuaEngine {
         return response
     }
 
-    // MARK: Background Non-Focus-Stealing Actions
+    // MARK: Actions (Background Default + Foreground HID Fallback)
 
     func act(params: [String: Any], caller: [Int] = []) async throws -> [String: Any] {
         try ensureRunning("Action refused")
@@ -1280,7 +1945,8 @@ actor CuaEngine {
             !action.isEmpty
         else {
             throw CuaError.invalidArgument(
-                "Specify an action: click, doubleClick, rightClick, press, setValue, type, key, or scroll.")
+                "Specify an action: click, doubleClick, rightClick, press, setValue, type, key, scroll, drag, wait, or launchApp."
+            )
         }
         // A blocked chord is refused before anything else is read, whatever the app (`CuaDenyList.shortcutRefusal`).
         if action == "key", let key = params["key"] as? String,
@@ -1288,21 +1954,44 @@ actor CuaEngine {
         {
             throw CuaError.deniedApp(refusal)
         }
-        guard AXIsProcessTrusted() else {
-            throw CuaError.permissionDenied(
-                "Accessibility permission is required. Allow PolyCUA in System Settings > Privacy & Security > Accessibility."
-            )
+        if Self.isScreenLocked() {
+            throw CuaError.actionFailed("macOS screen is locked; unlock the Mac before running computer use.")
+        }
+
+        if action == "launchApp" {
+            return try await performLaunchApp(params: params, caller: caller)
+        }
+
+        let supportedActions: Set<String> = [
+            "click", "doubleClick", "rightClick", "press", "setValue", "type", "key", "scroll", "drag", "wait",
+        ]
+        guard supportedActions.contains(action) else {
+            throw CuaError.invalidArgument("Unsupported action: \(action).")
         }
 
         let app = try await resolveTargetApp(params: params)
         if let reason = CuaDenyList.refusalReason(bundleId: app.bundleId, name: app.name, pid: app.pid) {
             throw CuaError.deniedApp(reason)
         }
+        try Self.validatePidAllowed(app.pid)
+        try await ensureAccessibilityTrusted()
 
-        // Terminal/iTerm security prompt guard before any synthetic input.
+        // Refuse synthetic input whenever any macOS process holds Secure Event Input (password or auth prompt).
+        let secureInput = await MainActor.run { IsSecureEventInputEnabled() }
+        if secureInput {
+            throw CuaError.deniedApp(
+                "Refused: macOS Secure Event Input is active (a password or authentication prompt is focused), "
+                    + "so computer use synthetic input is blocked."
+            )
+        }
+
+        // Terminal/iTerm security prompt guard before any synthetic input or wait.
         if CuaDenyList.isTerminalApp(bundleId: app.bundleId) {
-            let secureInput = await MainActor.run { IsSecureEventInputEnabled() }
-            let windowTitle = Self.fetchOnScreenWindows().first(where: { $0.pid == app.pid })?.title
+            let requestedWindowId = Self.parseWindowId(params["windowId"])
+            let appWindows = Self.fetchOnScreenWindows().filter { $0.pid == app.pid }
+            let windowTitle =
+                (requestedWindowId.flatMap { wid in appWindows.first(where: { $0.windowId == wid })?.title })
+                ?? appWindows.first?.title
             if let refusal = CuaDenyList.terminalPromptRefusal(
                 windowTitle: windowTitle, textSample: nil, secureInputActive: secureInput)
             {
@@ -1310,7 +1999,36 @@ actor CuaEngine {
             }
         }
 
-        let resolvedTarget = try resolveInputTarget(params: params, app: app)
+        if action == "wait" {
+            return try await performWait(params: params, app: app, caller: caller)
+        }
+
+        let resolvedTarget = try resolveInputTarget(params: params, app: app, requireExplicitPoint: action == "drag")
+        // Security: validate the true element/window owner PID (including live actualPid) before any action.
+        let effectivePid =
+            if let refEntry = resolvedTarget.refEntry {
+                try await Self.resolveLiveOwnerPid(for: refEntry, hostPid: app.pid)
+            } else {
+                resolvedTarget.ownerPid
+            }
+        try Self.validateOwnerPid(effectivePid, hostPid: app.pid)
+
+        var dragDestination: (point: CGPoint, refEntry: RefTarget?, ownerPid: pid_t, isRemoteSheet: Bool)?
+        if action == "drag" {
+            let dest = try resolveDragEndTarget(params: params, app: app)
+            let destOwnerPid =
+                if let toEntry = dest.refEntry {
+                    try await Self.resolveLiveOwnerPid(for: toEntry, hostPid: app.pid)
+                } else {
+                    dest.ownerPid
+                }
+            try Self.validateOwnerPid(destOwnerPid, hostPid: app.pid)
+            dragDestination = (
+                dest.point, dest.refEntry, destOwnerPid,
+                dest.isRemoteSheet || Self.isPowerboxProcess(destOwnerPid)
+            )
+        }
+
         if let refEntry = resolvedTarget.refEntry, refEntry.isSecure, ["type", "key", "setValue"].contains(action) {
             throw CuaError.deniedApp("Refused: automated typing into secure password fields is blocked by default.")
         }
@@ -1318,125 +2036,589 @@ actor CuaEngine {
             throw CuaError.invalidArgument("\(action) acts on an element: give its ref from cua_snapshot.")
         }
 
-        let label =
-            resolvedTarget.windowTitle.isEmpty ? app.name : "\(app.name) — \(resolvedTarget.windowTitle)"
-        targetLabel = label
-        targetPid = app.pid
-        let actionSummary = Self.describeAction(action: action, params: params, refEntry: resolvedTarget.refEntry)
-        lastAction = actionSummary
-        try await beginActivity("Action refused", caller: caller)
-        defer { endActivity() }
-
-        let inputTarget = BackgroundInput.Target(
-            pid: app.pid, windowId: resolvedTarget.windowId, windowFrame: resolvedTarget.windowFrame)
-        let point = resolvedTarget.point
-        // The walk up the target's accessibility tree is off the actor, as a snapshot's is: an app that is slow to
-        // answer must not hold up a `control` (a kill) meanwhile.
-        let needsWebKitScope: Bool
-        if let element = resolvedTarget.refEntry?.element {
-            needsWebKitScope = await Task.detached(priority: .userInitiated) {
-                Self.isNonChromiumWebKit(element.element)
-            }.value
-        } else {
-            needsWebKitScope = false
-        }
-        let hasRefTarget = resolvedTarget.refEntry != nil
         let typeTextParam = params["text"] as? String
         let keyParam = params["key"] as? String
         let modifiersParam = (params["modifiers"] as? [String]) ?? []
         let deltaYParam = Int32((params["deltaY"] as? NSNumber)?.intValue ?? -3)
         let deltaXParam = Int32((params["deltaX"] as? NSNumber)?.intValue ?? 0)
-        let checkpoint: BackgroundInput.Checkpoint = { try await self.ensureRunning("Action stopped") }
+        if action == "type", typeTextParam?.isEmpty ?? true {
+            throw CuaError.invalidArgument("Specify non-empty text for type action.")
+        }
+        if action == "key", keyParam?.isEmpty ?? true {
+            throw CuaError.invalidArgument("Specify key for key action.")
+        }
+        if action == "setValue", ((params["value"] as? String) ?? typeTextParam) == nil {
+            throw CuaError.invalidArgument("Specify value for setValue.")
+        }
 
-        // Re-check pause/kill state immediately before posting events; each gesture and character checks again.
+        let label =
+            resolvedTarget.windowTitle.isEmpty ? app.name : "\(app.name) — \(resolvedTarget.windowTitle)"
+        let actionSummary = Self.describeAction(action: action, params: params, refEntry: resolvedTarget.refEntry)
+        try await beginActivity("Action refused", caller: caller)
+        defer { endActivity() }
         try ensureRunning("Action refused")
-        switch action {
-        case "click":
-            try await BackgroundInput.click(
-                target: inputTarget, at: point, button: .left, clickCount: 1, flags: [],
-                needsKeyScope: needsWebKitScope, checkpoint: checkpoint)
-        case "doubleClick":
-            try await BackgroundInput.click(
-                target: inputTarget, at: point, button: .left, clickCount: 2, flags: [],
-                needsKeyScope: needsWebKitScope, checkpoint: checkpoint)
-        case "rightClick":
-            try await BackgroundInput.click(
-                target: inputTarget, at: point, button: .right, clickCount: 1, flags: [],
-                needsKeyScope: needsWebKitScope, checkpoint: checkpoint)
-        case "type":
-            guard let text = typeTextParam, !text.isEmpty else {
-                throw CuaError.invalidArgument("Specify non-empty text for type action.")
-            }
-            if hasRefTarget {
-                try await BackgroundInput.click(
-                    target: inputTarget, at: point, button: .left, clickCount: 1, flags: [],
-                    needsKeyScope: needsWebKitScope, checkpoint: checkpoint)
-                try? await Task.sleep(nanoseconds: 25_000_000)
-            }
-            try await BackgroundInput.typeText(text, target: inputTarget, checkpoint: checkpoint)
-        case "key":
-            guard let key = keyParam, !key.isEmpty else {
-                throw CuaError.invalidArgument("Specify key for key action.")
-            }
-            try await BackgroundInput.pressKey(
-                named: key, modifierNames: modifiersParam, target: inputTarget, checkpoint: checkpoint)
-        case "scroll":
-            try BackgroundInput.scroll(target: inputTarget, at: point, deltaY: deltaYParam, deltaX: deltaXParam)
-        case "press", "setValue":
-            // The element's own accessibility action or value, no pointer or key, so it works on a control behind
-            // another window, as Peekaboo's `action AXPress` and Orca's `set-value`; off the actor, as a snapshot's walk.
-            guard let element = resolvedTarget.refEntry?.element else { break }
-            let value = action == "setValue" ? ((params["value"] as? String) ?? typeTextParam) : nil
-            if action == "setValue", value == nil {
+        setTarget(
+            pid: app.pid, label: label, windowId: resolvedTarget.windowId, windowFrame: resolvedTarget.windowFrame,
+            action: actionSummary)
+        updatedAt = Self.isoNow()
+        notifyStatusChange()
+
+        let requestedForeground = (params["foreground"] as? Bool) ?? false
+        let isRemoteTarget =
+            resolvedTarget.isRemoteSheet
+            || Self.isPowerboxProcess(effectivePid)
+            || (dragDestination?.isRemoteSheet == true)
+        let useForeground = requestedForeground || isRemoteTarget
+
+        var point = resolvedTarget.point
+        var finalToPoint = dragDestination?.point
+        let hasRefTarget = resolvedTarget.refEntry != nil
+        let checkpoint: InputTransport.Checkpoint = { try await self.ensureRunning("Action stopped") }
+        let shouldRestore: InputTransport.ShouldRestore = { await self.canRestoreForegroundState() }
+
+        let delivery: String
+        var autoForeground = false
+
+        if action == "setValue" {
+            guard let element = resolvedTarget.refEntry?.element,
+                let value = (params["value"] as? String) ?? typeTextParam
+            else {
                 throw CuaError.invalidArgument("Specify value for setValue.")
             }
+            try ensureRunning("Action refused")
             try await Task.detached(priority: .userInitiated) {
-                if let value {
-                    try Self.setAXValue(element.element, value)
-                } else {
-                    try Self.pressAX(element.element)
-                }
+                try Self.setAXValue(element.element, value)
             }.value
-        default:
-            throw CuaError.invalidArgument("Unsupported action: \(action).")
+            delivery = "ax"
+        } else if action == "press", !useForeground {
+            guard let element = resolvedTarget.refEntry?.element else {
+                throw CuaError.invalidArgument("press acts on an element: give its ref from cua_snapshot.")
+            }
+            try ensureRunning("Action refused")
+            try await Task.detached(priority: .userInitiated) {
+                try Self.pressAX(element.element)
+            }.value
+            delivery = "ax"
+        } else {
+            let transport: InputTransport
+            if useForeground {
+                let axWin = await Task.detached(priority: .userInitiated) {
+                    Self.findAXWindow(
+                        appPid: app.pid, appName: app.name, windowId: resolvedTarget.windowId,
+                        element: resolvedTarget.refEntry?.element.element)
+                }.value
+                let fgContext = InputTransport.ForegroundContext(
+                    appPid: app.pid,
+                    targetOwnerPid: effectivePid,
+                    toOwnerPid: dragDestination?.ownerPid,
+                    bundleId: app.bundleId,
+                    axWindow: axWin,
+                    targetElement: resolvedTarget.refEntry?.element,
+                    toElement: dragDestination?.refEntry?.element)
+                transport = .foreground(fgContext, shouldRestore)
+                delivery = "foreground"
+                autoForeground = !requestedForeground && isRemoteTarget
+            } else {
+                // The walk up the target's accessibility tree is off the actor, as a snapshot's is: an app that is slow
+                // to answer must not hold up a `control` (a kill) meanwhile.
+                let needsWebKitScope: Bool
+                if let element = resolvedTarget.refEntry?.element {
+                    needsWebKitScope = await Task.detached(priority: .userInitiated) {
+                        Self.isNonChromiumWebKit(element.element)
+                    }.value
+                } else {
+                    needsWebKitScope = false
+                }
+                transport = .background(
+                    InputTransport.BackgroundTarget(
+                        pid: effectivePid,
+                        windowId: resolvedTarget.effectiveWindowId,
+                        windowFrame: resolvedTarget.effectiveWindowFrame,
+                        needsKeyScope: needsWebKitScope))
+                delivery = "background"
+            }
+
+            // Re-check pause/kill state immediately before posting events; each gesture and character checks again.
+            try ensureRunning("Action refused")
+
+            let startPoint = point
+            let executeInput: () async throws -> (point: CGPoint, endPoint: CGPoint?) = {
+                switch action {
+                case "click", "doubleClick", "rightClick", "press":
+                    let button: CGMouseButton = action == "rightClick" ? .right : .left
+                    let clickCount = action == "doubleClick" ? 2 : 1
+                    return try await transport.click(
+                        at: startPoint, button: button, clickCount: clickCount, flags: [], checkpoint: checkpoint)
+                case "drag":
+                    guard let dest = dragDestination else {
+                        throw CuaError.invalidArgument("drag requires destination coordinates (toX, toY) or toRef.")
+                    }
+                    return try await transport.drag(from: startPoint, to: dest.point, checkpoint: checkpoint)
+                case "type":
+                    guard let text = typeTextParam, !text.isEmpty else {
+                        throw CuaError.invalidArgument("Specify non-empty text for type action.")
+                    }
+                    return try await transport.typeText(
+                        text, at: startPoint, clickFirst: hasRefTarget, checkpoint: checkpoint)
+                case "key":
+                    guard let key = keyParam, !key.isEmpty else {
+                        throw CuaError.invalidArgument("Specify key for key action.")
+                    }
+                    return try await transport.pressKey(
+                        named: key, modifierNames: modifiersParam, at: startPoint, checkpoint: checkpoint)
+                case "scroll":
+                    return try await transport.scroll(
+                        at: startPoint, deltaY: deltaYParam, deltaX: deltaXParam, checkpoint: checkpoint)
+                default:
+                    throw CuaError.invalidArgument("Unsupported action: \(action).")
+                }
+            }
+
+            let delivered =
+                if useForeground {
+                    try await withForegroundSlot {
+                        try await executeInput()
+                    }
+                } else {
+                    try await executeInput()
+                }
+            point = delivered.point
+            if let end = delivered.endPoint {
+                finalToPoint = end
+            }
         }
 
         // The preview after the act, for the Live Viewer: none is taken or kept once the person has stopped it.
         if !(paused || takenOver || killed), ScreenRecordingGrant.shared.granted,
             let encoded = await Self.captureWindowJPEG(
                 windowId: resolvedTarget.windowId, bounds: resolvedTarget.windowFrame),
-            !(paused || takenOver || killed)
+            !(paused || takenOver || killed), lastTargetWindowId == resolvedTarget.windowId
         {
+            lastFrameCapturedAt = Date()
             lastFrame = CuaFrameSnapshot(
                 image: encoded.base64, mime: "image/jpeg", width: encoded.width, height: encoded.height,
                 target: label, action: actionSummary, at: Self.isoNow())
         }
 
-        return [
+        var response: [String: Any] = [
             "ok": true,
             "pid": Int(app.pid),
+            "targetPid": Int(effectivePid),
             "appName": app.name,
             "windowId": Int(resolvedTarget.windowId),
             "action": action,
+            "delivery": delivery,
             "summary": actionSummary,
             "point": ["x": Int(point.x.rounded()), "y": Int(point.y.rounded())],
             "paused": paused,
         ]
+        if autoForeground {
+            response["autoForeground"] = true
+        }
+        if let finalToPoint {
+            response["toPoint"] = ["x": Int(finalToPoint.x.rounded()), "y": Int(finalToPoint.y.rounded())]
+        }
+        return response
+    }
+
+    private func canRestoreForegroundState() -> Bool {
+        !(paused || takenOver || killed) && !Task.isCancelled
+    }
+
+    // MARK: Wait & LaunchApp Actions
+
+    private func performWait(
+        params: [String: Any], app: RunningAppInfo, caller: [Int]
+    ) async throws -> [String: Any] {
+        let rawText = (params["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let waitText: String? = (rawText?.isEmpty == false) ? rawText : nil
+        let rawTitle = (params["windowTitle"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let waitWindowTitle: String? = (rawTitle?.isEmpty == false) ? rawTitle : nil
+        let rawRef = (params["ref"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let waitRefNormalized: String? =
+            (rawRef?.isEmpty == false) ? (rawRef!.hasPrefix("@") ? rawRef! : "@\(rawRef!)") : nil
+        let expectedEnabled = params["enabled"] as? Bool
+        let requestedWindowId = Self.parseWindowId(params["windowId"])
+
+        guard waitText != nil || waitWindowTitle != nil || waitRefNormalized != nil else {
+            throw CuaError.invalidArgument("wait requires at least one condition: text, windowTitle, or ref.")
+        }
+
+        var refEntry: RefTarget?
+        if let waitRefNormalized {
+            guard let found = refsByPid[app.pid]?[waitRefNormalized] else {
+                throw CuaError.targetNotFound(
+                    "Element ref \(waitRefNormalized) not found for \(app.name). Run cua_snapshot first to refresh element refs."
+                )
+            }
+            try Self.validateOwnerPid(found.ownerPid, hostPid: app.pid)
+            refEntry = found
+        }
+
+        let requestedTimeout = (params["timeoutMs"] as? NSNumber)?.intValue ?? 5_000
+        let timeoutMs = max(100, min(requestedTimeout, 30_000))
+        let actionSummary = Self.describeAction(action: "wait", params: params, refEntry: refEntry)
+        try await beginActivity("Wait refused", caller: caller)
+        defer { endActivity() }
+        try ensureRunning("Wait refused")
+        setTarget(
+            pid: app.pid, label: app.name, windowId: refEntry?.windowId, windowFrame: refEntry?.windowFrame,
+            action: actionSummary)
+        updatedAt = Self.isoNow()
+        notifyStatusChange()
+
+        let start = Date()
+        let deadline = start.addingTimeInterval(Double(timeoutMs) / 1000.0)
+        let pid = app.pid
+        let appName = app.name
+        let bundleId = app.bundleId
+        let refElementBox = refEntry?.element
+        let refOwnerPid = refEntry?.ownerPid ?? pid
+        let refWindowId = refEntry?.windowId
+        let refWindowFrame = refEntry?.windowFrame
+
+        while true {
+            try ensureRunning("Wait stopped")
+            if Self.isScreenLocked() {
+                throw CuaError.actionFailed("macOS screen is locked; unlock the Mac before running computer use.")
+            }
+
+            let secureInputActive =
+                CuaDenyList.isTerminalApp(bundleId: bundleId)
+                ? await MainActor.run { IsSecureEventInputEnabled() }
+                : false
+            if secureInputActive,
+                let refusal = CuaDenyList.terminalPromptRefusal(
+                    windowTitle: nil, textSample: nil, secureInputActive: true)
+            {
+                throw CuaError.deniedApp(refusal)
+            }
+
+            let checkResult: (matched: Bool, windowId: CGWindowID?, windowFrame: CGRect?) =
+                try await Task.detached(priority: .userInitiated) {
+                    var matchedWindowId: CGWindowID? = refWindowId ?? requestedWindowId
+                    var matchedWindowFrame: CGRect? = refWindowFrame
+
+                    // 1. Check `ref` existence / `enabled` state if requested.
+                    if let refElementBox {
+                        let livePid = Self.actualPid(of: refElementBox.element, fallback: refOwnerPid)
+                        try Self.validateOwnerPid(livePid, hostPid: pid)
+                        var roleRef: CFTypeRef?
+                        let roleErr = AXUIElementCopyAttributeValue(
+                            refElementBox.element, kAXRoleAttribute as CFString, &roleRef)
+                        try Self.checkAPIDisabled(roleErr)
+                        guard roleErr == .success else { return (false, matchedWindowId, matchedWindowFrame) }
+                        if let expectedEnabled {
+                            var enabledRef: CFTypeRef?
+                            let enabledErr = AXUIElementCopyAttributeValue(
+                                refElementBox.element, kAXEnabledAttribute as CFString, &enabledRef)
+                            try Self.checkAPIDisabled(enabledErr)
+                            let actualEnabled =
+                                (enabledErr == .success ? (enabledRef as? NSNumber)?.boolValue : nil) ?? true
+                            if actualEnabled != expectedEnabled {
+                                return (false, matchedWindowId, matchedWindowFrame)
+                            }
+                        }
+                    }
+
+                    // 2. Check `windowTitle` across app windows, sheets, and on-screen windows.
+                    if let waitWindowTitle {
+                        let needle = waitWindowTitle.lowercased()
+                        let match = try Self.findWindowMatchingTitle(
+                            pid: pid, appName: appName, needle: needle, requestedWindowId: requestedWindowId)
+                        guard let match else { return (false, matchedWindowId, matchedWindowFrame) }
+                        matchedWindowId = match.windowId
+                        matchedWindowFrame = match.frame
+                    }
+
+                    // 3. Check `text` against the target window's AX snapshot.
+                    if let waitText {
+                        let textWindowId = (matchedWindowId.flatMap { $0 != 0 ? $0 : nil }) ?? requestedWindowId
+                        do {
+                            let snap = try Self.collectWindowSnapshot(
+                                pid: pid, appName: appName, bundleId: bundleId, maxElements: 500,
+                                secureInputActive: secureInputActive, requestedWindowId: textWindowId,
+                                query: waitText, rootTarget: nil, alreadyTriedEnhancedUI: true)
+                            matchedWindowId = snap.windowId
+                            matchedWindowFrame = snap.windowFrame
+                            let titleHit = snap.windowTitle.localizedCaseInsensitiveContains(waitText)
+                            if snap.elements.isEmpty, !titleHit {
+                                return (false, matchedWindowId, matchedWindowFrame)
+                            }
+                        } catch let error as CuaError {
+                            if case .targetNotFound = error {
+                                return (false, matchedWindowId, matchedWindowFrame)
+                            }
+                            throw error
+                        }
+                    }
+
+                    return (true, matchedWindowId, matchedWindowFrame)
+                }.value
+
+            try ensureRunning("Wait stopped")
+            let elapsedMs = max(0, Int((Date().timeIntervalSince(start) * 1000.0).rounded()))
+            if checkResult.matched {
+                if let wid = checkResult.windowId, wid != 0 {
+                    lastTargetWindowId = wid
+                    if let frame = checkResult.windowFrame { lastTargetWindowFrame = frame }
+                }
+                return [
+                    "ok": true,
+                    "action": "wait",
+                    "delivery": "wait",
+                    "pid": Int(app.pid),
+                    "targetPid": Int(app.pid),
+                    "appName": app.name,
+                    "windowId": Int(checkResult.windowId ?? 0),
+                    "matched": true,
+                    "elapsedMs": elapsedMs,
+                    "summary": actionSummary,
+                ]
+            }
+
+            let remainingSeconds = deadline.timeIntervalSinceNow
+            if remainingSeconds <= 0 {
+                var conditions: [String] = []
+                if let waitText { conditions.append("text \"\(waitText)\"") }
+                if let waitWindowTitle { conditions.append("windowTitle \"\(waitWindowTitle)\"") }
+                if let waitRefNormalized {
+                    if let expectedEnabled {
+                        conditions.append("\(waitRefNormalized) enabled=\(expectedEnabled)")
+                    } else {
+                        conditions.append("\(waitRefNormalized)")
+                    }
+                }
+                throw CuaError.actionFailed(
+                    "Wait timed out after \(elapsedMs) ms waiting for \(conditions.joined(separator: ", ")) in \(app.name)."
+                )
+            }
+            let sleepNanos = UInt64(min(0.2, remainingSeconds) * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: max(10_000_000, sleepNanos))
+        }
+    }
+
+    private func performLaunchApp(params: [String: Any], caller: [Int]) async throws -> [String: Any] {
+        let rawBundleId = (params["bundleId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bundleId: String? = (rawBundleId?.isEmpty == false) ? rawBundleId : nil
+        let rawAppName = (params["appName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let appName: String? = (rawAppName?.isEmpty == false) ? rawAppName : nil
+
+        guard bundleId != nil || appName != nil else {
+            throw CuaError.invalidArgument("launchApp requires bundleId or appName.")
+        }
+        if let appName, appName.contains("/") || appName.contains("..") {
+            throw CuaError.invalidArgument("Invalid appName: \(appName).")
+        }
+
+        // Security check BEFORE any lookup or launch.
+        if let reason = CuaDenyList.refusalReason(bundleId: bundleId, name: appName, pid: 0) {
+            throw CuaError.deniedApp(reason)
+        }
+
+        let summaryName = appName ?? bundleId ?? "app"
+        let actionSummary = "Launch \(summaryName)"
+        try await beginActivity("Launch refused", caller: caller)
+        defer { endActivity() }
+        try ensureRunning("Launch refused")
+        lastAction = actionSummary
+        updatedAt = Self.isoNow()
+        notifyStatusChange()
+
+        // Check if already running (lookup only; unhide only after re-checking running + deny-list).
+        let existing: RunningAppInfo? = await MainActor.run {
+            let candidates = NSWorkspace.shared.runningApplications
+            let matched: NSRunningApplication?
+            if let bundleId {
+                matched = candidates.first(where: {
+                    $0.bundleIdentifier?.caseInsensitiveCompare(bundleId) == .orderedSame
+                })
+            } else if let appName {
+                matched =
+                    candidates.first(where: {
+                        $0.activationPolicy == .regular
+                            && $0.localizedName?.caseInsensitiveCompare(appName) == .orderedSame
+                    })
+                    ?? candidates.first(where: {
+                        $0.localizedName?.caseInsensitiveCompare(appName) == .orderedSame
+                    })
+            } else {
+                matched = nil
+            }
+            guard let matched else { return nil }
+            return RunningAppInfo(
+                pid: matched.processIdentifier,
+                bundleId: matched.bundleIdentifier ?? "",
+                name: matched.localizedName ?? summaryName,
+                active: matched.isActive,
+                hidden: matched.isHidden,
+                isRegular: matched.activationPolicy == .regular)
+        }
+
+        if let existing {
+            try ensureRunning("Launch stopped")
+            if let reason = CuaDenyList.refusalReason(
+                bundleId: existing.bundleId, name: existing.name, pid: existing.pid)
+            {
+                throw CuaError.deniedApp(reason)
+            }
+            if existing.hidden {
+                let existingPid = existing.pid
+                await MainActor.run {
+                    _ = NSRunningApplication(processIdentifier: existingPid)?.unhide()
+                }
+            }
+            setTarget(pid: existing.pid, label: existing.name)
+            updatedAt = Self.isoNow()
+            notifyStatusChange()
+            return [
+                "ok": true,
+                "action": "launchApp",
+                "delivery": "launch",
+                "pid": Int(existing.pid),
+                "targetPid": Int(existing.pid),
+                "bundleId": existing.bundleId,
+                "appName": existing.name,
+                "launched": false,
+                "alreadyRunning": true,
+                "summary": "\(existing.name) is already running",
+            ]
+        }
+
+        // Resolve application bundle URL off MainActor so filesystem scanning never blocks EscapeKillMonitor.
+        guard let appURL = await Self.resolveApplicationURL(bundleId: bundleId, appName: appName) else {
+            throw CuaError.targetNotFound("Application not found for \(bundleId ?? appName ?? "").")
+        }
+
+        // Security check on resolved bundle's Info.plist BEFORE opening!
+        let bundle = Bundle(url: appURL)
+        let resolvedBundleId = bundle?.bundleIdentifier ?? bundleId ?? ""
+        let resolvedName =
+            (bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+            ?? (bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String)
+            ?? appURL.deletingPathExtension().lastPathComponent
+        if let reason = CuaDenyList.refusalReason(bundleId: resolvedBundleId, name: resolvedName, pid: 0) {
+            throw CuaError.deniedApp(reason)
+        }
+
+        try ensureRunning("Launch stopped")
+        let launched = try await Self.openAppInBackground(at: appURL)
+        try ensureRunning("Launch stopped")
+
+        let finalBundleId = launched.bundleId.isEmpty ? resolvedBundleId : launched.bundleId
+        let finalName = launched.name.isEmpty ? resolvedName : launched.name
+        if let reason = CuaDenyList.refusalReason(bundleId: finalBundleId, name: finalName, pid: launched.pid) {
+            throw CuaError.deniedApp(reason)
+        }
+        setTarget(pid: launched.pid, label: finalName)
+        updatedAt = Self.isoNow()
+        notifyStatusChange()
+        return [
+            "ok": true,
+            "action": "launchApp",
+            "delivery": "launch",
+            "pid": Int(launched.pid),
+            "targetPid": Int(launched.pid),
+            "bundleId": finalBundleId,
+            "appName": finalName,
+            "launched": true,
+            "alreadyRunning": false,
+            "summary": "Launched \(finalName)",
+        ]
+    }
+
+    private static func resolveApplicationURL(bundleId: String?, appName: String?) async -> URL? {
+        if let bundleId {
+            let url = await MainActor.run {
+                NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId)
+            }
+            if let url { return url }
+        }
+        guard let appName else { return nil }
+        return await Task.detached(priority: .userInitiated) {
+            let cleanName = appName.hasSuffix(".app") ? String(appName.dropLast(4)) : appName
+            let homeApps = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications")
+            let searchDirs = [
+                URL(fileURLWithPath: "/Applications", isDirectory: true),
+                URL(fileURLWithPath: "/System/Applications", isDirectory: true),
+                URL(fileURLWithPath: "/System/Applications/Utilities", isDirectory: true),
+                homeApps,
+            ]
+            // Exact filename match first.
+            for dir in searchDirs {
+                let direct = dir.appendingPathComponent("\(cleanName).app")
+                if FileManager.default.fileExists(atPath: direct.path) {
+                    return direct
+                }
+            }
+            // Case-insensitive scan over bundle filename and Info.plist display/bundle name.
+            for dir in searchDirs {
+                guard
+                    let items = try? FileManager.default.contentsOfDirectory(
+                        at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+                else { continue }
+                for item in items where item.pathExtension.caseInsensitiveCompare("app") == .orderedSame {
+                    let stem = item.deletingPathExtension().lastPathComponent
+                    if stem.caseInsensitiveCompare(cleanName) == .orderedSame { return item }
+                    if let bundle = Bundle(url: item) {
+                        if let display = bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String,
+                            display.caseInsensitiveCompare(cleanName) == .orderedSame
+                        {
+                            return item
+                        }
+                        if let name = bundle.object(forInfoDictionaryKey: "CFBundleName") as? String,
+                            name.caseInsensitiveCompare(cleanName) == .orderedSame
+                        {
+                            return item
+                        }
+                    }
+                }
+            }
+            return nil
+        }.value
+    }
+
+    @MainActor
+    private static func openAppInBackground(at url: URL) async throws -> RunningAppInfo {
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = false
+        config.hides = false
+        let launched = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
+        for _ in 0..<30 {
+            if launched.isFinishedLaunching || launched.isTerminated { break }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        return RunningAppInfo(
+            pid: launched.processIdentifier,
+            bundleId: launched.bundleIdentifier ?? "",
+            name: launched.localizedName ?? url.deletingPathExtension().lastPathComponent,
+            active: launched.isActive,
+            hidden: launched.isHidden,
+            isRegular: launched.activationPolicy == .regular)
     }
 
     // MARK: Target Resolution
+
+    private nonisolated static func parseWindowId(_ raw: Any?) -> CGWindowID? {
+        guard let num = raw as? NSNumber else { return nil }
+        let val = num.int64Value
+        guard val > 0, let wid = CGWindowID(exactly: val) else { return nil }
+        return wid
+    }
 
     private func resolveTargetApp(params: [String: Any]) async throws -> RunningAppInfo {
         let apps = await Self.fetchRegularApps()
         if let pidNum = params["pid"] as? NSNumber {
             let pid = pid_t(pidNum.int32Value)
             if let found = apps.first(where: { $0.pid == pid }) { return found }
-            let running = await MainActor.run { NSRunningApplication(processIdentifier: pid) }
-            if let running {
-                return RunningAppInfo(
-                    pid: pid, bundleId: running.bundleIdentifier ?? "", name: running.localizedName ?? "PID \(pid)",
-                    active: running.isActive, hidden: running.isHidden)
+            let running = await MainActor.run {
+                NSRunningApplication(processIdentifier: pid).map {
+                    RunningAppInfo(
+                        pid: pid, bundleId: $0.bundleIdentifier ?? "", name: $0.localizedName ?? "PID \(pid)",
+                        active: $0.isActive, hidden: $0.isHidden, isRegular: $0.activationPolicy == .regular)
+                }
             }
+            if let running { return running }
             throw CuaError.targetNotFound("No running application found with pid \(pid).")
         }
         if let bundleId = (params["bundleId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1460,32 +2642,433 @@ actor CuaEngine {
         throw CuaError.targetNotFound("Specify a target pid or bundleId.")
     }
 
-    private func resolveInputTarget(params: [String: Any], app: RunningAppInfo) throws -> (
-        windowId: CGWindowID, windowFrame: CGRect, windowTitle: String, point: CGPoint, refEntry: RefTarget?
-    ) {
+    private struct ResolvedInputTarget: Sendable {
+        let windowId: CGWindowID
+        let effectiveWindowId: CGWindowID
+        let windowFrame: CGRect
+        let effectiveWindowFrame: CGRect
+        let windowTitle: String
+        let point: CGPoint
+        let ownerPid: pid_t
+        let isRemoteSheet: Bool
+        let refEntry: RefTarget?
+    }
+
+    private func resolveInputTarget(
+        params: [String: Any], app: RunningAppInfo, requireExplicitPoint: Bool = false
+    ) throws -> ResolvedInputTarget {
         if let rawRef = (params["ref"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !rawRef.isEmpty {
             let normalized = rawRef.hasPrefix("@") ? rawRef : "@\(rawRef)"
             guard let entry = refsByPid[app.pid]?[normalized] else {
                 throw CuaError.targetNotFound(
-                    "Element ref \(normalized) not found for \(app.name). Run snapshot first to refresh element refs.")
+                    "Element ref \(normalized) not found for \(app.name). Run cua_snapshot first to refresh element refs."
+                )
             }
             let center = CGPoint(x: entry.frame.midX, y: entry.frame.midY)
-            return (entry.windowId, entry.windowFrame, entry.windowTitle, center, entry)
+            return ResolvedInputTarget(
+                windowId: entry.windowId,
+                effectiveWindowId: entry.elementWindowId != 0 ? entry.elementWindowId : entry.windowId,
+                windowFrame: entry.windowFrame,
+                effectiveWindowFrame: entry.elementWindowFrame.isEmpty ? entry.windowFrame : entry.elementWindowFrame,
+                windowTitle: entry.windowTitle,
+                point: center,
+                ownerPid: entry.ownerPid,
+                isRemoteSheet: entry.isRemoteSheet,
+                refEntry: entry)
         }
 
-        let windows = Self.fetchOnScreenWindows().filter { $0.pid == app.pid }
-        guard let window = windows.first else {
-            throw CuaError.targetNotFound("No visible on-screen window found for \(app.name) (pid \(app.pid)).")
-        }
         let xNum = (params["x"] as? NSNumber)?.doubleValue
         let yNum = (params["y"] as? NSNumber)?.doubleValue
+        if requireExplicitPoint, xNum == nil || yNum == nil {
+            throw CuaError.invalidArgument("drag requires start coordinates (x, y) or a start ref.")
+        }
+
+        let allWindows = Self.fetchOnScreenWindows()
+        let requestedWindowId = Self.parseWindowId(params["windowId"])
+        let chosenWindow: WindowRecord
+        var isRemote = false
+
+        if let requestedWindowId {
+            if let ownWin = allWindows.first(where: { $0.windowId == requestedWindowId && $0.pid == app.pid }) {
+                chosenWindow = ownWin
+            } else if let remoteWin = allWindows.first(where: { $0.windowId == requestedWindowId }),
+                Self.isPowerboxProcess(remoteWin.pid)
+            {
+                try Self.validatePidAllowed(remoteWin.pid)
+                guard
+                    Self.powerboxBelongsToHost(
+                        pbWindow: remoteWin, allWindows: allWindows, hostPid: app.pid, hostName: app.name)
+                else {
+                    throw CuaError.targetNotFound(
+                        "Window \(requestedWindowId) does not belong to \(app.name) (pid \(app.pid)).")
+                }
+                chosenWindow = remoteWin
+                isRemote = true
+            } else {
+                throw CuaError.targetNotFound(
+                    "No visible window \(requestedWindowId) found for \(app.name) (pid \(app.pid)).")
+            }
+        } else if let firstOwnIdx = allWindows.firstIndex(where: { $0.pid == app.pid }) {
+            let firstOwn = allWindows[firstOwnIdx]
+            if let pbAbove = allWindows[..<firstOwnIdx].first(where: {
+                Self.isPowerboxProcess($0.pid)
+                    && Self.powerboxBelongsToHost(
+                        pbWindow: $0, allWindows: allWindows, hostPid: app.pid, hostName: app.name)
+            }) {
+                if xNum == nil && yNum == nil {
+                    // No explicit coordinates (e.g. `key` / `type`): target the topmost attached Powerbox sheet.
+                    chosenWindow = pbAbove
+                    isRemote = true
+                } else if let xNum, let yNum, pbAbove.frame.contains(CGPoint(x: xNum, y: yNum)) {
+                    chosenWindow = pbAbove
+                    isRemote = true
+                } else {
+                    chosenWindow = firstOwn
+                }
+            } else {
+                chosenWindow = firstOwn
+            }
+        } else if let pbWin = allWindows.first(where: {
+            Self.isPowerboxProcess($0.pid)
+                && Self.powerboxBelongsToHost(
+                    pbWindow: $0, allWindows: allWindows, hostPid: app.pid, hostName: app.name)
+        }) {
+            chosenWindow = pbWin
+            isRemote = true
+        } else {
+            throw CuaError.targetNotFound("No visible on-screen window found for \(app.name) (pid \(app.pid)).")
+        }
+
         let point: CGPoint
         if let xNum, let yNum {
             point = CGPoint(x: xNum, y: yNum)
         } else {
-            point = CGPoint(x: window.frame.midX, y: window.frame.midY)
+            point = CGPoint(x: chosenWindow.frame.midX, y: chosenWindow.frame.midY)
         }
-        return (window.windowId, window.frame, window.title, point, nil)
+
+        // If acting by coordinates without explicit windowId and point hits a host-owned Powerbox sheet on this app,
+        // flag it as remote so foreground HID delivery engages automatically.
+        var ownerPid = chosenWindow.pid
+        var effectiveWindowId = chosenWindow.windowId
+        var effectiveWindowFrame = chosenWindow.frame
+        if !isRemote, xNum != nil, yNum != nil {
+            if let pbHit = allWindows.first(where: {
+                Self.isPowerboxProcess($0.pid) && $0.frame.contains(point)
+                    && Self.powerboxBelongsToHost(
+                        pbWindow: $0, allWindows: allWindows, hostPid: app.pid, hostName: app.name)
+            }) {
+                isRemote = true
+                ownerPid = pbHit.pid
+                effectiveWindowId = pbHit.windowId
+                effectiveWindowFrame = pbHit.frame
+            }
+        }
+
+        return ResolvedInputTarget(
+            windowId: chosenWindow.windowId,
+            effectiveWindowId: effectiveWindowId,
+            windowFrame: chosenWindow.frame,
+            effectiveWindowFrame: effectiveWindowFrame,
+            windowTitle: chosenWindow.title,
+            point: point,
+            ownerPid: ownerPid,
+            isRemoteSheet: isRemote || Self.isPowerboxProcess(ownerPid),
+            refEntry: nil)
+    }
+
+    private func resolveDragEndTarget(params: [String: Any], app: RunningAppInfo) throws -> (
+        point: CGPoint, refEntry: RefTarget?, ownerPid: pid_t, isRemoteSheet: Bool
+    ) {
+        if let rawToRef = (params["toRef"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !rawToRef.isEmpty
+        {
+            let normalized = rawToRef.hasPrefix("@") ? rawToRef : "@\(rawToRef)"
+            guard let entry = refsByPid[app.pid]?[normalized] else {
+                throw CuaError.targetNotFound(
+                    "Destination ref \(normalized) not found for \(app.name). Run cua_snapshot first to refresh element refs."
+                )
+            }
+            return (CGPoint(x: entry.frame.midX, y: entry.frame.midY), entry, entry.ownerPid, entry.isRemoteSheet)
+        }
+        guard let toX = (params["toX"] as? NSNumber)?.doubleValue,
+            let toY = (params["toY"] as? NSNumber)?.doubleValue
+        else {
+            throw CuaError.invalidArgument("drag requires destination coordinates (toX, toY) or toRef.")
+        }
+        let point = CGPoint(x: toX, y: toY)
+        let allWindows = Self.fetchOnScreenWindows()
+        if let pbHit = allWindows.first(where: {
+            Self.isPowerboxProcess($0.pid) && $0.frame.contains(point)
+                && Self.powerboxBelongsToHost(
+                    pbWindow: $0, allWindows: allWindows, hostPid: app.pid, hostName: app.name)
+        }) {
+            return (point, nil, pbHit.pid, true)
+        }
+        return (point, nil, app.pid, false)
+    }
+
+    // MARK: Process Identity & Powerbox Helpers
+
+    fileprivate nonisolated static func actualPid(of element: AXUIElement, fallback: pid_t) -> pid_t {
+        if let getActualPid = BackgroundSymbols.shared.axGetActualPid {
+            var pid: pid_t = 0
+            if getActualPid(element, &pid) == .success, pid > 0 { return pid }
+        }
+        var pid: pid_t = 0
+        if AXUIElementGetPid(element, &pid) == .success, pid > 0 { return pid }
+        return fallback
+    }
+
+    private nonisolated static func processIdentity(for pid: pid_t) -> (bundleId: String?, name: String?) {
+        let running = NSRunningApplication(processIdentifier: pid)
+        if let bundleId = running?.bundleIdentifier, !bundleId.isEmpty {
+            return (bundleId, running?.localizedName)
+        }
+        var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let len = proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
+        if len > 0 {
+            let exePath = String(
+                decoding: pathBuffer.prefix(Int(len)).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+            let exeURL = URL(fileURLWithPath: exePath)
+            var current = exeURL
+            var bundleId: String?
+            for _ in 0..<8 {
+                current.deleteLastPathComponent()
+                let ext = current.pathExtension.lowercased()
+                if ext == "app" || ext == "xpc" || ext == "bundle" || ext == "appex" {
+                    if let id = Bundle(url: current)?.bundleIdentifier, !id.isEmpty {
+                        bundleId = id
+                        break
+                    }
+                }
+            }
+            return (bundleId ?? running?.bundleIdentifier, running?.localizedName ?? exeURL.lastPathComponent)
+        }
+        return (running?.bundleIdentifier, running?.localizedName)
+    }
+
+    fileprivate nonisolated static func isPowerboxProcess(_ pid: pid_t) -> Bool {
+        guard pid > 0 else { return false }
+        let bundleId =
+            NSRunningApplication(processIdentifier: pid)?.bundleIdentifier?.lowercased()
+            ?? processIdentity(for: pid).bundleId?.lowercased()
+        guard let bundleId else { return false }
+        return bundleId == "com.apple.appkit.xpc.openandsavepanelservice"
+            || bundleId.contains("openandsavepanelservice")
+    }
+
+    /// Extracts `<HostAppName>` from macOS's per-app Powerbox name `"Open and Save Panel Service (<HostAppName>)"`.
+    private nonisolated static func powerboxHostName(for pid: pid_t) -> String? {
+        guard isPowerboxProcess(pid) else { return nil }
+        guard let name = NSRunningApplication(processIdentifier: pid)?.localizedName else { return nil }
+        guard let openIdx = name.firstIndex(of: "("), let closeIdx = name.lastIndex(of: ")"), openIdx < closeIdx else {
+            return nil
+        }
+        let host = name[name.index(after: openIdx)..<closeIdx].trimmingCharacters(in: .whitespacesAndNewlines)
+        return host.isEmpty ? nil : host
+    }
+
+    /// Returns a refusal reason if `pid` is a Powerbox process whose host app is on `CuaDenyList` or matches the name
+    /// of any currently running denied app (e.g. Poly, PolyTest, Keychain Access, 1Password, System Settings).
+    private nonisolated static func powerboxDeniedHostReason(
+        for pid: pid_t, runningApps: [RunningAppInfo]? = nil
+    ) -> String? {
+        guard let hostName = powerboxHostName(for: pid) else { return nil }
+        let message =
+            "Refused: file panel belongs to \(hostName), which is protected by Poly's default security deny-list."
+        if CuaDenyList.refusalReason(bundleId: nil, name: hostName, pid: 0) != nil {
+            return message
+        }
+        let candidates: [(pid: pid_t, bundleId: String?, name: String)] =
+            runningApps?.map { ($0.pid, $0.bundleId, $0.name) }
+            ?? NSWorkspace.shared.runningApplications.map {
+                ($0.processIdentifier, $0.bundleIdentifier, $0.localizedName ?? "")
+            }
+        for app in candidates {
+            if CuaDenyList.refusalReason(bundleId: app.bundleId, name: app.name, pid: app.pid) != nil,
+                !app.name.isEmpty,
+                app.name.caseInsensitiveCompare(hostName) == .orderedSame
+            {
+                return message
+            }
+        }
+        return nil
+    }
+
+    /// Strict Powerbox host-ownership check:
+    /// 1. Powerbox host name (when present) must never be denied and must case-insensitively match `hostName`.
+    ///    When only one running regular app has that exact name, ownership is unambiguous even if another app (such as
+    ///    Poly) sits frontmost between the background app and its floating/standalone `NSOpenPanel`. If multiple
+    ///    regular apps share that exact name, tie-break by checking whether `hostPid` is the nearest same-name PID
+    ///    below `pbWindow` (ignoring overlay layers `>= dockLayer`).
+    /// 2. Only when `powerboxHostName` is `nil`, fall back to checking that `hostPid` is the first non-Powerbox
+    ///    normal/floating/modal window (`layer < dockLayer`) immediately below `pbWindow`.
+    private nonisolated static func powerboxBelongsToHost(
+        pbWindow: WindowRecord,
+        allWindows: [WindowRecord],
+        hostPid: pid_t,
+        hostName: String,
+        runningApps: [RunningAppInfo]? = nil
+    ) -> Bool {
+        guard isPowerboxProcess(pbWindow.pid) else { return false }
+        guard powerboxDeniedHostReason(for: pbWindow.pid, runningApps: runningApps) == nil else { return false }
+        let dockLayer = Int(CGWindowLevelForKey(.dockWindow))
+        if let pbHost = powerboxHostName(for: pbWindow.pid) {
+            guard !hostName.isEmpty, pbHost.caseInsensitiveCompare(hostName) == .orderedSame else { return false }
+            let sameNameRegularPids: Set<pid_t>
+            if let runningApps {
+                sameNameRegularPids = Set(
+                    runningApps.compactMap { app -> pid_t? in
+                        guard app.isRegular, app.name.caseInsensitiveCompare(pbHost) == .orderedSame else {
+                            return nil
+                        }
+                        return app.pid
+                    })
+            } else {
+                sameNameRegularPids = Set(
+                    NSWorkspace.shared.runningApplications.compactMap { app -> pid_t? in
+                        guard app.activationPolicy == .regular,
+                            let name = app.localizedName,
+                            name.caseInsensitiveCompare(pbHost) == .orderedSame
+                        else { return nil }
+                        return app.processIdentifier
+                    })
+            }
+            if sameNameRegularPids.count <= 1 {
+                return true
+            }
+            guard let pbIdx = allWindows.firstIndex(where: { $0.windowId == pbWindow.windowId }) else { return false }
+            let nearestSameNameBelow = allWindows[(pbIdx + 1)...].first {
+                $0.layer < dockLayer && !isPowerboxProcess($0.pid) && sameNameRegularPids.contains($0.pid)
+            }
+            return nearestSameNameBelow?.pid == hostPid
+        }
+        guard let pbIdx = allWindows.firstIndex(where: { $0.windowId == pbWindow.windowId }) else { return false }
+        let firstNonPowerboxBelow = allWindows[(pbIdx + 1)...].first {
+            $0.layer < dockLayer && !isPowerboxProcess($0.pid)
+        }
+        return firstNonPowerboxBelow?.pid == hostPid
+    }
+
+    private nonisolated static func pidRefusalReason(
+        for pid: pid_t, runningApps: [RunningAppInfo]? = nil
+    ) -> String? {
+        guard pid > 0 else { return nil }
+        let identity = processIdentity(for: pid)
+        if let reason = CuaDenyList.refusalReason(bundleId: identity.bundleId, name: identity.name, pid: pid) {
+            return reason
+        }
+        if isPowerboxProcess(pid), let reason = powerboxDeniedHostReason(for: pid, runningApps: runningApps) {
+            return reason
+        }
+        return nil
+    }
+
+    fileprivate nonisolated static func validatePidAllowed(_ pid: pid_t) throws {
+        if let reason = pidRefusalReason(for: pid) {
+            throw CuaError.deniedApp(reason)
+        }
+    }
+
+    private nonisolated static func validateOwnerPid(_ ownerPid: pid_t, hostPid: pid_t) throws {
+        guard ownerPid > 0, ownerPid != hostPid else { return }
+        try validatePidAllowed(ownerPid)
+    }
+
+    private nonisolated static func resolveLiveOwnerPid(for entry: RefTarget, hostPid: pid_t) async throws -> pid_t {
+        let livePid = await Task.detached(priority: .userInitiated) {
+            actualPid(of: entry.element.element, fallback: entry.ownerPid)
+        }.value
+        try validateOwnerPid(entry.ownerPid, hostPid: hostPid)
+        try validateOwnerPid(livePid, hostPid: hostPid)
+        return (livePid == hostPid && isPowerboxProcess(entry.ownerPid)) ? entry.ownerPid : livePid
+    }
+
+    private nonisolated static func orderedAXWindows(of appElement: AXUIElement) throws -> [AXUIElement] {
+        var ordered: [AXUIElement] = []
+        var seen = Set<AXElementBox>()
+        func add(_ el: AXUIElement) {
+            if seen.insert(AXElementBox(el)).inserted { ordered.append(el) }
+        }
+        for attr in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
+            var ref: CFTypeRef?
+            let err = AXUIElementCopyAttributeValue(appElement, attr as CFString, &ref)
+            try checkAPIDisabled(err)
+            if err == .success, let ref, CFGetTypeID(ref) == AXUIElementGetTypeID() {
+                add(ref as! AXUIElement)
+            }
+        }
+        var listRef: CFTypeRef?
+        let listErr = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &listRef)
+        try checkAPIDisabled(listErr)
+        if listErr == .success, let list = listRef as? [AXUIElement] {
+            for win in list { add(win) }
+        }
+        return ordered
+    }
+
+    private nonisolated static func findAXWindow(
+        appPid: pid_t, appName: String, windowId: CGWindowID, element: AXUIElement?
+    ) -> AXElementBox? {
+        if let element {
+            var winRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(element, kAXWindowAttribute as CFString, &winRef) == .success,
+                let winRef, CFGetTypeID(winRef) == AXUIElementGetTypeID()
+            {
+                return AXElementBox(winRef as! AXUIElement)
+            }
+        }
+        let appElement = AXUIElementCreateApplication(appPid)
+        AXUIElementSetMessagingTimeout(appElement, 1.0)
+        let allWindows = fetchOnScreenWindows()
+        if let selected = try? primaryAXWindow(
+            of: appElement, hostPid: appPid, hostName: appName, requestedWindowId: windowId != 0 ? windowId : nil,
+            allWindows: allWindows)
+        {
+            return AXElementBox(selected.element)
+        }
+        return nil
+    }
+
+    private nonisolated static func findWindowMatchingTitle(
+        pid: pid_t, appName: String, needle: String, requestedWindowId: CGWindowID?
+    ) throws -> (windowId: CGWindowID, frame: CGRect)? {
+        let allWindows = fetchOnScreenWindows()
+        let matchingWindows = allWindows.filter { win in
+            win.pid == pid
+                || (isPowerboxProcess(win.pid)
+                    && powerboxBelongsToHost(pbWindow: win, allWindows: allWindows, hostPid: pid, hostName: appName))
+        }
+        for win in matchingWindows {
+            if let requestedWindowId, win.windowId != requestedWindowId { continue }
+            if win.title.lowercased().contains(needle) {
+                return (win.windowId, win.frame)
+            }
+        }
+        let appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElement, 1.5)
+        var candidates: [AXUIElement] = []
+        var seen = Set<AXElementBox>()
+        for win in try orderedAXWindows(of: appElement) {
+            for sheet in axSheets(of: win) where seen.insert(AXElementBox(sheet)).inserted {
+                candidates.append(sheet)
+            }
+            if seen.insert(AXElementBox(win)).inserted {
+                candidates.append(win)
+            }
+        }
+        for candidate in candidates {
+            let ownerPid = actualPid(of: candidate, fallback: pid)
+            if ownerPid != pid, pidRefusalReason(for: ownerPid) != nil { continue }
+            let wid = axWindowID(of: candidate) ?? 0
+            if let requestedWindowId, wid != requestedWindowId { continue }
+            if let title = axString(candidate, kAXTitleAttribute), title.lowercased().contains(needle) {
+                let frame =
+                    axFrame(of: candidate) ?? matchingWindows.first(where: { $0.windowId == wid })?.frame ?? .zero
+                return (wid, frame)
+            }
+        }
+        return nil
     }
 
     // MARK: AX Tree Collection (Off-Main-Thread)
@@ -1494,40 +3077,159 @@ actor CuaEngine {
         let windowId: CGWindowID
         let windowTitle: String
         let windowFrame: CGRect
+        let isSheet: Bool
+        let isRemoteSheet: Bool
+        let truncated: Bool
+        let omittedCount: Int
+        let triedEnhancedUI: Bool
         let elements: [SnapshotElementData]
     }
 
+    private struct PrimaryWindowSelection {
+        let element: AXUIElement
+        let isSheet: Bool
+        let isRemoteSheet: Bool
+        var fallbackWindowId: CGWindowID? = nil
+    }
+
+    private struct WalkState {
+        var visited = 0
+        var visitedElements = Set<AXElementBox>()
+        var results: [SnapshotElementData] = []
+        var alike: [String: Int] = [:]
+        var pidDeniedCache: [pid_t: Bool]
+        var pidPowerboxCache: [pid_t: Bool]
+        var truncated = false
+        var omittedCount = 0
+        var sawPowerbox = false
+        var firstPowerboxPid: pid_t?
+
+        mutating func isPidDenied(_ checkPid: pid_t, hostPid: pid_t) -> Bool {
+            guard checkPid > 0, checkPid != hostPid else { return false }
+            if let cached = pidDeniedCache[checkPid] { return cached }
+            let denied = CuaEngine.pidRefusalReason(for: checkPid) != nil
+            pidDeniedCache[checkPid] = denied
+            return denied
+        }
+
+        mutating func isPowerbox(_ checkPid: pid_t) -> Bool {
+            if let cached = pidPowerboxCache[checkPid] { return cached }
+            let value = CuaEngine.isPowerboxProcess(checkPid)
+            pidPowerboxCache[checkPid] = value
+            return value
+        }
+    }
+
     private nonisolated static func collectWindowSnapshot(
-        pid: pid_t, appName: String, bundleId: String, maxElements: Int, secureInputActive: Bool
+        pid: pid_t,
+        appName: String,
+        bundleId: String,
+        maxElements: Int,
+        secureInputActive: Bool,
+        requestedWindowId: CGWindowID?,
+        query: String?,
+        rootTarget: RefTarget?,
+        alreadyTriedEnhancedUI: Bool
     ) throws -> CollectedSnapshot {
         let appElement = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appElement, 2.0)
+
         // Enable manual accessibility for Chromium/Electron windows when supported.
-        var settable: DarwinBoolean = false
-        if AXUIElementIsAttributeSettable(appElement, "AXManualAccessibility" as CFString, &settable) == .success,
-            settable.boolValue
-        {
-            _ = AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        var manualSettable: DarwinBoolean = false
+        let manualCheck = AXUIElementIsAttributeSettable(
+            appElement, "AXManualAccessibility" as CFString, &manualSettable)
+        try checkAPIDisabled(manualCheck)
+        if manualCheck == .success, manualSettable.boolValue {
+            let setErr = AXUIElementSetAttributeValue(
+                appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+            try checkAPIDisabled(setErr)
         }
 
-        let windows = fetchOnScreenWindows().filter { $0.pid == pid }
-        let axWindow = primaryAXWindow(of: appElement)
-        let windowTitle =
-            (axWindow.flatMap { axString($0, kAXTitleAttribute) })
-            ?? windows.first?.title
-            ?? ""
+        let allWindows = fetchOnScreenWindows()
+        let allWindowsById = Dictionary(allWindows.map { ($0.windowId, $0) }, uniquingKeysWith: { a, _ in a })
+        let appWindows = allWindows.filter { $0.pid == pid }
 
-        let axFrame = axWindow.flatMap { axFrame(of: $0) }
-        let axWindowId = axWindow.flatMap { axWindowID(of: $0) }
-        let matchedCGWindow =
-            windows.first(where: { win in axWindowId.map { win.windowId == $0 } ?? false })
-            ?? windows.first
-        guard let windowId = axWindowId ?? matchedCGWindow?.windowId else {
-            throw CuaError.targetNotFound("No accessible window found for \(appName) (pid \(pid)).")
+        let walkRoot: AXUIElement?
+        let windowId: CGWindowID
+        let windowTitle: String
+        let windowFrame: CGRect
+        let isSheet: Bool
+        var isRemoteSheet: Bool
+
+        if let rootTarget {
+            let el = rootTarget.element.element
+            let ownerPid = actualPid(of: el, fallback: pid)
+            try validateOwnerPid(ownerPid, hostPid: pid)
+            var roleCheckRef: CFTypeRef?
+            let roleCheckErr = AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleCheckRef)
+            try checkAPIDisabled(roleCheckErr)
+            guard roleCheckErr == .success else {
+                throw CuaError.targetNotFound(
+                    "rootRef is no longer valid in \(appName). Run cua_snapshot first to refresh element refs.")
+            }
+            let elWinId = axWindowID(of: el)
+            if let elWinId, let winRec = allWindowsById[elWinId] {
+                try validateOwnerPid(winRec.pid, hostPid: pid)
+            }
+            walkRoot = el
+            windowId = rootTarget.windowId != 0 ? rootTarget.windowId : (elWinId ?? appWindows.first?.windowId ?? 0)
+            if let winRec = allWindowsById[windowId] {
+                try validateOwnerPid(winRec.pid, hostPid: pid)
+            }
+            windowTitle =
+                !rootTarget.windowTitle.isEmpty
+                ? rootTarget.windowTitle
+                : (allWindowsById[windowId]?.title ?? appWindows.first?.title ?? "")
+            windowFrame =
+                !rootTarget.windowFrame.isEmpty
+                ? rootTarget.windowFrame
+                : (allWindowsById[windowId]?.frame ?? axFrame(of: el) ?? .zero)
+            isSheet = rootTarget.isRemoteSheet
+            isRemoteSheet = rootTarget.isRemoteSheet || isPowerboxProcess(ownerPid)
+        } else {
+            let selection = try primaryAXWindow(
+                of: appElement, hostPid: pid, hostName: appName, requestedWindowId: requestedWindowId,
+                allWindows: allWindows)
+            if requestedWindowId != nil, selection == nil {
+                throw CuaError.targetNotFound(
+                    "Window \(requestedWindowId!) not found for \(appName) (pid \(pid)).")
+            }
+            if let selection {
+                let rootOwnerPid = actualPid(of: selection.element, fallback: pid)
+                try validateOwnerPid(rootOwnerPid, hostPid: pid)
+                if let wid = axWindowID(of: selection.element), let winRec = allWindowsById[wid] {
+                    try validateOwnerPid(winRec.pid, hostPid: pid)
+                }
+            }
+            walkRoot = selection?.element
+            let axWindowId = selection.flatMap { axWindowID(of: $0.element) ?? $0.fallbackWindowId }
+            let matchedCGWindow =
+                (requestedWindowId.flatMap { allWindowsById[$0] })
+                ?? (axWindowId.flatMap { allWindowsById[$0] })
+                ?? appWindows.first
+            guard let resolvedWindowId = requestedWindowId ?? axWindowId ?? matchedCGWindow?.windowId else {
+                throw CuaError.targetNotFound("No accessible window found for \(appName) (pid \(pid)).")
+            }
+            if let cgOwner = allWindowsById[resolvedWindowId]?.pid {
+                try validateOwnerPid(cgOwner, hostPid: pid)
+            }
+            windowId = resolvedWindowId
+            windowTitle =
+                (selection.flatMap { axString($0.element, kAXTitleAttribute) })
+                ?? matchedCGWindow?.title
+                ?? ""
+            windowFrame =
+                (selection.flatMap { axFrame(of: $0.element) })
+                ?? matchedCGWindow?.frame
+                ?? .zero
+            isSheet = selection?.isSheet ?? false
+            isRemoteSheet =
+                (selection?.isRemoteSheet ?? false)
+                || (allWindowsById[resolvedWindowId].map { isPowerboxProcess($0.pid) } ?? false)
         }
-        let windowFrame = axFrame ?? matchedCGWindow?.frame ?? .zero
 
-        if CuaDenyList.isTerminalApp(bundleId: bundleId) {
+        let isTerminal = CuaDenyList.isTerminalApp(bundleId: bundleId)
+        if isTerminal {
             if let refusal = CuaDenyList.terminalPromptRefusal(
                 windowTitle: windowTitle, textSample: nil, secureInputActive: secureInputActive)
             {
@@ -1535,15 +3237,79 @@ actor CuaEngine {
             }
         }
 
-        var collected: [SnapshotElementData] = []
-        var visited = 0
-        if let root = axWindow {
-            walkAX(
-                element: root, depth: 0, maxElements: maxElements, visited: &visited, results: &collected,
-                isTerminal: CuaDenyList.isTerminalApp(bundleId: bundleId), windowTitle: windowTitle)
+        let queryLower = query?.lowercased()
+        let hostIsPowerbox = isPowerboxProcess(pid)
+
+        func runWalk() throws -> WalkState {
+            var state = WalkState(pidDeniedCache: [pid: false], pidPowerboxCache: [pid: hostIsPowerbox])
+            if let root = walkRoot {
+                try walkAX(
+                    element: root, depth: 0, hostPid: pid, defaultWindowId: windowId,
+                    defaultWindowFrame: windowFrame, inRemoteSheet: isRemoteSheet, maxElements: maxElements,
+                    queryLower: queryLower, allWindowsById: allWindowsById, state: &state)
+            }
+            return state
         }
 
-        if CuaDenyList.isTerminalApp(bundleId: bundleId) {
+        var walkState = try runWalk()
+
+        // Orca's Electron/Chromium/Java fallback: only when an uninitialized full-window walk returned an empty or
+        // chrome-only tree (<= 3 elements) and we haven't already tried `AXEnhancedUserInterface` for this PID.
+        var triedEnhancedUI = alreadyTriedEnhancedUI
+        if walkRoot != nil, queryLower == nil, rootTarget == nil, walkState.results.count <= 3, !alreadyTriedEnhancedUI
+        {
+            triedEnhancedUI = true
+            var enhancedSettable: DarwinBoolean = false
+            let enhancedCheck = AXUIElementIsAttributeSettable(
+                appElement, "AXEnhancedUserInterface" as CFString, &enhancedSettable)
+            try checkAPIDisabled(enhancedCheck)
+            if enhancedCheck == .success, enhancedSettable.boolValue {
+                let setErr = AXUIElementSetAttributeValue(
+                    appElement, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+                try checkAPIDisabled(setErr)
+                if setErr == .success {
+                    walkState = try runWalk()
+                }
+            }
+        }
+
+        // If any walked element belonged to Powerbox (or a host-owned Powerbox CGWindow matches `windowFrame`,
+        // including standalone `NSOpenPanel` `AXStandardWindow`s), propagate `isRemoteSheet` across all elements so
+        // accessory/wrapper buttons escalate cleanly to foreground HID delivery.
+        var matchingPowerboxPid: pid_t? = walkState.firstPowerboxPid
+        if !isRemoteSheet {
+            if walkState.sawPowerbox {
+                isRemoteSheet = true
+            } else if !windowFrame.isEmpty,
+                let matchingPB = allWindows.first(where: { win in
+                    isPowerboxProcess(win.pid)
+                        && powerboxBelongsToHost(
+                            pbWindow: win, allWindows: allWindows, hostPid: pid, hostName: appName)
+                        && win.frame.intersects(windowFrame)
+                        && abs(win.frame.midX - windowFrame.midX) < 40
+                        && abs(win.frame.midY - windowFrame.midY) < 40
+                })
+            {
+                isRemoteSheet = true
+                matchingPowerboxPid = matchingPB.pid
+            }
+        } else if matchingPowerboxPid == nil,
+            let winRec = allWindowsById[windowId], isPowerboxProcess(winRec.pid)
+        {
+            matchingPowerboxPid = winRec.pid
+        }
+
+        var collected = walkState.results
+        if isRemoteSheet {
+            for idx in collected.indices {
+                collected[idx].isRemoteSheet = true
+                if collected[idx].ownerPid == pid, let pbPid = matchingPowerboxPid {
+                    collected[idx].ownerPid = pbPid
+                }
+            }
+        }
+
+        if isTerminal {
             if collected.contains(where: { $0.isSecure }) {
                 throw CuaError.deniedApp(
                     "Refused: Terminal/iTerm contains a secure password input protected by Poly's deny-list.")
@@ -1557,78 +3323,311 @@ actor CuaEngine {
         }
 
         return CollectedSnapshot(
-            windowId: windowId, windowTitle: windowTitle, windowFrame: windowFrame, elements: collected)
+            windowId: windowId,
+            windowTitle: windowTitle,
+            windowFrame: windowFrame,
+            isSheet: isSheet,
+            isRemoteSheet: isRemoteSheet,
+            truncated: walkState.truncated,
+            omittedCount: walkState.omittedCount,
+            triedEnhancedUI: triedEnhancedUI,
+            elements: collected)
     }
 
     private nonisolated static func walkAX(
         element: AXUIElement,
         depth: Int,
+        hostPid: pid_t,
+        defaultWindowId: CGWindowID,
+        defaultWindowFrame: CGRect,
+        inRemoteSheet: Bool,
         maxElements: Int,
-        visited: inout Int,
-        results: inout [SnapshotElementData],
-        isTerminal: Bool,
-        windowTitle: String
-    ) {
-        guard depth <= maxDepth, visited < maxVisitedNodes, results.count < maxElements else { return }
-        visited += 1
-
-        let role = axString(element, kAXRoleAttribute) ?? ""
-        let subrole = axString(element, kAXSubroleAttribute) ?? ""
-        let isSecure = role == "AXSecureTextField" || subrole == "AXSecureTextField"
-        let title =
-            cleanText(axString(element, kAXTitleAttribute))
-            ?? cleanText(axString(element, kAXDescriptionAttribute))
-            ?? ""
-        let rawValue = isSecure ? "[redacted]" : (cleanText(axValueString(element)) ?? "")
-        let placeholder = cleanText(axString(element, kAXPlaceholderValueAttribute)) ?? ""
-        let enabled = axBool(element, kAXEnabledAttribute) ?? true
-        let focused = axBool(element, kAXFocusedAttribute) ?? false
-        let frame = axFrame(of: element) ?? .zero
-
-        let hasGeometry = frame.width >= 2 && frame.height >= 2
-        let hasText = !title.isEmpty || !rawValue.isEmpty || !placeholder.isEmpty
-        if interactiveRoles.contains(role), hasGeometry, role != "AXStaticText" || hasText {
-            let key = "\(role)|\(subrole)|\(title.prefix(60))"
-            results.append(
-                SnapshotElementData(
-                    key: key, role: role, title: String(title.prefix(120)), value: String(rawValue.prefix(160)),
-                    placeholder: String(placeholder.prefix(80)), enabled: enabled, focused: focused, frame: frame,
-                    isSecure: isSecure, element: AXElementBox(element)))
-        }
-
-        // Compact controls with labels don't need redundant child text traversal.
-        if role == "AXButton" || role == "AXMenuItem" || role == "AXCheckBox" || role == "AXTab", !title.isEmpty {
+        queryLower: String?,
+        allWindowsById: [CGWindowID: WindowRecord],
+        state: inout WalkState
+    ) throws {
+        if depth > maxDepth {
+            state.truncated = true
             return
         }
+        if state.visited >= maxVisitedNodes {
+            state.truncated = true
+            return
+        }
+        let box = AXElementBox(element)
+        guard state.visitedElements.insert(box).inserted else { return }
 
+        // CRITICAL SECURITY CHECK: validate element & window owner PIDs against CuaDenyList BEFORE reading attributes.
+        var ownerPid = actualPid(of: element, fallback: hostPid)
+        if state.isPidDenied(ownerPid, hostPid: hostPid) { return }
+
+        let elemWindowId = axWindowID(of: element) ?? defaultWindowId
+        if let winOwnerPid = allWindowsById[elemWindowId]?.pid, winOwnerPid != hostPid {
+            if state.isPidDenied(winOwnerPid, hostPid: hostPid) { return }
+            if ownerPid == hostPid, state.isPowerbox(winOwnerPid) {
+                ownerPid = winOwnerPid
+            }
+        }
+
+        state.visited += 1
+
+        var roleRef: CFTypeRef?
+        let roleErr = AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRef)
+        try checkAPIDisabled(roleErr)
+        let role = (roleErr == .success ? roleRef as? String : nil) ?? ""
+
+        let isPowerbox = state.isPowerbox(ownerPid)
+        if isPowerbox {
+            state.sawPowerbox = true
+            if state.firstPowerboxPid == nil { state.firstPowerboxPid = ownerPid }
+        }
+        let isElementRemote = inRemoteSheet || isPowerbox || (ownerPid != hostPid)
+        let elemWindowFrame = allWindowsById[elemWindowId]?.frame ?? defaultWindowFrame
+
+        if interactiveRoles.contains(role) {
+            let atElementCap = state.results.count >= maxElements
+            let title =
+                cleanText(axString(element, kAXTitleAttribute))
+                ?? cleanText(axString(element, kAXDescriptionAttribute))
+                ?? ""
+            if let frame = axFrame(of: element), frame.width >= 2, frame.height >= 2 {
+                if atElementCap, queryLower == nil {
+                    if role != "AXStaticText" || !title.isEmpty || cleanText(axValueString(element)) != nil {
+                        state.truncated = true
+                        state.omittedCount += 1
+                    }
+                } else {
+                    let subrole = axString(element, kAXSubroleAttribute) ?? ""
+                    let isSecure = role == "AXSecureTextField" || subrole == "AXSecureTextField"
+                    let rawValue = isSecure ? "[redacted]" : (cleanText(axValueString(element)) ?? "")
+                    let placeholder = cleanText(axString(element, kAXPlaceholderValueAttribute)) ?? ""
+                    if role != "AXStaticText" || !title.isEmpty || !rawValue.isEmpty || !placeholder.isEmpty {
+                        let baseKey = "\(role)|\(subrole)|\(title.prefix(60))"
+                        let place = state.alike[baseKey, default: 0]
+                        state.alike[baseKey] = place + 1
+                        let stableKey = "\(baseKey)#\(place)"
+
+                        let matchesQuery: Bool
+                        if let queryLower {
+                            matchesQuery =
+                                role.lowercased().contains(queryLower)
+                                || title.lowercased().contains(queryLower)
+                                || rawValue.lowercased().contains(queryLower)
+                                || placeholder.lowercased().contains(queryLower)
+                        } else {
+                            matchesQuery = true
+                        }
+
+                        if matchesQuery {
+                            if !atElementCap {
+                                let enabled = axBool(element, kAXEnabledAttribute) ?? true
+                                let focused = axBool(element, kAXFocusedAttribute) ?? false
+                                state.results.append(
+                                    SnapshotElementData(
+                                        key: baseKey, stableKey: stableKey, role: role,
+                                        title: String(title.prefix(120)), value: String(rawValue.prefix(160)),
+                                        placeholder: String(placeholder.prefix(80)), enabled: enabled,
+                                        focused: focused, frame: frame, isSecure: isSecure, ownerPid: ownerPid,
+                                        elementWindowId: elemWindowId, elementWindowFrame: elemWindowFrame,
+                                        isRemoteSheet: isElementRemote, element: box))
+                            } else {
+                                state.truncated = true
+                                state.omittedCount += 1
+                            }
+                        }
+                    }
+                }
+            }
+            // Compact controls with labels don't need redundant child text traversal.
+            if role == "AXButton" || role == "AXMenuItem" || role == "AXCheckBox" || role == "AXTab", !title.isEmpty {
+                return
+            }
+        }
+
+        var nextChildren: [AXUIElement] = []
+        // Probe and walk attached sheets BEFORE regular children so nested sheets (e.g. Go to Folder inside
+        // NSOpenPanel) are never truncated behind long file lists.
+        if depth == 0 || role == "AXWindow" || role == "AXSheet" || role == "AXPopover" {
+            let sheets = axSheetsAttribute(of: element)
+            if !sheets.isEmpty {
+                nextChildren.append(contentsOf: sheets)
+            }
+        }
         var childrenRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenRef) == .success,
-            let children = childrenRef as? [AXUIElement]
-        else { return }
-        for child in children {
-            if results.count >= maxElements || visited >= maxVisitedNodes { break }
-            walkAX(
-                element: child, depth: depth + 1, maxElements: maxElements, visited: &visited, results: &results,
-                isTerminal: isTerminal, windowTitle: windowTitle)
+        let childrenErr = AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenRef)
+        try checkAPIDisabled(childrenErr)
+        if childrenErr == .success, let children = childrenRef as? [AXUIElement] {
+            nextChildren.append(contentsOf: children)
+        }
+
+        for child in nextChildren {
+            if state.visited >= maxVisitedNodes {
+                state.truncated = true
+                break
+            }
+            try walkAX(
+                element: child, depth: depth + 1, hostPid: hostPid, defaultWindowId: elemWindowId,
+                defaultWindowFrame: elemWindowFrame, inRemoteSheet: isElementRemote,
+                maxElements: maxElements, queryLower: queryLower, allWindowsById: allWindowsById, state: &state)
         }
     }
 
-    private nonisolated static func primaryAXWindow(of appElement: AXUIElement) -> AXUIElement? {
-        for attr in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
-            var ref: CFTypeRef?
-            if AXUIElementCopyAttributeValue(appElement, attr as CFString, &ref) == .success,
-                let ref, CFGetTypeID(ref) == AXUIElementGetTypeID()
-            {
-                return (ref as! AXUIElement)
+    private nonisolated static func axSheetsAttribute(of element: AXUIElement) -> [AXUIElement] {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, "AXSheets" as CFString, &ref) == .success,
+            let list = ref as? [AXUIElement]
+        else { return [] }
+        return list
+    }
+
+    private nonisolated static func axSheets(of window: AXUIElement) -> [AXUIElement] {
+        var out: [AXUIElement] = []
+        var seen = Set<AXElementBox>()
+        for sheet in axSheetsAttribute(of: window) where seen.insert(AXElementBox(sheet)).inserted {
+            out.append(sheet)
+        }
+        // Some apps (e.g. Chromium/Electron/AppKit panels) expose attached sheets as direct `AXSheet` children
+        // of the window rather than under `AXSheets`.
+        var childrenRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(window, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+            let children = childrenRef as? [AXUIElement]
+        {
+            for child in children where axString(child, kAXRoleAttribute) == kAXSheetRole {
+                if seen.insert(AXElementBox(child)).inserted {
+                    out.append(child)
+                }
             }
         }
-        var listRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &listRef) == .success,
-            let list = listRef as? [AXUIElement], let first = list.first
-        {
-            return first
+        return out
+    }
+
+    private nonisolated static func standalonePowerboxAXWindow(for winRec: WindowRecord) throws -> AXUIElement? {
+        try validatePidAllowed(winRec.pid)
+        let pbApp = AXUIElementCreateApplication(winRec.pid)
+        AXUIElementSetMessagingTimeout(pbApp, 2.0)
+        var pbListRef: CFTypeRef?
+        let pbErr = AXUIElementCopyAttributeValue(pbApp, kAXWindowsAttribute as CFString, &pbListRef)
+        try checkAPIDisabled(pbErr)
+        guard pbErr == .success, let pbList = pbListRef as? [AXUIElement] else { return nil }
+        return pbList.first(where: { axWindowID(of: $0) == winRec.windowId }) ?? pbList.first
+    }
+
+    private nonisolated static func primaryAXWindow(
+        of appElement: AXUIElement,
+        hostPid: pid_t,
+        hostName: String,
+        requestedWindowId: CGWindowID?,
+        allWindows: [WindowRecord]
+    ) throws -> PrimaryWindowSelection? {
+        let allWindowsById = Dictionary(allWindows.map { ($0.windowId, $0) }, uniquingKeysWith: { a, _ in a })
+
+        func classify(_ el: AXUIElement, forcedSheet: Bool = false) throws -> PrimaryWindowSelection {
+            let ownerPid = actualPid(of: el, fallback: hostPid)
+            try validateOwnerPid(ownerPid, hostPid: hostPid)
+            let wid = axWindowID(of: el)
+            let winOwnerPid = wid.flatMap { allWindowsById[$0]?.pid }
+            if let winOwnerPid {
+                try validateOwnerPid(winOwnerPid, hostPid: hostPid)
+            }
+            let role = axString(el, kAXRoleAttribute) ?? ""
+            let subrole = axString(el, kAXSubroleAttribute) ?? ""
+            let isSheet =
+                forcedSheet || role == "AXSheet" || subrole == "AXSheet" || subrole == "AXDialog"
+                || subrole == "AXSystemDialog"
+            let isRemote =
+                isPowerboxProcess(ownerPid)
+                || (winOwnerPid.map(isPowerboxProcess) ?? false)
+                || (ownerPid != hostPid)
+            return PrimaryWindowSelection(element: el, isSheet: isSheet, isRemoteSheet: isRemote)
         }
-        return nil
+
+        let orderedWindows = try orderedAXWindows(of: appElement)
+
+        if let requestedWindowId {
+            // Check attached sheets on every window first, then the windows themselves.
+            for win in orderedWindows {
+                for sheet in axSheets(of: win) {
+                    if axWindowID(of: sheet) == requestedWindowId {
+                        return try classify(sheet, forcedSheet: true)
+                    }
+                }
+            }
+            for win in orderedWindows {
+                if axWindowID(of: win) == requestedWindowId {
+                    return try classify(win)
+                }
+            }
+            // Fallback for host-owned standalone Powerbox windowIds discovered via `cua_apps`.
+            if let winRec = allWindowsById[requestedWindowId], isPowerboxProcess(winRec.pid) {
+                try validatePidAllowed(winRec.pid)
+                if powerboxBelongsToHost(
+                    pbWindow: winRec, allWindows: allWindows, hostPid: hostPid, hostName: hostName),
+                    let axWin = try standalonePowerboxAXWindow(for: winRec)
+                {
+                    return PrimaryWindowSelection(
+                        element: axWin, isSheet: true, isRemoteSheet: true, fallbackWindowId: winRec.windowId)
+                }
+            }
+            return nil
+        }
+
+        func firstHostPowerboxSelection() throws -> PrimaryWindowSelection? {
+            guard
+                let pbWin = allWindows.first(where: {
+                    isPowerboxProcess($0.pid)
+                        && powerboxBelongsToHost(
+                            pbWindow: $0, allWindows: allWindows, hostPid: hostPid, hostName: hostName)
+                }),
+                let axWin = try standalonePowerboxAXWindow(for: pbWin)
+            else { return nil }
+            return PrimaryWindowSelection(
+                element: axWin, isSheet: true, isRemoteSheet: true, fallbackWindowId: pbWin.windowId)
+        }
+
+        guard let primary = orderedWindows.first else {
+            // Windowless host app (e.g. TextEdit's launch Open dialog with 0 document windows).
+            return try firstHostPowerboxSelection()
+        }
+        // If the primary window has an active attached sheet, surface the topmost sheet immediately so modal file
+        // open/save/upload sheets are snapshotted cleanly instead of being buried under parent-window controls.
+        let sheets = axSheets(of: primary)
+        if let topmostSheet = sheets.last {
+            return try classify(topmostSheet, forcedSheet: true)
+        }
+        // Also surface a host-owned standalone Powerbox dialog positioned above `primary` (or when `primary`
+        // is not on-screen, e.g. minimized). When Powerbox provides an explicit host name (`powerboxHostName != nil`),
+        // accept immediately once `powerboxBelongsToHost` passes; only require `directlyAbovePrimary` when `nil`.
+        let primaryWid = axWindowID(of: primary)
+        let primaryIdx =
+            primaryWid.flatMap { wid in allWindows.firstIndex(where: { $0.windowId == wid }) }
+            ?? allWindows.firstIndex(where: { $0.pid == hostPid })
+        let dockLayer = Int(CGWindowLevelForKey(.dockWindow))
+        if let primaryIdx {
+            for pbIdx in 0..<primaryIdx {
+                let candidate = allWindows[pbIdx]
+                guard isPowerboxProcess(candidate.pid),
+                    powerboxBelongsToHost(
+                        pbWindow: candidate, allWindows: allWindows, hostPid: hostPid, hostName: hostName)
+                else { continue }
+                let acceptCandidate: Bool
+                if powerboxHostName(for: candidate.pid) != nil {
+                    acceptCandidate = true
+                } else {
+                    let lowerNonPB = allWindows[(pbIdx + 1)...].first {
+                        $0.layer < dockLayer && !isPowerboxProcess($0.pid)
+                    }
+                    acceptCandidate =
+                        primaryWid != nil ? (lowerNonPB?.windowId == primaryWid) : (lowerNonPB?.pid == hostPid)
+                }
+                if acceptCandidate, let axWin = try standalonePowerboxAXWindow(for: candidate) {
+                    return PrimaryWindowSelection(
+                        element: axWin, isSheet: true, isRemoteSheet: true, fallbackWindowId: candidate.windowId)
+                }
+            }
+        } else if let pbSelection = try firstHostPowerboxSelection() {
+            return pbSelection
+        }
+        return try classify(primary)
     }
 
     private nonisolated static func axWindowID(of element: AXUIElement) -> CGWindowID? {
@@ -1672,7 +3671,7 @@ actor CuaEngine {
         return false
     }
 
-    private nonisolated static func axString(_ element: AXUIElement, _ attribute: String) -> String? {
+    fileprivate nonisolated static func axString(_ element: AXUIElement, _ attribute: String) -> String? {
         var ref: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute as CFString, &ref) == .success else { return nil }
         return ref as? String
@@ -1694,7 +3693,7 @@ actor CuaEngine {
         return (ref as? NSNumber)?.boolValue
     }
 
-    private nonisolated static func axFrame(of element: AXUIElement) -> CGRect? {
+    fileprivate nonisolated static func axFrame(of element: AXUIElement) -> CGRect? {
         var posRef: CFTypeRef?
         var sizeRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posRef) == .success,
@@ -1722,6 +3721,15 @@ actor CuaEngine {
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             guard let scWindow = content.windows.first(where: { $0.windowID == windowId }) else { return nil }
+            if let owningApp = scWindow.owningApplication {
+                guard (try? validatePidAllowed(owningApp.processID)) != nil else { return nil }
+                if CuaDenyList.refusalReason(
+                    bundleId: owningApp.bundleIdentifier, name: owningApp.applicationName,
+                    pid: owningApp.processID) != nil
+                {
+                    return nil
+                }
+            }
             let filter = SCContentFilter(desktopIndependentWindow: scWindow)
             let config = SCStreamConfiguration()
             let sourceWidth = max(bounds.width, scWindow.frame.width, 1)
@@ -1778,28 +3786,44 @@ actor CuaEngine {
 
     // MARK: System Enumeration & Formatting
 
-    private static func fetchRegularApps() async -> [RunningAppInfo] {
+    private static func fetchRunningApps() async -> (regular: [RunningAppInfo], all: [RunningAppInfo]) {
         await MainActor.run {
-            NSWorkspace.shared.runningApplications
-                .filter { $0.activationPolicy == .regular }
-                .map { app in
-                    RunningAppInfo(
-                        pid: app.processIdentifier,
-                        bundleId: app.bundleIdentifier ?? "",
-                        name: app.localizedName ?? "App \(app.processIdentifier)",
-                        active: app.isActive,
-                        hidden: app.isHidden)
+            var regular: [RunningAppInfo] = []
+            var all: [RunningAppInfo] = []
+            for app in NSWorkspace.shared.runningApplications {
+                let isRegular = app.activationPolicy == .regular
+                let info = RunningAppInfo(
+                    pid: app.processIdentifier,
+                    bundleId: app.bundleIdentifier ?? "",
+                    name: app.localizedName ?? "App \(app.processIdentifier)",
+                    active: app.isActive,
+                    hidden: app.isHidden,
+                    isRegular: isRegular)
+                all.append(info)
+                if isRegular {
+                    regular.append(info)
                 }
+            }
+            return (regular, all)
         }
     }
 
-    private nonisolated static func fetchOnScreenWindows() -> [WindowRecord] {
+    private static func fetchRegularApps() async -> [RunningAppInfo] {
+        await fetchRunningApps().regular
+    }
+
+    fileprivate nonisolated static func fetchOnScreenWindows(maxLayer: Int = 25) -> [WindowRecord] {
         let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
         guard let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else { return [] }
+        let dockLayer = Int(CGWindowLevelForKey(.dockWindow))
         var out: [WindowRecord] = []
         for entry in list {
             let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
-            guard layer == 0 else { continue }
+            guard layer >= 0, layer <= maxLayer else { continue }
+            // Skip macOS Dock's full-screen transparent backdrop window at layer 20 and fully transparent overlays.
+            if layer == dockLayer, (entry[kCGWindowOwnerName as String] as? String) == "Dock" { continue }
+            let alpha = (entry[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+            guard alpha > 0.01 else { continue }
             guard let wid = (entry[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
                 let pid = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
                 let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
@@ -1807,7 +3831,7 @@ actor CuaEngine {
                 rect.width >= 20, rect.height >= 20
             else { continue }
             let title = (entry[kCGWindowName as String] as? String) ?? ""
-            out.append(WindowRecord(windowId: wid, pid: pid, title: title, frame: rect))
+            out.append(WindowRecord(windowId: wid, pid: pid, title: title, frame: rect, layer: layer))
         }
         return out
     }
@@ -1816,14 +3840,17 @@ actor CuaEngine {
     private nonisolated static func pressAX(_ element: AXUIElement) throws {
         AXUIElementSetMessagingTimeout(element, 2.0)
         var names: CFArray?
-        guard AXUIElementCopyActionNames(element, &names) == .success,
-            let list = names as? [String], list.contains(kAXPressAction as String)
-        else {
-            throw CuaError.actionFailed("This element offers no AXPress; click it instead.")
+        let namesErr = AXUIElementCopyActionNames(element, &names)
+        try checkAPIDisabled(namesErr)
+        guard namesErr == .success, let list = names as? [String], list.contains(kAXPressAction as String) else {
+            let detail = namesErr == .success ? "offers no AXPress" : "AXError \(namesErr.rawValue)"
+            throw CuaError.actionFailed("AXPress failed (\(detail)); try click or retry with foreground: true.")
         }
         let result = AXUIElementPerformAction(element, kAXPressAction as CFString)
+        try checkAPIDisabled(result)
         guard result == .success else {
-            throw CuaError.actionFailed("AXPress failed (AXError \(result.rawValue)).")
+            throw CuaError.actionFailed(
+                "AXPress failed (AXError \(result.rawValue)); try click or retry with foreground: true.")
         }
     }
 
@@ -1832,17 +3859,20 @@ actor CuaEngine {
     private nonisolated static func setAXValue(_ element: AXUIElement, _ text: String) throws {
         AXUIElementSetMessagingTimeout(element, 2.0)
         var settable: DarwinBoolean = false
-        guard AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &settable) == .success,
-            settable.boolValue
-        else {
+        let settableErr = AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &settable)
+        try checkAPIDisabled(settableErr)
+        guard settableErr == .success, settable.boolValue else {
             throw CuaError.actionFailed("This element's value cannot be set; type into it instead.")
         }
         var filename: CFTypeRef?
-        if AXUIElementCopyAttributeValue(element, "AXFilename" as CFString, &filename) == .success, filename != nil {
+        let filenameErr = AXUIElementCopyAttributeValue(element, "AXFilename" as CFString, &filename)
+        try checkAPIDisabled(filenameErr)
+        if filenameErr == .success, filename != nil {
             throw CuaError.actionFailed("A file name is not changed by setting its value; type into it instead.")
         }
         var current: CFTypeRef?
-        _ = AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &current)
+        let currentErr = AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &current)
+        try checkAPIDisabled(currentErr)
         let written: CFTypeRef
         if let current, CFGetTypeID(current) == CFBooleanGetTypeID() {
             switch text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
@@ -1859,6 +3889,7 @@ actor CuaEngine {
             written = text as CFString
         }
         let result = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, written)
+        try checkAPIDisabled(result)
         guard result == .success else {
             throw CuaError.actionFailed("Setting the value failed (AXError \(result.rawValue)).")
         }
@@ -1905,6 +3936,27 @@ actor CuaEngine {
         case "scroll":
             let dy = (params["deltaY"] as? NSNumber)?.intValue ?? -3
             return "Scroll \(dy > 0 ? "up" : "down") (\(abs(dy)))"
+        case "drag":
+            let fromDesc = refEntry.map { "\($0.ref)" } ?? "coordinates"
+            let toDesc = (params["toRef"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "coordinates"
+            return "Drag \(fromDesc) to \(toDesc)"
+        case "wait":
+            var parts: [String] = []
+            if let text = params["text"] as? String, !text.isEmpty { parts.append("\"\(text.prefix(40))\"") }
+            if let title = params["windowTitle"] as? String, !title.isEmpty {
+                parts.append("window \"\(title.prefix(40))\"")
+            }
+            if let refEntry {
+                if let enabled = params["enabled"] as? Bool {
+                    parts.append("\(refEntry.ref) \(enabled ? "enabled" : "disabled")")
+                } else {
+                    parts.append(refEntry.ref)
+                }
+            }
+            return parts.isEmpty ? "Wait" : "Wait for \(parts.joined(separator: ", "))"
+        case "launchApp":
+            let name = (params["appName"] as? String) ?? (params["bundleId"] as? String) ?? "app"
+            return "Launch \(name)"
         default:
             return action
         }

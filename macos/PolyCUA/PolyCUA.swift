@@ -95,10 +95,13 @@ final class Helper: NSObject, NSApplicationDelegate {
             return
         }
         self.host = host
+        let cuaEngine = host.engine
         if options.ask {
             CuaEngine.askForPermissions()
-            let engine = host.engine
-            Task { await engine.watchPermissions(screenAsked: true) }
+            Task { await cuaEngine.watchPermissions(screenAsked: true) }
+        }
+        if !AXIsProcessTrusted() {
+            Task { await cuaEngine.settleAccessibilityTrust() }
         }
     }
 

@@ -33,7 +33,7 @@ const baseNameOf = value => {
   const clean = barePath(value);
   return clean.slice(clean.lastIndexOf('/') + 1) || clean;
 };
-const AGENT_NAMES = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity' };
+const AGENT_NAMES = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity', opencode: 'OpenCode', kilo: 'Kilo' };
 const TERMINAL_AGENTS = new Set(['claude', 'codex', 'antigravity']);
 // Open in terminal: Claude Code's, Codex's and Antigravity's own resume, and any other agent's whose `AgentInfo.resume`
 // names its CLI's own resume command (the engine's `resume-command` answers from it).
@@ -1763,7 +1763,7 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
 // message, that it goes on as a session of its own, which its parent does not see.
 function boxWords(agent, live, takes) {
   if (agent === 'claude') return live ? 'A message waits until it finishes, then goes on in a session its chat does not see.' : 'A message goes on in a session of its own, which its chat does not see.';
-  if (agent === 'codex' && !takes) return live ? 'Codex does not take direct messages for this sub-agent.' : 'Codex takes a message for its sub-agent only while its thread is open.';
+  if (agent === 'codex' && !takes) return live ? 'Codex does not take direct messages for this sub-agent.' : 'Thread closed — open as a chat tab or in a terminal to continue it.';
   return '';
 }
 
@@ -1836,6 +1836,7 @@ export function mountSubagent(context, host) {
   let ownSummaryCount = 0;
   let sub = [];
   let closed = false;
+  let handedOff = false;
   const cards = createCards(subView);
   const ownRunning = () => Boolean(own) && ownLiveRunning;
   // Once an item disappears from the active background list it has ended and no longer offers Stop: keep its last ended
@@ -1847,7 +1848,9 @@ export function mountSubagent(context, host) {
     if (listed) return (last = { ...last, ...listed });
     const ended = (parentChat?.subagents || []).find(item => item.id === task.id);
     const state = ['done', 'failed', 'stopped'].includes(ended?.state) ? ended.state : ['done', 'failed', 'stopped'].includes(last.state) ? last.state : stopped.has(task.id) ? 'stopped' : 'done';
-    return { ...last, ...(ended || {}), state, stoppable: false, canMessage: false };
+    if (!ended && state === 'stopped' && last.state !== 'stopped') last = { ...last, state };
+    const canMessage = ended ? ended.canMessage === true : agentOf(last) === 'antigravity';
+    return { ...last, ...(ended || {}), state, stoppable: false, canMessage };
   };
   const live = () => ['running', 'waiting'].includes(current().state);
   const agentOf = now => now.agent || view.chat()?.turn?.agent || view.chat()?.last?.agent || null;
@@ -1902,6 +1905,16 @@ export function mountSubagent(context, host) {
       }
     } catch (error) { poly.ui.toast(error.message); }
   }
+  async function openAsChatTab() {
+    const now = current();
+    const agent = agentOf(now);
+    const folder = now.cwd || view.chat()?.cwd || '';
+    if (!folder) { poly.ui.toast('No folder for this sub-agent session.', { error: true }); return false; }
+    const connection = view.connection?.() || poly.state.project?.connection || null;
+    const pane = await openHistorySession(poly, { agent, id: task.id, folder, connection, title: subagentName(now) });
+    if (pane) poly.tabs.close(tabId, { forget: true });
+    return Boolean(pane);
+  }
   function drawHead() {
     const now = current();
     const agent = agentOf(now);
@@ -1925,15 +1938,18 @@ export function mountSubagent(context, host) {
     const back = button('session-parent', parentTitle, () => poly.openChat?.(chatId));
     back.title = `${AGENT_NAMES[agent] || view.agentName(agent)} sub-agent of ${parentTitle}: open the chat`;
     of.append('Sub-agent of ', back);
+    // The box where its CLI takes a message: Claude Code always, Codex/Antigravity while the sub-agent's thread takes one.
+    const takes = agent === 'claude' || ((agent === 'codex' || agent === 'antigravity') && now.canMessage === true);
     const tools = make('span', 'session-tools');
     if (live() && now.stoppable) tools.append(button('btn btn-small', stopped.has(now.id) ? 'Stopping…' : 'Stop', () => stopTask(now)));
+    if (((agent === 'opencode' || agent === 'kilo') || (agent === 'codex' && !takes)) && !live() && (now.cwd || view.chat()?.cwd)) {
+      tools.append(button('btn btn-small', 'Open as chat tab', () => { openAsChatTab(); }));
+    }
     if (agent === 'codex' || agent === 'antigravity') tools.append(button('btn btn-small', 'Open in terminal', openInTerminal));
     // Link to this session in SITREP when the Agents panel discovered one, opening in the user's browser.
     const page = poly.agents?.sitrepFor?.(now.id) || null;
     if (page) tools.append(button('btn btn-small', 'Open in SITREP', () => poly.open('browser', { url: page }).catch(error => poly.ui.toast(error.message))));
     head.replaceChildren(who, stateWord, of, tools);
-    // The box where its CLI takes a message: Claude Code always, Codex/Antigravity while the sub-agent's thread takes one.
-    const takes = agent === 'claude' || ((agent === 'codex' || agent === 'antigravity') && now.canMessage === true);
     if (takes && !composer) {
       composer = sessionBox(subView, {
         placeholder: `Message ${name}`, label: `Message ${name}`, agent,
@@ -1956,6 +1972,7 @@ export function mountSubagent(context, host) {
   // while it runs or while a turn of that session runs and Settings says so.
   async function message(text, items = [], upload = null, queue = false, flight = null) {
     if (agentOf(current()) !== 'claude') {
+      stopped.delete(task.id);
       const pictures = items.filter(item => typeof item.text !== 'string');
       const images = pictures.length && upload ? await upload(chatId) : [];
       const body = [text, ...items.filter(item => typeof item.text === 'string').map(item => item.text)].filter(Boolean).join('\n');
@@ -2045,8 +2062,8 @@ export function mountSubagent(context, host) {
     const { records: log, last: lastTurn } = asLog(records, { sub: task.id, agent, model: facts.model || null, effort: facts.effort || null, startedAt: now.startedAt || null, endedAt: now.endedAt || null, state: now.state });
     let turn = null;
     if (live()) {
-      // A Claude or Antigravity tool call with no result yet is the step under way, drawn as the chat draws its running step.
-      const open = log.findLast(record => record.type === 'step' && record.turn === lastTurn?.id && record.output === null && (agent === 'claude' || agent === 'antigravity'));
+      // A Claude, Antigravity, OpenCode, or Kilo tool call with no result yet is the step under way, drawn as the chat draws its running step.
+      const open = log.findLast(record => record.type === 'step' && record.turn === lastTurn?.id && record.output === null && (agent === 'claude' || agent === 'antigravity' || agent === 'opencode' || agent === 'kilo'));
       const kept = open ? log.filter(record => record !== open) : log;
       turn = { id: lastTurn?.id || `${task.id}:t1`, agent, model: facts.model || null, startedAt: lastTurn?.at || now.startedAt || new Date(changedAt).toISOString(),
         lastEventAt: new Date(changedAt).toISOString(), phase: null, text: null,
@@ -2082,6 +2099,15 @@ export function mountSubagent(context, host) {
       const key = JSON.stringify(records);
       if (key !== shown || live()) { shown = key; draw(records); }
     } catch (error) {
+      // When an OpenCode or Kilo parent process is no longer running, seamlessly open the child session as an
+      // interactive chat tab via History's native `session/load` path instead of showing a dead-end error.
+      const now = current();
+      const agent = agentOf(now);
+      if (!handedOff && !live() && error?.code === 'not-found' && shown === null
+        && (agent === 'opencode' || agent === 'kilo') && (now.cwd || view.chat()?.cwd)) {
+        handedOff = true;
+        if (await openAsChatTab()) return;
+      }
       // A failed read keeps what is on screen and says why under it, until a read succeeds; with nothing read yet,
       // its words alone.
       failure?.remove();

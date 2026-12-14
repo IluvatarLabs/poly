@@ -51,6 +51,8 @@ export interface WorktreeHost {
   runSetup: (entry: ChatEntry, script: string) => void;
   stopRun: (entry: ChatEntry, run: Run) => void;
   retire: (proc: Proc) => void;
+  hasOfflineWork: (chatId: string) => boolean;
+  stopOfflineWork: (chatId: string) => Promise<void>;
   emit: (event: EngineEvent) => void;
   touched: (entry: ChatEntry) => void;
   markSummaryPending: (entry: ChatEntry) => void;
@@ -112,14 +114,22 @@ export class WorktreeService {
 
   guardTerminals(terminals: Terminals): Terminals {
     const open = terminals.open.bind(terminals), write = terminals.write.bind(terminals), restart = terminals.restart.bind(terminals);
+    const restore = terminals.restore?.bind(terminals);
     terminals.open = (chat, options) => { this.checkCheckout(chat, options.cwd); return open(chat, options); };
     const check = (id: string) => {
       const terminal = terminals.info(id);
       this.checkCheckout(terminal.chat, terminal.cwd);
+      if (terminal.lastCwd) this.checkCheckout(terminal.chat, terminal.lastCwd);
       this.checkCheckout(terminal.chat);
     };
     terminals.write = (id, data) => { check(id); write(id, data); };
     terminals.restart = id => { check(id); return restart(id); };
+    if (restore) {
+      terminals.restore = chat => {
+        if (terminals.keptCount(chat) > 0) this.checkCheckout(chat);
+        return restore(chat);
+      };
+    }
     return terminals;
   }
 
@@ -358,7 +368,7 @@ export class WorktreeService {
       const ending = [...this.host.procs].filter(proc => ids.has(proc.chat));
       for (const proc of ending) this.host.retire(proc);
       const terminals = this.host.getTerminals();
-      await Promise.all([...ending.map(proc => proc.done), ...linked.map(entry => terminals.endFor(entry.id)),
+      await Promise.all([...ending.map(proc => proc.done), ...linked.map(entry => this.host.stopOfflineWork(entry.id)), ...linked.map(entry => terminals.endFor(entry.id)),
         ...[...ids].flatMap(key => [...this.writes.get(key) ?? []].map(write => write.catch(() => {})))]);
       if (linked.some(entry => entry.meta.pinned)) throw invalid('Unpin its chats to delete this worktree.');
       const stopped = await this.removeConfiguredReviewCheckout(item.top, id, 'delete');
@@ -374,7 +384,7 @@ export class WorktreeService {
   private reviewSharedProtection(top: string, except?: string): boolean {
     const terminals = this.host.getTerminals();
     return this.reviewLinked(top).some(entry => entry.id !== except && (entry.meta.pinned || entry.run !== null || this.host.summary(entry).waiting > 0
-      || this.writes.get(entry.id)?.size || [...this.host.procs].some(proc => proc.chat === entry.id && holdsWork(proc)) || terminals.list(entry.id).length > 0));
+      || this.writes.get(entry.id)?.size || [...this.host.procs].some(proc => proc.chat === entry.id && holdsWork(proc)) || this.host.hasOfflineWork(entry.id) || terminals.list(entry.id).length > 0));
   }
 
   private async removeReviewCheckout(top: string, id: string, reason: 'archive' | 'delete' | 'cleanup', worktree: Worktree | null): Promise<string | null> {
@@ -383,7 +393,7 @@ export class WorktreeService {
     const ids = new Set(this.reviewLinked(top).map(entry => entry.id));
     const ending = [...this.host.procs].filter(proc => ids.has(proc.chat));
     for (const proc of ending) this.host.retire(proc);
-    await Promise.all(ending.map(proc => proc.done));
+    await Promise.all([...ending.map(proc => proc.done), ...[...ids].map(chatId => this.host.stopOfflineWork(chatId))]);
     if (this.reviewSharedProtection(top, id)) return 'A linked chat still needs this worktree.';
     return this.removeConfiguredReviewCheckout(top, worktree?.owner || id, reason, this.host.entries.get(id)?.project);
   }
@@ -422,7 +432,7 @@ export class WorktreeService {
         const ending = [...this.host.procs].filter(proc => proc.chat === id);
         for (const proc of ending) this.host.retire(proc);
         const writing = [...this.writes.get(id) ?? []].map(write => write.catch(() => {}));
-        await Promise.all([...ending.map(proc => proc.done), terminals.endFor(id), ...writing]);
+        await Promise.all([...ending.map(proc => proc.done), this.host.stopOfflineWork(id), terminals.endFor(id), ...writing]);
       }
       if (shared) return null;
       return top !== null && isDirectory(top) ? this.removeReviewCheckout(top, id, reason, worktree) : null;
@@ -513,7 +523,7 @@ export class WorktreeService {
     if (!entry?.worktree) return Date.now() - item.born < NEWBORN_MS;
     const terminals = this.host.getTerminals();
     return entry.meta.pinned || entry.run !== null || this.host.summary(entry).waiting > 0
-      || [...this.host.procs].some(proc => proc.chat === id && holdsWork(proc)) || terminals.list(id).length > 0;
+      || [...this.host.procs].some(proc => proc.chat === id && holdsWork(proc)) || this.host.hasOfflineWork(id) || terminals.list(id).length > 0;
   }
 
   finishRemovals(): void {
@@ -650,7 +660,7 @@ export class WorktreeService {
     }
     const idle = [...this.host.procs].filter(item => item.chat === entry.id && !item.run);
     const remote = Boolean(entry.meta.remote?.on) && idle.some(proc => proc.agent === 'claude' && !proc.exiting);
-    if ((entry.run || remote || idle.some(proc => !proc.exiting && holdsWork(proc))) && options.stop !== true) {
+    if ((entry.run || remote || idle.some(proc => !proc.exiting && holdsWork(proc)) || this.host.hasOfflineWork(entry.id)) && options.stop !== true) {
       throw new PolyError('running', 'Moving this chat will stop any ongoing work.');
     }
     const run = entry.run;
@@ -667,6 +677,7 @@ export class WorktreeService {
     // Remote Control turns off with the process it lives in, as on archive (`stopWork`).
     if (entry.meta.remote?.on) this.host.setMeta(entry, { remote: { on: false, url: null, state: null } });
     for (const proc of ending) this.host.retire(proc);
+    await this.host.stopOfflineWork(entry.id);
     const isSide = Boolean(entry.meta.sideParent && !ofSession(entry));
     const destOwner = this.host.projects.owning.get(real) ?? this.host.projects.holderFor(expanded, real);
     const curOwner = entry.meta.projectId !== undefined ? null : this.host.projects.owning.get(entry.project);
@@ -807,7 +818,7 @@ export class WorktreeService {
       throw new PolyError('unavailable', 'This chat moved while its handoff was being prepared. Try again.');
     }
     if ([...this.host.entries.values()].some(other => other.id !== entry.id
-      && (other.run || this.writes.get(other.id)?.size) && checkout(this.host.cwd(other)))) {
+      && (other.run || this.host.hasOfflineWork(other.id) || this.writes.get(other.id)?.size) && checkout(this.host.cwd(other)))) {
       throw new PolyError('running', 'Another chat is working or writing in the source or destination checkout. Wait for it to finish or stop it before handing off.');
     }
     const terminals = this.host.getTerminals();
@@ -821,7 +832,7 @@ export class WorktreeService {
       if (entry.run) this.host.stopRun(entry, entry.run);
       const ending = [...this.host.procs].filter(proc => proc.chat === entry.id);
       for (const proc of ending) this.host.retire(proc);
-      await Promise.all([...ending.map(proc => proc.done), terminals.endFor(entry.id), ...[...this.writes.get(entry.id) ?? []].map(write => write.catch(() => {}))]);
+      await Promise.all([...ending.map(proc => proc.done), this.host.stopOfflineWork(entry.id), terminals.endFor(entry.id), ...[...this.writes.get(entry.id) ?? []].map(write => write.catch(() => {}))]);
       if (entry.run) throw new PolyError('running', 'Wait for the current response to finish before moving this chat');
       let worktree: Worktree | null = null;
       let refused: string[] = [];

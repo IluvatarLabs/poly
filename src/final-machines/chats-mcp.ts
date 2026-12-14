@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // The "Poly chats" MCP server (stdio), which a CLI runs only where the person switched it on for that CLI (Settings,
 // Agents), written into the CLI's own MCP settings by the CLI's own means (`chats.ts`). It lets the chat that runs it
-// list the other chats of the same Poly, read one, send one a message, and move itself to another folder of its project
-// (`move_chat`, made as its turn ends). It opens no port and starts no server: each
+// list the other chats of the same Poly, read one, send one a message, start a new worker chat (`start_chat`), and move
+// itself to another folder of its project (`move_chat`, made as its turn ends). It opens no port and starts no server: each
 // request is a file in the mailbox of Poly's data folder, which the engine reads, answers into a file beside it, and
 // deletes (`src/services/mailbox-service.ts`). Which mailbox, and which chat it speaks for, it knows from the
 // environment the engine gives the process of a chat whose CLI has it switched on (`POLY_MAILBOX`; `POLY_CHAT`, the
@@ -37,13 +37,13 @@ interface JsonRpcRequest { jsonrpc?: string; id?: string | number | null; method
 const TOOLS = [
   {
     name: 'list_chats',
-    description: 'Lists the chats open in Poly: each chat\'s id, title, agent, project, whether it is working now, and the chat a side chat belongs to. The chat you are in is marked "you".',
+    description: 'Lists the chats open in Poly across this machine and connected remote machines: each chat\'s id, title, agent, project, machine (when on another machine), whether it is working now, and the chat a side chat belongs to. The chat you are in is marked "you".',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
   {
     name: 'read_chat',
-    description: 'Reads the last messages of a Poly chat, as its person and its agent wrote them.',
+    description: 'Reads the last messages of a Poly chat on this machine or a connected remote machine, as its person and its agent wrote them.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -57,7 +57,7 @@ const TOOLS = [
   },
   {
     name: 'send_to_chat',
-    description: 'Sends a message to another Poly chat. Its agent gets it as a message from this chat: at once if it is idle, else when its current turn ends, or when its person sends it. Its person sees it in that chat. To answer a message from another chat, send to the chat id its first line names.',
+    description: 'Sends a message to another Poly chat on this machine or a connected remote machine. Its agent gets it as a message from this chat: at once if it is idle, else when its current turn ends, or when its person sends it. Its person sees it in that chat. To answer a message from another chat, send to the chat id its first line names.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -71,7 +71,7 @@ const TOOLS = [
   },
   {
     name: 'move_chat',
-    description: 'Moves this chat to another folder of its project, such as another worktree of its repository (make one first with git worktree add if you need a new one). The move is made when your current turn ends: your next turn goes on in that folder with this conversation, and the chat\'s files, changes and terminals follow it.',
+    description: 'Moves this chat to another folder of its project on this machine, such as another worktree of its repository (make one first with git worktree add if you need a new one). The move is made when your current turn ends: your next turn goes on in that folder with this conversation, and the chat\'s files, changes and terminals follow it.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -81,6 +81,23 @@ const TOOLS = [
       additionalProperties: false,
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: 'start_chat',
+    description: 'Starts a new worker chat in Poly under this chat\'s project and sends it an initial task. It runs with the CLI\'s own normal permissions (never auto-approved). By default (notify: true), this chat is notified when the worker finishes its turn or waits on the user.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: 'The initial task or prompt for the new chat.' },
+        agent: { type: 'string', description: 'Optional agent id to run (for example claude, codex, antigravity, opencode). Defaults to this chat\'s agent.' },
+        title: { type: 'string', description: 'Optional short title for the new chat.' },
+        folder: { type: 'string', description: 'Optional absolute path of a folder or worktree in this chat\'s project, if different from this chat\'s folder.' },
+        notify: { type: 'boolean', description: 'Whether to notify this chat when the worker finishes its turn or waits on the user (default true).' },
+      },
+      required: ['text'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
   },
 ];
 
@@ -106,7 +123,7 @@ async function ask(request: Record<string, unknown>): Promise<{ ok: boolean; tex
     try { fs.unlinkSync(part); } catch { /* not written */ }
     return { ok: false, text: `Poly's mailbox could not be written (${(error as Error).message}). Is Poly running?` };
   }
-  for (const until = Date.now() + ANSWER_MS; Date.now() < until;) {
+  for (const until = performance.now() + ANSWER_MS; performance.now() < until;) {
     let raw: string | null = null;
     try { raw = fs.readFileSync(answer, 'utf8'); } catch { /* not yet */ }
     if (raw !== null) {
@@ -133,6 +150,30 @@ async function call(name: string, args: Record<string, unknown>): Promise<Record
     const folder = typeof args.folder === 'string' ? args.folder.trim() : '';
     if (!folder) return text('Name the folder by its absolute path.', true);
     const answer = await ask({ op: 'move', folder });
+    return text(answer.text, !answer.ok);
+  }
+  if (name === 'start_chat') {
+    const words = typeof args.text === 'string' ? args.text : '';
+    if (!words.trim()) return text('Write the task for the new chat.', true);
+    if (words.length > MAILBOX_TEXT_LIMIT) {
+      return text(`The task is ${words.length.toLocaleString('en-US')} characters, over the ${MAILBOX_TEXT_LIMIT.toLocaleString('en-US')} a message may hold. Shorten it, or put the bulk in a file the new chat can read and send its path.`, true);
+    }
+    if (args.agent !== undefined && typeof args.agent !== 'string') return text('Name the agent by its id.', true);
+    if (args.title !== undefined && typeof args.title !== 'string') return text('Give the title as text.', true);
+    if (args.folder !== undefined && typeof args.folder !== 'string') return text('Name the folder by its absolute path.', true);
+    if (args.notify !== undefined && typeof args.notify !== 'boolean') return text('notify must be true or false.', true);
+    const agent = typeof args.agent === 'string' && args.agent.trim() ? args.agent.trim() : undefined;
+    const title = typeof args.title === 'string' && args.title.trim() ? args.title.trim() : undefined;
+    const folder = typeof args.folder === 'string' && args.folder.trim() ? args.folder.trim() : undefined;
+    const notify = typeof args.notify === 'boolean' ? args.notify : true;
+    const answer = await ask({
+      op: 'start',
+      text: words,
+      ...(agent !== undefined ? { agent } : {}),
+      ...(title !== undefined ? { title } : {}),
+      ...(folder !== undefined ? { folder } : {}),
+      notify,
+    });
     return text(answer.text, !answer.ok);
   }
   const chat = typeof args.chat === 'string' ? args.chat.trim() : '';

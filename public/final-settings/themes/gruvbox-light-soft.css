@@ -48,6 +48,8 @@
   --success: #12611c;
   --warning: #724c00;
   --danger: #a80a3b;
+  /* Syntax colours at >= 4.5:1 on --code-bg. */
+  --syntax-number: #00764d;
 }
 /* Increase contrast (Settings › Appearance, or the system's; `theme.js` sets `data-contrast`): the lines at 1.5:1 and 2:1. */
 :root:root[data-palette="gruvbox-light-soft"][data-contrast="more"] {

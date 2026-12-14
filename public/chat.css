@@ -384,6 +384,7 @@
   /* ---- Approval and question cards ---- */
   & .cards { display: flex; flex-direction: column; gap: 12px; }
   & .cards:empty { display: none; }
+  & .cards-shift-notice { padding: 6px 12px; border: 1px solid var(--border-strong); border-left: 3px solid var(--warn); border-radius: var(--radius-md); background: var(--surface-raised, var(--bg-raised)); color: var(--fg); font-size: var(--text-sm); line-height: 20px; }
   & .cards > .card:focus-visible { outline: none; }
   & .cards > .card { display: flex; flex-direction: column; gap: 8px; padding: 16px; border-color: var(--border-strong); background: var(--surface-raised, var(--bg-raised)); color: var(--fg); container-type: inline-size; }
   & .card-head { display: flex; align-items: center; gap: 8px; }
@@ -393,6 +394,7 @@
   /* What is to be done, as today's request output (`workbench.css:43`). */
   /* Render card code blocks unframed on their code background to avoid nested boxes. */
   & :is(.card-command, .card-diff, .card-full pre) { margin: 0; padding: 8px 12px; max-height: 300px; overflow: auto; border: 0; border-radius: var(--radius-md); background: var(--code-bg); color: var(--fg); font-family: var(--mono); font-size: var(--text-sm); line-height: 20px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  & .card-command:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
   /* Inline edit diff: added and removed rows tinted green/red, with hanging indents so wrapped lines align past "+ "/"− ". */
   & .card-diff { padding: 8px 0; }
   & .card-diff > .diff-row { display: block; padding: 0 12px 0 calc(12px + 2ch); text-indent: -2ch; }
@@ -418,8 +420,26 @@
   & .card-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
   & .key-hint { font-family: var(--font); font-size: var(--text-xs); color: var(--fg-muted); }
   & .question { display: flex; flex-direction: column; gap: 4px; margin: 0; padding: 0; border: 0; }
-  /* Question text underneath the card heading. */
+  & .question.question-unanswered { padding: 8px; margin: -4px -8px 0; border-radius: var(--radius-md); box-shadow: inset 0 0 0 1px var(--danger); }
+  /* Question text underneath the card heading, supporting safe client-side Markdown and collapsible detail sections. */
   & .question-text { padding: 0 0 4px; font-size: var(--text-reading); line-height: var(--reading-line-close); color: var(--fg); white-space: pre-wrap; overflow-wrap: anywhere; }
+  & .question-body { display: flex; flex-direction: column; gap: 6px; white-space: normal; }
+  & .question-p { margin: 0; }
+  & .question-heading { margin: 4px 0 0; font-size: var(--text-reading); line-height: var(--reading-line-close); font-weight: 600; color: var(--fg-strong); }
+  & .question-list { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 2px; }
+  & .question-text code { padding: 0 4px; border-radius: var(--radius-xs); background: var(--code-inline-bg); font-family: var(--mono); font-size: var(--code-size); }
+  & .question-code { margin: 2px 0; padding: 8px 12px; max-height: 220px; overflow: auto; border-radius: var(--radius-md); background: var(--code-bg); color: var(--fg); font-family: var(--mono); font-size: var(--code-size); line-height: 20px; white-space: pre; }
+  & .question-code code { padding: 0; background: none; font-size: inherit; }
+  & .question-code:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+  & .question-rec { display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; border-radius: var(--radius-md); background: color-mix(in srgb, var(--accent) 8%, transparent); }
+  & .question-rec-title { margin: 0; font-size: var(--text-sm); font-weight: 600; color: var(--fg-strong); }
+  & .question-section { border: 1px solid var(--border); border-radius: var(--radius-md); padding: 4px 10px; }
+  & .question-section > summary { font-size: var(--text-sm); font-weight: 500; color: var(--fg-muted); cursor: pointer; }
+  & .question-section > summary:hover { color: var(--fg); }
+  & .question-section-body { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; padding-bottom: 4px; font-size: var(--text-sm); line-height: 20px; }
+  & .question-validation { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; border-radius: var(--radius-md); background: color-mix(in srgb, var(--danger) 10%, transparent); color: var(--danger); font-size: var(--text-sm); line-height: 20px; }
+  & .question-validation[hidden] { display: none; }
+  & .question-validation-msg { flex: 1 1 auto; min-width: 0; }
   & .question-hint { margin: 0; font-size: var(--text-sm); color: var(--fg-muted); }
   /* Question tabs and options, as today's (`questions.css:34-50`). */
   & .question-tabs { display: flex; gap: 4px; overflow-x: auto; }
@@ -427,6 +447,7 @@
   & .question-tab:hover { background: var(--hover); color: var(--fg); }
   & .question-tab[aria-selected="true"] { background: var(--list-active); color: var(--fg-strong); font-weight: 500; }
   & .question-tab.answered::after { content: '✓'; margin-left: 4px; color: var(--success); }
+  & .question-tab.unanswered { border-color: var(--danger); color: var(--danger); }
   & .question-option input { accent-color: var(--accent); }
   & .question-option { display: flex; align-items: center; gap: 8px; min-height: 28px; padding: 4px 8px; border-radius: var(--radius-lg); font-size: var(--text-base); }
   & .question-option:hover { background: var(--hover); }
@@ -504,7 +525,9 @@
   & .composer-attachments { display: flex; flex-wrap: wrap; gap: 8px; padding: 4px 4px 0; }
   /* Attached image thumbnail tile (64 px). */
   & .attachment { position: relative; width: 64px; height: 64px; }
-  & .attachment img { width: 64px; height: 64px; object-fit: cover; border-radius: var(--radius-md); border: 1px solid var(--border); }
+  & .attachment img { width: 64px; height: 64px; object-fit: cover; border-radius: var(--radius-md); border: 1px solid var(--border); cursor: pointer; }
+  & .attachment img:hover { border-color: var(--border-strong); }
+  & .attachment img:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
   & .attachment-name { display: block; width: 64px; height: 64px; padding: 4px; overflow: hidden; border-radius: var(--radius-md); background: var(--chip-bg); color: var(--fg); font-size: var(--text-sm); line-height: 16px; overflow-wrap: anywhere; }
   & .attachment-remove { position: absolute; top: -8px; right: -8px; width: 20px; height: 20px; padding: 0; border-radius: 9999px; border: 1px solid var(--border-strong); background: var(--bg-raised); color: var(--fg-muted); display: grid; place-items: center; }
   & .attachment-remove::after { content: ''; position: absolute; inset: -5px; border-radius: 9999px; }
@@ -888,3 +911,8 @@
   & .prompt-search-chat { flex: 0 1 auto; max-width: 40%; font-size: var(--text-sm); text-align: end; }
 }
 :root[data-theme="light"] :where(.conversation, .composer-place) { --shell: #ff0087; }
+
+/* Click-to-preview draft image dialog (`composer.js` `drawAttachments`), mounted directly on `document.body`. */
+.attachment-preview { display: flex; flex-direction: column; align-items: center; gap: var(--space-2); min-height: 0; }
+.attachment-preview-img { display: block; max-width: 100%; max-height: min(60vh, 520px); object-fit: contain; border-radius: var(--radius-md); background: var(--code-bg); }
+.attachment-preview-meta { margin: 0; align-self: flex-start; color: var(--fg-muted); font-size: var(--text-sm); line-height: 20px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }

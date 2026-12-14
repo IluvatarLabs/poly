@@ -8,7 +8,7 @@
 // side-chat sessions show immediately); and when SITREP is enabled, each session's and sub-agent's dashboard link,
 // opened in the user's browser with their own sign-in (`GET /api/chats/:id/sitrep`).
 const enc = encodeURIComponent;
-const AGENT_NAMES = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity' };
+const AGENT_NAMES = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity', opencode: 'OpenCode', kilo: 'Kilo' };
 const agentName = id => AGENT_NAMES[id] || (id ? id[0].toUpperCase() + id.slice(1) : 'Agent');
 const LIVE = new Set(['running', 'waiting']);
 const STATE = { waiting: 'Needs you' };
@@ -124,7 +124,7 @@ export function agents(poly, host) {
       const members = commands.filter(task => (task.sub || null) === sub);
       groups.push({ label: sub ? `Stop background terminals of ${nameOf(live.find(task => task.id === sub) || { title: 'the sub-agent' })}` : 'Stop background terminals', run: () => stopAll(sub ? { sub } : {}, members), members });
     }
-    for (const agent of ['codex', 'claude']) {
+    for (const agent of ['codex', 'claude', 'opencode', 'kilo']) {
       const agents = live.filter(task => task.kind === 'agent' && task.agent === agent && !stopped.has(task.id));
       if (agents.length > 1) groups.push({ label: 'Stop all sub-agents', run: () => stopAll({ agents: true, agent }, agents), members: agents });
     }

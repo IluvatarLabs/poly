@@ -20,29 +20,41 @@ enum CuaMcp {
            "description": "List running macOS apps and their windows that computer use may act on (password and security apps are left out).",
            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}},
           {"name": "cua_snapshot",
-           "description": "Read an app's window as a compact accessibility tree: one line per control with an @eN ref that stays the same across snapshots while the control does.",
+           "description": "Read an app's window as a compact accessibility tree: one line per control with an @eN ref that stays the same across snapshots while the control does. Attached sheets and dialogs (including file open/save panels) are included automatically.",
            "inputSchema": {"type": "object", "properties": {
              "pid": {"type": "integer", "description": "The app's process ID (from cua_apps)."},
              "bundleId": {"type": "string", "description": "The app's bundle ID, e.g. com.apple.finder."},
+             "windowId": {"type": "integer", "description": "Specific window ID (from cua_apps) to snapshot instead of the focused window."},
+             "query": {"type": "string", "description": "Case-insensitive substring filter on control role, title, value, or placeholder."},
+             "rootRef": {"type": "string", "description": "A ref from a previous cua_snapshot (e.g. @e12) to scope the tree walk to that subtree."},
              "includeScreenshot": {"type": "boolean", "description": "Also return a scaled JPEG of the window (default false)."},
              "boxes": {"type": "boolean", "description": "Add each control's (x,y wxh) in screen points, for actions at coordinates (default false)."},
              "maxElements": {"type": "integer", "description": "Most controls to list (20-500, default 250)."}},
              "additionalProperties": false}},
           {"name": "cua_act",
-           "description": "Act on a macOS app in the background, without taking the pointer or focus. On a ref, prefer press (the control's own AXPress) and setValue (sets a field's value). Shortcuts that quit an app, log out, lock the screen, open Force Quit or empty the Trash are refused.",
+           "description": "Act on a macOS app in the background by default, without taking the pointer or focus. On a ref, prefer press (AXPress) and setValue (sets a field's value). Set foreground: true if a dialog or webview ignores background input (macOS file open/save panels automatically use foreground delivery when needed, then restore pointer and focus). Shortcuts that quit an app, log out, lock the screen, open Force Quit or empty the Trash are refused.",
            "inputSchema": {"type": "object", "required": ["action"], "properties": {
              "pid": {"type": "integer", "description": "The app's process ID."},
              "bundleId": {"type": "string", "description": "The app's bundle ID."},
-             "action": {"type": "string", "enum": ["click", "doubleClick", "rightClick", "press", "setValue", "type", "key", "scroll"]},
+             "windowId": {"type": "integer", "description": "Specific window ID to target when acting without a ref."},
+             "action": {"type": "string", "enum": ["click", "doubleClick", "rightClick", "press", "setValue", "type", "key", "scroll", "drag", "wait", "launchApp"]},
              "ref": {"type": "string", "description": "A ref from cua_snapshot, e.g. @e1; press and setValue need one."},
              "x": {"type": "number", "description": "Screen X in points, without a ref."},
              "y": {"type": "number", "description": "Screen Y in points, without a ref."},
+             "toRef": {"type": "string", "description": "Destination ref from cua_snapshot for drag."},
+             "toX": {"type": "number", "description": "Destination screen X in points for drag."},
+             "toY": {"type": "number", "description": "Destination screen Y in points for drag."},
              "value": {"type": "string", "description": "The value for setValue."},
-             "text": {"type": "string", "description": "The text for type."},
+             "text": {"type": "string", "description": "Text for type, or substring to wait for in wait."},
              "key": {"type": "string", "description": "The key for key: return, tab, escape, space, delete, arrows, a-z, 0-9, f1-f12."},
              "modifiers": {"type": "array", "items": {"type": "string"}, "description": "Modifiers for key: command, shift, option, control."},
              "deltaY": {"type": "integer", "description": "Lines to scroll; negative scrolls down."},
-             "deltaX": {"type": "integer", "description": "Lines to scroll sideways."}},
+             "deltaX": {"type": "integer", "description": "Lines to scroll sideways."},
+             "foreground": {"type": "boolean", "description": "Briefly activate the target window and send foreground HID input, then restore pointer and prior focus (default false; auto-enabled for macOS file dialogs)."},
+             "timeoutMs": {"type": "integer", "description": "Maximum wait time in milliseconds for wait (100-30000, default 5000)."},
+             "windowTitle": {"type": "string", "description": "Window title substring to wait for in wait."},
+             "enabled": {"type": "boolean", "description": "For wait with ref, wait until that control's enabled state matches this boolean."},
+             "appName": {"type": "string", "description": "Application name (e.g. TextEdit) for launchApp when bundleId is not given."}},
              "additionalProperties": false}},
           {"name": "cua_status",
            "description": "Computer use's state (active, paused, taken over, stopped) and its Accessibility and Screen Recording permissions.",
@@ -128,7 +140,14 @@ enum CuaMcp {
                 }
                 return ["content": content]
             case "cua_act":
-                return text(compact(try call("act", arguments, timeout: 15)))
+                let timeout: Int
+                if (arguments["action"] as? String) == "wait" {
+                    let requestedMs = (arguments["timeoutMs"] as? NSNumber)?.intValue ?? 5000
+                    timeout = max(15, min(35, Int(ceil(Double(requestedMs) / 1000.0)) + 5))
+                } else {
+                    timeout = 15
+                }
+                return text(compact(try call("act", arguments, timeout: timeout)))
             default:
                 return ["isError": true, "content": [["type": "text", "text": "Unknown tool: \(name)"]]]
             }

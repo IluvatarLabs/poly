@@ -265,7 +265,7 @@
 /* A chat row's line 1 is one box (`.chat-main`) that never wraps: its title gives way first, never its end. */
 #sidebar .chat-main { display: flex; align-items: center; gap: var(--space-2); flex: 1 1 auto; min-width: 0; }
 #sidebar :is(.chat-row, .chat-main, .hist-row, .row-main, .machine-line) > .row-gap { flex: 1 1 0; min-width: 0; }
-#sidebar :is(.chat-row, .chat-main, .hist-row) > :is(.chat-pr, .row-tools, .row-end) { margin-left: 0; }
+#sidebar :is(.chat-row, .chat-main, .hist-row) > :is(.chat-pr, .chat-plan-count, .row-tools, .row-end) { margin-left: 0; }
 #sidebar .side-row:is(:hover, :focus-visible, :has(:focus-visible), :has([aria-expanded="true"])) > .row-end,
 #sidebar .chat-row:is(:hover, :focus-visible, :has(:focus-visible), :has([aria-expanded="true"])) > .chat-main > .row-end { display: flex; }
 #sidebar .chat-main > .row-end:empty,
@@ -363,6 +363,10 @@
 #sidebar .project .worktree-group .chat-row { padding-left: calc(var(--nest) * 2 + var(--space-6) + var(--space-2)); }
 #sidebar .project .worktree-group .chat-row .chat-mark { left: calc(var(--nest) * 2 + var(--space-2)); }
 #sidebar .project .worktree-group .show-more { padding-left: calc(var(--nest) * 2 + var(--space-6) + var(--space-2)); }
+/* Compact task-list progress at a single-line row's end (`2/5` in tabular numerals, icon + count, no box). */
+#sidebar .chat-plan-count { display: inline-flex; align-items: center; gap: 3px; flex: none; color: var(--fg-muted); font-size: var(--text-xs); line-height: 16px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+#sidebar .chat-plan-count .icon { flex: none; width: 12px; height: 12px; }
+#sidebar .chat-plan-line { font-variant-numeric: tabular-nums; }
 /* A chat's pull request number at the row's end before its state or age, coloured by check status while open (matching
    `workbench.css`), or in metadata colour when draft, merged or closed. */
 #sidebar .chat-pr { flex: none; color: var(--fg-muted); font-size: var(--text-xs); line-height: 16px; white-space: nowrap; font-variant-numeric: tabular-nums; }
