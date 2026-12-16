@@ -17,14 +17,16 @@ Open Settings anytime with `⌘,` (**Poly › Settings…**). Use the search fie
 
 ## Configuring agents, permissions & plan approvals
 
-Every agent setting in Poly maps to the CLI's own native configuration:
+Poly uses the same agent defaults, model visibility, custom agents and takeover order on your Mac and SSH machines. Changes apply to disconnected machines when they reconnect. Existing chats keep their selections.
+
+**Credentials belong to each machine.** In **Agents** or **Providers**, choose the machine where the CLI runs before signing in or changing a key. If a model needs a provider on that machine, use **Set up…** there. Changing the default model leaves your keys in place. Native permissions, sub-agent defaults and CLI configuration files stay on the selected machine.
 
 - **New chats start with:** choose the default **Agent, model and effort**, plus each installed first-class CLI's native starting permission mode (**Claude permissions**, **Codex permissions**, **Antigravity permissions**). Changing a starting permission writes directly to that CLI's own config file (`~/.claude/settings.json`, `~/.codex/config.toml`, or `~/.gemini/antigravity-cli/settings.json`).
 - **Native permissions & Full access:** each CLI shows its own native permission modes and `⇧Tab` cycle in the composer. **Full access** (Claude's **Bypass permissions**, Codex's **Full Access**, Antigravity's **Full access**, and supported ACP agents including OpenCode and Kilo when not in Plan or Ask mode) is listed directly in the composer permissions menu and asks for a one-time confirmation the first time you turn it on, after which `⇧Tab` can also cycle into it.
 - **Plan approvals:** plan approval cards present each CLI's own choices with number-key shortcuts — including Codex's **Yes, clear context and implement** option to start implementing a plan in a fresh thread.
 - **Per-agent controls:**
   - **Program (`Change…`):** override the binary path if a CLI is installed outside your login shell's `PATH`, or revert with **Use the one found**.
-  - **Show in the model menu / `Manage models…`:** hide whole agents or untick individual models you do not use. For OpenCode, **Manage models…** toggles models directly in OpenCode's own configuration.
+  - **Show in the model menu / `Manage models…`:** hide whole agents or untick individual models you do not use. For OpenCode 2.x the same action also changes OpenCode’s own configuration on the selected machine.
   - **Default model & effort:** fallback model and effort used for new chats, switches, and takeovers.
   - **Sub-agent default:** set native default model and effort for Claude Code and Codex sub-agents.
   - **Configuration (`Edit config`):** open the CLI's own config file in Poly (or reveal it in Finder).

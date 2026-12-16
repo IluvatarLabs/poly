@@ -588,12 +588,9 @@ export function review(poly, kit) {
     }
     return null;
   }
-  function lastTurnFiles() {
-    const records = poly.state.chat && poly.state.chat.id === poly.state.chatId ? poly.state.records || [] : [];
-    let turn = null;
-    for (let index = records.length - 1; index >= 0 && !turn; index -= 1) {
-      if (records[index].type === 'turn' && records[index].cause !== 'import') turn = records[index].turn;
-    }
+  const turnHeader = record => record.type === 'turn' && record.cause !== 'import';
+  function lastTurnFiles(records) {
+    const turn = records.findLast(turnHeader)?.turn;
     if (!turn) return null;
     const files = new Map();
     const trees = [];
@@ -614,8 +611,59 @@ export function review(poly, kit) {
     }
     return [...files.values()];
   }
-  function renderLastTurn(repo) {
-    const all = lastTurnFiles();
+  // A long turn's header, edits and Git snapshots need not fit together in the live tail. Ask the log index for just
+  // those fields, once per change, while this view is open. A busy older remote still offers paged reads by seq.
+  let lastRead = null;
+  async function readTurn(chat, request, tail) {
+    const path = `/api/chats/${encodeURIComponent(chat.id)}?window=1`;
+    try {
+      const rows = [];
+      if (chat.changesSeq != null) {
+        let after = 0;
+        for (;;) {
+          const page = await poly.get(`${path}&changes=last&after=${after}`);
+          if (lastRead !== request) return;
+          rows.push(...page.records);
+          if (!page.more) break;
+          const next = page.records.at(-1)?.seq;
+          if (!(next > after)) throw new Error('Could not read the next page of changes.');
+          after = next;
+        }
+      } else {
+        let before = tail.at(-1).seq + 1;
+        for (;;) {
+          const page = await poly.get(`${path}&before=${before}`);
+          if (lastRead !== request) return;
+          const selected = page.records.filter(record => turnHeader(record) || record.turnFiles || record.kind === 'file-change');
+          rows.unshift(...selected.map(({ type, turn, kind, turnFiles, files }) => ({ type, turn, kind, turnFiles,
+            files: files?.map(({ path, to, kind, added, removed }) => ({ path, to, kind, added, removed })) })));
+          if (!page.more || selected.some(turnHeader)) break;
+          const next = page.records[0]?.seq;
+          if (!next || next >= before) throw new Error('Could not read the previous page of changes.');
+          before = next;
+        }
+      }
+      request.records = rows;
+    } catch (error) { request.error = error.message; }
+    if (lastRead === request && view === 'last' && poly.state.chatId === chat.id) render();
+  }
+  function renderLastTurn() {
+    const { chat, chatId, more } = poly.state;
+    let records = chat && chat.id === chatId ? poly.state.records || [] : [];
+    if (more && records.length && chat.changesSeq !== 0 && !records.some(turnHeader)) {
+      const key = `${chat.id}:${chat.changesSeq ?? chat.lastSeq}`;
+      if (lastRead?.key !== key && visible) {
+        lastRead = { key };
+        void readTurn(chat, lastRead, records);
+      }
+      if (lastRead?.key !== key || !lastRead.records) {
+        if (lastRead?.key === key && lastRead.error) body.replaceChildren(line(lastRead.error), button('Retry', 'btn', () => { lastRead = null; render(); }));
+        else body.replaceChildren(line('Loading…'));
+        return;
+      }
+      records = lastRead.records;
+    } else lastRead = null;
+    const all = lastTurnFiles(records);
     const files = all && (allLastRepositories ? all : all.filter(file => (file.folder || home.scope()?.folder) === folder()));
     if (!files) { body.replaceChildren(line('No turn yet')); return; }
     if (!files.length) { body.replaceChildren(line('The last turn changed no files')); return; }
@@ -1232,7 +1280,7 @@ export function review(poly, kit) {
     if (action === 'revert') kit.emit('disk');
   }
   // Match review findings from the chat's last review (`ChatState.review`) to this file by absolute path.
-  const reviewTarget = () => poly.state.records?.find(record => record.type === 'turn' && record.turn === poly.state.chat?.review?.turn)?.review;
+  const reviewTarget = () => poly.state.chat?.review?.target ?? poly.state.records?.find(record => record.type === 'turn' && record.turn === poly.state.chat?.review?.turn)?.review;
   function findingsOf(tab, path) {
     const chat = poly.state.chat;
     if (!path || !chat || chat.id !== poly.state.chatId || tab.scope.param[0] !== 'chatId' || tab.scope.param[1] !== chat.id) return [];
@@ -1506,7 +1554,7 @@ export function review(poly, kit) {
     if (scope && poly.state.chat && poly.state.chat.id === poly.state.chatId) chatFolders.set(poly.state.chatId, home.scope().folder);
     const loaded = poly.state.chat && poly.state.chat.id === poly.state.chatId ? poly.state.chat.id : null;
     // File rewind or redo (`rewind`, `rewind-undo` records) modifies working-tree files like Undo: refresh Git.
-    const patch = loaded ? (poly.state.records || []).findLast(record => (record.type === 'meta' && record.turnPatch) || record.type === 'rewind' || record.type === 'rewind-undo')?.seq || 0 : 0;
+    const patch = loaded ? poly.state.chat.patchSeq ?? poly.state.records?.findLast(record => record.turnPatch || record.type === 'rewind' || record.type === 'rewind-undo')?.seq ?? 0 : 0;
     const undone = Boolean(loaded) && patched.chat === loaded && patch > patched.seq;
     patched = { chat: loaded, seq: patch };
     if (undone) changed();

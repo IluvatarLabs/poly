@@ -645,7 +645,9 @@ export function createComposer(view) {
     picked = false;
     const start = saved ? null : settingsForHost(view.connection())?.start || null;
     const named = saved?.agent || start?.agent || settingsForHost(view.connection())?.order?.[0] || 'claude';
-    const agent = saved ? named : installedHere(named);
+    // A shared default can be installed on only one machine. Never silently send a new chat to a different
+    // harness. Preserve first-run discovery on a standalone Mac.
+    const agent = saved || view.connection() || poly.state.connections.length ? named : installedHere(named);
     const fromStart = Boolean(start) && start.agent === agent;
     const defaults = !saved && useSettingsDefaults() ? settingsDefaultFor(agent) : null;
     // An ACP agent's picks: the chat's; a new chat's, "New chats start with"'s over its own default's, whose effort, for
@@ -679,6 +681,7 @@ export function createComposer(view) {
     const shown = agents.filter(item => item.installed && !(host?.hidden || []).includes(item.id));
     return shown.sort((a, b) => rank(a.id) - rank(b.id))[0]?.id || agent;
   }
+  const missingDefault = () => !picked && !view.chat()?.selection && view.agents().some(agent => agent.id === sel.agent && !agent.installed);
   const selection = () => { if (!sel) adopt(); return sel; };
   // The chat on screen is one whose own selection the box does not hold yet: a chat just switched to, read from its
   // machine; never a chat made from this box's draft, which holds its selection.
@@ -2384,8 +2387,6 @@ export function createComposer(view) {
   });
   files.addEventListener('change', () => { takeFiles([...files.files]); files.value = ''; });
   input.addEventListener('paste', boxPaste);
-  form.addEventListener('dragover', dragOver);
-  form.addEventListener('dragleave', event => { if (!form.contains(event.relatedTarget)) dragEnd(); });
   form.addEventListener('drop', event => { event.stopPropagation(); drop(event); });
   // ---- Keyboard shortcuts and send/queue dispatch --------------------------------------------------------------------
   const sendKey = () => poly.store.get('send-shortcut', 'enter');
@@ -2493,33 +2494,62 @@ export function createComposer(view) {
   // through prior messages in this chat; ↓ on the last line steps forward until empty. Editing a recalled prompt turns it
   // into a normal draft, and each step is undoable.
   let recall = null;
-  const sentTexts = () => (poly.state.records || []).filter(record => record.type === 'message' && record.role === 'user' && !record.steer && !record.from && typeof record.text === 'string' && record.text.trim()).map(record => record.text);
-  function recallTo(index, list) {
-    const text = index < list.length ? list[index] : '';
-    recall = index < list.length ? { chat: poly.state.chatId, index, text } : null;
+  let recalling = null;
+  const sentPrompt = row => row.type === 'message' && row.role === 'user' && !row.steer && !row.from && typeof row.text === 'string' && row.text.trim();
+  // A seq cursor survives tail eviction. The engine selects just the person's own prompts.
+  // Filter again for an older remote engine which answers unfiltered pages.
+  async function* promptHistory(chat, before, seq, stale, limit = 200) {
+    while (chat && !stale()) {
+      const boundary = seq == null ? '' : `&${before ? 'before' : 'after'}=${seq}`;
+      const page = await poly.get(`${view.chatPath(chat)}?window=1&history=1${boundary}&limit=${limit}`);
+      if (stale()) return;
+      const rows = before ? page.records.reverse() : page.records;
+      for (const row of rows) if (sentPrompt(row)) yield row;
+      if (!page.more) return;
+      const next = rows.at(-1)?.seq;
+      if (!next || (seq != null && (before ? next >= seq : next <= seq))) throw new Error('Could not read the earlier prompts.');
+      seq = next;
+      limit = 200;
+    }
+  }
+  function recallTo(row) {
+    const text = row?.text || '';
+    recall = row ? { chat: poly.state.chatId, seq: row.seq, text } : null;
     if (rich) { rich.setText(text, true); input.value = text; } else typeInto(0, input.value.length, text);
     edited();
     if (!rich) input.setSelectionRange(input.value.length, input.value.length);
   }
   function stepRecall(direction) {
-    const list = sentTexts();
-    if (!view.chat() || !list.length) return false;
-    const active = recall && recall.chat === poly.state.chatId && recall.text === input.value;
-    if (direction < 0) {
-      if (!(active ? firstLine() : !input.value && !attachments.length)) return false;
-      const index = active ? recall.index - 1 : list.length - 1;
-      if (index < 0) return true;
-      recallTo(index, list);
+    const chat = view.chat()?.id;
+    if (!chat) return false;
+    if (recalling && !recalling.stale()) { recalling.steps.push(direction); return true; }
+    const active = recall && recall.chat === chat && recall.text === input.value;
+    const before = direction < 0;
+    if (before ? (active ? !firstLine() : input.value || attachments.length) : !active || !lastLine()) return false;
+    const seq = active ? recall.seq : null;
+    const rows = poly.state.records;
+    const adjacent = before ? rows.findLast(row => (seq === null || row.seq < seq) && sentPrompt(row))
+      : rows.find(row => row.seq > seq && sentPrompt(row));
+    if (!poly.state.more || (before ? adjacent : rows[0]?.seq <= seq + 1)) {
+      if (!active && !adjacent) return false;
+      if (adjacent || !before) recallTo(adjacent);
       return true;
     }
-    if (!active || !lastLine()) return false;
-    recallTo(recall.index + 1, list);
+    const text = input.value;
+    const request = { steps: [], stale: () => recalling !== request || poly.state.chatId !== chat || input.value !== text || input.disabled || prompts.open };
+    recalling = request;
+    promptHistory(chat, before, seq, request.stale, 1).next().then(({ value }) => {
+      if (request.stale()) return;
+      recalling = null;
+      if (value || !before) recallTo(value);
+      for (const step of request.steps) stepRecall(step);
+    }, error => { if (!request.stale()) view.fail(error); }).finally(() => { if (recalling === request) recalling = null; });
     return true;
   }
   // ---- Reverse prompt search (⌃R) ------------------------------------------------------------------------------------
   // Type to filter previous prompts, ↑/↓ or ⌃R to cycle matches, Return/Tab to insert as an undoable step (`fill`), Esc
   // to cancel, and ⌃S to cycle scope across this chat, this project, and all projects. Prompts in the active chat come
-  // from loaded records; cross-chat matches query `GET /api/search` (user messages only) and fetch full text on selection.
+  // from prompt-only pages. Like cross-chat search, retain previews and fetch full text on selection.
   const SCOPES = { chat: 'This chat', project: 'This project', all: 'All projects' };
   const prompts = { open: false, scope: 'project', items: [], active: 0, ticket: 0, timer: 0 };
   const promptField = make('input', 'prompt-search-field');
@@ -2541,22 +2571,45 @@ export function createComposer(view) {
   promptPop.hidden = true;
   mentionList.after(promptPop);
   const sameText = (a, b) => a.replace(/\s+/g, ' ').trim() === b.replace(/\s+/g, ' ').trim();
-  function chatPrompts(query) {
+  async function chatPrompts(query, ticket) {
+    const chat = poly.state.chatId;
+    const stale = () => ticket !== prompts.ticket || !prompts.open || poly.state.chatId !== chat;
     const needle = query.toLowerCase();
-    const seen = [];
-    for (const text of sentTexts().reverse()) {
-      if (needle && !text.toLowerCase().includes(needle)) continue;
-      if (seen.some(item => sameText(item.text, text))) continue;
-      seen.push({ text, whole: text, chat: null, title: '' });
+    const items = [];
+    const seen = new Set();
+    for await (const row of promptHistory(chat, true, null, stale)) {
+      if (stale()) break;
+      const at = needle ? row.text.toLowerCase().indexOf(needle) : 0;
+      if (at < 0) continue;
+      const text = row.text;
+      const normalized = text.replace(/\s+/g, ' ').trim();
+      // Keep only the result list and short deduplication keys while scanning large pastes.
+      const key = normalized.length <= 1024 ? normalized : globalThis.crypto?.subtle
+        ? new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(normalized))).join(',') : row.seq;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const start = Math.max(0, at - 100);
+      const excerpt = Array.from(text.slice(start, start + 400)).join('');
+      const preview = (start ? '…' : '') + excerpt + (text.length > start + 400 ? '…' : '');
+      items.push({ text: preview, whole: null, chat, seq: row.seq, title: '' });
+      if (items.length === 200) break;
     }
-    return seen;
+    return items;
   }
   async function searchPrompts() {
     const ticket = ++prompts.ticket;
     const query = promptField.value.trim();
     promptScope.textContent = SCOPES[prompts.scope];
     promptScope.title = `Searching ${SCOPES[prompts.scope].toLowerCase()} · ⌃S to change`;
-    if (prompts.scope === 'chat' || !query) { drawPrompts(chatPrompts(query), query); return; }
+    prompts.items = [];
+    promptRows.replaceChildren();
+    if (prompts.scope === 'chat' || !query) {
+      try {
+        const items = await chatPrompts(query, ticket);
+        if (ticket === prompts.ticket && prompts.open) drawPrompts(items, query);
+      } catch (error) { if (ticket === prompts.ticket) drawPrompts([], query, error.message); }
+      return;
+    }
     const projectId = prompts.scope === 'project' ? poly.state.project?.id : null;
     let hits = [];
     try {
@@ -2609,6 +2662,8 @@ export function createComposer(view) {
     prompts.ticket += 1;
     clearTimeout(prompts.timer);
     promptPop.hidden = true;
+    prompts.items = [];
+    promptRows.replaceChildren();
     if (focusTheBox) focusBox();
   }
   function stepPrompt(delta) {
@@ -2625,10 +2680,12 @@ export function createComposer(view) {
   async function usePrompt(index = prompts.active) {
     const item = prompts.items[index];
     if (!item) return;
+    const ticket = prompts.ticket;
     let text = item.whole;
     if (text === null) {
       try {
         const answer = await poly.get(`/api/chats/${enc(item.chat)}?after=${Math.max(0, item.seq - 1)}&limit=1`);
+        if (ticket !== prompts.ticket || !prompts.open) return;
         const record = (answer?.records || []).find(each => each.seq === item.seq);
         text = typeof record?.text === 'string' ? record.text : null;
       } catch (error) { view.fail(error); return; }
@@ -2638,6 +2695,8 @@ export function createComposer(view) {
     fill(text);
   }
   promptField.addEventListener('input', () => {
+    prompts.ticket += 1;
+    prompts.items = [];
     prompts.active = 0;
     clearTimeout(prompts.timer);
     prompts.timer = setTimeout(searchPrompts, prompts.scope === 'chat' ? 0 : 150);
@@ -2770,6 +2829,11 @@ export function createComposer(view) {
     if (!startKey || pendingByChat.has(startKey) || off() || noAgent()) return;
     const fromBox = given === null && !continuing;
     if (fromBox && dispatchAppCommand(text)) return;
+    if (fromBox && !busyTurn && missingDefault()) {
+      view.fail(`${view.agentName(sel.agent)} isn’t installed on this machine. Choose an installed agent or set it up in Settings.`);
+      picker.open();
+      return;
+    }
     // Allow image-only messages with no text.
     const resent = !fromBox && !continuing && !busyTurn && Array.isArray(again) && again.length ? again : null;
     if (continuing ? busyTurn : !text && !(fromBox && attachments.length) && !resent) return;
@@ -2925,6 +2989,7 @@ export function createComposer(view) {
       pendingEntry.cancel = null;
       if (sendingEntry) {
         sendingEntry.taken = true;
+        sendingEntry.turn = result?.turn;
         sendingEntry.chat = chatId;
         sendingEntry.cancel = null;
         // Codex `/goal` replies immediately without starting a turn or recording a user message (`conversation.js` clears
@@ -3088,6 +3153,14 @@ export function createComposer(view) {
   const keptKey = chatId => `waiting:${chatId}`;
   function keptOf(chatId) { const list = poly.store.get(keptKey(chatId), []); return Array.isArray(list) ? list.filter(entry => typeof entry?.text === 'string' && entry.text && typeof entry.id === 'string' && entry.id) : []; }
   const setKept = (chatId, list) => poly.store.set(keptKey(chatId), list.length ? list : undefined);
+  // The conversation can be hidden when Take back, a tail read or an indexed receipt
+  // settles a steer. Clear only that steer's acknowledged placeholder.
+  function clearSteer(chatId, resolved) {
+    const sending = view.sendingFor(chatId);
+    if (!sending?.taken || !sending.id || !resolved.some(item => item?.id === sending.id)) return;
+    view.deleteSending(chatId, sending);
+    queueMicrotask(() => { if (view.chat()?.id === chatId) view.render(); });
+  }
   // True in a Claude chat with pending user messages waiting to be taken (while its turn runs; Claude Code sends any left at
   // the turn's end itself).
   function waitingHere() {
@@ -3103,6 +3176,7 @@ export function createComposer(view) {
       const result = await poly.post(view.chatPath(chatId, 'take-back'), {});
       const taken = Array.isArray(result?.taken) ? result.taken : [];
       setKept(chatId, keptOf(chatId).filter(entry => !taken.some(item => item?.id === entry.id)));
+      clearSteer(chatId, taken);
       const texts = taken.map(item => item?.text).filter(Boolean);
       if (!texts.length) return;
       backInto(chatId, texts);
@@ -3120,6 +3194,29 @@ export function createComposer(view) {
   // `taken` and `finish`), so a turn's end read among the records comes with every message it took. Judged only where
   // every record after its sending is read, so that one taken before the latest page of records is not given back; one
   // a summary still lists as waiting stays until a later one does not.
+  // A long turn can outlive the live tail. Check the durable receipt and end together
+  // before returning an apparently untaken steer. Re-read the pending list after the
+  // request in case a newer update or Take back settled it meanwhile.
+  const checkingSteers = new Set();
+  async function checkSteers(chatId, turn) {
+    if (!turn || checkingSteers.has(turn)) return;
+    checkingSteers.add(turn);
+    try {
+      const { rows } = await view.turnRecords(chatId, turn, 'prompts');
+      if (takingBack) return;
+      const ended = rows.some(row => row.type === 'turn-end');
+      const written = new Set(rows.filter(row => row.type === 'message').map(row => row.id));
+      const queued = new Set((shell.chatSummary(chatId)?.queued || []).map(item => item?.id));
+      const kept = keptOf(chatId);
+      const resolved = kept.filter(entry => entry.turn === turn && (written.has(entry.id) || (ended && !queued.has(entry.id))));
+      if (!resolved.length) return;
+      clearSteer(chatId, resolved);
+      setKept(chatId, kept.filter(entry => !resolved.includes(entry)));
+      const back = resolved.filter(entry => !written.has(entry.id)).map(entry => entry.text);
+      if (back.length) { backInto(chatId, back); poly.ui.toast(wentBack(back.length)); }
+    } catch (error) { view.fail(error, () => checkSteers(chatId, turn)); }
+    finally { checkingSteers.delete(turn); }
+  }
   function settleKept(chat, records, ends) {
     const kept = keptOf(chat.id);
     if (!kept.length) return [];
@@ -3131,9 +3228,16 @@ export function createComposer(view) {
     for (const entry of kept) {
       if (written.has(entry.id)) continue;
       const read = !poly.state.more || first <= (Number(entry.after) || 0) + 1;
-      if (read && ends.has(entry.turn) && !queued.has(entry.id)) back.push(entry.text); else stay.push(entry);
+      if (read && ends.has(entry.turn) && !queued.has(entry.id)) back.push(entry.text);
+      else {
+        stay.push(entry);
+        if (!read && !queued.has(entry.id)) checkSteers(chat.id, entry.turn);
+      }
     }
-    if (stay.length !== kept.length) setKept(chat.id, stay);
+    if (stay.length !== kept.length) {
+      clearSteer(chat.id, kept.filter(entry => !stay.includes(entry)));
+      setKept(chat.id, stay);
+    }
     return back;
   }
 
@@ -3273,10 +3377,9 @@ export function createComposer(view) {
   // draft; submitting calls `POST …/edit` to withdraw the turn and resend. Cancelling restores the prior draft if the
   // loaded text was not modified. Only eligible for an idle chat's last non-rewound `send` turn (not Continue, auto
   // limit switches, agent-initiated turns, imports, or reviews; matches `src/engine.ts` `deliver`).
-  function lastTurnMessages() {
+  function lastTurnMessages(records = poly.state.records || []) {
     const chat = view.chat();
     if (!chat || chat.status === 'running') return [];
-    const records = poly.state.records || [];
     const undone = new Set(records.filter(record => record.type === 'rewind-undo').map(record => record.rewind));
     const withdrawn = Array.isArray(view.chat()?.withdrawn) ? new Set(view.chat().withdrawn)
       : new Set(records.filter(record => record.type === 'rewind' && !(record.by && undone.has(record.by))).map(record => record.turn));
@@ -3284,10 +3387,18 @@ export function createComposer(view) {
     if (last?.cause !== 'send') return [];
     return records.filter(record => record.type === 'message' && record.role === 'user' && record.turn === last.turn);
   }
-  function edit() {
+  async function edit() {
     const chat = view.chat();
     if (!chat || chat.status === 'running' || currentPending() || off() || missing()) return false;
-    const messages = lastTurnMessages();
+    let messages = lastTurnMessages();
+    if (!messages.length && chat.last?.cause === 'send') {
+      try {
+        const { rows } = await view.turnRecords(chat.id, chat.last.turn, 'prompts');
+        const now = view.chat();
+        if (now?.id !== chat.id || now.last?.turn !== chat.last.turn || now.status === 'running' || now.archived || currentPending() || off() || missing() || editing) return false;
+        messages = lastTurnMessages(rows);
+      } catch (error) { view.fail(error); return false; }
+    }
     if (!messages.length) return false;
     const texts = messages.map(message => message.text).filter(Boolean);
     const items = messages.flatMap(message => keptImages(chat.id, message.images, message.imageNames));
@@ -3314,7 +3425,7 @@ export function createComposer(view) {
   }
   function drawEdit() {
     const chat = view.chat();
-    if (editing && pendingKind() !== 'send' && (editing.chat !== chat?.id || lastTurnMessages()[0]?.turn !== editing.turn)) editing = null;
+    if (editing && pendingKind() !== 'send' && (editing.chat !== chat?.id || chat.status === 'running' || chat.last?.turn !== editing.turn)) editing = null;
     editBar.hidden = !editing;
     if (!editing) { editBar.replaceChildren(); return; }
     if (editBar.childElementCount) return;
@@ -3812,6 +3923,7 @@ export function createComposer(view) {
     else if (!poly.state.chatId && project?.available === false) input.placeholder = 'This project folder was deleted or moved';
     // What to do is said once, in the panel under the box, where its buttons are; the box says only why it is off.
     else if (noAgent()) input.placeholder = 'No agent installed';
+    else if (!waiting && missingDefault()) input.placeholder = `${view.agentName(sel.agent)} isn’t installed here. Choose an agent.`;
     // Distinct placeholder text while editing the last message or while Plan mode is active.
     else if (editing) input.placeholder = 'Edit message';
     // An ACP agent's Plan only where it runs as a mode of the agent's own (`acpCarried`).
@@ -3907,6 +4019,8 @@ export function createComposer(view) {
     input.value = flying ? stripped(flying) : String(poly.store.get(draftKey(), '') || '');
     rich?.setText(input.value);
     recall = null;
+    recalling = null;
+    closePrompts(false);
     resize();
     const texts = poly.store.get(`${draftKey()}:texts`, []);
     attachments = [...(Array.isArray(texts) ? texts : []).filter(item => typeof item?.text === 'string' && !flying?.items.some(other => other.name === item.name && other.text === item.text)), ...draftImages(draftKey())];

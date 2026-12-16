@@ -215,8 +215,8 @@ function mount(tab, host) {
   tab.failTitle = el('h2', { class: 'browser-fail-title' });
   tab.failText = el('p', { class: 'browser-fail-text' });
   tab.failWhere = el('p', { class: 'browser-fail-where' });
-  tab.fail = el('div', { class: 'browser-fail', role: 'alert', hidden: true }, tab.failTitle, tab.failText, tab.failWhere,
-    el('div', { class: 'browser-fail-actions' }, el('button', { class: 'btn btn-primary', type: 'button', onclick: () => reload(tab).catch(shell.fail) }, 'Retry')));
+  tab.failActions = el('div', { class: 'browser-fail-actions' });
+  tab.fail = el('div', { class: 'browser-fail', role: 'alert', hidden: true }, tab.failTitle, tab.failText, tab.failWhere, tab.failActions);
   tab.stage = el('div', { class: 'browser-stage' }, tab.picture, tab.fail);
   tab.page = el('div', { class: 'browser-page', dataset: { tab: tab.id } }, toolbar, tab.findBar, tab.stage);
   host.append(tab.page);
@@ -338,6 +338,7 @@ function failureWords(tab) {
     : error.url?.startsWith('poly-remote:') ? shown(tab)
     : error.url || shown(tab);
   const own = text => ({ title: text, text: null, url });
+  if (error.domain === 'PolyBrowser' && error.code === 413) return { title: 'Large file', text: error.text, url, ticket: error.ticket };
   if (error.domain === 'PolyBrowser' && error.code === 3) return { title: 'This page stopped', text: error.text, url };
   // A file outside the folder the page was opened with: refused by Poly's policy (`Browser.swift`), or by WebKit's
   // sandbox before it, whose refusal ("WebKitInternal", "…outside the sandbox") names no address.
@@ -409,6 +410,17 @@ function draw(tab) {
     tab.failText.hidden = !words.text;
     tab.failWhere.textContent = words.url || '';
     tab.failWhere.hidden = !words.url;
+    // A confirmation belongs to the displayed response. Replacing its button prevents a click on an older
+    // warning from approving a different page. Ordinary Retry and toolbar Reload never send a ticket.
+    const ticket = words.ticket || '';
+    if (tab.failActions.dataset.ticket !== ticket) {
+      tab.failActions.dataset.ticket = ticket;
+      const run = ticket ? () => call('openAnyway', { id: tab.id, ticket }) : () => reload(tab);
+      tab.failActions.replaceChildren(el('button', {
+        class: 'btn btn-primary', type: 'button', onclick: () => run().catch(shell.fail),
+      }, ticket ? 'Open Anyway' : 'Retry'));
+    }
+    tab.failActions.firstElementChild.disabled = Boolean(ticket && tab.loading);
   }
   poly.tabs.update(tab.id, { title: titleOf(tab), tooltip: tooltipOf(tab), busy: Boolean(tab.loading), warning: failed });
   schedule();

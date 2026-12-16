@@ -95,12 +95,10 @@
 .settings-page .settings-scope-banner-meta { color: var(--fg-muted); font-size: var(--text-sm); }
 .settings-page .settings-scope-banner-actions { display: inline-flex; align-items: center; gap: var(--space-2); margin-left: auto; flex: none; }
 .settings-page .settings-scope-banner-actions .btn { display: inline-flex; align-items: center; gap: var(--space-1); }
-.settings-page .settings-scope-callout-section { margin-top: 0; margin-bottom: var(--space-4); }
-.settings-page .settings-scope-callout { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-3) var(--space-4); border: 1px solid var(--border); border-radius: var(--radius-card); background: var(--surface-raised); }
-.settings-page .settings-scope-callout-text { margin: 0; color: var(--fg-muted); font-size: var(--text-sm); line-height: 19px; }
 .settings-page .settings-machine-chips { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .settings-page .settings-machine-chip { display: inline-flex; align-items: center; gap: 6px; }
 .settings-page .settings-machine-chip > .icon { width: 14px; height: 14px; color: var(--fg-muted); }
+.settings-page .settings-machine-chip[aria-pressed="true"] { border-color: color-mix(in srgb, var(--accent) 38%, transparent); background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--fg-strong); }
 .settings-page .setting-scope-meta { display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-1); font-size: var(--text-sm); }
 .settings-page .badge.setting-override-badge { background: var(--chip-bg); color: var(--fg-muted); font-weight: var(--weight-medium); }
 .settings-dialog .settings-apply-all-check { display: inline-flex; align-items: center; gap: var(--space-2); color: var(--fg); font-size: var(--text-sm); line-height: 20px; cursor: pointer; user-select: none; -webkit-user-select: none; }
@@ -138,6 +136,20 @@
 /* Uniform select width across settings rows so right-column control edges align down the page. */
 .settings-page .setting-control .select-box { width: 200px; max-width: 100%; }
 .settings-page .setting-control .select-box select { width: 100%; }
+/* Finite choices use Poly's menu. They share the model control's filled trigger and ellipsize long provider/model names
+   without widening the right-hand Settings column. */
+.settings-choice-trigger {
+  display: inline-flex; align-items: center; justify-content: space-between; gap: var(--space-2); width: 100%; min-width: 0; height: var(--control); padding: 0 var(--space-2) 0 var(--space-3);
+  border: 1px solid transparent; border-radius: var(--radius-button); background: color-mix(in srgb, var(--fg) 14%, transparent); color: var(--fg-strong); font-size: var(--text-sm); text-align: left;
+}
+.settings-choice-trigger:hover:enabled, .settings-choice-trigger[aria-expanded="true"] { background: color-mix(in srgb, var(--fg) 20%, transparent); }
+.settings-choice-trigger:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.settings-choice-trigger:disabled { opacity: .5; }
+.settings-choice-trigger .icon { position: static; flex: none; width: 14px; height: 14px; color: var(--fg-muted); }
+.settings-choice-word { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.settings-page .setting-control .model-control > :is(.picker-trigger, .composer-chip) { border: 1px solid transparent; background: color-mix(in srgb, var(--fg) 14%, transparent); }
+.settings-page .setting-control .model-control > :is(.picker-trigger, .composer-chip):hover:enabled,
+.settings-page .setting-control .model-control > :is(.picker-trigger, .composer-chip)[aria-expanded="true"] { background: color-mix(in srgb, var(--fg) 20%, transparent); }
 
 /* SSH hosts: the bar over the list; a host's colour dot, name and address; its state as a dot and a word. */
 .settings-page .settings-hosts-bar .spacer { flex: 1; }

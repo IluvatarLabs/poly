@@ -157,7 +157,7 @@ function resolveUiAsset(where: string): { file: string; type: string } | null {
 /** The page's own files, which a browser fetches with no header of the page's (`server/main.ts`, the token). */
 export const isPageFile = (where: string): boolean => Object.hasOwn(STATIC, where) || parseUiAsset(where) !== null;
 // Base Content-Security-Policy. Two replies override it: `style-src` on the main page (per-load nonce) and
-// `frame-ancestors` on PDF responses rendered inside an iframe.
+// `frame-ancestors` on PDF responses and their errors rendered inside an iframe.
 const policy = (style: string, ancestors = "'none'") => `default-src 'self'; script-src 'self'; style-src ${style}; connect-src 'self'; img-src 'self' data:; frame-src 'self' https: http:; media-src 'self' blob: data:; object-src 'none'; frame-ancestors ${ancestors}; base-uri 'none'; form-action 'self'`;
 export const SECURITY_HEADERS: Record<string, string> = {
   'X-Content-Type-Options': 'nosniff',
@@ -239,11 +239,12 @@ function byteRanges(size: number, header: string): { start: number; end: number 
 // else is a 500, logged here and sent with its message. A PolyError's code goes with its words, so that the page tells
 // one refusal from another by the code and never by the words. A file that changed on disk since it was read is refused
 // with its new time, for the page's Keep mine or Load from disk.
-export function errorReply(error: unknown): Reply {
+export function errorReply(error: unknown, includeStatus = false): Reply {
   const carried = (error as { status?: unknown } | null)?.status;
   const status = error instanceof PolyError ? STATUS[error.code] ?? 500 : typeof carried === 'number' ? carried : 500;
   if (status >= 500) console.error('Request failed:', error);
   const answer: Body = { error: error instanceof Error ? error.message : String(error) };
+  if (includeStatus) answer.status = status;
   if (error instanceof PolyError) answer.code = error.code;
   if (error instanceof PolyError && error.code === 'conflict') answer.mtime = (error as PolyError & { mtime?: unknown }).mtime;
   return json(status, answer);
@@ -285,7 +286,7 @@ function projectById(poly: Engine, id: string | null): Project {
  * it was created from). When `cli` is true, `asked` may also match one of the CLI config folders (`cliFolders`).
  */
 function place(poly: Engine, chatId: string | null, projectId: string | null, asked: string | null = null, cli = false): Place {
-  const chat = chatId ? poly.chat(chatId) : null;
+  const chat = chatId ? poly.chatFolder(chatId) : null;
   const project = projectById(poly, chat ? chat.project : projectId);
   const own = chat ? chat.cwd : project.path;
   const named = (item: ProjectFolder): Folder => ({ id: item.path, name: item.name, path: item.path });
@@ -1242,8 +1243,23 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}): Promise<Re
     if (remote) return carried(poly, remote, url);
     return fileExists(poly, url);
   }
-  // Forward all remaining project-, chat-, and terminal-scoped GET requests to their owning remote machine.
   const there = machineFor(poly, url) || (machine && (where === '/api/files' || OPENED.has(where)) ? machine : null);
+  if (where === '/api/files/raw') {
+    // The PDF iframe must be able to read refusals too. It cannot see HTTP status, so include it in
+    // the JSON even when an older remote sent only an error message. Leave successful streams intact.
+    try {
+      if (there) {
+        const reply = await carried(poly, there, url, undefined, asked);
+        if (reply.status >= 400 && reply.type.startsWith('application/json')) answerOf(reply);
+        return reply;
+      }
+      const file = await readRaw(fileRequestFolder(poly, url).where, query.get('path') || '', opening(query));
+      return file.type === 'application/pdf' ? { ...bytes(file), headers: PDF_HEADERS } : bytes(file);
+    } catch (error) {
+      return { ...errorReply(error, true), headers: PDF_HEADERS };
+    }
+  }
+  // Forward all remaining project-, chat-, and terminal-scoped GET requests to their owning remote machine.
   if (there) return carried(poly, there, url, undefined, asked);
   // `{ reading: ChecksReading | null }`; `&refresh=1` refreshes via the user's `gh` or `glab` CLI.
   if (where === '/api/checks') return json(200, { reading: await poly.checksReading(folderOf(poly, url).where, query.get('chatId'), query.get('refresh') === '1') });
@@ -1291,10 +1307,6 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}): Promise<Re
   if (where === '/api/checks/detail') return json(200, await poly.reviewDetail(folderOf(poly, url).where, query.get('url') || ''));
   if (where === '/api/checks/bases') return json(200, await poly.prBases(folderOf(poly, url).where));
   if (where === '/api/checks/instructions') return json(200, { text: poly.reviewInstructions() });
-  if (where === '/api/files/raw') {
-    const file = await (readRaw as Opening<typeof readRaw>)(fileRequestFolder(poly, url).where, query.get('path') || '', opening(query));
-    return file.type === 'application/pdf' ? { ...bytes(file), headers: PDF_HEADERS } : bytes(file);
-  }
   if (where === '/api/files/asset') {
     const root = query.get('root') || undefined;
     const file = await readAsset(fileRequestFolder(poly, url).where, query.get('path') || '', { ...opening(query), ...(root ? { root } : {}) });
@@ -1377,10 +1389,16 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}): Promise<Re
     if (chat[2] === '/worktree') return json(200, await poly.worktreeState(id));
     // `McpServer[]`: live MCP server statuses from the chat's active agent process.
     if (chat[2] === '/mcp') return json(200, await poly.mcpServers(id));
-    const range: { after?: number; before?: number; limit?: number } = {};
+    const range: import('../src/contract.ts').RecordRange = {};
     for (const name of ['after', 'before', 'limit'] as const) if (query.has(name)) range[name] = Number(query.get(name));
-    const { records, more } = poly.records(id, range);
-    return json(200, { chat: poly.chat(id), records, more });
+    if (query.get('window') === '1') {
+      range.window = true;
+      if (query.get('history') === '1') range.history = true;
+      if (query.get('changes') === 'last') range.changes = 'last';
+      for (const name of ['messageId', 'turnId', 'briefs', 'prompts'] as const) if (query.has(name)) range[name] = query.get(name)!;
+    }
+    const page = poly.records(id, range);
+    return json(200, { chat: poly.chat(id, range.window), ...page });
   }
   const terminal = /^\/api\/terminals\/([^/]+)$/.exec(where);
   if (terminal) {
@@ -1396,7 +1414,7 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}): Promise<Re
     return remote ? carried(poly, remote, url) : json(200, await poly.compareStatus(group));
   }
   const navigation = /^\/api\/chats\/([^/]+)\/navigation$/.exec(where);
-  if (navigation) return json(200, poly.conversationNavigation(segment(navigation[1])));
+  if (navigation) return json(200, poly.conversationNavigation(segment(navigation[1]), query.get('window') === '1', query.get('all') === '1'));
   async function conversationUsage(agent: Agent, options: Parameters<typeof providerUsage>[1]) {
     const answer = await providerUsage(agent, options);
     if (answer.reading) poly.observeConversationUsage(agent, answer.reading);

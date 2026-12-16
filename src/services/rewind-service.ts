@@ -1,26 +1,16 @@
-// Checkpoints, code/conversation rewind & undo, turn-patch undo/reapply, and conversation navigation.
+// Checkpoints, code/conversation rewind & undo, turn-patch undo/reapply.
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import {
-  PolyError, type Checkpoint, type ConversationNavigation, type FileChange, type LogRecord, type RecordBody,
+  PolyError, type Checkpoint, type FileChange, type LogRecord, type RecordBody,
   type RewindAnswer, type RewindPreview, type RewoundFile,
 } from '../contract.ts';
 import { gitIn, refusal, turnTrees } from '../git.ts';
 import type { ClaudeRewindFiles } from '../worker-types.ts';
 import { invalid, isDirectory, isTranscript, type ChatEntry, type Of } from './engine-types.ts';
 import { derive, splitTurnPatch, type Derived } from './log-derive.ts';
-
-/** A reply for the rail's card, which shows three lines of it: cut at the last space within 300 characters (one in its
- * last 100), else at 300, never between a surrogate pair's halves, and marked cut. */
-function cutReply(text: string, most = 300): string {
-  const words = text.trim();
-  if (words.length <= most) return words;
-  const space = words.slice(0, most + 1).search(/\s\S*$/);
-  const end = space >= most - 100 ? space : /[\uD800-\uDBFF]/.test(words[most - 1]) ? most - 1 : most;
-  return `${words.slice(0, end).trimEnd()}…`;
-}
 
 export interface RewindHost {
   entries: Map<string, ChatEntry>;
@@ -120,27 +110,6 @@ export class RewindService {
       this.conversationWrites.delete(cwd);
     }
     return { skipped };
-  }
-
-  conversationNavigation(chatId: string): ConversationNavigation[] {
-    const records = this.host.load(this.host.entry(chatId));
-    const withdrawn = new Set(records.filter(record => record.type === 'rewind').map(record => record.turn));
-    const rows = new Map<string, ConversationNavigation>();
-    for (const record of records) {
-      if (!('turn' in record) || !record.turn || withdrawn.has(record.turn)) continue;
-      if (record.type === 'message' && record.role === 'user' && !rows.has(record.turn)) {
-        rows.set(record.turn, { turn: record.turn, message: record.id, text: record.from?.text ?? record.text, files: [], images: [] });
-      }
-      const row = rows.get(record.turn);
-      if (!row) continue;
-      if (record.type === 'step' && (record.status === 'ok' || record.kind === 'agent')) for (const file of record.files ?? []) if (!row.files.includes(file.to || file.path)) row.files.push(file.to || file.path);
-      if (record.type === 'message' && (record.role === 'assistant' || record.generated)) row.images.push(...(record.images || []));
-      // The reply the card shows (the Codex app's, T3 Code's and Orca's rail cards): the turn's last reply with words, a
-      // stopped turn's text so far (`partial`) with them; of a running turn, the last reply it has finished, as a
-      // reply is logged whole once written (`message` in `contract.ts`).
-      if (record.type === 'message' && record.role === 'assistant' && !record.displayOnly && (record.text || '').trim()) row.reply = record.text;
-    }
-    return [...rows.values()].map(row => (row.reply ? { ...row, reply: cutReply(row.reply) } : row));
   }
 
   checkpoints(chatId: string): Checkpoint[] {
@@ -416,7 +385,7 @@ export class RewindService {
         for (const file of (done.filesChanged ?? []).map(one => path.resolve(cwd, one))) if (!isKept(file)) unkept.add(file);
       }
       if (unkept.size) throw new PolyError('unavailable', `Claude Code also restored ${named([...unkept])}, which its preview did not name.`);
-      // Never a file no withdrawn turn changed (`rewind.md`): what Claude Code restored beyond them goes back.
+      // Never a file no withdrawn turn changed: what Claude Code restored beyond them goes back.
       const back = kept.filter(file => outside.has(file.path));
       const left = await this.putBack(back, dir);
       if (left.length) throw new PolyError('unavailable', `Poly could not put back ${named(left)} after Claude Code's restore.`);

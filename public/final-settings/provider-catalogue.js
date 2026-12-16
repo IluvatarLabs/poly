@@ -8,6 +8,68 @@ import { poly, shell } from '../core.js';
 const { el, icon } = poly.ui;
 let reading = null;
 let known = { claude: [], codex: [], agents: {} };
+
+// A finite choice in Settings, drawn through Poly's own menu so the trigger and opened list match its other menus.
+// The button exposes `value` and `disabled` like a select, letting an async save restore the previous choice directly.
+export function menuSelect(options, value, onChange, label) {
+  let chosen = value;
+  let typed = '';
+  let typedAt = 0;
+  const word = el('span', { class: 'settings-choice-word' });
+  const trigger = el('button', { type: 'button', class: 'settings-choice-trigger', 'aria-label': label,
+    'aria-haspopup': 'menu', 'aria-expanded': 'false' }, word, icon('chevron-down'));
+  const box = el('span', { class: 'select-box settings-choice-box' }, trigger);
+  box.control = trigger;
+  const option = next => options.find(([id]) => id === next) || null;
+  const draw = () => {
+    const text = option(chosen)?.[1] || String(chosen || '');
+    word.textContent = text;
+    word.title = text;
+  };
+  const set = next => { chosen = next; draw(); };
+  Object.defineProperty(trigger, 'value', { configurable: true, get: () => chosen, set });
+  const pick = next => {
+    if (next === chosen || trigger.disabled) return;
+    const before = chosen;
+    set(next);
+    let result;
+    try { result = onChange?.(next, trigger); }
+    catch (error) { set(before); shell.fail(error); return; }
+    Promise.resolve(result).then(answer => {
+      if (answer === false) set(before);
+    }, error => {
+      set(before);
+      shell.fail(error);
+    });
+  };
+  trigger.addEventListener('click', () => poly.ui.menu(trigger, options.map(([id, text]) => ({
+    label: text, checked: id === chosen, run: () => pick(id),
+  }))));
+  // A focused native select picks by typing. Keep that behavior without forcing a menu open.
+  trigger.addEventListener('keydown', event => {
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      trigger.click();
+      return;
+    }
+    if (event.metaKey || event.ctrlKey || event.altKey || event.key.length !== 1 || /\s/.test(event.key)) return;
+    const now = Date.now();
+    const key = event.key.toLocaleLowerCase();
+    typed = now - typedAt < 700 ? typed + key : key;
+    typedAt = now;
+    const labels = options.map(([, text]) => String(text).toLocaleLowerCase());
+    let at = labels.findIndex(text => text.startsWith(typed));
+    if (at < 0 && typed.split('').every(letter => letter === key)) {
+      typed = key;
+      const start = Math.max(0, options.findIndex(([id]) => id === chosen) + 1);
+      at = [...labels.slice(start), ...labels.slice(0, start)].findIndex(text => text.startsWith(key));
+      if (at >= 0) at = (at + start) % labels.length;
+    }
+    if (at >= 0) { event.preventDefault(); pick(options[at][0]); }
+  });
+  draw();
+  return box;
+}
 /** The providers for each CLI, read once while the page runs, and again after a failed read. `connection`: read from
  *  that machine's engine, whose dialogs Settings shows; remote machines run this Mac's engine version (`src/remote.ts`),
  *  so its catalogue matches and one read serves both. */
@@ -347,7 +409,6 @@ export function makerFields(agent, current = null, changed = () => {}, { connect
   let maker = null;
   let plan = null;
   const asked = new Map();
-  const boxed = select => el('span', { class: 'select-box' }, select, icon('chevron-down'));
   const keyInput = el('input', { class: 'input', type: 'password', id: `provider-key-${agent}`, autocomplete: 'off', spellcheck: 'false', 'aria-label': 'API key' });
   const link = el('a', { class: 'settings-link', href: '#' }, 'Get a key');
   const referral = el('p', { class: 'setting-hint provider-referral', hidden: true });
@@ -396,10 +457,9 @@ export function makerFields(agent, current = null, changed = () => {}, { connect
     if (!maker) return;
     plan = null;
     if (maker.options.length > 1) {
-      plan = el('select', { 'aria-label': 'Plan' }, ...maker.options.map(item => el('option', { value: item.id }, item.label)));
-      plan.value = savedFor(maker.id)?.named.option || maker.options[0].id;
-      plan.addEventListener('change', draw);
-      node.append(el('label', { class: 'field' }, 'Plan', boxed(plan), replaces));
+      const planBox = menuSelect(maker.options.map(item => [item.id, item.label]), savedFor(maker.id)?.named.option || maker.options[0].id, draw, 'Plan');
+      plan = planBox.control;
+      node.append(el('label', { class: 'field' }, 'Plan', planBox, replaces));
     }
     for (const field of new Map(maker.options.flatMap(item => item.ask).map(field => [field.id, field])).values()) {
       const input = el('input', { class: 'input', autocomplete: 'off', spellcheck: 'false', 'aria-label': field.label,

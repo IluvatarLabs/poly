@@ -539,7 +539,9 @@ function renderEmpty() {
   // While the window is empty `#header` is the row under the window's controls (core.js `placeBar`, `bar-home`).
   if (was !== empty) shell.tabs.render();
 }
-welcome.addEventListener('dragover', event => { if (event.dataTransfer?.types?.includes('Files')) event.preventDefault(); });
+for (const type of ['dragenter', 'dragover']) welcome.addEventListener(type, event => {
+  if (event.dataTransfer?.types?.includes('Files')) event.preventDefault();
+});
 welcome.addEventListener('drop', async event => {
   if (!event.dataTransfer?.types?.includes('Files')) return;
   event.preventDefault();

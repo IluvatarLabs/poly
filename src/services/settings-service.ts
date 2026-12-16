@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { findCommand, resolveBinary, setPrograms } from '../binaries.ts';
 import {
-  AGENTS, PolyError, SHARED_SETTINGS_KEYS, type Agent, type AgentInfo, type AgentKeysView, type AgentSelector, type ChatSession, type ChatSitrep, type Connection, type CustomAgent,
+  AGENTS, GLOBAL_HARNESS_SETTINGS_KEYS, PolyError, SHARED_SETTINGS_KEYS, type Agent, type AgentInfo, type AgentKeysView, type AgentSelector, type ChatSession, type ChatSitrep, type Connection, type CustomAgent,
   type AgentCommand, type HostAgent, type NativeConfigAction, type NativeConfigResult, type ServerAuth, type Settings, type SettingsAnswer,
   type SettingsPatch, type SitrepStatus, type SitrepTrace, type Tag,
 } from '../contract.ts';
@@ -17,7 +17,7 @@ import { discoverHosts } from '../final-machines/discovery.ts';
 import { claudeJsonFile } from '../final-machines/mcp.ts';
 import type { IntegrationInput } from '../final-machines/integrations.ts';
 import { keyText, ProviderKeys } from '../final-machines/keys.ts';
-import { claudeKeyHeld, claudeProviderChanges, type ClaudeProviderChoice } from '../final-machines/permissions.ts';
+import { claudeKeyHeld, claudeProviderChanges, isEffort, type ClaudeProviderChoice } from '../final-machines/permissions.ts';
 import { askedFields, chosen, filled, gatewayGroup, keyGroup } from '../final-machines/provider-catalogue.ts';
 import { readJson, writeJson } from '../log.ts';
 import { acpModels, agentFiles, forgetAcpSettings, modelLabel, modelProvider, remember, rememberedOf, unreported, type RememberedSettings } from '../acp-settings.ts';
@@ -28,15 +28,18 @@ import { agentOffers, isKeyAgent, loginKey, logoutKey, offeredProviders, provide
 import { refusedPaths } from '../../server/explorer.ts';
 import { NAMES } from '../turn.ts';
 import {
-  DEFAULT_SETTINGS, EFFORTS, TAG_COLORS, invalid, isDirectory, isNative, primaryOf,
+  DEFAULT_SETTINGS, TAG_COLORS, invalid, isDirectory, isNative, primaryOf,
   type ChatEntry, type EngineSettings, type StoredProject,
 } from './engine-types.ts';
 import { codexSaved, providerKey } from './log-derive.ts';
 import { ReaderPool, type DiskCacheOptions } from './reader-pool.ts';
 
 const SHARED_KEYS = new Set<string>(SHARED_SETTINGS_KEYS);
+const GLOBAL_HARNESS_KEYS = new Set<string>(GLOBAL_HARNESS_SETTINGS_KEYS);
+const GLOBAL_HARNESS_BACKUP = 'settings-harness-overrides.json';
+const GLOBAL_HARNESS_MIGRATION = 'settings-harness-global.json';
 
-/** Validates `settings.json`; with `known`, also checks that `order` only names runnable agents. */
+/** Validates `settings.json`; with `known`, also checks that `order` names agents in the supplied runtime or catalogue. */
 export function checkSettings(settings: Settings, known: Set<Agent> | null): void {
   const { order, atLimit, keepAwake, agents } = settings;
   if (!Array.isArray(agents) || !agents.every(agent => agent && typeof agent.id === 'string' && agent.id.trim() && agent.id.length <= 100 && !isNative(agent.id)
@@ -59,7 +62,7 @@ export function checkSettings(settings: Settings, known: Set<Agent> | null): voi
     && Object.entries(value).every(([id, chosen]) => id.length <= 200 && typeof chosen === 'string' && chosen.length <= 1000));
   if (!plain(start) || typeof start.agent !== 'string' || !start.agent || start.agent.length > 100
     || (start.model !== null && (typeof start.model !== 'string' || !start.model.trim() || start.model.length > 200))
-    || (start.effort !== null && !EFFORTS.includes(start.effort as string)) || !picks(start.options)) {
+    || (start.effort !== null && !isEffort(start.agent, start.effort)) || !picks(start.options)) {
     throw invalid('New chats start with an agent, its model or its own, and an effort or its own.');
   }
   if (!plain(programs) || !Object.entries(programs).every(([agent, file]) => agent.length <= 100 && typeof file === 'string' && file && file.length <= 1000)) {
@@ -81,7 +84,7 @@ export function checkSettings(settings: Settings, known: Set<Agent> | null): voi
   if (!Number.isSafeInteger(worktreesToKeep) || worktreesToKeep < 1) throw invalid('Worktrees to keep is a whole number of 1 or more.');
   if (!plain(agentDefaults) || !Object.entries(agentDefaults).every(([agent, own]) => agent.length <= 100 && plain(own)
     && (own.model === null || (typeof own.model === 'string' && own.model.trim() && own.model.length <= 200))
-    && (own.effort === null || EFFORTS.includes(own.effort as string)) && picks(own.options))) {
+    && (own.effort === null || isEffort(agent, own.effort)) && picks(own.options))) {
     throw invalid('An agent\'s default is its model or its own, an effort or its own, and its other choices by id.');
   }
   if (typeof settings.worktreeRoot !== 'string' || settings.worktreeRoot.length > 1000) throw invalid('The worktree root is a folder\'s path, or empty for the default.');
@@ -324,9 +327,10 @@ export class SettingsService {
     setPrograms(this.currentValue.programs);
     this.infosValue = agentInfos(this.currentValue.agents);
     // Drop removed built-in harnesses (e.g. deprecated Gemini CLI) from persisted order/start so old settings files boot cleanly.
-    const known = new Set([...AGENTS, ...this.infosValue.filter(info => info.installed || info.custom).map(info => info.id)]);
     const catalog = new Set([...AGENTS, ...this.infosValue.map(info => info.id)]);
-    const prunedOrder = this.currentValue.order.filter(agent => known.has(agent));
+    // Keep a global preference for a built-in harness even where this machine has not installed it. Runtime selection
+    // still checks `known`; persistence only removes ids Poly no longer offers at all.
+    const prunedOrder = this.currentValue.order.filter(agent => catalog.has(agent));
     const order = prunedOrder.length ? prunedOrder : [...DEFAULT_SETTINGS.order];
     const start = catalog.has(this.currentValue.start.agent) ? this.currentValue.start : { agent: order[0], model: null, effort: null };
     if (prunedOrder.length !== this.currentValue.order.length || start !== this.currentValue.start) {
@@ -793,9 +797,29 @@ export class SettingsService {
     delete effectiveRaw._localOnly;
     delete effectiveRaw._markOverride;
     delete effectiveRaw._clearOverride;
+    const migrationFile = path.join(this.root, GLOBAL_HARNESS_MIGRATION);
+    if (sharedSync && !fs.existsSync(migrationFile)) {
+      // Before the first authoritative copy, preserve any different harness preferences this Poly had actually saved.
+      // This also catches old "This Mac only" values that were never named in localOverrides. Fresh data has no saved
+      // fields and makes no backup. The marker makes this a migration, never a rolling history of ordinary later syncs.
+      const saved = readJson(this.settingsFile);
+      const prior = saved && typeof saved === 'object' && !Array.isArray(saved) ? saved as Record<string, unknown> : {};
+      const changed = GLOBAL_HARNESS_SETTINGS_KEYS.filter(key => Object.hasOwn(prior, key) && effectiveRaw[key] !== undefined
+        && JSON.stringify(prior[key]) !== JSON.stringify(effectiveRaw[key]));
+      const backupFile = path.join(this.root, GLOBAL_HARNESS_BACKUP);
+      if (changed.length && !fs.existsSync(backupFile)) {
+        const values = Object.fromEntries(changed.map(key => [key, structuredClone(prior[key])]));
+        writeJson(backupFile, { version: 1, localOverrides: changed.filter(key => currentOverrides.has(key)), settings: values });
+      }
+      // Written before settings.json: if its write fails, the next sync still applies the primary values, while any
+      // prior differing values remain in the backup and are never overwritten.
+      writeJson(migrationFile, { version: 1 });
+    }
     if (sharedSync) {
       delete effectiveRaw.localOverrides;
-      for (const key of currentOverrides) delete effectiveRaw[key];
+      // Ordinary shared settings still honor per-machine overrides. Harness preferences always take the primary
+      // machine's value, including when this remote had an override before global harness settings were introduced.
+      for (const key of currentOverrides) if (!GLOBAL_HARNESS_KEYS.has(key)) delete effectiveRaw[key];
     }
     let overrideSet: Set<string>;
     if (effectiveRaw.localOverrides !== undefined) {
@@ -809,10 +833,11 @@ export class SettingsService {
     }
     if (markOverride && !sharedSync) {
       for (const key of Object.keys(effectiveRaw)) {
-        if (effectiveRaw[key] !== undefined && SHARED_KEYS.has(key)) overrideSet.add(key);
+        if (effectiveRaw[key] !== undefined && SHARED_KEYS.has(key) && !GLOBAL_HARNESS_KEYS.has(key)) overrideSet.add(key);
       }
     }
     if (clearOverride !== undefined && !sharedSync) overrideSet.delete(clearOverride);
+    if (sharedSync) for (const key of GLOBAL_HARNESS_SETTINGS_KEYS) overrideSet.delete(key);
     const effective = effectiveRaw as SettingsPatch;
     this.checkProjectSettings(effective);
     const given = <K extends keyof SettingsPatch>(field: K) => effective[field] !== undefined;
@@ -855,14 +880,14 @@ export class SettingsService {
     let infos: AgentInfo[];
     try {
       infos = agentInfos(next.agents);
-      const known = new Set([...AGENTS, ...infos.filter(info => info.installed || info.custom).map(info => info.id)]);
       const catalog = new Set([...AGENTS, ...infos.map(info => info.id)]);
-      next.order = next.order.filter(agent => known.has(agent));
+      // The preference is app-wide, so an absent binary on this host must not erase its place for every other host.
+      next.order = next.order.filter(agent => catalog.has(agent));
       if (!next.order.length) next.order = [...DEFAULT_SETTINGS.order];
-      if (!given('start') && (!catalog.has(next.start.agent) || (!known.has(next.start.agent) && this.known(next.start.agent))) && next.order.length) {
+      if (!given('start') && !catalog.has(next.start.agent) && next.order.length) {
         next.start = { agent: next.order[0], model: null, effort: null };
       }
-      checkSettings(next, known);
+      checkSettings(next, catalog);
       writeJson(this.settingsFile, next);
     } catch (error) {
       setPrograms(this.currentValue.programs);

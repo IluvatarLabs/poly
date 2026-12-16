@@ -9,7 +9,7 @@ import { connectionMark, connectionLabel, machineState } from '../final-sidebar/
 import { copySignIn as copyMachineSignIn, disconnectMachine, machineItems, retryMachine, updateMachine } from '../machines.js';
 import { buildCustomizePanel } from './customize.js';
 import { mountSchedules } from '../schedules.js';
-import { agentMakers, gatewayGroup, keyGroup, keysField, makerFields, makerLabel, makersOf, makerWords, namedWords, planName, providerSaved, readCatalogue, readKeys, groupName, terminalDialog, terminalHere } from './provider-catalogue.js';
+import { agentMakers, gatewayGroup, keyGroup, keysField, makerFields, makerLabel, makersOf, makerWords, menuSelect, namedWords, planName, providerSaved, readCatalogue, readKeys, groupName, terminalDialog, terminalHere } from './provider-catalogue.js';
 import { readItems as readStatusBarItems } from '../status-bar.js';
 import { GATEWAY_ROWS, byMaker, byProviderRank, modelMaker, optionName, providerRank, rereadAfterConnect } from '../model-picker.js';
 
@@ -86,7 +86,7 @@ const disposers = new Map();
 // A row is `{ id, title, hint?, keywords, controls?(), body?() }`: `id` is used by `poly.settings.open(page, row)` and
 // `poly.settings.rows()`; `hint` is an optional single line of state; `body` renders full-width below the row (such as
 // theme cards or connection details). A page is a list of sections `{ heading?, rows, note? }`.
-import { EFFORT_WORD } from '../model-picker.js';
+import { EFFORT_WORD, effortWord, modelEfforts } from '../model-picker.js';
 // An ACP agent's own effort values, from its settings list as the message box's effort control reads them
 // (`model-picker.js` `acpEffort`): its effort selector's name and each value's own label, the values every model of its
 // list offers, merged in their own order. None where its list names no effort selector or is not read yet.
@@ -115,7 +115,9 @@ function ownEfforts(agent) {
 function composeAgentRows(all = []) {
   const groups = all.filter(agent => ownSettings(agent) && agent.installed).map(agent => ({ agent, efforts: ownEfforts(agent) })).filter(group => group.efforts.length);
   const natives = all.filter(agent => hasModelCatalog(agent) && agent.installed).map(agent => agent.name);
-  const entries = [...Object.keys(EFFORT_WORD).map(value => ({ key: value, label: EFFORT_WORD[value] })), ...groups.flatMap(group => group.efforts)];
+  const levels = new Set([...Object.keys(EFFORT_WORD), ...(models.get('codex')?.list || []).flatMap(modelEfforts)]);
+  const own = [...levels].map(key => ({ key, label: effortWord(key) }));
+  const entries = [...own, ...groups.flatMap(group => group.efforts)];
   return { rows: [{ id: 'reasoning-efforts', title: 'Efforts in the effort menu', keywords: `reasoning effort model levels available thinking variant ${groups.map(group => group.agent.name).join(' ')}`,
     controls: () => {
       const words = el('span');
@@ -133,7 +135,6 @@ function composeAgentRows(all = []) {
           count();
         } };
       };
-      const own = entries.slice(0, Object.keys(EFFORT_WORD).length);
       const control = el('button', { type: 'button', class: 'btn', 'aria-haspopup': 'menu', 'aria-label': 'Available reasoning efforts',
         onclick: () => poly.ui.menu(control, [
           ...(groups.length && natives.length ? [{ heading: natives.join(', ') }] : []), ...own.map(item),
@@ -146,7 +147,7 @@ function composeAgentRows(all = []) {
 // A row has a title, its control, and at most one line of live state underneath (`hint`: a path, count, or error). Any
 // extra explanation goes in the title's hover tooltip (`tip`), which is also indexed by Settings search.
 function sharedMetaNode(sharedKey) {
-  if (!sharedKey || !hasRemoteMachines()) return null;
+  if (!sharedKey || HARNESS_KEYS.has(sharedKey) || !hasRemoteMachines()) return null;
   if (settingsHost) {
     if (!isOverriddenOnSelected(sharedKey)) return null;
     const name = hostNameOf(settingsHost);
@@ -266,12 +267,9 @@ function waitNotificationRows() {
 // Saves a patch of the engine's settings. `saveEngine` does it from a row: on a refusal the row says why and its
 // control is drawn again from what the engine holds. While a save is pending the page does not close, so that a
 // refused save's error is seen.
-// Settings keys shared across machines: editing them on This Mac / All machines syncs to connected remotes unless a
-// remote explicitly overrides that key (`localOverrides`). Editing them on a specific remote marks `_markOverride: true`.
+// Harness choices always go to the primary engine. Other shared settings still allow per-machine overrides.
 const SHARED_SETTINGS_KEYS = new Set([
-  'tags', 'order', 'start', 'hidden', 'hiddenModels', 'agentDefaults', 'agents',
-  'atLimit', 'autoDeleteWorktrees', 'worktreesToKeep', 'upstreamRefresh', 'forcePush',
-  'deleteAgentHistory',
+  'tags', 'autoDeleteWorktrees', 'worktreesToKeep', 'upstreamRefresh', 'forcePush', 'deleteAgentHistory',
 ]);
 const SHARED_BOOLEAN_DEFAULTS = new Set(['upstreamRefresh', 'forcePush', 'deleteAgentHistory']);
 function sharedPayloadFor(key) {
@@ -286,15 +284,17 @@ const inFlightSaves = new Set();
 let applyingToAll = false;
 function trackSave(promise) {
   inFlightSaves.add(promise);
-  promise.finally(() => inFlightSaves.delete(promise));
+  const finished = () => inFlightSaves.delete(promise);
+  promise.then(finished, finished);
   return promise;
 }
 async function waitInFlightSaves() {
   while (inFlightSaves.size) await Promise.allSettled([...inFlightSaves]);
 }
 async function saveSettings(patch, targetHost = settingsHost, targetScope = settingsScope, { markOverride = true } = {}) {
-  const selected = targetHost ?? settingsHost;
-  const scope = targetScope ?? (selected ? selected : settingsScope);
+  const harness = Object.keys(patch).some(key => HARNESS_KEYS.has(key));
+  const selected = harness ? '' : targetHost;
+  const scope = harness ? 'all' : targetScope;
   if (selected && !connectedHosts().some(item => item.id === selected)) {
     throw new Error(`${hostNameOf(selected)} is no longer connected.`);
   }
@@ -310,11 +310,13 @@ async function saveSettings(patch, targetHost = settingsHost, targetScope = sett
         body = { ...patch, _localOnly: true };
       }
       const saved = await poly.post(hostAddress('/api/settings', selected), body);
-      if (selected) {
-        hostSettings.set(selected, saved);
-        hostAgents.set(selected, await poly.get(hostAddress('/api/agents', selected)));
-      }
+      if (selected) hostSettings.set(selected, saved);
       rememberHostSettings(selected, saved);
+      if (saved.syncWarnings?.length) tell(`Saved on this Mac. Couldn’t sync to ${saved.syncWarnings.join(' · ')}`);
+      if (patch.agents) {
+        await Promise.all([shell.readAgents(), ...connectedHosts().map(item => refreshHostAgents(item.id))]
+          .map(read => read.catch(shell.fail)));
+      } else if (selected && patch.programs) await refreshHostAgents(selected);
       if (!selected && scope !== 'local' && touchesShared && connectedHosts().length) {
         // Refresh connected remotes' cached settings in the background so override state stays accurate.
         void Promise.all(connectedHosts().map(item => readSettingsForHost(item.id, true)
@@ -324,7 +326,10 @@ async function saveSettings(patch, targetHost = settingsHost, targetScope = sett
       return saved;
     } finally {
       pending -= 1;
-      if (!pending) page?.removeAttribute('aria-busy');
+      if (!pending) {
+        page?.removeAttribute('aria-busy');
+        if (settingsHost && !connectedHosts().some(item => item.id === settingsHost)) void chooseScope('all');
+      }
     }
   })();
   return trackSave(run);
@@ -338,7 +343,6 @@ async function resetRemoteOverride(key, hostId = settingsHost) {
       const shared = sharedPayloadFor(key);
       const saved = await poly.post(hostAddress('/api/settings', hostId), { ...shared, _clearOverride: key });
       hostSettings.set(hostId, saved);
-      if (key === 'agents') hostAgents.set(hostId, await poly.get(hostAddress('/api/agents', hostId)));
       rememberHostSettings(hostId, saved);
       if (page) for (const [name] of PAGES) draw(name);
       tell(`Reset to shared setting on ${hostNameOf(hostId)}`);
@@ -359,7 +363,6 @@ async function pushSharedKeyToAll(key, hosts) {
       const settled = await Promise.allSettled(hosts.map(async host => {
         const saved = await poly.post(hostAddress('/api/settings', host.id), { ...shared, _clearOverride: key });
         hostSettings.set(host.id, saved);
-        if (key === 'agents') hostAgents.set(host.id, await poly.get(hostAddress('/api/agents', host.id)));
         rememberHostSettings(host.id, saved);
         return host.name;
       }));
@@ -394,10 +397,10 @@ async function applyPatchToAllMachines(patchOrFn, label = '') {
         const saved = await poly.post(hostAddress('/api/settings', target.id), patch);
         if (target.id) {
           hostSettings.set(target.id, saved);
-          if ('programs' in patch || 'agents' in patch) hostAgents.set(target.id, await poly.get(hostAddress('/api/agents', target.id)));
+          if ('programs' in patch) await refreshHostAgents(target.id);
         }
         rememberHostSettings(target.id, saved);
-        if (!target.id && ('programs' in patch || 'agents' in patch)) await shell.readAgents().catch(() => {});
+        if (!target.id && 'programs' in patch) await shell.readAgents().catch(() => {});
         return target.name;
       }));
       const ok = [];
@@ -869,9 +872,10 @@ function startRow(agent) {
     hint: known?.error || '',
     controls: () => {
       if (!known || known.error) return el('span', { class: 'setting-hint' }, known ? '' : 'Reading…');
+      const host = settingsHost;
       // A setting the CLI's file holds beyond these (Codex's own mix of keys) is shown in its words, and stays until a mode is chosen.
       const modes = START_MODES[agent].some(([key]) => key === (known.mode || '')) ? START_MODES[agent] : [...START_MODES[agent], [known.mode, known.label || known.mode]];
-      return select(modes, known.mode || '', async (value, node) => {
+      return menuSelect(modes, known.mode || '', async (value, node) => {
         if (!START_MODES[agent].some(([key]) => key === value)) { node.value = known.mode || ''; return; }
         if (value === DANGEROUS[agent]) {
           // Confirmation dialog for enabling Full access; Cancel is focused and leaves the setting unchanged.
@@ -880,11 +884,17 @@ function startRow(agent) {
           if (!ok) { node.value = known.mode || ''; return; }
         }
         try {
-          const answer = await poly.post(hostAddress('/api/integrations', settingsHost), { kind: 'permissions', agent, action: 'write', mode: value || null });
-          starts.set(agent, { mode: answer?.mode ?? null, label: answer?.label ?? null, file: answer?.file ?? known.file ?? null });
-          shell.emit('cli-permissions', { agent, mode: answer?.mode ?? null, label: answer?.label ?? null, connection: settingsHost || null });
-          rowOf(`start-mode:${agent}`)?.showError('');
-        } catch (error) { node.value = known.mode || ''; rowOf(`start-mode:${agent}`)?.showError(error.message); }
+          const answer = await poly.post(hostAddress('/api/integrations', host), { kind: 'permissions', agent, action: 'write', mode: value || null });
+          if (host === settingsHost) {
+            starts.set(agent, { ...known, mode: answer?.mode ?? null, label: answer?.label ?? null, file: answer?.file ?? known.file ?? null });
+            rowOf(`start-mode:${agent}`)?.showError('');
+          }
+          shell.emit('cli-permissions', { agent, mode: answer?.mode ?? null, label: answer?.label ?? null, connection: host || null });
+        } catch (error) {
+          node.value = known.mode || '';
+          if (host === settingsHost && page) rowOf(`start-mode:${agent}`)?.showError(error.message);
+          else tell(`${hostNameOf(host)} · ${error.message}`);
+        }
       }, `${name} permissions`);
     } };
 }
@@ -899,25 +909,37 @@ function subagentDefaultsRow(agent) {
     controls: () => {
       if (!known) return el('span', { class: 'setting-hint' }, 'Reading…');
       if (known.error) return button('Retry', readSubagentDefaults);
+      const host = settingsHost;
       let currentModel = known.model || '';
       let currentEffort = known.effort || '';
-      const codexList = models.get('codex')?.list || (Array.isArray(agent.models) ? agent.models : []);
+      // Codex validates a sub-agent's effort against the actual parent model when no child model is set.
+      const codexList = agent.id === 'codex' ? (models.get('codex')?.list || (Array.isArray(agent.models) ? agent.models : [])).filter(row => !row.provider) : [];
+      const codexEfforts = model => model ? modelEfforts(codexList.find(row => idOf(row) === model)) : [];
       const modelOptions = agent.id === 'claude'
         ? [...SUBAGENT_CLAUDE_MODELS]
-        // Codex's own models alone: `[agents]` takes a model and no provider, so a maker's (`provider`) is none it knows.
-        : [['', 'Inherit primary'], ...codexList.filter(row => !row.provider).map(row => [idOf(row), nameOf(row)])];
+        : [['', 'Inherit primary'], ...codexList.map(row => [idOf(row), nameOf(row)])];
       if (currentModel && !modelOptions.some(([id]) => id === currentModel)) modelOptions.push([currentModel, currentModel]);
       const effortOptions = agent.id === 'claude' ? [...SUBAGENT_CLAUDE_EFFORTS] : [...SUBAGENT_CODEX_EFFORTS];
-      if (currentEffort && !effortOptions.some(([id]) => id === currentEffort)) {
+      for (const value of codexEfforts(currentModel)) {
+        if (!effortOptions.some(([id]) => id === value)) effortOptions.push([value, effortWord(value)]);
+      }
+      const retained = currentEffort && !effortOptions.some(([id]) => id === currentEffort);
+      if (retained) {
         effortOptions.push([currentEffort, currentEffort[0].toUpperCase() + currentEffort.slice(1)]);
       }
       let modelSelect, effortSelect;
       const save = async (nextModel, nextEffort) => {
+        const modelChanged = agent.id === 'codex' && nextModel !== currentModel;
+        // Reset model-specific choices only on a deliberate switch, including back to Inherit primary.
+        if (modelChanged && nextEffort) {
+          const levels = nextModel ? codexEfforts(nextModel) : SUBAGENT_CODEX_EFFORTS.map(([id]) => id);
+          if (levels.length && !levels.includes(nextEffort)) nextEffort = '';
+        }
         rowOf(rowId)?.showError('');
         modelSelect.disabled = true;
         effortSelect.disabled = true;
         try {
-          const answer = await poly.post(hostAddress('/api/integrations', settingsHost), {
+          const answer = await poly.post(hostAddress('/api/integrations', host), {
             kind: 'subagent-defaults', agent: agent.id, action: 'write',
             model: nextModel || null, effort: nextEffort || null,
           });
@@ -925,28 +947,32 @@ function subagentDefaultsRow(agent) {
           const savedEffort = answer?.effort !== undefined ? (answer.effort || '') : (nextEffort || '');
           currentModel = savedModel;
           currentEffort = savedEffort;
-          subagentDefaults.set(agent.id, {
-            model: savedModel || null,
-            effort: savedEffort || null,
-            file: answer?.file ?? known.file ?? null,
-          });
+          if (host === settingsHost) {
+            subagentDefaults.set(agent.id, {
+              model: savedModel || null,
+              effort: savedEffort || null,
+              file: answer?.file ?? known.file ?? null,
+            });
+            if (modelChanged || retained) draw('agents');
+          }
           modelSelect.value = savedModel;
           effortSelect.value = savedEffort;
         } catch (error) {
           modelSelect.value = currentModel;
           effortSelect.value = currentEffort;
-          rowOf(rowId)?.showError(error.message);
+          if (host === settingsHost && page) rowOf(rowId)?.showError(error.message);
+          else tell(`${hostNameOf(host)} · ${error.message}`);
         } finally {
           modelSelect.disabled = false;
           effortSelect.disabled = false;
         }
       };
-      const modelBox = select(modelOptions, currentModel, value => save(value, effortSelect.value), `${agent.name} sub-agent default model`);
-      const effortBox = select(effortOptions, currentEffort, value => save(modelSelect.value, value), `${agent.name} sub-agent default effort`);
+      const modelBox = menuSelect(modelOptions, currentModel, value => save(value, effortSelect.value), `${agent.name} sub-agent default model`);
+      const effortBox = menuSelect(effortOptions, currentEffort, value => save(modelSelect.value, value), `${agent.name} sub-agent default effort`);
       modelBox.classList.add('subagent-model');
       effortBox.classList.add('subagent-effort');
-      modelSelect = modelBox.querySelector('select');
-      effortSelect = effortBox.querySelector('select');
+      modelSelect = modelBox.control;
+      effortSelect = effortBox.control;
       return el('span', { class: 'settings-subagent-controls' }, modelBox, effortBox);
     },
   };
@@ -1050,7 +1076,8 @@ function providerRow(agent) {
       // would be written and Default chats would send an OpenAI model to the maker; a maker's models are chosen in the model
       // menu.
       const options = [['', 'OpenAI'], ...list.filter(item => item.id !== 'openai' && (!byName(item) || item.id === shown)).map(item => [item.id, codexProviderName(item)]), ...gone];
-      return [select(options, shown, id => writeCodexProvider({ operation: 'select', id }, 'provider:codex'), 'Codex provider'),
+      const host = settingsHost;
+      return [menuSelect(options, shown, id => writeCodexProvider({ operation: 'select', id }, 'provider:codex', host, view), 'Codex provider'),
         button('Add…', () => editCodexProvider())];
     } };
 }
@@ -1093,7 +1120,7 @@ async function writeCodexProvider(provider, row, host = settingsHost, view = cod
   try {
     const answer = await poly.post(hostAddress('/api/native-config', host), { operation: 'write', layer: user.id, version: user.version, provider });
     if (host === settingsHost) codexConfig = answer;
-    if (provider.operation === 'select') await forgetLegacy('codex');
+    if (provider.operation === 'select' && host === settingsHost) await forgetLegacy('codex');
     // Selecting or removing one changes Codex's models: its list read again here, and the model menus told, once each.
     if (host === settingsHost) readModels(false, 'codex');
     providerSaved('codex', host || null);
@@ -1154,16 +1181,17 @@ async function editCodexProvider(provider = null, maker = '', host = settingsHos
   };
   const named = makerFields('codex', (provider ? [provider] : view?.providers || []).filter(byName).map(item => ({ id: item.id, named: item.named, saved: true })), titled,
     { connection: host || null, keys, last });
-  kind = el('select', { 'aria-label': 'Provider' }, el('option', { value: '' }, 'Custom'), ...makersOf('codex').map(item => el('option', { value: item.id }, makerLabel(item, keys.rows))));
-  kind.value = provider ? (byName(provider) ? provider.named.maker : '') : makersOf('codex').some(item => item.id === maker) ? maker : '';
+  const kindBox = menuSelect([['', 'Custom'], ...makersOf('codex').map(item => [item.id, makerLabel(item, keys.rows)])],
+    provider ? (byName(provider) ? provider.named.maker : '') : makersOf('codex').some(item => item.id === maker) ? maker : '', show, 'Provider');
+  kind = kindBox.control;
   const custom = el('div', { class: 'provider-fields' }, id.row, name.row, url.row, env.row);
-  const show = () => { custom.hidden = Boolean(kind.value); named.show(kind.value); titled(); };
-  kind.addEventListener('change', show); show();
+  function show() { custom.hidden = Boolean(kind.value); named.show(kind.value); titled(); }
+  show();
   return shell.dialog({ title: `${provider ? `Edit ${codexProviderName(provider)}` : 'Add a Codex provider'}${onHost(host)}`, submit: 'Save', className: 'settings-dialog',
     // Adding one opens on its id, as before the Provider select stood above it, and a maker's on its key, not its key page's
     // link (the dialog focuses its first field, `hand.js`, here a hidden one).
     onOpen: (node, done) => { finish = done; titleNode = node.querySelector('.dialog-title'); titled(); queueMicrotask(() => (kind.value ? named.focus() : provider ? null : id.input.focus())); },
-    body: [provider ? null : el('label', { class: 'field' }, 'Provider', el('span', { class: 'select-box' }, kind, icon('chevron-down'))), custom, named.node].filter(Boolean), onSubmit: async () => {
+    body: [provider ? null : el('label', { class: 'field' }, 'Provider', kindBox), custom, named.node].filter(Boolean), onSubmit: async () => {
       if (!kind.value && !provider && (view?.providers || []).some(item => item.id === id.input.value.trim())) throw new Error('That provider already exists. Use Edit to change it.');
       if (kind.value) {
         const choice = named.choice();
@@ -1202,10 +1230,9 @@ async function editClaudeProvider(maker = '', host = settingsHost, read = claude
     const input = el('input', { class: 'input', type, value: value || '', placeholder, 'aria-label': label, autocomplete: 'off', spellcheck: 'false' });
     return { input, row: el('label', { class: 'field' }, label, input) };
   };
-  const boxed = node => el('span', { class: 'select-box' }, node, icon('chevron-down'));
   const kinds = [...CLAUDE_PROVIDERS.slice(0, 3), ...makersOf('claude').map(maker => [`maker:${maker.id}`, makerLabel(maker, keys.rows)]), ...CLAUDE_PROVIDERS.slice(3)];
-  const kind = el('select', { 'aria-label': 'Provider' }, ...kinds.map(([key, label]) => el('option', { value: key }, label)));
-  kind.value = makersOf('claude').some(item => item.id === maker) ? `maker:${maker}` : own.named ? `maker:${own.named.maker}` : own.kind || 'account';
+  const kindBox = menuSelect(kinds, makersOf('claude').some(item => item.id === maker) ? `maker:${maker}` : own.named ? `maker:${own.named.maker}` : own.kind || 'account', show, 'Provider');
+  const kind = kindBox.control;
   // Claude Code runs on one provider at a time: the last key of the one it is on goes only by choosing another (`keysField`).
   const named = makerFields('claude', own.named ? { named: own.named, saved: own.source === 'settings' && Boolean(own.credential) } : null, () => {},
     { connection: host || null, keys });
@@ -1229,21 +1256,21 @@ async function editClaudeProvider(maker = '', host = settingsHost, read = claude
   };
   base.input.addEventListener('input', showGateway);
   showGateway();
-  const scheme = el('select', { 'aria-label': 'Auth scheme' }, el('option', { value: 'bearer' }, 'Bearer'), el('option', { value: 'x-api-key' }, 'x-api-key'));
-  scheme.value = own.credential === 'ANTHROPIC_API_KEY' ? 'x-api-key' : 'bearer';
+  const schemeBox = menuSelect([['bearer', 'Bearer'], ['x-api-key', 'x-api-key']], own.credential === 'ANTHROPIC_API_KEY' ? 'x-api-key' : 'bearer', () => {}, 'Auth scheme');
+  const scheme = schemeBox.control;
   const groups = {
     bedrock: el('div', { class: 'provider-fields' }, region.row, profile.row),
     vertex: el('div', { class: 'provider-fields' }, project.row, location.row),
-    gateway: el('div', { class: 'provider-fields' }, base.row, gatewayKeys.node, el('label', { class: 'field' }, 'Auth scheme', boxed(scheme))),
+    gateway: el('div', { class: 'provider-fields' }, base.row, gatewayKeys.node, el('label', { class: 'field' }, 'Auth scheme', schemeBox)),
   };
-  const show = () => { for (const [name, node] of Object.entries(groups)) node.hidden = kind.value !== name; named.show(kind.value.startsWith('maker:') ? kind.value.slice(6) : null); };
-  kind.addEventListener('change', show); show();
+  function show() { for (const [name, node] of Object.entries(groups)) node.hidden = kind.value !== name; named.show(kind.value.startsWith('maker:') ? kind.value.slice(6) : null); }
+  show();
   // Claude Code's own setting, not a chat's: said once, plainly, as the person chooses.
   const where = el('p', { class: 'setting-hint' }, 'Applies to every Claude chat and to Claude Code in your terminal, since it is Claude Code’s own setting (',
     el('code', null, cutPath(own.file || '~/.claude/settings.json')), ').');
   return shell.dialog({ title: `Claude Code provider${onHost(host)}`, submit: 'Save', className: 'settings-dialog',
     onOpen: () => queueMicrotask(() => { if (maker && kind.value === `maker:${maker}`) named.focus(); }),
-    body: [el('label', { class: 'field' }, 'Provider', boxed(kind)), ...Object.values(groups), named.node, where], onSubmit: async () => {
+    body: [el('label', { class: 'field' }, 'Provider', kindBox), ...Object.values(groups), named.node, where], onSubmit: async () => {
       const choice = kind.value.startsWith('maker:') ? { kind: 'named', ...named.choice() } : { kind: kind.value };
       if (kind.value === 'bedrock') Object.assign(choice, { region: region.input.value.trim(), profile: profile.input.value.trim() });
       if (kind.value === 'vertex') Object.assign(choice, { project: project.input.value.trim(), region: location.input.value.trim() });
@@ -1348,31 +1375,14 @@ export async function setUpProvider(agent, maker, connection = null) {
 // "Delete agent history when a chat is deleted" (`settings.deleteAgentHistory`): off by default; enabling confirms
 // first, and the engine deletes each session through its own CLI.
 function historyRow(settings) {
-  return { id: 'delete-history-with-chat', title: 'Delete agent history when a chat is deleted', sharedKey: 'deleteAgentHistory', keywords: 'delete chat history sessions transcripts disk space claude codex antigravity',
+  return { id: 'delete-history-with-chat', title: 'Delete agent history when a chat is deleted', sharedKey: 'deleteAgentHistory',
+    hint: hasRemoteMachines() ? (settingsScope === 'all' ? 'All machines' : hostNameOf(settingsHost)) : '', keywords: 'delete chat history sessions transcripts disk space claude codex antigravity',
     tip: 'Its Claude Code, Codex, and Antigravity sessions are deleted with it. They can’t be recovered.',
     controls: () => toggle(settings.deleteAgentHistory === true, 'Delete agent history when a chat is deleted', async (checked, node) => {
       if (checked && !await shell.dialog({ title: 'Delete agent history with deleted chats?', submit: 'Turn on', focusCancel: true,
         body: el('p', { class: 'dialog-body' }, 'Poly will delete the Claude Code, Codex, and Antigravity sessions of each chat you delete, through each CLI. Chats you keep keep theirs. Deleted sessions can’t be recovered.') })) { node.checked = false; return; }
       await saveEngine(rowOf('delete-history-with-chat'), { deleteAgentHistory: checked });
     }) };
-}
-// Compact scope callout at the top of Settings › Agents when editing All machines: clarifies which settings sync across
-// machines vs. which CLI/provider/key controls are per-machine, with 1-click machine chips.
-function agentsScopeCallout() {
-  if (!isAllMachinesScope()) return null;
-  const remotes = connectedHosts();
-  const chips = [
-    el('button', { type: 'button', class: 'btn btn-small settings-machine-chip', onclick: () => chooseScope('local') }, icon('monitor'), 'This Mac'),
-    ...remotes.map(item => el('button', { type: 'button', class: 'btn btn-small settings-machine-chip', onclick: () => chooseScope(item.id) }, connectionMark(item.id), item.name)),
-  ];
-  return {
-    className: 'settings-scope-callout-section',
-    rows: [],
-    note: el('div', { class: 'settings-scope-callout' },
-      el('p', { class: 'settings-scope-callout-text' },
-        'Default agent, failover order, menu visibility, model defaults, and custom harnesses sync to all machines. Installed CLIs, API keys, and sign-in are configured per machine:'),
-      el('div', { class: 'settings-machine-chips' }, ...chips)),
-  };
 }
 // Agents page layout: default new-chat agent first, then each detected/configured agent section with logo, status, and
 // per-agent settings, followed by installable agents and "Add an agent".
@@ -1409,13 +1419,13 @@ function agents() {
     id: 'switch-defaults', title: 'When switching agents',
     tip: 'Applies each agent’s Default model & effort when switching to it in a chat',
     keywords: 'switch switching agents model effort default settings cli',
-    controls: () => select([['settings', 'Use Settings defaults'], ['cli', 'Use CLI default']],
+    controls: () => menuSelect([['settings', 'Use Settings defaults'], ['cli', 'Use CLI default']],
       poly.store.get('switch-defaults', 'settings') === 'cli' ? 'cli' : 'settings',
       value => prefer('switch-defaults', value), 'When switching agents'),
   };
   const limit = {
     id: 'at-limit', title: 'At a usage limit', sharedKey: 'atLimit', tip: pair && !ordering ? 'Claude and Codex take over from each other' : '', keywords: 'limit rate quota switch automatic ask stop takeover',
-    controls: () => select([['ask', 'Offer to switch'], ['switch', 'Switch automatically'], ['stop', 'Stop']], settings.atLimit,
+    controls: () => menuSelect([['ask', 'Offer to switch'], ['switch', 'Switch automatically'], ['stop', 'Stop']], settings.atLimit,
       value => saveEngine(rowOf('at-limit'), { atLimit: value }), 'At a usage limit'),
   };
   const switching = [switchDefaults, limit];
@@ -1463,8 +1473,7 @@ function agents() {
       hint: [[added?.command || agent.command || '', ...(added?.args || agent.args || [])].join(' ').trim(), version].filter(Boolean).join(' · '),
       warning: oldServerWords(agent),
       keywords: `agent acp custom ${agent.name} ${added?.command || ''} ${version}`,
-      controls: () => button('Remove', () => saveEngine(rowOf(`agent:${agent.id}`), { agents: (settings.agents || []).filter(item => item.id !== agent.id) })
-        .then(ok => ok && shell.readAgents().catch(shell.fail))),
+      controls: () => button('Remove', () => saveEngine(rowOf(`agent:${agent.id}`), { agents: (settings.agents || []).filter(item => item.id !== agent.id) })),
     } : {
       // Resolved executable path or "not found" state with one-click install button.
       id: `agent:${agent.id}`, title: 'Program', label: agent.name,
@@ -1549,8 +1558,7 @@ function agents() {
     id: 'add-agent', title: 'Add an agent…', sharedKey: 'agents', tip: 'Another Agent Client Protocol agent, by its command', keywords: 'agent acp add custom harness command install',
     controls: () => button('Add…', () => addAgent()),
   };
-  const callout = agentsScopeCallout();
-  return [...(callout ? [callout] : []), { heading: 'New chats start with', rows: [start, ...natives] }, { rows: [...switching, ...composeAgentRows(all).rows, historyRow(settings)] },
+  return [{ heading: 'New chats start with', rows: [start, ...natives] }, { rows: [...switching, ...composeAgentRows(all).rows, historyRow(settings)] },
     ...groups, ...offered, { rows: [add] }];
 }
 
@@ -1859,12 +1867,21 @@ function providersRow(agent) {
   const view = keyViews.get(`${settingsHost}:${agent.id}`);
   const connected = view?.connected || [];
   const free = view && !view.loading ? freeProviders(agent, view) : [];
-  const here = Boolean(settingsHost || terminalHere());
+  const host = settingsHost;
+  const here = Boolean(host || terminalHere());
+  // A shared default may name a provider that only another machine has connected. Offer this CLI's own
+  // setup on the machine we are viewing, without changing the default or copying the other machine's key.
+  const start = poly.state.settings?.start;
+  const model = (start?.agent === agent.id && start.model) || poly.state.settings?.agentDefaults?.[agent.id]?.model;
+  const provider = model?.includes('/') ? model.split('/')[0] : null;
+  const missing = provider && ![...connected, ...free].some(item => item.id === provider)
+    && view?.offered?.find(item => item.id === provider && (item.login || item.key !== false));
   return {
-    id: `providers:${agent.id}`, title: 'Providers',
+    id: `providers:${agent.id}`, title: `Providers${onHost(settingsHost)}`,
     hint: !view || view.loading ? 'Reading…' : view.error || (connected.length || free.length ? '' : 'None connected yet'),
     keywords: `provider providers connected add connect key keys api login sign in oauth refresh openrouter ${agent.name} ${connected.map(item => providerNameOf(view, item)).join(' ')} ${(view?.offered || []).map(item => item.name).join(' ')}`,
-    controls: () => [refreshButton(agent), button('Add a provider…', () => addProviderDialog(agent))],
+    controls: () => [refreshButton(agent), missing ? button(`Set up ${missing.name}…`, () => connectProvider(agent, missing, host).catch(shell.fail)) : null,
+      button('Add a provider…', () => addProviderDialog(agent, host))],
     body: connected.length || free.length ? () => el('ul', { class: 'settings-providers', 'aria-label': `${agent.name}’s providers` }, ...connected.map(item => {
       const name = providerNameOf(view, item);
       const line = el('li', null, el('span', { class: 'settings-provider-name' }, name), item.kind ? el('span', { class: 'setting-hint' }, kindWords(item.kind)) : null);
@@ -1875,7 +1892,7 @@ function providersRow(agent) {
   };
 }
 async function removeProvider(agent, item, name, host = settingsHost) {
-  if (!await poly.ui.confirm({ title: `Remove ${name} from ${agent.name}?`, body: `${agent.name} signs out of ${name} with its own logout. Keys Poly keeps for ${name} stay in Settings › Providers.`, confirm: 'Remove', danger: true })) return;
+  if (!await poly.ui.confirm({ title: `Remove ${name} from ${agent.name}${onHost(host)}?`, body: `${agent.name} signs out of ${name} with its own logout. Keys Poly keeps for ${name} stay in Settings › Providers.`, confirm: 'Remove', danger: true })) return;
   let removed = false;
   try {
     const answer = await poly.post(hostAddress('/api/agent-keys', host), { agent: agent.id, action: 'remove', provider: item.id || item.name });
@@ -1896,7 +1913,7 @@ async function connectProvider(agent, item, host = settingsHost) {
   if (item.login && line) {
     if (host) { tell(`Run ${line} ${quoted(item.id)} on that machine.`); return; }
     try {
-      await terminalDialog({ title: `${item.name} for ${agent.name}`, command: `${line} ${quoted(item.id)}`, under: `${agent.name}’s own sign-in. Done reads its providers again.` });
+      await terminalDialog({ title: `${item.name} for ${agent.name}${onHost(host)}`, command: `${line} ${quoted(item.id)}`, under: `${agent.name}’s own sign-in. Done reads its providers again.` });
     } catch (error) { tell(error.message); }
     await refreshAgent(agent, host, true, { watch: true });
     return;
@@ -1964,7 +1981,7 @@ async function addProviderDialog(agent, host = settingsHost) {
 // One provider's key, typed in a window, as T3 Code's and Codex's provider settings take a pasted key: "<Provider> for
 // <Agent>", the masked key (or the provider's kept keys), its key page, Save; given through the agent's own login
 // (`src/final-machines/agent-keys.ts`), so it lands in the agent's own store, and kept in Poly's list of that provider's
-// keys, where a refused or spent key gives way to the next (`provider-keys.md`). Which providers it holds a key for comes
+// keys, where a refused or spent key gives way to the next. Which providers it holds a key for comes
 // from its own list, read again after each act; each is removed from its Providers row.
 const KEY_AGENTS = new Set(['opencode', 'kilo', 'pi-acp']);
 const keyViews = new Map();
@@ -1976,7 +1993,7 @@ function readAgentKeys(agent, host = settingsHost, again = false) {
   if (!again && keyViews.has(at)) return Promise.resolve();
   if (keyReads.has(at)) return keyReads.get(at);
   if (!keyViews.has(at)) keyViews.set(at, { loading: true });
-  const done = view => { keyViews.set(at, view); draw('agents'); draw('providers'); };
+  const done = view => { keyViews.set(at, view); if (host === settingsHost) { draw('agents'); draw('providers'); } };
   const read = poly.get(hostAddress(`/api/agent-keys/${enc(agent.id)}`, host))
     .then(done, error => done({ error: error.message }))
     .finally(() => { if (keyReads.get(at) === read) keyReads.delete(at); });
@@ -2049,6 +2066,7 @@ const makerNamed = (cli, name) => makersOf(cli).find(maker => sameName(maker.nam
 function providerChoices() {
   const all = hostAgentsList();
   const has = id => all.find(agent => agent.id === id && agent.installed) || null;
+  const host = settingsHost;
   const choices = new Map();
   const add = (name, agentId, setUp, id = null) => {
     const key = sameName(name);
@@ -2058,10 +2076,10 @@ function providerChoices() {
     choices.set(key, one);
   };
   for (const agent of [...KEY_AGENTS].map(has).filter(Boolean)) {
-    for (const item of keyViews.get(`${settingsHost}:${agent.id}`)?.offered || []) add(item.name, agent.id, () => connectProvider(agent, item), item.id);
+    for (const item of keyViews.get(`${settingsHost}:${agent.id}`)?.offered || []) add(item.name, agent.id, () => connectProvider(agent, item, host), item.id);
   }
-  if (has('claude')) for (const maker of makersOf('claude')) add(maker.name, 'claude', () => editClaudeProvider(maker.id));
-  if (has('codex')) for (const maker of makersOf('codex')) add(maker.name, 'codex', () => editCodexProvider(null, maker.id));
+  if (has('claude')) for (const maker of makersOf('claude')) add(maker.name, 'claude', () => editClaudeProvider(maker.id, host));
+  if (has('codex')) for (const maker of makersOf('codex')) add(maker.name, 'codex', () => editCodexProvider(null, maker.id, host));
   return choices;
 }
 function providersPage() {
@@ -2119,7 +2137,7 @@ function providersPage() {
     };
   });
   const add = {
-    id: 'providers-add', title: 'Add a provider', hint: 'Once, for every agent that takes it',
+    id: 'providers-add', title: 'Add a provider', hint: hasRemoteMachines() ? `Credentials on ${hostNameOf(settingsHost)}` : '',
     keywords: `provider providers add key api keys openrouter gateway ${makerWords('claude')} ${makerWords('codex')} ${keyAgents.map(agent => agent.name).join(' ')}`,
     controls: () => button('Add a provider…', () => addAnyProvider().catch(error => tell(error.message))),
   };
@@ -2130,8 +2148,10 @@ function providersPage() {
 // then OpenRouter, then the rest by name, each with the agents that take it. One agent takes it: its setup at that
 // provider; more: the provider's row here, each agent's Set up… beside it.
 async function addAnyProvider() {
+  const host = settingsHost;
   const keyAgents = [...KEY_AGENTS].map(id => hostAgentsList().find(agent => agent.id === id && agent.installed)).filter(Boolean);
   await Promise.all([readCatalogue(settingsHost || null).catch(() => {}), ...keyAgents.map(agent => (keyViews.get(`${settingsHost}:${agent.id}`)?.offered ? null : readAgentKeys(agent, settingsHost, true)))]);
+  if (host !== settingsHost || !page) return;
   const names = new Map(hostAgentsList().map(agent => [agent.id, agent.id === 'claude' ? 'Claude Code' : agent.name]));
   const choices = [...providerChoices().values()];
   const set = new Set(sections.get('providers') ? [...sections.get('providers').querySelectorAll('.setting[data-row^="provider-entry:"]')].map(node => sameName(node.dataset.row.slice('provider-entry:'.length))) : []);
@@ -2161,6 +2181,7 @@ async function addAnyProvider() {
   await shell.dialog({ title: `Add a provider${onHost(settingsHost)}`, submit: 'Choose', className: 'settings-dialog dialog-wide settings-provider-dialog',
     body: [search, body], onOpen: node => { finish = () => node.querySelector('form')?.requestSubmit(); requestAnimationFrame(() => search.focus()); } });
   if (!chosen) return;
+  if (host !== settingsHost) { tell(`Machine changed. Reopen Add a provider${onHost(host)}.`); return; }
   if (chosen.takers.size === 1) { await [...chosen.takers.values()][0](); return; }
   pickedProviders.set(chosen.name, true);
   draw('providers');
@@ -2389,7 +2410,7 @@ function modeRow(agent, listed, saved) {
       const picked = saved?.options?.[selector.id] || '';
       const choices = [['', selector.current ? `Default (${word(selector.current)})` : 'Default'], ...selector.options.map(option => [option.value, word(option.value)])];
       if (picked && !choices.some(([value]) => value === picked)) choices.push([picked, `${word(picked)} (unavailable)`]);
-      return select(choices, picked, async (value, node) => {
+      return menuSelect(choices, picked, async (value, node) => {
         if (value && agent.fullModes?.includes(value)) {
           // Cancel is focused and leaves the setting unchanged.
           const ok = await shell.dialog({ title: `Start ${agent.name} chats with ${word(value)}?`, submit: 'Confirm', focusCancel: true,
@@ -2437,7 +2458,7 @@ async function editModels(agent) {
   const host = settingsHost;
   const scope = settingsScope;
   const list = models.get(agent.id)?.list || [];
-  const unticked = new Set((host ? remoteSettingsOf(host) : poly.state.settings)?.hiddenModels?.[agent.id] || []);
+  const unticked = new Set(poly.state.settings?.hiddenModels?.[agent.id] || []);
   const own = OWN_SWITCH.has(agent.id) ? await readOwnOff(agent, host) : null;
   const switched = own && !own.error ? own : null;
   const listed = new Set(list.map(idOf));
@@ -2567,7 +2588,8 @@ async function editModels(agent) {
   search?.addEventListener('input', apply);
   tally();
   apply();
-  const said = switched ? 'Turned off here is turned off in OpenCode itself.' : 'Hidden in Poly’s menu only.';
+  const said = switched ? `Changes apply to Poly on all machines and to OpenCode on ${hostNameOf(host)}.`
+    : 'Changes apply to Poly’s model menu on all machines.';
   return shell.dialog({
     title: `${agent.name} models${onHost(host)}`, className: 'dialog-wide settings-dialog settings-models-dialog', submit: 'Save',
     body: [el('p', { class: 'setting-hint' }, said), own?.error ? el('p', { class: 'setting-hint' }, own.error) : null,
@@ -2577,16 +2599,20 @@ async function editModels(agent) {
         throw new Error(`${hostNameOf(host)} is no longer connected.`);
       }
       const changed = items.filter(item => item.box.checked !== item.on);
-      let hidden;
       if (switched) {
-        // A model Poly alone hid comes back in Poly; any other change is OpenCode's own.
-        const changes = changed.filter(item => !(item.box.checked && item.wasOn && unticked.has(item.id))).map(item => ({ model: item.id, on: item.box.checked }));
+        // Keep OpenCode's native switch on the selected machine. Menu visibility is global even for this CLI.
+        const changes = changed.filter(item => !item.box.checked || !item.wasOn).map(item => ({ model: item.id, on: item.box.checked }));
         if (changes.length) await saveOwnModels(agent, changes, host);
-        hidden = [...unticked].filter(id => !items.some(item => item.id === id && item.box.checked));
-      } else hidden = items.filter(item => !item.box.checked).map(item => item.id);
-      if ([...hidden].sort().join('\n') !== [...unticked].sort().join('\n')) {
-        const currentSettings = host ? remoteSettingsOf(host) : poly.state.settings;
-        await saveSettings({ hiddenModels: { ...(currentSettings?.hiddenModels || {}), [agent.id]: hidden } }, host, scope);
+      }
+      if (changed.length) {
+        // Providers available on only one machine must survive a save from a smaller catalogue.
+        const all = poly.state.settings.hiddenModels || {};
+        const hidden = new Set(all[agent.id] || []);
+        for (const item of changed) {
+          if (item.box.checked) hidden.delete(item.id);
+          else hidden.add(item.id);
+        }
+        await saveSettings({ hiddenModels: { ...all, [agent.id]: [...hidden] } }, host, scope);
       }
       draw('agents');
       return true;
@@ -2597,8 +2623,6 @@ async function editModels(agent) {
 // "Add an agent" dialog: Name, Command, and shell-split Arguments (preserving quoted segments).
 const splitArgs = text => [...String(text).matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map(match => match[1] ?? match[2] ?? match[3]);
 function addAgent() {
-  const host = settingsHost;
-  const scope = settingsScope;
   const field = (label, placeholder) => {
     const input = el('input', { class: 'input', placeholder, autocomplete: 'off', 'aria-label': label });
     input.spellcheck = false;
@@ -2608,18 +2632,17 @@ function addAgent() {
   const command = field('Command', 'opencode');
   const args = field('Arguments', 'acp');
   return shell.dialog({
-    title: `Add an agent${onHost(host)}`, className: 'dialog-wide settings-dialog', body: [name.node, command.node, args.node], submit: 'Add',
+    title: 'Add an agent', className: 'dialog-wide settings-dialog', body: [name.node, command.node, args.node], submit: 'Add',
     onSubmit: async () => {
       const label = name.input.value.trim();
       const run = command.input.value.trim();
       if (!label || !run) throw new Error('An agent needs a name and a command.');
-      const currentSettings = host ? remoteSettingsOf(host) : poly.state.settings;
-      const taken = new Set([...hostAgentsList(host).map(agent => agent.id), ...(currentSettings?.agents || []).map(agent => agent.id)]);
+      const currentSettings = poly.state.settings;
+      const taken = new Set([...poly.state.agents.map(agent => agent.id), ...(currentSettings?.agents || []).map(agent => agent.id)]);
       const base = label.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'agent';
       let id = base;
       for (let n = 2; taken.has(id); n += 1) id = `${base}-${n}`;
-      await saveSettings({ agents: [...(currentSettings?.agents || []), { id, name: label, command: run, args: splitArgs(args.input.value) }] }, host, scope);
-      if (!host) await shell.readAgents().catch(shell.fail);
+      await saveSettings({ agents: [...(currentSettings?.agents || []), { id, name: label, command: run, args: splitArgs(args.input.value) }] });
       return true;
     },
   });
@@ -3642,7 +3665,7 @@ async function updateConnection(status, patch) {
   return updateMachine(status, patch, machineOptions(status));
 }
 const turnOff = status => disconnectMachine(status, machineOptions(status));
-import { readSettingsForHost, rememberHostSettings, settingsForHost } from '../core.js';
+import { HARNESS_KEYS, readSettingsForHost, rememberHostSettings, settingsForHost, withHarnessSettings } from '../core.js';
 // MCP servers & Plugins panels built directly in Settings: `Claude | Codex | Antigravity` always (computer use's agents too,
 // `cuaRows`), then each other agent with MCP servers and plugins of its own, where it is installed (`OWN_TABS`), read from
 // its own configuration as it reads it (`src/final-machines/integrations.ts`, `ownMcp`, `ownPlugins`).
@@ -4176,11 +4199,17 @@ function extensionsPage() {
 // host's connection id. `settingsHost` stays '' for both 'all' and 'local', and equals the remote id for a specific host.
 let settingsScope = 'all';
 let settingsHost = '';
-const hostSettings = new Map(), hostAgents = new Map(), hostLoading = new Map();
+const hostSettings = new Map(), hostLoading = new Map();
 const isHostLoading = (host = settingsHost) => Boolean(host && (hostLoading.get(host) || 0) > 0);
 const hostAddress = (address, host = settingsHost) => host ? `${address}${address.includes('?') ? '&' : '?'}connection=${enc(host)}` : address;
-const selectedSettings = () => settingsHost ? hostSettings.get(settingsHost) : poly.state.settings;
-const hostAgentsList = (host = settingsHost) => host ? hostAgents.get(host) || [] : poly.state.agents;
+const selectedSettings = () => settingsHost ? withHarnessSettings(hostSettings.get(settingsHost)) : poly.state.settings;
+const hostAgentsList = (host = settingsHost) => host ? poly.state.remoteAgents[host] || [] : poly.state.agents;
+async function refreshHostAgents(id) {
+  const agents = await poly.get(hostAddress('/api/agents', id));
+  if (!connectedHosts().some(item => item.id === id)) return;
+  poly.state.remoteAgents[id] = agents;
+  shell.emit('agents', poly.state.agents);
+}
 const hasRemoteMachines = () => connections().length > 0;
 const connectedHosts = () => connections().filter(item => item.state === 'connected');
 const hostNameOf = id => (!id ? 'This Mac' : connections().find(item => item.id === id)?.name || id);
@@ -4202,17 +4231,16 @@ function warmRemoteSettings() {
     }).catch(() => {});
   }
 }
-// A provider dialog's machine in its title, " on devbox", as Poly's "Add a folder on {machine}" and Orca's "Project on
-// {{hostName}}" name a remote; nothing for this Mac.
-const onHost = host => (host ? ` on ${connections().find(item => item.id === host)?.name || host}` : '');
+// With multiple machines, name the actual target in every provider dialog, even when it's this Mac.
+const onHost = host => (host || hasRemoteMachines() ? ` on ${hostNameOf(host)}` : '');
 async function readHostSettings(targetHost = settingsHost) {
   const selected = targetHost;
   if (!selected) return shell.readSettings();
   hostLoading.set(selected, (hostLoading.get(selected) || 0) + 1);
   if (page && selected === settingsHost) draw(pageName);
   try {
-    const [settings, agents] = await Promise.all([readSettingsForHost(selected, true), poly.get(hostAddress('/api/agents', selected))]);
-    hostSettings.set(selected, settings); hostAgents.set(selected, agents);
+    const [settings] = await Promise.all([readSettingsForHost(selected, true), refreshHostAgents(selected)]);
+    if (settings) hostSettings.set(selected, settings);
   } finally {
     const left = (hostLoading.get(selected) || 1) - 1;
     if (left > 0) hostLoading.set(selected, left); else hostLoading.delete(selected);
@@ -4221,13 +4249,14 @@ async function readHostSettings(targetHost = settingsHost) {
 const HOST_PAGES = new Set(['general', 'agents', 'providers', 'git', 'extensions']);
 let scopeWrap = null, scopeTrigger = null, scopeBanner = null, clearHost = null;
 function openScopeMenu(anchor) {
+  const credentials = pageName === 'providers';
   const remotes = connectedHosts();
   const allRemotes = connections();
   const countDetail = remotes.length ? `This Mac + ${remotes.length} remote${remotes.length === 1 ? '' : 's'}` : 'This Mac · no remotes connected';
   poly.ui.menu(anchor, [
-    { heading: 'Edit settings for' },
-    { label: 'All machines', detail: countDetail, mark: icon('globe'), checked: settingsScope === 'all', run: () => chooseScope('all') },
-    { label: 'This Mac', detail: 'This Mac only', mark: icon('monitor'), checked: settingsScope === 'local', run: () => chooseScope('local') },
+    { heading: credentials ? 'Provider credentials' : 'Edit settings for' },
+    ...(credentials ? [] : [{ label: 'All machines', detail: countDetail, mark: icon('globe'), checked: settingsScope === 'all', run: () => chooseScope('all') }]),
+    { label: 'This Mac', mark: icon('monitor'), checked: credentials ? !settingsHost : settingsScope === 'local', run: () => chooseScope('local') },
     ...(allRemotes.length ? ['-', { heading: 'Remote machines' }, ...allRemotes.map(item => {
       const online = item.state === 'connected';
       return {
@@ -4253,28 +4282,40 @@ function updateScopeChrome() {
   const remotes = connectedHosts();
   const host = settingsHost ? connections().find(item => item.id === settingsHost) || null : null;
   if (scopeWrap) scopeWrap.hidden = !visible;
+  const credentials = pageName === 'providers';
+  const scopeKind = settingsHost ? 'remote' : credentials ? 'local' : settingsScope;
   if (scopeTrigger && visible) {
-    const scopeKind = settingsHost ? 'remote' : settingsScope;
     scopeTrigger.dataset.scope = scopeKind;
-    const mark = settingsHost ? connectionMark(settingsHost) : icon(settingsScope === 'local' ? 'monitor' : 'globe');
-    const name = settingsHost ? (host?.name || settingsHost) : settingsScope === 'local' ? 'This Mac' : 'All machines';
-    const meta = settingsHost ? '' : settingsScope === 'local' ? 'Only' : remotes.length ? `+${remotes.length}` : 'Offline';
+    scopeTrigger.setAttribute('aria-label', credentials ? 'Credential machine' : 'Machine scope');
+    const mark = settingsHost ? connectionMark(settingsHost) : icon(scopeKind === 'local' ? 'monitor' : 'globe');
+    const name = scopeKind === 'all' ? 'All machines' : hostNameOf(settingsHost);
+    const meta = settingsHost || credentials ? '' : scopeKind === 'local' ? 'Only' : remotes.length ? `+${remotes.length}` : 'Offline';
     scopeTrigger.replaceChildren(
       el('span', { class: 'settings-scope-mark' }, mark),
       el('span', { class: 'settings-scope-name' }, name),
-      meta ? el('span', { class: 'settings-scope-count' }, meta) : null,
+      ...(meta ? [el('span', { class: 'settings-scope-count' }, meta)] : []),
       icon('chevron-down'),
     );
   }
   if (scopeBanner) {
     scopeBanner.hidden = !visible;
     if (visible) {
-      const scopeKind = settingsHost ? 'remote' : settingsScope;
       scopeBanner.dataset.scope = scopeKind;
       const color = host?.color && /^#[0-9a-f]{6}$/i.test(host.color) ? host.color : '';
       if (settingsHost && color) scopeBanner.style.setProperty('--scope-accent', color);
       else scopeBanner.style.removeProperty('--scope-accent');
-      if (settingsHost) {
+      if (credentials || pageName === 'agents') {
+        // There is no “all machines” key. Keep the existing one-click machine choices next to the actual target.
+        const target = hostNameOf(settingsHost);
+        const choice = id => el('button', { type: 'button', class: 'btn btn-small settings-machine-chip',
+          'aria-label': hostNameOf(id), 'aria-pressed': String(settingsHost === id), onclick: () => chooseScope(id || 'local') },
+          id ? connectionMark(id) : icon('monitor'), hostNameOf(id));
+        scopeBanner.replaceChildren(
+          el('span', { class: 'settings-scope-banner-lead' },
+            el('span', { class: 'settings-scope-banner-label' }, credentials ? 'Credentials on ' : 'Credentials and CLI setup on ', el('strong', null, target)),
+            credentials ? null : el('span', { class: 'settings-scope-banner-meta' }, 'Agent defaults and model visibility apply to all machines.')),
+          ...(remotes.length ? [el('div', { class: 'settings-machine-chips' }, choice(''), ...remotes.map(item => choice(item.id)))] : []));
+      } else if (settingsHost) {
         scopeBanner.replaceChildren(
           el('span', { class: 'settings-scope-banner-lead' },
             connectionMark(settingsHost),
@@ -4320,7 +4361,7 @@ async function chooseScope(nextScope) {
   settingsHost = nextHost;
   if (hostChanged) {
     starts.clear(); subagentDefaults.clear();
-    hostSettings.delete(nextHost); hostAgents.delete(nextHost);
+    hostSettings.delete(nextHost);
     claudeProvider = null; codexConfig = null;
     providerGroups = null; pickedProviders.clear();
   }
@@ -4553,10 +4594,11 @@ function hostRow(status) {
   return {
     id: `connection:${status.id}`, label: status.name,
     title: el('span', { class: 'settings-host-name' }, connectionColorControl(status), status.name, el('span', { class: 'settings-host' }, address)),
+    warning: status.state === 'connected' && status.line || null,
     hint: problem ? lines.filter(Boolean).join(' ') || null
       : lingerOff ? `Background sessions may stop after SSH logout. Run: ${lingerCmd}` : null,
     keywords: `connection ssh remote machine host server ${status.name} ${status.host} ${word}${lingerOff ? ' linger background' : ''}`,
-    body: problem && status.details ? () => el('details', { class: 'settings-details' }, el('summary', null, 'Details'), el('pre', null, status.details)) : null,
+    body: (problem || status.line) && status.details ? () => el('details', { class: 'settings-details' }, el('summary', null, 'Details'), el('pre', null, status.details)) : null,
     controls: () => {
       const more = el('button', { type: 'button', class: 'icon-btn', title: 'More', 'aria-label': `More for ${status.name}`, 'aria-haspopup': 'menu', onclick: () => connectionMenu(status, more) }, icon('more'));
       const state = status.state === 'off' ? null : el('span', { class: `settings-host-state ${tone === 'off' ? '' : tone}` }, busy ? el('span', { class: 'spinner' }) : el('i'), word);
@@ -5003,7 +5045,7 @@ const ON_SHOW = {
   // Poly's kept keys, and each key-carrying agent's own list, read again whenever the page shows.
   providers: () => {
     readProviderGroups();
-    readCatalogue().then(() => draw('providers'), () => {});
+    readCatalogue(settingsHost || null).then(() => draw('providers'), error => tell(error.message));
     for (const agent of hostAgentsList().filter(item => KEY_AGENTS.has(item.id) && item.installed)) readAgentKeys(agent, settingsHost, true);
     // Claude Code's maker and Codex's makers by name, which this page names as set up.
     const installed = id => hostAgentsList().some(agent => agent.id === id && agent.installed);
@@ -5110,6 +5152,7 @@ function show(rawName, row = null) {
   const holder = row ? [...sections.values()].find(node => node.querySelector(`.setting[data-row="${CSS.escape(String(row))}"]`))?.dataset.page : null;
   if (holder && holder !== name && name !== 'connections') name = holder;
   pageName = PAGES.some(([key]) => key === name) && (!settingsHost || HOST_PAGES.has(name)) ? name : (name ? 'general' : PAGES[0][0]);
+  updateScopeChrome();
   if (pageName === 'extensions') draw('extensions');
   search.value = '';
   unmark();

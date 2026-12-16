@@ -21,7 +21,7 @@
 
 - **The best harness switch in the world.** Switch between Claude Code, Codex, Antigravity, or any ACP agent mid-conversation — manually or automatically at a usage limit — with an editable handoff brief showing exactly what the next agent receives.
 - **The cleanest 1:1 native CLI runner in the world.** Runs your installed CLIs directly with your own settings, hooks, MCP servers, and sign-ins; adds zero prompts, tools, or hidden context outside a switch, with no Poly account required.
-- **The best native Mac IDE built around agent chat.** Split panes, terminals, file tree and editor, Git diffs and pull requests, worktrees, SSH remotes, and opt-in background Computer Use in one native macOS app that opens no network port.
+- **The best native Mac IDE built around agent chat.** Split panes, terminals, file tree and editor, Git diffs and pull requests, worktrees, SSH remotes, and opt-in background Computer Use in one native macOS app.
 
 ## Install
 
@@ -45,7 +45,7 @@ xcodebuild -project macos/Poly.xcodeproj -scheme Poly -destination 'platform=mac
 open macos/.build/Build/Products/Debug/Poly.app
 ```
 
-A source build runs the engine from its checkout using the `node` on your login shell's `PATH` and opens no network port. Poly stores its data in `~/.poly` (set `POLY_DATA` to use another folder).
+A source build runs the engine from its checkout using the `node` on your login shell's `PATH`. The Mac app talks to its engine over pipes. OpenCode and Kilo briefly run password-protected servers on `127.0.0.1` for settings and key management. Poly stores its data in `~/.poly` (set `POLY_DATA` to use another folder).
 
 To run the browser backup instead of the Mac app (after `npm ci`):
 
@@ -90,7 +90,7 @@ Outside a switch, continuing with the same agent sends nothing extra — your CL
 ## Requirements & limits
 
 - **macOS 26 or later** on Apple silicon for the native Mac app.
-- **At least one coding agent**, installed and signed in: [Claude Code](https://code.claude.com/docs), [Codex](https://github.com/openai/codex), Antigravity, or any of 30+ built-in [Agent Client Protocol](https://agentclientprotocol.com) agents — including OpenCode, Cursor, GitHub Copilot CLI, Kilo, Pi, Hermes Agent, Kiro CLI, Grok Build, DeepSeek Harness, Cline, goose, and Devin (see [Getting started](docs/getting-started.md) for the full list).
+- **At least one coding agent**, installed and signed in: [Claude Code](https://code.claude.com/docs), [Codex](https://github.com/openai/codex), Antigravity, or any of 30+ built-in [Agent Client Protocol](https://agentclientprotocol.com) agents — including OpenCode, Freehand, GitHub Copilot CLI, Kilo, Pi, Hermes Agent, Kiro CLI, Grok Build, DeepSeek Harness, Cline, goose, and Devin (see [Getting started](docs/getting-started.md) for the full list).
 - **Git** for worktrees and Changes; `gh` or `glab` for GitHub pull requests and GitLab merge requests.
 - **Xcode** and **Node.js 26.7+** if building from source or running `npm start`.
 - **Platform limits:** the native desktop app is built for macOS on Apple silicon only; there is no native Windows or Linux app yet. The `npm start` browser backup runs locally on Node.js 26.7+ without Mac-only features such as browser tabs, native Computer Use, or automatic updates.

@@ -200,12 +200,18 @@ export function createBrief(view) {
     if (!element) return;
     const agent = view.composer.selection().agent;
     if (turnShown) {
-      const records = poly.state.records || [];
-      const turn = records.find(record => record.type === 'turn' && record.turn === turnShown);
-      // Every note the turn carried, in the order given: one, or, for a turn Remote Control's process took, the note it was
-      // given as it started and then what its session lacked since (`engine.ts` `give`).
-      const sent = records.filter(record => record.type === 'brief' && record.turn === turnShown);
-      element.replaceChildren(heading('Sent to', turn?.agent || agent), ...(sent.length ? sent.flatMap(record => note(record.text)) : [make('p', 'brief-sentence', 'Nothing was added.')]));
+      const ticketForTurn = ++ticket;
+      const turn = turnShown;
+      element.replaceChildren();
+      view.turnRecords(poly.state.chatId, turn, 'briefs').then(({ rows: records }) => {
+        if (ticketForTurn !== ticket || turnShown !== turn || !element) return;
+        const header = records.find(record => record.type === 'turn');
+        // A remote-control turn can carry both a startup note and a later addendum.
+        const sent = records.filter(record => record.type === 'brief');
+        element.replaceChildren(heading('Sent to', header?.agent || agent), ...(sent.length ? sent.flatMap(record => note(record.text)) : [make('p', 'brief-sentence', 'Nothing was added.')]));
+      }, error => {
+        if (ticketForTurn === ticket && turnShown === turn && element) element.replaceChildren(make('p', 'brief-sentence', error.message));
+      });
       return;
     }
     // Not under the person's hands: a field being typed in is drawn again once it is left (`update` on its blur).

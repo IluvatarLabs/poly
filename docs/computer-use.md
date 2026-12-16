@@ -32,7 +32,7 @@ While a session is active, the viewer displays the live state (**Active**, **Pau
 
 - **Pause / Resume:** temporarily pause agent desktop actions and resume when ready.
 - **Take Over / Resume Agent:** pause automation so you can handle a sign-in, MFA prompt, or CAPTCHA yourself, then click **Resume Agent** to hand control back.
-- **Stop (`Esc`) — immediate kill switch:** press **Escape** at any time during an active Computer Use session (or click **Stop**) to halt all agent actions immediately. The status bar keeps a **CUA · Stopped** indicator visible so actions stay locked until you explicitly click **Resume Agent**.
+- **Stop (`Esc`)** immediately halts desktop actions. The status bar shows **CUA · Stopped**. **Continue when it resets** leaves desktop actions stopped. Click **Resume Agent** or send a new message to allow actions again. Use **Pause** or **Take Over** to keep actions blocked across messages.
 
 ## Built-in safety deny-list
 

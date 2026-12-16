@@ -661,7 +661,7 @@ export function files(poly, kit, seen) {
   const unmark = () => { marked?.classList.remove('wb-drop'); body.classList.remove('wb-drop'); marked = null; };
   // On the tree's body, once it is made (below).
   function takeDrops() {
-  body.addEventListener('dragover', event => {
+  for (const type of ['dragenter', 'dragover']) body.addEventListener(type, event => {
     const types = [...(event.dataTransfer?.types || [])];
     const target = dropTarget(event);
     if (!target || (!dragging && !types.includes('Files'))) { unmark(); return; }
@@ -1851,13 +1851,14 @@ export function files(poly, kit, seen) {
       frame.src = poly.url(query(doc, '/api/files/raw'));
       // A refusal comes as JSON in the frame, which is of the page's origin: it is read and said as any file's is.
       frame.addEventListener('load', () => {
+        if (doc.leaving || doc.pdfWrap !== wrap) return;
         let page = null;
         try { page = frame.contentDocument; } catch { page = null; }
         hearZoomKeys();
         if (!page || !/json/.test(page.contentType || '')) return;
         let answer = null;
         try { answer = JSON.parse(page.body?.textContent || ''); } catch { answer = null; }
-        if (answer?.error) failed(doc, Object.assign(new Error(answer.error), { status: answer.status ?? (/very large/.test(answer.error) ? 413 : 400) }));
+        if (answer?.error) failed(doc, Object.assign(new Error(answer.error), { status: answer.status }));
       });
       // The zoom keys pressed inside the PDF go to the page as if pressed on its frame (`workbench.js`
       // `bindDocZoomKeys`) where the frame's document hears them (WebKit's PDF view); the PDF keeps every other key.
@@ -2842,7 +2843,7 @@ export function files(poly, kit, seen) {
       const control = button(item.label, 'btn', () => item.run?.());
       control.disabled = Boolean(item.disabled);
       if (item.title) control.title = item.title;
-      placeholder(doc, 'This file is not text.', control);
+      placeholder(doc, PDF.test(doc.path) ? 'This PDF can’t be shown.' : 'This file is not text.', control);
       return;
     }
     placeholder(doc, error.message);

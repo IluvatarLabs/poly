@@ -36,6 +36,7 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
     /// Scheme for isolated remote HTML file tabs (`poly-remote://<token>/<relative-path>`), served over the engine's
     /// SSH pipe with zero network ports or temp files.
     static let remoteScheme = "poly-remote"
+    private static let largeFileMIME = "text/x-poly-large-file"
 
     /// The browser's one store: the window's host gives it the data folder's own (`WebView.make`,
     /// `WKWebsiteDataStore(forIdentifier:)`), so that sign-ins and storage stay across a quit, and a copy of the app on
@@ -62,7 +63,7 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
         let task: any WKURLSchemeTask
         var streamID: Int?
         var stopped = false
-        var buffering404 = false
+        var bufferedStatus: Int?
         var bufferedHeaders: [String: String] = [:]
         var bufferedData = Data()
         init(tabID: String, task: any WKURLSchemeTask) {
@@ -81,6 +82,21 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
         var remoteScopes: [String: RemoteScope] = [:]
         /// Last loaded `poly-remote:` URL so reload recovers after a failed first load or terminated content process.
         var lastRemoteURL: URL?
+        /// WebKit's navigation delegate preserves a scheme response's MIME type but drops its HTTP status and headers.
+        var largeFileReply: (url: URL, text: String)?
+        /// A fresh response replaces the item's warning on commit. Back/Forward may restore an item without a
+        /// response. Only the text follows a history item, never a confirmation or permission to fetch its file.
+        var pendingDocument: (url: URL, warning: String?)?
+        let largeFiles = NSMapTable<WKBackForwardListItem, NSString>(
+            keyOptions: [.weakMemory, .objectPointerPersonality], valueOptions: .strongMemory)
+        @MainActor var largeFile: (url: URL, text: String)? {
+            guard let item = view.backForwardList.currentItem, let text = largeFiles.object(forKey: item) else {
+                return nil
+            }
+            return (item.url, text as String)
+        }
+        /// Only a request constructed here for a confirmed main-frame load can spend this one-use ticket.
+        var openAnyway: (ticket: String, query: String)?
         var error: [String: Any]?
         var watches: [NSKeyValueObservation] = []
         var queued = false
@@ -320,6 +336,12 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
         return items.joined(separator: "&")
     }
 
+    /// The host token identifies the tab's scope. Query and fragment never name a different remote file.
+    private static func sameRemoteFile(_ url: URL, _ other: URL) -> Bool {
+        url.scheme == remoteScheme && other.scheme == remoteScheme && url.host() == other.host()
+            && url.path(percentEncoded: true) == other.path(percentEncoded: true)
+    }
+
     private static func remotePayload(for scope: RemoteScope, file: String) -> [String: Any] {
         var payload: [String: Any] = [
             "remoteFile": file,
@@ -420,7 +442,13 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
         let key = ObjectIdentifier(task as AnyObject)
         let active = RemoteTask(tabID: tab.view.tab, task: task)
         remoteTasks[key] = active
-        let query = Self.remoteQuery(scope: resolved.scope, file: resolved.file)
+        var query = Self.remoteQuery(scope: resolved.scope, file: resolved.file)
+        if let approved = tab.openAnyway, approved.query == query,
+            task.request.value(forHTTPHeaderField: "X-Poly-Open-Anyway") == approved.ticket
+        {
+            tab.openAnyway = nil
+            query += "&anyway=1"
+        }
         let range = task.request.value(forHTTPHeaderField: "Range")
         let fallbackQuery = Self.isHTMLPath(resolved.file) ? query : nil
         streamRemote(
@@ -442,8 +470,8 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
             guard let self, let active = self.remoteTasks[key], !active.stopped else { return }
             switch part {
             case .head(let status, let headers):
-                if status == 404, fallbackQuery != nil {
-                    active.buffering404 = true
+                if status == 413 || (status == 404 && fallbackQuery != nil) {
+                    active.bufferedStatus = status
                     active.bufferedHeaders = headers
                     active.bufferedData = Data()
                     return
@@ -471,7 +499,7 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
                 guard !active.stopped else { return }
                 active.task.didReceive(head)
             case .piece(let data):
-                if active.buffering404 {
+                if active.bufferedStatus != nil {
                     if active.bufferedData.count < 65_536 {
                         active.bufferedData.append(data.prefix(65_536 - active.bufferedData.count))
                     }
@@ -480,8 +508,8 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
                 guard !active.stopped else { return }
                 active.task.didReceive(data)
             case .end(let failure):
-                if active.buffering404 {
-                    active.buffering404 = false
+                if let status = active.bufferedStatus {
+                    active.bufferedStatus = nil
                     active.streamID = nil
                     if failure != nil {
                         self.remoteTasks.removeValue(forKey: key)
@@ -489,7 +517,7 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
                         active.task.didFailWithError(URLError(.networkConnectionLost))
                         return
                     }
-                    if let fallbackQuery, Self.isUnknownRouteError(active.bufferedData) {
+                    if status == 404, let fallbackQuery, Self.isUnknownRouteError(active.bufferedData) {
                         active.bufferedHeaders = [:]
                         active.bufferedData = Data()
                         self.streamRemote(
@@ -497,10 +525,20 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
                             range: nil, contentTypeOverride: "text/html")
                         return
                     }
-                    let cleanHeaders = Self.responseHeaders(from: active.bufferedHeaders)
+                    var cleanHeaders = Self.responseHeaders(from: active.bufferedHeaders)
+                    if status == 413, let tab = self.tabs[active.tabID],
+                        let main = active.task.request.mainDocumentURL, Self.sameRemoteFile(url, main)
+                    {
+                        // Keep the message in this tab. Only a matching main-frame response can present it.
+                        let body = try? JSONSerialization.jsonObject(with: active.bufferedData) as? [String: Any]
+                        tab.largeFileReply = (url, body?["error"] as? String ?? "The file is very large.")
+                        cleanHeaders = Self.responseHeaders(
+                            from: active.bufferedHeaders, contentTypeOverride: Self.largeFileMIME)
+                        cleanHeaders["Cache-Control"] = "no-store"
+                    }
                     guard
                         let head = HTTPURLResponse(
-                            url: url, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: cleanHeaders)
+                            url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: cleanHeaders)
                     else {
                         self.remoteTasks.removeValue(forKey: key)
                         guard !active.stopped else { return }
@@ -573,6 +611,17 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
         case "navigate": try load(tab, input)
         case "back": view.goBack()
         case "forward": view.goForward()
+        case "openAnyway":
+            // This message comes only from Poly's own page. Keep the exact URL (including query and anchor)
+            // in WebKit. The engine receives only the scoped file, never flags supplied through a page URL.
+            guard let ticket = input["ticket"] as? String, ticket == tab.error?["ticket"] as? String,
+                let url = tab.lastRemoteURL, url == tab.largeFile?.url, let resolved = Self.resolveRemote(url, in: tab)
+            else { throw failure("The browser tab has changed. Reload the file and try again.") }
+            tab.openAnyway = (ticket, Self.remoteQuery(scope: resolved.scope, file: resolved.file))
+            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+            request.setValue(ticket, forHTTPHeaderField: "X-Poly-Open-Anyway")
+            tab.error = nil
+            view.load(request)
         case "reload":
             // After its web content process ended, a file page is loaded again with its folder, which that process held.
             if tab.error?["crashed"] as? Bool == true, let url = view.url, let root = root(of: url, in: tab) {
@@ -600,7 +649,7 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
                 view.reload()
             }
             changed(tab)
-        case "stop": view.stopLoading()
+        case "stop": stop(tab)
         case "focus": view.window?.makeFirstResponder(view)
         case "zoom":
             let percent = min(300, max(50, (input["percent"] as? NSNumber)?.doubleValue ?? 100))
@@ -790,7 +839,7 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
         if modifiers == .command {
             switch key {
             case "r": view.reload()
-            case ".": view.stopLoading()
+            case ".": stop(tab)
             case "[": view.goBack()
             case "]": view.goForward()
             case "l", "f", "t", "w":
@@ -830,22 +879,43 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
         }
     }
 
-    private func changed(_ tab: Tab) {
+    private func stop(_ tab: Tab) {
+        tab.view.stopLoading()
+        // A Stop before WebKit starts the transfer can leave isLoading set without another callback.
+        tab.openAnyway = nil
+        changed(tab, stopped: true)
+    }
+
+    private func changed(_ tab: Tab, stopped: Bool = false) {
         guard tabs[tab.view.tab] === tab else { return }
         let view = tab.view
+        // A Stop before commit leaves the previous document in place. Never restore a warning from a
+        // cancellation callback, which may belong to a superseded navigation.
+        if stopped || !view.isLoading, tab.error == nil, let warning = tab.largeFile,
+            let resolved = Self.resolveRemote(warning.url, in: tab)
+        {
+            tab.openAnyway = nil
+            tab.lastRemoteURL = warning.url
+            tab.error = [
+                "domain": "PolyBrowser", "code": 413, "url": resolved.file, "ticket": UUID().uuidString,
+                "text": warning.text,
+            ]
+        }
+        let confirming = tab.error?["ticket"] != nil
+        let address = confirming ? tab.lastRemoteURL : view.url
         var event: [String: Any] = [
             "kind": "state", "id": view.tab, "title": view.title ?? "",
-            "loading": view.isLoading, "progress": view.estimatedProgress, "back": view.canGoBack,
+            "loading": !confirming && view.isLoading, "progress": view.estimatedProgress, "back": view.canGoBack,
             "forward": view.canGoForward,
         ]
-        if let url = view.url, url.scheme?.lowercased() == Self.remoteScheme {
+        if let url = address, url.scheme?.lowercased() == Self.remoteScheme {
             event["url"] = ""
             if let resolved = Self.resolveRemote(url, in: tab) {
                 event.merge(Self.remotePayload(for: resolved.scope, file: resolved.file)) { _, new in new }
             }
         } else {
-            event["url"] = view.url?.absoluteString ?? ""
-            if let url = view.url, let root = root(of: url, in: tab) { event["root"] = root.path }
+            event["url"] = address?.absoluteString ?? ""
+            if let url = address, let root = root(of: url, in: tab) { event["root"] = root.path }
         }
         if let error = tab.error { event["error"] = error }
         emit?(event)
@@ -950,7 +1020,17 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
     func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse) async
         -> WKNavigationResponsePolicy
     {
-        response.canShowMIMEType ? .allow : .download
+        if response.isForMainFrame, let tab = tab(of: webView), let url = response.response.url,
+            Self.resolveRemote(url, in: tab) != nil
+        {
+            if response.response.mimeType == Self.largeFileMIME {
+                let message = tab.largeFileReply.flatMap { Self.sameRemoteFile(url, $0.url) ? $0.text : nil }
+                tab.pendingDocument = (url, message ?? "The file is very large.")
+                return .allow
+            }
+            tab.pendingDocument = (url, nil)
+        }
+        return response.canShowMIMEType ? .allow : .download
     }
     func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
         download.delegate = self
@@ -960,11 +1040,34 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
     }
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         guard let tab = tab(of: webView) else { return }
+        tab.largeFileReply = nil
+        tab.pendingDocument = nil
         tab.error = nil
+        changed(tab)
+    }
+    private func committedDocument(_ tab: Tab) {
+        if let document = tab.pendingDocument, let item = tab.view.backForwardList.currentItem,
+            Self.sameRemoteFile(item.url, document.url)
+        {
+            if let text = document.warning {
+                tab.largeFiles.setObject(text as NSString, forKey: item)
+            } else {
+                tab.largeFiles.removeObject(forKey: item)
+            }
+            tab.pendingDocument = nil
+        }
+        tab.view.isHidden = tab.largeFile != nil || tab.pendingDocument?.warning != nil
+    }
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        guard let tab = tab(of: webView) else { return }
+        tab.openAnyway = nil
+        if tab.error?["ticket"] != nil { tab.error = nil }
+        committedDocument(tab)
         changed(tab)
     }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard let tab = tab(of: webView) else { return }
+        committedDocument(tab)
         var event: [String: Any] = ["kind": "visited", "id": tab.view.tab]
         if let url = webView.url, url.scheme?.lowercased() == Self.remoteScheme {
             event["url"] = ""

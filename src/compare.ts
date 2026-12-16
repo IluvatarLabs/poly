@@ -11,11 +11,12 @@ import {
   type CompareSendPeerResult, type CompareSendResult, type CompareTarget, type CreateChatOptions, type FollowUp,
   type FollowUpInput, type LogRecord, type RecordBody, type Selection, type SendInput,
 } from './contract.ts';
+import { isEffort } from './final-machines/permissions.ts';
 import { gitIn, turnTrees, workspaceGit } from './git.ts';
 import { isApproval } from './permission-modes.ts';
 import { worktreeStartOf } from './worktree.ts';
 import {
-  EFFORTS, IMAGE_NAME, IMAGE_TYPES, invalid, isDirectory, type ChatEntry, type Meta, type Of, type SendAnswer,
+  IMAGE_NAME, IMAGE_TYPES, invalid, isDirectory, type ChatEntry, type Meta, type Of, type SendAnswer,
 } from './services/engine-types.ts';
 import { derive, shown, withdrawnOf, type Derived } from './services/log-derive.ts';
 import type { SettingsService } from './services/settings-service.ts';
@@ -212,7 +213,7 @@ export class CompareService {
       if (target.model !== undefined && target.model !== null && (typeof target.model !== 'string' || target.model.length > 200)) {
         throw invalid(`Target ${index + 1} has an invalid model name.`);
       }
-      if (target.effort !== undefined && target.effort !== null && (typeof target.effort !== 'string' || !EFFORTS.includes(target.effort))) {
+      if (target.effort !== undefined && target.effort !== null && !isEffort(target.agent, target.effort)) {
         throw invalid(`Target ${index + 1} has an invalid effort level.`);
       }
       if (target.speed !== undefined && target.speed !== null && (typeof target.speed !== 'string' || target.speed.length > 200)) {

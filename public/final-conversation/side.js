@@ -17,17 +17,15 @@
 // Open in SITREP). Direct messaging uses each CLI's native path: Codex messages the sub-agent thread directly (`POST
 // …/subagents/:sub/message`), while Claude Code continues from the transcript in its own session (`POST
 // …/subagents/:sub/session`, `src/engine.ts` `subagentSession`), queuing messages sent while active.
-import { poly as rootPoly, settingsForHost, shell } from '../core.js';
+import { poly as rootPoly, settingsForHost, shell, takeTail, trimChatRecords } from '../core.js';
 import { createCards } from '../cards.js';
 import {
   cliEntry, createContextRing, createIntake, createTaskList, fitBar, followUpMode, followUpRows, modeRow, nextMode, ownPlanPicked, permissionItems, chosenWord, sendsBy, wentBack,
 } from '../composer.js';
-import { chatViews, copySelection, createRail, createSteps, createTurns, pageView, placeIn, placeTop, sendsNow } from '../conversation.js';
+import { chatViews, copySelection, createRail, createSteps, createTurns, pageView, placeIn, placeTop, sendsNow, transcriptAnchor } from '../conversation.js';
 import { subagentName } from '../final-frame/agents.js';
 import { confirmFull, createPicker, optionName } from '../model-picker.js';
 
-/** The `seq` where a side chat's own records begin: its first `selection` (`draw`). */
-const ownFrom = records => records.find(r => r.type === 'selection')?.seq ?? Infinity;
 const barePath = value => String(value || '').replace(/\/+$/, '');
 const baseNameOf = value => {
   const clean = barePath(value);
@@ -268,6 +266,37 @@ const namesOf = view => ({
   pending: () => null, busy: () => false, selection: () => ({}),
 });
 
+const sessionPage = (view, id, query = '') => view.poly.get(`${view.chatPath(id)}?window=1&limit=200${query}`);
+
+// The live window follows the main chat's tail. After a long absence, skip straight to the newest page unless a
+// pending send needs its delivery record. The engine applies a side chat's first selection floor even after that
+// selection rolls out of the window. History sessions include their import.
+async function sessionTail(view, id, current, side, pending = false) {
+  const after = current.records.at(-1)?.seq || 0;
+  let replace = !after;
+  let page = await sessionPage(view, id, after ? `&after=${after}` : '');
+  if (after && page.more && !pending) { page = await sessionPage(view, id); replace = true; }
+  // A busy remote holder can still be on the previous engine until it next detaches.
+  let firstSeq = page.firstSeq ?? current.firstSeq;
+  if (side && !firstSeq) {
+    let cursor = 0;
+    do {
+      const start = await sessionPage(view, id, `&after=${cursor}`);
+      firstSeq = start.records.find(record => record.type === 'selection')?.seq;
+      if (!start.more || !start.records.length || start.records.at(-1).seq <= cursor) break;
+      cursor = start.records.at(-1).seq;
+    } while (!firstSeq);
+    if (!firstSeq) throw new Error('Could not find the start of this session.');
+  }
+  if (!page.firstSeq && firstSeq) {
+    page.records = page.records.filter(record => record.seq >= firstSeq);
+    if (replace) page.more = page.records[0]?.seq > firstSeq;
+  }
+  const result = { records: current.records, more: current.more, firstSeq, indexed: Boolean(page.firstSeq), catchingUp: !replace && page.more };
+  takeTail(result, page, replace);
+  return result;
+}
+
 // The conversation of an agent session in the chat's own containers: a scroll area, its column, the log and the cards
 // under it, drawn by the chat's own `createTurns` (`render`, below, is what the chat's `render` does with it: the turns,
 // the running one among them, the last reply marked). It follows the end while the reader is there, as the chat does.
@@ -288,7 +317,18 @@ function sessionLog(view, { steps, cards = null, placeKey = null, waiting = () =
   column.append(log, tail);
   scroller.append(column);
   section.append(scroller);
+  const loading = make('div', 'chat-loading');
+  loading.style.cssText = 'position:absolute;inset-inline:0';
+  loading.hidden = true;
+  section.append(loading);
   let records = [];
+  // Like Orca's separate history window: the reader can park on an older range while the live tail rolls on.
+  // Only the first page of a Claude continuation is preceded by the sub-agent's own native transcript.
+  let latest = { records: [] }, history = null, prefix = [];
+  const visible = () => history || latest;
+  const hasLater = () => Boolean(history && history.records.at(-1)?.seq < latest.records.at(-1)?.seq);
+  let disposed = false, generation = 0, seeking = false;
+  function cancelRead() { generation++; seeking = false; loading.hidden = true; }
   let empty = null;
   // Track scroll position the same way the main chat does (`conversation.js` `placeNow`, `placeAsLeft`): the top visible
   // message, its offset (or inner anchor via `placeIn`), or `'end'` when within 110 px of the bottom. Because hiding a
@@ -299,11 +339,10 @@ function sessionLog(view, { steps, cards = null, placeKey = null, waiting = () =
   let putting = false;
   let saving = 0;
   const fromEnd = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-  function placeNow() {
-    if (fromEnd() < 110) return 'end';
-    const frame = scroller.getBoundingClientRect().top;
-    for (const node of log.querySelectorAll('.message[id]')) if (node.getBoundingClientRect().bottom > frame) return placeIn(node, frame);
-    return 'end';
+  function placeNow(keepMessage = false) {
+    if (!keepMessage && !hasLater() && fromEnd() < 110) return 'end';
+    const held = transcriptAnchor(log, scroller);
+    return held ? { ...placeIn(held.node, scroller.getBoundingClientRect().top), id: held.id, seq: Number(held.node.dataset.seq) || undefined } : 'end';
   }
   // Put back as the main chat puts a chat back, by its settle (`conversation.js` `settle`, T3 Code's `settleListScroll`):
   // the target set, then corrected every frame against what is drawn after it (a reply's Markdown, a diagram, a picture),
@@ -311,9 +350,11 @@ function sessionLog(view, { steps, cards = null, placeKey = null, waiting = () =
   // `maintainVisibleContentPosition`), until the person moves it. A one-time scroll left a side chat short of its end
   // wherever its log grew after it.
   const endOffset = () => scroller.scrollHeight - scroller.clientHeight;
+  const anchor = at => at?.id?.startsWith('record:') ? log.querySelector(`[data-seq="${CSS.escape(at.id.slice(7))}"]`)
+    : at?.id ? log.querySelector(`#${CSS.escape(at.id)}`) : null;
   const target = () => {
-    const node = place !== 'end' && place?.id ? log.querySelector(`#${CSS.escape(place.id)}`) : null;
-    if (!node) return endOffset();
+    const node = anchor(place);
+    if (!node) return place?.top ? 0 : endOffset();
     return Math.max(0, Math.min(endOffset(), scroller.scrollTop + placeTop(node, place) - scroller.getBoundingClientRect().top));
   };
   let settling = null;
@@ -338,16 +379,37 @@ function sessionLog(view, { steps, cards = null, placeKey = null, waiting = () =
     reconcile();
   }
   function putBack() { holding = true; settle(); }
-  const navigated = () => { holding = false; settling?.cancel(); };
-  scroller.addEventListener('wheel', event => { if (!event.ctrlKey) navigated(); }, { passive: true });
+  const navigated = () => { if (seeking) cancelRead(); holding = false; settling?.cancel(); };
+  // Folded work can occupy less than a screen, even in a huge turn. Wheel and page keys still move by a page
+  // when WebKit cannot scroll. Loading alone must never trigger a top/bottom loop on such a page.
+  function nearEdge(older) {
+    if (!latest.id || disposed || !loading.hidden || !scroller.clientHeight) return;
+    if (older ? visible().more && scroller.scrollTop < 120 : hasLater() && fromEnd() < 120) void readPage(older);
+  }
+  function fill() {
+    if (disposed || !loading.hidden || !scroller.clientHeight || !visible().more || endOffset() > 1) return;
+    if (hasLater() && log.getBoundingClientRect().height) return;
+    void readPage(true, null, true);
+  }
+  scroller.addEventListener('wheel', event => {
+    if (!event.ctrlKey && event.deltaY) { navigated(); nearEdge(event.deltaY < 0); }
+  }, { passive: true });
   scroller.addEventListener('touchmove', navigated, { passive: true });
   scroller.addEventListener('pointerdown', navigated, { passive: true });
-  scroller.addEventListener('keydown', event => { if (['PageUp', 'PageDown', 'Home', 'End', 'ArrowUp', 'ArrowDown', ' '].includes(event.key)) navigated(); });
+  scroller.addEventListener('keydown', event => {
+    if (!['PageUp', 'PageDown', 'Home', 'End', 'ArrowUp', 'ArrowDown', ' '].includes(event.key)) return;
+    navigated();
+    nearEdge(['PageUp', 'Home', 'ArrowUp'].includes(event.key) || (event.key === ' ' && event.shiftKey));
+  });
   // No place is read at a width the observer below has not seen yet: that scroll is the browser's, clamping a text the new
   // width made shorter, which WebKit fires before the observer (`conversation.js`, the same).
+  let previousTop = 0;
   scroller.addEventListener('scroll', () => {
+    const older = scroller.scrollTop < previousTop;
+    previousTop = scroller.scrollTop;
     if (!scroller.clientHeight || !shown || putting || scroller.clientWidth !== width) return;
     place = placeNow();
+    nearEdge(older);
     if (!placeKey) return;
     clearTimeout(saving);
     saving = setTimeout(() => view.poly.store.set(placeKey(), place), 300);
@@ -360,7 +422,7 @@ function sessionLog(view, { steps, cards = null, placeKey = null, waiting = () =
     const height = scroller.clientHeight;
     const rewrapped = Boolean(shown && height && width && scroller.clientWidth && scroller.clientWidth !== width);
     if (scroller.clientWidth) width = scroller.clientWidth;
-    if (height && !shown && log.childElementCount) putBack();
+    if (height && !shown) { if (log.childElementCount) putBack(); fill(); }
     else if (height && place === 'end') scroller.scrollTop = scroller.scrollHeight;
     else if (rewrapped && !settling) putBack();
     shown = log.childElementCount ? height : 0;
@@ -377,17 +439,77 @@ function sessionLog(view, { steps, cards = null, placeKey = null, waiting = () =
   // text another height in a pane of another width, it is put back where the reader was, as when it shows again: at its
   // end for a reader there, else the message at the top (`place`, read at the last scroll, which the move leaves).
   scroller.addEventListener('tab-moved', () => { if (shown && log.childElementCount) putBack(); });
+  // Exclusive seq cursors move in either direction. A jump reads directly around its message instead of walking
+  // across the missing pages. Never let an obsolete read move a different session or pull a sender off the end.
+  async function readPage(older, jump = null, automatic = false) {
+    const { id, firstSeq } = latest;
+    const prior = visible();
+    const cursor = prior.records.at(older ? 0 : -1)?.seq;
+    if (!id || disposed || (!cursor && !jump)) return;
+    const ticket = ++generation;
+    seeking = Boolean(jump);
+    loading.style.top = older ? '8px' : '';
+    loading.style.bottom = older ? '' : '8px';
+    loading.hidden = false;
+    try {
+      const message = jump?.id?.replace(/^message-/, '');
+      const native = message && prefix.some(record => record.id === message);
+      const seek = jump?.seq > 0 ? `before=${jump.seq + 1}` : `messageId=${view.enc(message || '')}`;
+      const query = native ? `after=${(firstSeq || 1) - 1}` : jump ? seek : `${older ? 'before' : 'after'}=${cursor}`;
+      let page = await sessionPage(view, id, `&${query}`);
+      if (ticket !== generation) return;
+      // Old holders lack message lookup. Resolve a pre-upgrade saved place one bounded page at a time.
+      while (jump && !jump.seq && !native && !page.firstSeq && !page.records.some(record => record.id === message)) {
+        const before = page.records[0]?.seq;
+        if (!page.more || !before || before <= (firstSeq || 1)) return;
+        page = await sessionPage(view, id, `&before=${before}`);
+        if (ticket !== generation || page.records[0]?.seq >= before) return;
+      }
+      const rows = page.records.filter(row => !firstSeq || row.seq >= firstSeq);
+      if (!jump && cursor !== visible().records.at(older ? 0 : -1)?.seq) return;
+      if (!jump && (!rows.length || (older ? rows.at(-1).seq >= cursor : rows[0].seq <= cursor))) throw new Error('Could not read the next page of this conversation.');
+      if (!rows.length) return;
+      let joined = jump ? rows : older ? rows.concat(prior.records) : prior.records.concat(rows);
+      if (jump && !native && rows.at(-1).seq < latest.records.at(-1)?.seq) {
+        const next = await sessionPage(view, id, `&after=${rows.at(-1).seq}`);
+        if (ticket !== generation) return;
+        joined = joined.concat(next.records);
+      }
+      const kept = trimChatRecords(joined, older ? 'older' : 'newer');
+      if (automatic && kept !== joined && log.getBoundingClientRect().height > 0) return;
+      if (!jump && !automatic && scroller.clientHeight) place = placeNow(true);
+      history = { records: kept, more: !native && kept[0].seq > (firstSeq || 1), importedTurn: page.importedTurn || prior.importedTurn };
+      if (jump) place = jump;
+      if (jump?.seq && !native) {
+        const item = kept.find(record => record.seq === jump.seq);
+        if (item?.turn && item.role !== 'user') turns.opened.set(`fold:${item.turn}`, true);
+      }
+      render();
+      // A single oversized record can displace the entire preceding window.
+      if (!anchor(place)) place = older && !jump && !hasLater() ? 'end' : { top: !older || Boolean(jump) };
+      putBack();
+      if (automatic) requestAnimationFrame(fill);
+    } catch (error) {
+      if (ticket === generation) view.fail(error, () => { if (ticket === generation) readPage(older, jump); });
+    } finally {
+      if (ticket === generation) { seeking = false; loading.hidden = true; }
+    }
+  }
   const turns = createTurns(view, { steps, composer: namesOf(view), cards, render: () => render(), session: true });
-  // The rail of the person's messages (`conversation.js` `createRail`), as the main chat has it, from the messages drawn
-  // here: each one's words as written and its turn's last reply, from this log's records, as the engine gives the main
-  // chat's (`rewind-service.ts` `conversationNavigation`); a message drawn before its record is kept, as drawn.
+  // Keep every prompt on the rail, including prompts inside an import. A native sub-agent's records have no Poly
+  // navigation index, so retain the existing preview from its transcript.
   const rail = createRail(view, {
     scroller, log,
-    rows: () => {
-      const messages = records.filter(record => record.type === 'message');
+    rows: async () => {
+      const indexed = latest.indexed && latest.more;
+      const messages = (indexed ? prefix : records).filter(record => record.type === 'message');
       const byId = new Map(messages.map(record => [record.id, record]));
       const replies = new Map();
       for (const record of messages) if (record.turn && record.role === 'assistant' && !record.displayOnly && (record.text || '').trim()) replies.set(record.turn, record.text);
+      if (indexed) {
+        const rows = await view.poly.get(`${view.chatPath(latest.id, 'navigation')}?window=1&all=1`);
+        return messages.filter(record => record.role === 'user').map(record => ({ message: record.id, text: record.text, reply: replies.get(record.turn) })).concat(rows);
+      }
       return [...log.querySelectorAll('.message-user[id]')].map(node => {
         const message = node.id.replace(/^message-/, '');
         const record = byId.get(message);
@@ -398,7 +520,10 @@ function sessionLog(view, { steps, cards = null, placeKey = null, waiting = () =
     // A jump is the person's navigation: it stops a put-back still running, as the main chat's rail does (`stopSettling`),
     // which would take the reader back.
     reveal: async id => {
-      const target = log.querySelector(`#message-${CSS.escape(id)}`);
+      const at = { id: `message-${id}`, offset: 0 };
+      cancelRead();
+      if (!anchor(at)) await readPage(true, at);
+      const target = anchor(at);
       if (target) navigated();
       return target;
     },
@@ -406,44 +531,74 @@ function sessionLog(view, { steps, cards = null, placeKey = null, waiting = () =
   section.append(rail.node);
   let railKey = '';
   function render() {
-    const chat = view.chat();
-    const live = chat?.status === 'running' ? chat.turn : null;
-    const entries = turns.turnsOf(records);
+    const range = visible();
+    records = prefix.length && !range.more ? prefix.concat(range.records) : range.records;
+    const chat = range.importedTurn ? { ...view.chat(), importedTurn: range.importedTurn } : view.chat();
+    const current = !hasLater();
+    const live = current && chat?.status === 'running' ? chat.turn : null;
+    const entries = turns.turnsOf(records, chat);
     if (live && !entries.some(entry => entry.id === live.id)) {
       entries.push({ id: live.id, agent: live.agent, model: live.model || null, effort: null, cause: null, at: live.startedAt, prompt: null, items: [], end: null, reported: false, files: new Map(), switched: null });
     }
     const last = entries.findLast(entry => !entry.loose) || null;
     const kids = entries.map(entry => {
       if (entry.loose) return turns.cached(entry.loose, () => (entry.loose.type === 'checkout' ? turns.handoffNode(entry.loose) : entry.loose.keys ? turns.keyLine(entry.loose, entry.tip) : turns.noteNode(entry.loose)));
-      try { return turns.drawTurn(entry, chat, live, entry === last); } catch (error) { return turns.failedTurn(entry, error); }
+      try { return turns.drawTurn(entry, chat, live, current && entry === last); } catch (error) { return turns.failedTurn(entry, error); }
     });
     // Messages handed to the running agent and not yet consumed ("Waiting"), followed by any in-flight send ("Sending…"),
     // rendered identically to the main chat (`conversation.js` `waitingAtEnd`).
     const pending = waiting();
-    const end = turns.waitingAtEnd({ records, queued: pending.queued, sending: pending.sending, takeBack: pending.takeBack, sendNow: pending.sendNow });
-    kids.push(...end.nodes);
+    const end = turns.waitingAtEnd({ records: latest.records, queued: pending.queued, sending: pending.sending, takeBack: pending.takeBack, sendNow: pending.sendNow });
+    if (current) kids.push(...end.nodes);
     if (end.settled) pending.settled?.();
-    else if (pending.sending && !end.listed) kids.push(turns.sendingNode(pending.sending));
-    if (!kids.length && empty) kids.push(empty);
+    else if (current && pending.sending && !end.listed) kids.push(turns.sendingNode(pending.sending));
+    if (!kids.length && empty && !range.more && current) kids.push(empty);
     setChildren(log, kids);
+    turns.prune(new Set(entries.map(entry => entry.id)), new Set(records.map(record => record.seq)));
     log.querySelector('.last-reply')?.classList.remove('last-reply');
-    [...log.querySelectorAll('.message-reply')].filter(node => !node.closest('.turn-fold, .turn-live')).at(-1)?.classList.add('last-reply');
+    if (current) [...log.querySelectorAll('.message-reply')].filter(node => !node.closest('.turn-fold, .turn-live')).at(-1)?.classList.add('last-reply');
     if (live && !turns.ticking()) turns.tick();
     // The first drawing in sight puts the reader back where they were; after it, a reader at the end follows new text.
     if (scroller.clientHeight && !shown && kids.length) { shown = scroller.clientHeight; putBack(); }
     else if (place === 'end') scroller.scrollTop = scroller.scrollHeight;
-    // Drawn again at each record, so a mark's card has its turn's latest reply.
-    const key = `${log.querySelectorAll('.message-user[id]').length}:${records.at(-1)?.seq ?? 0}`;
+    // Refresh previews on new messages and completed turns, never just because a history page moved.
+    const key = latest.indexed && latest.more ? `${latest.id}:${chat?.status}:${latest.records.findLast(row => row.type === 'message' || row.type === 'turn-end')?.seq}`
+      : `${log.querySelectorAll('.message-user[id]').length}:${records.at(-1)?.seq ?? 0}`;
     if (key !== railKey) { railKey = key; rail.update().catch(() => {}); } else rail.place();
+  }
+  function toEnd() {
+    cancelRead();
+    navigated();
+    place = 'end';
+    if (history) { history = null; render(); }
+    scroller.scrollTop = scroller.scrollHeight;
   }
   return {
     node: section, scroller,
-    set(next) { records = next; render(); },
+    set(next, state = null, before = []) {
+      const id = state?.chat?.id;
+      const opened = id && !latest.id;
+      if (id !== latest.id) { cancelRead(); history = null; turns.reset(); }
+      else if (id && place === 'end' && loading.hidden && next.at(-1)?.seq !== latest.records.at(-1)?.seq) history = null;
+      else if (id && place !== 'end' && !history && latest.records.length && latest.records[0].seq !== next[0]?.seq) history = latest;
+      latest = { id, records: next, more: state?.more, firstSeq: state?.firstSeq, indexed: state?.indexed, importedTurn: state?.chat?.importedTurn };
+      prefix = before;
+      render();
+      if (opened && place?.id && !anchor(place)?.getBoundingClientRect().height) void readPage(true, place);
+      else if (opened) fill();
+    },
     // What stands in the log while nothing has been said.
     setEmpty(node) { empty = node; },
     render,
-    toEnd() { place = 'end'; holding = false; scroller.scrollTop = scroller.scrollHeight; },
-    dispose: () => { turns.dispose(); rail.dispose(); },
+    toEnd,
+    dispose: () => {
+      disposed = true;
+      cancelRead();
+      settling?.cancel();
+      clearTimeout(saving);
+      if (placeKey) view.poly.store.set(placeKey(), place);
+      turns.dispose(); rail.dispose();
+    },
   };
 }
 
@@ -970,8 +1125,6 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
   });
   files.addEventListener('change', () => { intake.takeFiles([...files.files]); files.value = ''; });
   input.addEventListener('paste', intake.boxPaste);
-  form.addEventListener('dragover', intake.dragOver);
-  form.addEventListener('dragleave', event => { if (!form.contains(event.relatedTarget)) intake.dragEnd(); });
   form.addEventListener('drop', event => { event.stopPropagation(); intake.drop(event); });
   input.addEventListener('input', () => { resize(); drawAction(); say(''); });
   const keys = event => {
@@ -1063,7 +1216,10 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
       if (shown) {
         // A message given to the running turn is kept until its record comes: one the turn ends without taking goes back
         // into the box (`settle`), as the main box gives one back (`composer.js` `settleKept`).
-        if (answer?.steered && answer.message) kept.push({ id: answer.message, text: words, turn: answer.turn });
+        if (answer?.steered && answer.message) {
+          kept.push({ id: answer.message, text: words, turn: answer.turn });
+          settle(view.poly.state.records);
+        }
       } else {
         if (input.value === text) setText('');
         if (attachments === items) { attachments = []; intake.drawAttachments(); }
@@ -1166,6 +1322,7 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
     node: place, drawAction, insert, say, syncSelection, takeBack, settle,
     // What the conversation draws at its end of this box's own (`sessionLog`'s `waiting`), and its redrawing as it changes.
     sending: () => showing,
+    awaitingDelivery: () => Boolean(showing || kept.length),
     sent: () => { showing = null; },
     onShowing: run => { onShowing = run; },
     // Images put back in the box (a queued message's, its send refused), to go with its next send.
@@ -1230,11 +1387,11 @@ async function sendTo(view, id, words, items, upload, queue, flight = null, extr
 function createPane(view, parent, first, title, agent, kept = false, onChat = null, { front = true, where = null } = {}) {
   const { poly, make, button, svg } = view;
   const tab = parent ? `side:${parent}:${first}` : `side:session:${first}`;
-  let id = first, currentAgent = agent, chat = null, records = [], pending = false, ended = false, asked = kept, unread = false;
+  let id = first, currentAgent = agent, chat = null, pending = false, ended = false, asked = kept, unread = false;
   let switchingFolder = null, promoting = false;
   const isRealSide = Boolean(parent && !String(parent).startsWith('session:'));
   // The cards and the turns read the side chat, not the chat on screen: each over the page's own.
-  const state = over(poly.state, { chatId: id, records, chat: null });
+  const state = over(poly.state, { chatId: id, records: [], more: false, firstSeq: null, chat: null });
   const sideView = over(view, {
     poly: over(poly, { state }), chat: () => chat,
     composer: {
@@ -1504,11 +1661,15 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
     onSend: ({ text, items, upload, queue, flight }) => send(text, items, upload, queue, flight),
     onStop: () => stop(),
   });
-  composer.onShowing(() => { if (!ended) draw(); });
+  composer.onShowing(() => {
+    if (ended) return;
+    if (composer.sending() && !composer.sending().taken) conversation.toEnd();
+    draw();
+  });
   box.append(...(parent ? [] : [head]), empty, conversation.node, composer.node);
   if (parent) composer.node.querySelector('.composer-box')?.after(head);
   // Files dropped anywhere in the agent-session tab attach as they do in the main chat.
-  box.addEventListener('dragover', event => composer.dragOver(event));
+  for (const type of ['dragenter', 'dragover']) box.addEventListener(type, event => composer.dragOver(event));
   box.addEventListener('drop', event => { event.stopPropagation(); composer.drop(event); });
   box.addEventListener('dragleave', event => { if (!box.contains(event.relatedTarget)) composer.dragEnd(); });
   // A click anywhere in it puts the focus in the side chat, so that its Esc is its own (below), not the main chat's.
@@ -1562,43 +1723,32 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
       return answer;
     } finally { pending = false; if (!ended) drawSessionHead(); composer.drawAction(); }
   }
-  // A side chat's turns, those after its first `selection`, written as it was made: before it, its `import` turn, where it
-  // forks the main chat's session, or, in an older one made on another agent, the main chat's history copied
-  // (`src/services/chat-branch-service.ts`, `createSideConversation`; its agents read the main chat's own log, `src/engine.ts`
-  // `sideBefore`). A History session's are all its own, its past the `import` turn.
   function draw() {
-    const from = parent ? ownFrom(records) : -Infinity;
-    const own = records.filter(record => record.seq >= from);
-    conversation.set(own);
-    const said = own.some(record => record.type === 'message' || record.type === 'step') || running() || Boolean(composer.sending()) || queued().length > 0;
+    const said = state.more || state.records.some(record => record.type === 'message' || record.type === 'step') || running() || Boolean(composer.sending()) || queued().length > 0;
     empty.hidden = !parent || said;
     conversation.node.hidden = Boolean(parent) && !said;
+    conversation.set(state.records, state);
   }
-  // `live`: what came since the last read alone, as its turn runs. One read at a time, another after it where more came.
-  // While the tab is hidden (`!poly.tabs.isShown(tab)`), live re-reads are deferred (`stale`: `true` for live-only, `false`
-  // for full) while `summary` keeps the tab's spinner, unread mark, title, and armed state accurate; bringing the tab back
-  // on screen (`tabs` or `layout`) immediately catches up once.
-  let reading = false, more = null, stale = null, summaryCount = 0;
-  const markStale = liveOnly => { stale = stale === null ? liveOnly : stale && liveOnly; };
-  async function refresh(live = false) {
+  // One live read at a time. Hidden tabs keep status from summaries and catch up once on becoming visible.
+  let reading = false, more = false, stale = false, summaryCount = 0;
+  async function refresh() {
     if (!id || ended) return;
-    if (reading) { more = more === null ? live : more && live; return; }
+    if (reading) { more = true; return; }
     reading = true;
     const snap = summaryCount;
     try {
-      const from = live ? records.at(-1)?.seq ?? 0 : 0;
-      const result = await poly.get(`${view.chatPath(id)}?after=${from}&limit=1000000`);
+      const result = await sessionTail(view, id, state, isRealSide, composer.awaitingDelivery());
       if (ended || result.chat?.id !== id) return;
       chat = result.chat;
       onChat?.(chat);
-      records = live ? [...records, ...result.records.filter(record => record.seq > from)] : result.records;
-      Object.assign(state, { chatId: id, records, chat });
-      asked ||= records.some(r => r.type === 'turn' && r.seq > ownFrom(records));
+      Object.assign(state, result);
+      more ||= result.catchingUp;
+      asked ||= result.more || state.records.some(r => r.type === 'turn' && r.cause !== 'import');
       // If a newer `summary` already updated hidden-tab status while this read was in flight, do not clobber it.
       const freshStatus = summaryCount === snap || poly.tabs.isShown(tab);
       if (freshStatus) liveRunning = chat?.status === 'running';
       draw();
-      composer.settle(records);
+      composer.settle(state.records);
       cards.update(chat);
       // An answer that ends while its tab is out of sight is unread until the tab is seen (the app's `hasUnreadChat`).
       if (freshStatus) {
@@ -1618,11 +1768,10 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
       composer.say(error.message);
     } finally {
       reading = false;
-      const next = more;
-      more = null;
-      if (next !== null) {
-        if (poly.tabs.isShown(tab)) refresh(next);
-        else markStale(next);
+      if (more) {
+        more = false;
+        if (poly.tabs.isShown(tab)) refresh();
+        else stale = true;
       }
     }
   }
@@ -1631,11 +1780,7 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
     drawSessionHead();
     if (!poly.tabs.isShown(tab)) return;
     if (unread) { unread = false; poly.tabs.update(tab, { unread }); }
-    if (stale !== null && !pane.held) {
-      const liveOnly = stale && Boolean(chat);
-      stale = null;
-      refresh(liveOnly);
-    }
+    if (stale && !pane.held) { stale = false; refresh(); }
   }
   const seen = poly.on('tabs', onVisibility);
   const offLayout = poly.on('layout', onVisibility);
@@ -1655,7 +1800,7 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
       if (next.title) title = next.title;
       if (next.agent) currentAgent = next.agent;
       poly.tabs.update(tab, { busy, unread, agent: currentAgent, ...(next.title ? { title: next.title } : {}) });
-      markStale(false);
+      stale = true;
       return;
     }
     refresh();
@@ -1663,8 +1808,8 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
   // Its reply as it is written: the engine's `chat` event of any chat (`core.js`, `chat-changed`), while its turn runs.
   const offLive = poly.on('chat-changed', data => {
     if (data?.chat !== id || ended || pane.held) return;
-    if (!poly.tabs.isShown(tab)) { markStale(true); return; }
-    if (running()) refresh(true);
+    if (!poly.tabs.isShown(tab)) { stale = true; return; }
+    if (running()) refresh();
   });
   // Deleted from its menu (here, Agents or History; `projects.js` `deleteOne`): its tab goes with it.
   const offDeleted = poly.on('chat-deleted', data => { if (data?.id === id && !ended) pane.close(); });
@@ -1750,7 +1895,7 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
   // a tab restored behind another waits until it is shown.
   if (poly.tabs.isShown(tab)) refresh();
   else {
-    markStale(false);
+    stale = true;
     if (liveRunning) poly.tabs.update(tab, { busy: true });
   }
   return pane;
@@ -1910,7 +2055,7 @@ export function mountSubagent(context, host) {
   quiet.hidden = true;
   element.append(head, conversation.node, quiet);
   // Files dropped anywhere in the sub-agent tab attach when its composer is shown.
-  element.addEventListener('dragover', event => composer?.dragOver(event));
+  for (const type of ['dragenter', 'dragover']) element.addEventListener(type, event => composer?.dragOver(event));
   element.addEventListener('drop', event => { if (!composer) return; event.stopPropagation(); composer.drop(event); });
   element.addEventListener('dragleave', event => { if (!element.contains(event.relatedTarget)) composer?.dragEnd(); });
   // A click anywhere in it puts the focus here, so that its Esc is its own and never the chat's: a request declined, a
@@ -2036,44 +2181,41 @@ export function mountSubagent(context, host) {
     arm(false);
     try { await poly.post(view.chatPath(own.id, 'stop'), {}); await readOwn(); } catch (error) { composer?.say(error.message); }
   }
-  let readingOwn = false, ownAgain = null, ownStale = null;
-  const markOwnStale = liveOnly => { ownStale = ownStale === null ? liveOnly : ownStale && liveOnly; };
-  async function readOwn(liveOnly = false) {
+  let readingOwn = false, ownAgain = false, ownStale = false;
+  async function readOwn() {
     if (!own || closed) return;
-    if (readingOwn) { ownAgain = ownAgain === null ? liveOnly : ownAgain && liveOnly; return; }
+    if (readingOwn) { ownAgain = true; return; }
     readingOwn = true;
     const { id } = own;
     const snap = ownSummaryCount;
     try {
-      const from = liveOnly ? own.records.at(-1)?.seq ?? 0 : 0;
-      const result = await poly.get(`${view.chatPath(id)}?after=${from}&limit=1000000`);
+      const result = await sessionTail(view, id, own, true);
       if (closed || own?.id !== id) return;
-      own.chat = result.chat;
+      Object.assign(own, result);
       if (ownSummaryCount === snap || poly.tabs.isShown(tabId)) ownLiveRunning = own.chat?.status === 'running';
-      if (from) own.records = [...own.records, ...result.records.filter(record => record.seq > from)];
-      else { const begin = ownFrom(result.records); own.records = result.records.filter(record => record.seq >= begin); }
     } catch (error) {
       // Brought into a chat of Poly's from History (`continueSession`): its entry is that chat's now.
+      if (closed || own?.id !== id) return;
       if (error.code === 'not-found') { own = null; ownLiveRunning = false; state.chatId = chatId; } else composer?.say(error.message);
     } finally {
       readingOwn = false;
-      const next = ownAgain;
-      ownAgain = null;
-      if (!ownRunning() && armed) arm(false);
-      draw(sub);
-      drawHead();
-      if (own?.chat) cards.update(own.chat);
-      if (next !== null) {
-        if (poly.tabs.isShown(tabId)) readOwn(next);
-        else markOwnStale(next);
+      if (!closed) {
+        if (!ownRunning() && armed) arm(false);
+        draw(sub);
+        drawHead();
+        if (own?.chat) cards.update(own.chat);
+      }
+      if (ownAgain) {
+        ownAgain = false;
+        if (poly.tabs.isShown(tabId)) readOwn();
+        else ownStale = true;
       }
     }
   }
   const flushOwn = () => {
-    if (closed || !own || ownStale === null || !poly.tabs.isShown(tabId)) return;
-    const liveOnly = ownStale && Boolean(own.chat);
-    ownStale = null;
-    readOwn(liveOnly);
+    if (closed || !own || !ownStale || !poly.tabs.isShown(tabId)) return;
+    ownStale = false;
+    readOwn();
   };
   const offs = [
     poly.on('summary', summary => {
@@ -2083,15 +2225,15 @@ export function mountSubagent(context, host) {
         ownLiveRunning = summary.status === 'running';
         if (poly.tabs.has(tabId)) poly.tabs.update(tabId, { busy: live() || ownLiveRunning });
         if (!ownLiveRunning && armed) arm(false);
-        markOwnStale(false);
+        ownStale = true;
         return;
       }
       readOwn();
     }),
     poly.on('chat-changed', data => {
       if (!own || data?.chat !== own.id) return;
-      if (!poly.tabs.isShown(tabId)) { markOwnStale(true); return; }
-      if (ownRunning()) readOwn(true);
+      if (!poly.tabs.isShown(tabId)) { ownStale = true; return; }
+      if (ownRunning()) readOwn();
     }),
     poly.on('tabs', flushOwn),
     poly.on('layout', flushOwn),
@@ -2120,11 +2262,12 @@ export function mountSubagent(context, host) {
       return;
     }
     // What its own session holds follows it, after a line that says so.
-    const said = own?.records.some(record => record.type === 'message' || record.type === 'step') || ownRunning();
-    const all = said ? [...log, { type: 'message', role: 'notice', id: `${activeId}:own`, turn: null, seq: -1, agent, at: own.records[0]?.at, text: 'Continued in a session of its own, which its chat does not see.' }, ...own.records] : log;
+    const said = own?.more || own?.records.some(record => record.type === 'message' || record.type === 'step') || ownRunning();
+    const prefix = said ? [...log, { type: 'message', role: 'notice', id: `${activeId}:own`, turn: null, seq: -1, agent, at: own.records[0]?.at, text: 'Continued in a session of its own, which its chat does not see.' }] : [];
     chat = said ? own.chat : { id: `subagent:${activeId}`, status: 'idle', turn: null, cwd: view.chat()?.cwd, title: now.title };
-    Object.assign(state, { records: all, chat });
-    conversation.set(all);
+    const session = said ? own.records : log;
+    Object.assign(state, { records: said && !own.more ? [...prefix, ...session] : session, chat });
+    conversation.set(session, said ? own : null, prefix);
   }
   const read = async () => {
     if (poly.state.chatId !== chatId) return;

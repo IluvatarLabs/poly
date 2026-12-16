@@ -7,7 +7,7 @@ import { PolyError, type Agent, type AgentInfo, type ChatSummary, type HistoryLi
 import type { AcpLaunch, HistoryAgentAsk } from '../importer.ts';
 import type { IndexRow, Scope } from '../session-index.ts';
 import type { ChatLog, LogHit, SearchedLog } from '../chat-logs.ts';
-import { decodeLog } from '../log.ts';
+import { scanLogReadOnly, typeOf } from '../log.ts';
 import { revealInFileManager } from '../platform/index.ts';
 import { shellWord } from '../remote.ts';
 import { refusedPaths } from '../../server/explorer.ts';
@@ -64,19 +64,23 @@ export interface HistoryHost {
 async function heldInLogs(files: string[]): Promise<Record<string, [string, string, string | null][]>> {
   const found: Record<string, [string, string, string | null][]> = {};
   for (const file of files) {
-    let bytes: Buffer;
-    try { bytes = await fs.promises.readFile(file); } catch { continue; }
     const byId = new Map<string, [string, string, string | null]>();
-    for (const line of decodeLog(bytes).toString('utf8').split('\n')) {
-      // A fork opened by Remote Control belongs to the chat too (`remote-fork`), never an orphaned session.
-      if (!line.startsWith('{"type":"session"') && !line.startsWith('{"type":"remote-fork"')) continue;
-      try {
-        const record = JSON.parse(line) as Of<'session' | 'remote-fork'> & { at?: unknown };
-        if (typeof record.id !== 'string' || typeof record.agent !== 'string') continue;
+    try {
+      await scanLogReadOnly(file, line => {
+        // A fork opened by Remote Control belongs to the chat too (`remote-fork`), never an orphaned session.
+        const kind = typeOf(line);
+        if (kind !== 'session' && kind !== 'remote-fork') return true;
+        let record: Of<'session' | 'remote-fork'>;
+        try { record = JSON.parse(line.toString('utf8')); } catch { return true; }
+        if (typeof record.id !== 'string' || typeof record.agent !== 'string') return true;
         const at = typeof record.at === 'string' ? record.at : null;
         const before = byId.get(record.id);
         byId.set(record.id, at === null && before ? before : [record.id, record.agent, at ?? before?.[2] ?? null]);
-      } catch { /* Not a whole record. */ }
+        return true;
+      });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).syscall) continue;
+      throw error;
     }
     if (byId.size) found[file] = [...byId.values()];
   }

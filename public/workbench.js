@@ -175,15 +175,17 @@ export function mount(poly) {
     if (id !== seen.chat) seen = { chat: id, ready: false, running: false, seq: 0 };
     if (!chat) return;
     if (!seen.ready) { seen = { chat: id, ready: true, running: chat.status === 'running', seq: last }; return; }
+    // Catching up after a gap can skip an entire file-change step. Refresh open files and Git as at turn end.
+    const gap = records[0]?.seq > seen.seq + 1;
     const changed = [];
     for (let index = records.length - 1; index >= 0 && records[index].seq > seen.seq; index -= 1) {
       const record = records[index];
       if (record.type === 'step' && record.kind === 'file-change') for (const file of record.files || []) changed.push(file.to || file.path);
     }
     seen.seq = Math.max(seen.seq, last);
-    if (changed.length) kit.emit('changed', changed);
+    if (!gap && changed.length) kit.emit('changed', changed);
     const running = chat.status === 'running';
-    if (seen.running && !running) kit.emit('disk');
+    if (gap || (seen.running && !running)) kit.emit('disk');
     seen.running = running;
   };
   poly.on('route', () => { watch(); kit.emit('route'); });

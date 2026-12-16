@@ -1476,7 +1476,7 @@ function markChanged(node) {
 // go, moving only what is out of place, so that a node already where it belongs is left as it is (taken out and put back,
 // it would be laid out again and lose its hover and focus); at once where many do. In WebKit, with 50 projects open, a
 // group takes about 1 ms to put in and 2 ms to take out one by one, and the whole list 11 ms to replace at once and 21 ms
-// to lay out again (`lightness-fix-2026-12-09`, `debug-cost`): past 16 groups in and out, at once is the cheaper.
+// to lay out again. Replacing the list is cheaper past 16 groups in and out.
 function placement(parent, wanted) {
   const current = [...parent.children].filter(node => !node.classList.contains('drop-line'));
   if (current.length === wanted.length && current.every((node, at) => node === wanted[at])) return { parent, wanted, how: null };
@@ -1612,6 +1612,7 @@ function showFirstMatch() {
 }
 // The list drawn from the state: each group kept or drawn again (`keepGroup`), then put in order (`steady`).
 function render() {
+  if (drag) { drag.redraw = true; return; }
   drawn.clear();
   keeping = new Map();
   sectionsNext = new Map();
@@ -1663,22 +1664,6 @@ function render() {
   keeping = null;
   sections = sectionsNext;
   sectionsNext = null;
-  if (drag) {
-    drag.lastTarget = null;
-    drag.lineShown = false;
-    drag.line?.classList.remove('visible');
-    if (!drag.row?.isConnected) {
-      const fresh = findRowForDrag(drag);
-      if (fresh) {
-        drag.row = fresh;
-        if (fresh.dataset.pinnedProjectHead) unitOf(fresh)?.classList.add('dragging');
-        else fresh.classList.add('dragging');
-        if (drag.line && !drag.line.isConnected) list.append(drag.line);
-      } else {
-        endDrag();
-      }
-    }
-  }
   roving(focused || (onBar && !bar ? listRow : null));
   // No row to give them to (a filter shows none): the sort row's first control, back in the bar's place.
   if (onBar && !bar && document.activeElement === document.body) sortButton.focus({ preventScroll: true });
@@ -1735,6 +1720,7 @@ export function treeKeys(event) {
 // stood moves the rows in view only where it lies wholly above them, by as much as its height changed; the offset WebKit
 // pulls in, where the row is within the list's last screen, is put back. The layout is read after only for those two.
 function replaceRow(old, fresh) {
+  if (drag) { drag.redraw = true; return; }
   const hadFocus = old.contains(document.activeElement);
   fresh.tabIndex = old.tabIndex;
   markChanged(old);
@@ -1750,6 +1736,7 @@ function replaceRow(old, fresh) {
   if (hadFocus) fresh.focus({ preventScroll: true });
 }
 function redrawGroup(key) {
+  if (drag) { drag.redraw = true; return; }
   // Pinned section changes can add or remove the section header, so redraw the full list.
   if (key === PINNED) { render(); return; }
   const entry = drawn.get(key);
@@ -2295,64 +2282,53 @@ function positionDropLine(node, y, wasVisible) {
 const EDGE_ZONE = 36;
 const EDGE_MAX_SPEED = 14;
 let scrollRaf = 0;
-let dragClientY = null;
 function stopAutoScroll() {
-  dragClientY = null;
   if (scrollRaf) { cancelAnimationFrame(scrollRaf); scrollRaf = 0; }
 }
 function tickAutoScroll() {
   scrollRaf = 0;
-  if (!drag || dragClientY === null) return;
+  if (!drag) return;
+  const { clientX, clientY } = drag;
   const box = list.getBoundingClientRect();
   let delta = 0;
-  if (dragClientY < box.top + EDGE_ZONE) {
-    const ratio = Math.min(1, Math.max(0, (box.top + EDGE_ZONE - dragClientY) / EDGE_ZONE));
+  if (clientY < box.top + EDGE_ZONE) {
+    const ratio = Math.min(1, Math.max(0, (box.top + EDGE_ZONE - clientY) / EDGE_ZONE));
     delta = -Math.ceil(ratio * ratio * EDGE_MAX_SPEED);
-  } else if (dragClientY > box.bottom - EDGE_ZONE) {
-    const ratio = Math.min(1, Math.max(0, (dragClientY - (box.bottom - EDGE_ZONE)) / EDGE_ZONE));
+  } else if (clientY > box.bottom - EDGE_ZONE) {
+    const ratio = Math.min(1, Math.max(0, (clientY - (box.bottom - EDGE_ZONE)) / EDGE_ZONE));
     delta = Math.ceil(ratio * ratio * EDGE_MAX_SPEED);
   }
   if (delta === 0) return;
   const before = list.scrollTop;
   list.scrollTop = before + delta;
   if (list.scrollTop !== before) {
-    if (drag.lastTarget?.line) {
-      if (isTargetConnected(drag.lastTarget)) showDrop(drag.lastTarget);
-      else { drag.lastTarget = null; drag.lineShown = false; drag.line?.classList.remove('visible'); }
-    }
+    // The row under a stationary pointer changes even before WebKit sends another dragover.
+    showDrop(dropTarget({ clientX, clientY, target: document.elementFromPoint(clientX, clientY) }));
     scrollRaf = requestAnimationFrame(tickAutoScroll);
   }
 }
-function updateAutoScroll(clientY) {
-  dragClientY = clientY;
+function updateAutoScroll({ clientX, clientY }) {
+  drag.clientX = clientX;
+  drag.clientY = clientY;
   const box = list.getBoundingClientRect();
   const nearEdge = clientY < box.top + EDGE_ZONE || clientY > box.bottom - EDGE_ZONE;
-  if (!nearEdge) { if (scrollRaf) { cancelAnimationFrame(scrollRaf); scrollRaf = 0; } return; }
+  if (!nearEdge) { stopAutoScroll(); return; }
   if (!scrollRaf) scrollRaf = requestAnimationFrame(tickAutoScroll);
 }
 let dragLeaveTimer = 0;
 const cancelDragLeave = () => { if (dragLeaveTimer) { clearTimeout(dragLeaveTimer); dragLeaveTimer = 0; } };
-// Re-attach an in-flight drag's row if a background `render()` rebuilt the sidebar DOM mid-drag.
-function findRowForDrag(state) {
-  const oldRow = state?.row;
-  if (!oldRow?.dataset) return null;
-  if (oldRow.dataset.pinnedProjectHead) return list.querySelector(`.pinned-project-label[data-pinned-project-head="${CSS.escape(oldRow.dataset.pinnedProjectHead)}"]`);
-  if (oldRow.dataset.project) return list.querySelector(`.project-row[data-project="${CSS.escape(oldRow.dataset.project)}"]`);
-  if (oldRow.dataset.chat) {
-    const selector = `.chat-row[data-chat="${CSS.escape(oldRow.dataset.chat)}"]`;
-    return [...list.querySelectorAll(selector)].find(node => Boolean(node.closest('.pinned-group')) === Boolean(state.inPinned)) || list.querySelector(selector);
-  }
-  return null;
+// Replacing a native drag source can cancel the gesture. While held, keep receiving state but postpone all
+// row/group replacements until release. Resolve the original destination by identity after that redraw: a
+// status change can sort a different chat under the pointer or remove an archived chat entirely.
+function currentDragRow(row) {
+  if (list.contains(row)) return row;
+  const key = ROW_KEYS.find(name => name in row.dataset);
+  if (!key) return null;
+  const pinned = Boolean(row.closest('.pinned-group'));
+  return [...list.querySelectorAll('.side-row')].find(other => other.dataset[key] === row.dataset[key]
+    && other.dataset.parent === row.dataset.parent && Boolean(other.closest('.pinned-group')) === pinned
+    && other.closest('.project')?.dataset.id === row.closest('.project')?.dataset.id);
 }
-function isTargetConnected(target) {
-  if (!target) return false;
-  if (target.noop) return true;
-  if (target.line) return Boolean(target.line.item?.isConnected);
-  if (target.into) return Boolean(target.into.isConnected);
-  if (target.intoTree) return Boolean(target.intoTree.isConnected);
-  return false;
-}
-// The drag in hand: the row, persistent drop line, visibility flag, and last resolved target.
 let drag = null;
 // Where a drop over `event` lands: { line: { item, after } } to reorder, { into: projectRow } to move a chat to another
 // project, { intoTree } to switch worktree, { noop: true } over its own unchanged slot (keeps drop accepted without
@@ -2405,7 +2381,7 @@ function dropTarget(event) {
       if (!inPinned) return null;
     }
   }
-  const peerList = peers(row);
+  const peerList = drag.peers;
   if (peerList.length) {
     const firstBox = unitOf(peerList[0]).getBoundingClientRect();
     const lastBox = unitOf(peerList.at(-1)).getBoundingClientRect();
@@ -2435,7 +2411,6 @@ function dropTarget(event) {
 }
 function showDrop(target) {
   if (!drag) return;
-  drag.lastTarget = target || null;
   for (const node of list.querySelectorAll('.drop-into')) {
     if (node !== target?.into && node !== target?.intoTree) node.classList.remove('drop-into');
   }
@@ -2460,29 +2435,38 @@ function endDrag() {
   drag.row.classList.remove('dragging');
   unitOf(drag.row)?.classList.remove('dragging');
   for (const node of list.querySelectorAll('.drop-into')) node.classList.remove('drop-into');
+  const { redraw } = drag;
   drag = null;
+  if (redraw) render();
 }
-async function dropOn(row, target) {
-  if (!row?.isConnected || !isTargetConnected(target)) return;
+async function dropOn(source, target) {
+  const row = currentDragRow(source);
+  if (!row) return;
   if (target.line) {
-    const units = peers(row).map(unitOf);
+    const item = currentDragRow(target.line.item);
+    const current = peers(row);
+    if (!item || !current.includes(item)) return;
+    const units = current.map(unitOf);
     const before = new Map(units.map(unit => [unit, unit.getBoundingClientRect().top]));
-    placeBefore(row, target.line.item, target.line.after);
+    placeBefore(row, item, target.line.after);
     startFlip(before, units);
     await commit(row);
     return;
   }
   if (target.intoTree) {
+    const chat = rowChat(target.chatId);
+    const tree = currentDragRow(target.intoTree);
+    if (!tree || chat?.project !== target.projectId || chat.status === 'running') return;
     const summary = await shell.moveChatFolder(target.chatId, target.folder);
     if (!summary) return;
     shell.applySummary(summary);
     shell.emit('trees-changed', { projectId: target.projectId, chatId: target.chatId });
-    const label = target.intoTree.querySelector('.worktree-words')?.textContent || 'worktree';
+    const label = tree.querySelector('.worktree-words')?.textContent || 'worktree';
     poly.ui.toast(`Switched to ${label}`);
     return;
   }
   const id = row.dataset.project || row.dataset.chat;
-  if (target.into) await moveChatProject(id, target.into.dataset.project);
+  if (target.into && currentDragRow(target.into)) await moveChatProject(id, target.into.dataset.project);
 }
 
 // ---- Folder drop onto sidebar ----------------------------------------------------------------------------------------
@@ -3573,7 +3557,8 @@ export function mount() {
     const row = event.target.closest?.('.chat-row, .project-row, .pinned-project-label');
     if (!row || picked || (!movable(row) && !worktreeDraggable(row))) { if (row) event.preventDefault(); return; }
     endDrag();
-    drag = { row, line: null, lineShown: false, lastTarget: null, inPinned: Boolean(row.closest('.pinned-group')) };
+    // Use the peers on screen until release, then check the two rows against the latest list in dropOn.
+    drag = { row, peers: peers(row), line: null, lineShown: false, redraw: false };
     const kind = row.dataset.pinnedProjectHead ? 'pinned-projects' : row.dataset.project ? 'projects' : 'chats';
     const id = row.dataset.pinnedProjectHead || row.dataset.project || row.dataset.chat;
     event.dataTransfer.setData(SIDEBAR_TYPE, JSON.stringify({ kind, id }));
@@ -3593,7 +3578,7 @@ export function mount() {
   for (const type of ['dragenter', 'dragover']) list.addEventListener(type, event => {
     if (!drag || !event.dataTransfer.types.includes(SIDEBAR_TYPE)) return;
     cancelDragLeave();
-    updateAutoScroll(event.clientY);
+    updateAutoScroll(event);
     const target = dropTarget(event);
     showDrop(target);
     if (!target) return;
@@ -3614,12 +3599,13 @@ export function mount() {
   list.addEventListener('drop', event => {
     if (!drag || !event.dataTransfer.types.includes(SIDEBAR_TYPE)) return;
     const row = drag.row;
-    const target = dropTarget(event) || (isTargetConnected(drag.lastTarget) ? drag.lastTarget : null);
+    const { clientX, clientY } = event;
+    const target = dropTarget({ clientX, clientY, target: document.elementFromPoint(clientX, clientY) });
     event.preventDefault();
     event.stopPropagation();
     // Clean up drag chrome immediately on release instead of freezing during async persistence.
     endDrag();
-    if (row?.isConnected && target && !target.noop && isTargetConnected(target)) dropOn(row, target).catch(shell.fail);
+    if (target && !target.noop) dropOn(row, target).catch(shell.fail);
   });
   list.addEventListener('dragend', () => endDrag());
 

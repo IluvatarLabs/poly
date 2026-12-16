@@ -1,8 +1,7 @@
 // Find in the chat: ⌘F opens the bar over the conversation, ⌘G and ⇧⌘G or Return and ⇧Return step, Esc closes. Matches
 // are painted with the CSS Custom Highlight API, so the conversation's elements stay as they were drawn. The interface's
-// own text (buttons, times, the running line) is not searched. When nothing loaded matches, or the first match is passed
-// going back, earlier records load a page at a time until one does or the chat's start is reached. Loaded on the first
-// ⌘F from `find.js`.
+// own text (buttons, times, the running line) is not searched. Find in Chat checks unmounted
+// records in bounded pages in either direction. Only a hit moves the conversation viewport.
 export function createFind(view) {
   const { make, button, svg } = view;
   const bar = make('div', 'find-bar');
@@ -40,11 +39,11 @@ export function createFind(view) {
   let ranges = [];
   let at = -1;
   let generation = 0;
-  let searchedEarlier = null;
+  let searching = false;
 
   const isInterface = node => node.tagName === 'BUTTON' || node.tagName === 'SUMMARY' || INTERFACE.some(name => node.classList.contains(name));
   // Runs of adjacent text nodes, each with its combined text and where every node starts in it.
-  function collectRuns() {
+  function collectRuns(root = view.log) {
     const runs = [];
     let run = null;
     const walk = parent => {
@@ -62,7 +61,7 @@ export function createFind(view) {
         }
       }
     };
-    walk(view.log);
+    walk(root);
     return runs;
   }
   function locate(run, offset, isEnd) {
@@ -75,8 +74,9 @@ export function createFind(view) {
     }
     return [run.nodes[index].node, offset - run.nodes[index].start];
   }
+  const patternFor = query => new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu');
   function findRanges(query) {
-    const pattern = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu');
+    const pattern = patternFor(query);
     const found = [];
     for (const run of collectRuns()) {
       for (const match of run.text.matchAll(pattern)) {
@@ -134,36 +134,48 @@ export function createFind(view) {
     if (scroll && ranges[at]) reveal(ranges[at]);
   }
   const paint = () => { if (every) { every.clear(); for (const range of ranges) every.add(range); } };
-  // Earlier records load until a match appears above the ones found; the nearest of those is selected.
-  async function searchUnloaded(query, mine) {
-    const had = ranges.length;
-    while (mine === generation && view.hasEarlier()) {
-      if (!(await view.loadEarlier()) || mine !== generation) return false;
-      view.render();
+  const seqOf = range => Number(range?.startContainer.parentElement?.closest('[data-seq]')?.dataset.seq);
+  async function searchUnloaded(query, direction, wrap) {
+    const mine = ++generation;
+    searching = true;
+    try {
+      const pattern = patternFor(query);
+      const matches = node => collectRuns(node).some(run => run.text.search(pattern) !== -1);
+      const seq = await view.findElsewhere(direction, matches, () => mine !== generation, wrap);
+      if (mine !== generation || bar.hidden) return;
       ranges = findRanges(query);
       paint();
-      if (ranges.length > had) { select(ranges.length - had - 1); return true; }
+      const hit = range => seqOf(range) === seq;
+      const index = direction < 0 ? ranges.findLastIndex(hit) : ranges.findIndex(hit);
+      if (index >= 0) select(index);
+      else if (wrap) select(direction < 0 ? ranges.length - 1 : 0);
+      else select(ranges.length ? nearestToView() : -1, false);
+    } catch (error) {
+      if (mine === generation) view.fail(error);
+    } finally {
+      if (mine === generation) searching = false;
     }
-    return false;
   }
   function run(keep = false) {
+    if (keep && searching) return;
+    if (!keep) { generation += 1; searching = false; }
     const before = at;
+    const seq = seqOf(ranges[before]);
     const query = input.value.trim();
-    if (query !== searchedEarlier) searchedEarlier = null;
     ranges = query ? findRanges(query) : [];
     paint();
-    if (keep && before >= 0) select(Math.min(before, ranges.length - 1), false);
-    else select(ranges.length ? nearestToView() : -1, !keep);
-    if (query && !ranges.length && view.hasEarlier() && searchedEarlier !== query) {
-      searchedEarlier = query;
-      searchUnloaded(query, ++generation);
-    }
+    if (keep && before >= 0) {
+      const index = seq && seqOf(ranges[before]) !== seq ? ranges.findIndex(range => seqOf(range) === seq) : -1;
+      select(index >= 0 ? index : Math.min(before, ranges.length - 1), false);
+    } else select(ranges.length ? nearestToView() : -1, !keep);
+    if (!keep && query && !ranges.length && view.findElsewhere) searchUnloaded(query, -1, false);
   }
   async function step(direction) {
     if (bar.hidden) { open(); return; }
-    if (!ranges.length) return;
-    if (direction < 0 && at === 0 && view.hasEarlier() && (await searchUnloaded(input.value.trim(), ++generation))) return;
-    select((at + direction + ranges.length) % ranges.length);
+    if (!ranges.length || searching) return;
+    const next = at + direction;
+    if (view.findElsewhere && (next < 0 || next >= ranges.length)) return searchUnloaded(input.value.trim(), direction, true);
+    select((next + ranges.length) % ranges.length);
   }
   function open() {
     const opening = bar.hidden;
@@ -179,7 +191,7 @@ export function createFind(view) {
     bar.hidden = true;
     ranges = [];
     at = -1;
-    searchedEarlier = null;
+    searching = false;
     generation += 1;
     counter.textContent = '';
     if (canPaint) { CSS.highlights.delete(allName); CSS.highlights.delete(currentName); every.clear(); current.clear(); }

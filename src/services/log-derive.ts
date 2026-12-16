@@ -9,7 +9,7 @@ import {
   AGENTS, type Agent, type AgentState, type BriefKind, type ChatSummary, type FollowUp, type FollowUpFrom, type LogRecord,
   type OwnSettings, type PlanStep, type Selection, type SessionMode,
 } from '../contract.ts';
-import { claudeProvider, claudeProviderKey, claudeTurnProvider } from '../final-machines/permissions.ts';
+import { claudeProvider, claudeProviderKey, claudeTurnProvider, isEffort } from '../final-machines/permissions.ts';
 import { codexModel, listFetched, makerListFile } from '../final-machines/provider-catalogue.ts';
 import { givenClaudeMode, isApproval, settled } from '../permission-modes.ts';
 import { parse as parseToml } from 'smol-toml';
@@ -18,8 +18,8 @@ import { harnessAcp, ownPlanPicked } from '../providers.ts';
 import { cutOutput } from '../turn.ts';
 import type { WorkerConfig } from '../worker-types.ts';
 import {
-  EFFORTS, KEPT_OUTPUT, SELECTION_FIELDS, invalid, isNative, isTranscript,
-  type Of, type OwnRead, type OwnRecord,
+  KEPT_OUTPUT, SELECTION_FIELDS, invalid, isNative, isTranscript, ofSession,
+  type ChatEntry, type Of, type OwnRead, type OwnRecord,
 } from './engine-types.ts';
 
 export const claudeServerName = (name: string): string => name.replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -236,6 +236,33 @@ export const hidden = (record: LogRecord, withdrawn: Set<string>): boolean =>
 
 export const shown = (records: LogRecord[], withdrawn: Set<string>): LogRecord[] =>
   (withdrawn.size ? records.filter(record => !hidden(record, withdrawn)) : records);
+
+/**
+ * The standing conversation for a switch or Fresh context. Leave out the queue, withdrawn turns, and
+ * metadata still carrying their text. Return each unchanged record by identity so its original line can be copied.
+ */
+export function agentRecordFilter(entry: ChatEntry, records: LogRecord[], withdrawn: Set<string>) {
+  const from = (entry.meta.sideParent && !ofSession(entry)) || entry.meta.promotedFrom ? records.findIndex(record => record.type === 'selection') : 0;
+  const first = records.find((record, index): record is Of<'message'> => index >= from && from >= 0 && record.type === 'message' && record.role === 'user' && !hidden(record, withdrawn));
+  const activeFirst = first ? titleOf(first.from?.text ?? first.text) : null;
+  return (record: LogRecord): LogRecord | null => {
+    if (hidden(record, withdrawn)) return null;
+    if ((record.type === 'rewind' || record.type === 'restore') && withdrawn.has(record.turn)) return null;
+    if (record.type !== 'meta') return record;
+    const dropPatch = record.turnPatch !== undefined && withdrawn.has(record.turnPatch.turn);
+    const dropFiles = record.turnFiles !== undefined && withdrawn.has(record.turnFiles.turn);
+    const dropTitle = record.title?.by === 'agent' && typeof record.title.turn === 'string' && withdrawn.has(record.title.turn);
+    const dropFirst = withdrawn.size > 0 && record.first !== undefined && record.first !== activeFirst;
+    if (!dropPatch && !dropFiles && !dropTitle && !dropFirst && record.followUps === undefined) return record;
+    const kept = { ...record };
+    if (dropPatch) delete kept.turnPatch;
+    if (dropFiles) delete kept.turnFiles;
+    if (dropTitle) delete kept.title;
+    if (dropFirst) delete kept.first;
+    delete kept.followUps;
+    return kept;
+  };
+}
 
 /** A queued message another chat sent: its sender, its words, the sender's chat and class where known. */
 const copyFrom = (from: FollowUpFrom): FollowUpFrom => ({
@@ -469,7 +496,7 @@ export function derive(records: LogRecord[], withdraw: string | null = null): De
  * person's was added while it ran, and it was a send, a Continue, a switch at a limit or an import, each a turn given what
  * its session lacked ("Missed": a review or a turn the agent began itself delivers nothing missed).
  */
-const settledTurn = (info: TurnInfo): boolean =>
+export const settledTurn = (info: TurnInfo): boolean =>
   info.end?.status === 'completed' && !info.added && ['send', 'continue', 'limit', 'import'].includes(info.rec.cause);
 
 /**
@@ -608,8 +635,12 @@ export function splitTurnPatch(patch: string): { inside: string; skipped: string
   return { inside: kept.join(''), skipped };
 }
 
-export const keptRecord = (record: LogRecord): LogRecord => (record.type === 'step' && record.output !== null && record.output.length > KEPT_OUTPUT
-  ? { ...record, output: cutOutput(record.output, KEPT_OUTPUT), outputLength: record.output.length } : record);
+export function keptRecord(record: LogRecord): LogRecord {
+  if (record.type !== 'step' || record.output === null || record.output.length <= KEPT_OUTPUT) return record;
+  // The head and tail returned by cutOutput can retain the entire string in V8. Copy just their UTF-16 code units.
+  const output = Buffer.from(cutOutput(record.output, KEPT_OUTPUT), 'utf16le').toString('utf16le');
+  return { ...record, output, outputLength: record.output.length };
+}
 
 /**
  * `unread`: `lacked` is what the log says the session may lack (`unheldSince`): `failed`, its own record could not be read;
@@ -679,7 +710,7 @@ export function checkSelection(selection: Selection, known: (agent: Agent) => bo
   if (selection.model !== null && (typeof selection.model !== 'string' || !selection.model.trim() || selection.model.length > 200)) {
     throw invalid('A model is a name of at most 200 characters, or null for the CLI\'s own default.');
   }
-  if (selection.effort !== null && !EFFORTS.includes(selection.effort as string)) throw invalid('Choose a supported effort, or null for the CLI\'s own default.');
+  if (selection.effort !== null && !isEffort(selection.agent, selection.effort)) throw invalid('Choose a supported effort, or null for the CLI\'s own default.');
   if (selection.access !== 'read' && selection.access !== 'edit') throw invalid('Choose read or edit access.');
   if (!isApproval(selection.approval)) throw invalid('Choose cli, manual, edits, auto or full approval, or profile:<id> for a Codex permission profile.');
   const options = selection.options;

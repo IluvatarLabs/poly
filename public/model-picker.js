@@ -15,7 +15,8 @@ import { chosenWord, getCliPermissions, isCliFull, isNativePermissionAgent, mode
 
 // Display labels for reasoning effort levels.
 export const EFFORT_WORD = { none: 'None', minimal: 'Minimal', low: 'Light', medium: 'Medium', high: 'High', xhigh: 'Extra High', max: 'Max', ultra: 'Ultra' };
-export const effortWord = value => EFFORT_WORD[value] || String(value).charAt(0).toUpperCase() + String(value).slice(1);
+export const effortWord = value => Object.hasOwn(EFFORT_WORD, value) ? EFFORT_WORD[value] : String(value).charAt(0).toUpperCase() + String(value).slice(1);
+export const modelEfforts = row => (row?.supportedEffortLevels || row?.supportedReasoningEfforts?.map(item => item.reasoningEffort) || []).filter(Boolean);
 // An ACP agent's value by its own name without its selector's name before it (pi-acp names its levels "Thinking:
 // medium"), its first letter capitalized ("build" "Build"); the composer's and Settings' word for it.
 export const optionName = (name, selector) => {
@@ -260,7 +261,7 @@ Object.assign(poly.models, {
 });
 // A provider saved in Settings › Agents (`final-settings/provider-catalogue.js`), or connected through the agent's own
 // login: its lists read again from it, once for the page, showing what they held meanwhile.
-poly.on('provider', event => { if (event?.agent) refreshLists({ agent: event.agent, connection: event.connection ?? undefined, usage: false, force: false }); });
+poly.on('provider', event => { if (event?.agent) refreshLists({ agent: event.agent, connection: event.connection ?? null, usage: false, force: false }); });
 // The engine's word that an agent's lists changed on a machine (`EngineEvent` `agent-lists`: its own sign-in or
 // configuration files, a refresh, a session reporting models): each list of it read, as the engine now holds it.
 poly.on('agent-lists', event => {
@@ -535,25 +536,29 @@ export function createPicker(view, composer, { heading = null, project: inProjec
       picks[(at + (event.key === 'ArrowDown' ? 1 : -1) + picks.length) % picks.length]?.click();
     } else if (event.key === 'ArrowRight') { event.preventDefault(); search.focus(); }
   });
-  // A model by any of the names the CLI gives it, in any project's list: the lists are the agent's own, read once.
+  // While a project list loads we can use another of this machine's lists for labels and effort.
+  // Another machine may have a different account, model catalogue and supported efforts.
+  function* otherLists(agent) {
+    const current = keyOf(agent);
+    const machine = view.connection?.() || null;
+    for (const [key, value] of catalog) {
+      const ask = listAsks.get(key);
+      if (key !== current && ask?.agent === agent && ask.machine === machine) yield value;
+    }
+  }
   const matchIn = (models, id) => (models || []).find(row => [row.id, row.model, row.value, row.resolvedModel].includes(id))
     || (models || []).find(row => row.resolvedModel && String(id).startsWith(`${row.resolvedModel}-`)) || null;
   function rowFor(agent, id) {
     if (!id) return null;
     const own = matchIn(catalog.get(keyOf(agent))?.models, id);
     if (own) return own;
-    for (const [key, value] of catalog) if (key.endsWith(`:${agent}`)) { const found = matchIn(value.models, id); if (found) return found; }
+    if (!catalog.has(keyOf(agent))) for (const value of otherLists(agent)) { const found = matchIn(value.models, id); if (found) return found; }
     // An ACP agent's model its live session lists and its list does not (yet).
     const option = isGeneric(agent) ? liveOf(agent, 'model')?.options.find(item => item.value === id) : null;
     return option ? { id: option.value, displayName: option.name } : null;
   }
-  // An ACP agent's settings list as last read for this scope, else for any.
-  function settingsOf(agent) {
-    const own = catalog.get(keyOf(agent));
-    if (own) return own;
-    for (const [key, value] of catalog) if (key.endsWith(`:${agent}`)) return value;
-    return null;
-  }
+  // Generic ACP lists are already keyed by machine.
+  const settingsOf = agent => catalog.get(keyOf(agent)) ?? null;
   // An ACP agent's effort for a model (none: its default): its selector's id and name, the model's values and their
   // names, and the value it runs at with none picked: its live session's where that runs the model, else its list's.
   function acpEffort(agent, model) {
@@ -598,7 +603,7 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     const live = liveOf(agent, 'model');
     if (live) return !live.options.some(option => option.value === id);
     const listed = settingsOf(agent);
-    return Boolean(listed?.models?.length) && !listed.pending && !matchIn(listed.models, id);
+    return Boolean(listed) && !listed.pending && !failures.has(agent) && !matchIn(listed.models, id);
   }
   // A maker's model whose maker is no longer added to the agent: its list, read, has none of that maker's rows.
   function gone(agent, id) {
@@ -610,10 +615,13 @@ export function createPicker(view, composer, { heading = null, project: inProjec
   // Locate the CLI's marked default model (`value === 'default'` for Claude, `isDefault` for Codex) to derive effort
   // options when no explicit model is selected.
   function defaultRow(agent) {
+    // Codex marks the catalog default even when config/read names another model with different reasoning levels.
+    const configured = agent === 'codex' && rowFor(agent, composer.cliDefaults?.(agent)?.defaultModel);
+    if (configured) return configured;
     const isDefault = row => row.value === 'default' || row.isDefault === true;
     const own = (catalog.get(keyOf(agent))?.models || []).find(isDefault);
-    if (own) return own;
-    for (const [key, value] of catalog) if (key.endsWith(`:${agent}`)) { const found = (value.models || []).find(isDefault); if (found) return found; }
+    if (catalog.has(keyOf(agent))) return own ?? null;
+    for (const value of otherLists(agent)) { const found = (value.models || []).find(isDefault); if (found) return found; }
     return null;
   }
   const selected = (agent, row) => {
@@ -787,7 +795,7 @@ export function createPicker(view, composer, { heading = null, project: inProjec
       return { list, standard: own.standard, offered, current, word: own.label, noun: own.name.toLowerCase(), key: own.id };
     }
     const row = selection.model ? chosenRow() : only ? null : defaultRow(selection.agent);
-    const supported = (row?.supportedEffortLevels || row?.supportedReasoningEfforts?.map(item => item.reasoningEffort) || []).filter(Boolean);
+    const supported = modelEfforts(row);
     const hidden = poly.store.get('hidden-efforts', []);
     const shown = supported.filter(value => !hidden.includes(value) || value === selection.effort).map(value => ({ value, label: effortWord(value) }));
     if ((supported.length || !selection.model) && selection.effort && !supported.includes(selection.effort)) shown.push({ value: selection.effort, label: effortWord(selection.effort) });
@@ -804,7 +812,7 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     if (!hasModelList(agent)) return null;
     const row = model ? rowFor(agent, model) : only ? null : defaultRow(agent);
     if (!row) return null;
-    return (row.supportedEffortLevels || row.supportedReasoningEfforts?.map(item => item.reasoningEffort) || []).filter(Boolean);
+    return modelEfforts(row);
   }
   // Speed/service tiers supported by the chosen model: Codex `serviceTiers` or Claude `supportsFastMode`. Retains any
   // saved speed not in the current list so it can be cleared; only a saved speed shows when no model is explicitly chosen.
@@ -1139,7 +1147,10 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     customToggle.hidden = isAcp(listedAgent());
     if (customToggle.hidden) custom.hidden = true;
     labelCustom();
-    const setUp = providerWords(listedAgent());
+    const action = providerWords(listedAgent());
+    const machine = view.connection();
+    const target = machine ? poly.state.connections.find(item => item.id === machine)?.name || machine : 'This Mac';
+    const setUp = action && poly.state.connections.length ? `${action.replace(/…$/, '')} on ${target}…` : action;
     providerRow.hidden = !setUp;
     if (setUp && providerRow.textContent !== setUp) providerRow.textContent = setUp;
     // An agent's own enabled models and providers (OpenCode, Kilo, Pi): Claude's, Codex's and Antigravity's menus as they were.

@@ -149,11 +149,51 @@ export function createCards(view) {
     return Boolean(active.closest?.('input, textarea, [contenteditable="true"], .xterm, .cm-editor'));
   }
 
+  // Current questions and the approved plan can precede the live window. Fetch only those exact messages when
+  // missing. A route change, rewind or later user message invalidates any reads still in flight.
+  let offers = null;
+  function cardMessages(chat) {
+    const all = poly.state.records || [];
+    if (!chat.cardSeqs) return localMessages(chat, all);
+    const { reply, plan } = chat.cardSeqs;
+    const key = `${chat.id}:${reply}:${plan}`;
+    if (offers?.key !== key) offers = { key, messages: new Map() };
+    const current = offers;
+    function message(seq) {
+      if (!seq) return null;
+      const local = all.find(record => record.seq === seq);
+      if (local) return local;
+      if (!current.messages.has(seq)) {
+        current.messages.set(seq, null);
+        poly.get(`${view.chatPath(chat.id)}?window=1&before=${seq + 1}&limit=1`).then(page => {
+          if (offers !== current || poly.state.chatId !== chat.id) return;
+          const row = page.records[0];
+          if (row?.seq !== seq || row.type !== 'message') throw new Error('Could not read the message for this card.');
+          current.messages.set(seq, row);
+          update(latest);
+        }).catch(error => {
+          if (offers === current) view.fail(error, () => { if (offers === current) { current.messages.delete(seq); update(latest); } });
+        });
+      }
+      return current.messages.get(seq);
+    }
+    return { reply: message(reply), plan: message(plan) };
+  }
+  // Earlier remote engines send no card pointers. Follow the same eligibility rules on the available records.
+  function localMessages(chat, all) {
+    const undone = new Set(all.filter(record => record.type === 'rewind-undo').map(record => record.rewind));
+    const withdrawn = Array.isArray(chat.withdrawn) ? new Set(chat.withdrawn)
+      : new Set(all.filter(record => record.type === 'rewind' && !(record.by && undone.has(record.by))).map(record => record.turn));
+    const records = withdrawn.size ? all.filter(record => !(record.turn && withdrawn.has(record.turn))) : all;
+    const user = records.findLastIndex(record => record.type === 'message' && record.role === 'user');
+    const reply = records.findLastIndex(record => record.type === 'message' && record.role === 'assistant' && record.questions?.length);
+    const plan = records.findLastIndex(record => record.type === 'message' && record.role === 'assistant' && record.plan);
+    const complete = plan > user && plan > records.findLastIndex(record => record.type === 'turn')
+      && records.slice(plan + 1).some(record => record.type === 'turn-end' && record.turn === records[plan].turn && record.status === 'completed');
+    return { reply: reply > user ? records[reply] : null, plan: complete ? records[plan] : null };
+  }
   // Questions Codex attached to its last reply (valid until the user sends a follow-up), shaped for a question card.
-  function replyRequest(records) {
-    const index = records.findLastIndex(record => record.type === 'message' && record.role === 'assistant' && record.questions?.length);
-    if (index < 0 || records.slice(index + 1).some(record => record.type === 'message' && record.role === 'user')) return null;
-    const message = records[index];
+  function replyRequest(message) {
     return {
       id: `reply-${message.id}`, agent: message.agent, sub: null,
       ask: { questions: message.questions.map((question, position) => ({
@@ -162,25 +202,20 @@ export function createCards(view) {
       })) },
     };
   }
-  function autoReviewOffer(records) {
+  function autoReviewOffer() {
     const chat = view.chat();
     const review = chat?.automaticReviews;
     const supported = (chat?.background || []).filter(task => task.canMessage).map(task => task.id).join(',');
     return review?.items.length ? { id: `reviews-${review.revision}-${chat?.agents?.codex?.session}-${supported}`, kind: 'auto-review', agent: 'codex', reviews: review.items, ended: review.ended } : null;
   }
-  function planOffer(records) {
-    const index = records.findLastIndex(record => record.type === 'message' && record.role === 'assistant' && record.plan);
-    if (index < 0) return null;
-    const message = records[index];
-    const after = records.slice(index + 1);
-    if (after.some(record => record.type === 'turn' || (record.type === 'message' && record.role === 'user'))) return null;
-    if (!after.some(record => record.type === 'turn-end' && record.turn === message.turn && record.status === 'completed')) return null;
+  function planOffer(message) {
     const id = `implement-${message.id}`;
     return dismissed.has(id) ? null : { id, kind: 'implement', agent: message.agent, sub: null, plan: typeof message.text === 'string' ? message.text : '' };
   }
   let opening = false;
   function route() {
     opening = true;
+    offers = null;
     clearShiftNotice(false);
     resolvedLocally.clear();
     heldUntil = new WeakMap();
@@ -195,16 +230,11 @@ export function createCards(view) {
   }
   function update(chat) {
     const requests = [...(chat?.turn?.requests || []), ...(chat?.pending || [])];
-    // Turns withdrawn by a rewind record are excluded from the conversation along with their reply questions and plan,
-    // matching `withdrawnTurns` in `conversation.js`.
-    const all = poly.state.records || [];
-    const undone = new Set(all.filter(record => record.type === 'rewind-undo').map(record => record.rewind));
-    const withdrawn = Array.isArray(chat?.withdrawn) ? new Set(chat.withdrawn)
-      : new Set(all.filter(record => record.type === 'rewind' && !(record.by && undone.has(record.by))).map(record => record.turn));
-    const records = withdrawn.size ? all.filter(record => !(record.turn && withdrawn.has(record.turn))) : all;
-    const reply = chat && chat.status !== 'running' ? replyRequest(records) : null;
-    const offer = chat && chat.status !== 'running' ? planOffer(records) : null;
-    const reviews = autoReviewOffer(records);
+    if (!chat?.cardSeqs || chat.status === 'running') offers = null;
+    const messages = chat && chat.status !== 'running' ? cardMessages(chat) : null;
+    const reply = messages?.reply ? replyRequest(messages.reply) : null;
+    const offer = messages?.plan ? planOffer(messages.plan) : null;
+    const reviews = autoReviewOffer();
     if (chat?.turn?.agent === 'codex' && chat.turn.steerable && !hookCounts.has(chat.id)) {
       hookCounts.set(chat.id, 0);
       poly.get(view.chatPath(chat.id, 'hooks')).then(inventory => hooksRead(chat.id, inventory), () => {});

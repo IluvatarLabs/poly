@@ -4,7 +4,7 @@
 // (`log.ts` `appendRecord`); one written otherwise (made plain from gzip, a torn last line cut, moved to the Trash and
 // back) is read again whole. A search then reads the index, never a log.
 import fs from 'node:fs';
-import { decodeLog } from './log.ts';
+import { compressedLog, decodeLog } from './log.ts';
 import type { SessionIndex } from './session-index.ts';
 
 /** A chat's log, with its size as the engine last wrote it (`ChatEntry.size`): one the index read at that size is not opened. */
@@ -106,9 +106,7 @@ async function syncLog(index: SessionIndex, file: string, known: LogRow | undefi
       // A compressed log is read whole: its place is its size.
       sql.log.run(file, stat.size, stat.ino, stat.mtimeMs, gz ? stat.size : offset, gz ? 1 : 0, found.selection);
     });
-    const magic = Buffer.alloc(2);
-    if (from === 0) await handle.read(magic, 0, 2, 0);
-    if (from === 0 && magic[0] === 0x1f && magic[1] === 0x8b) {
+    if (from === 0 && await compressedLog(handle, stat.size)) {
       // A legacy compressed log, never appended to (it is made plain first, `log.ts` `expandLog`).
       const lines: { kind: string; line: Buffer; pos: number }[] = [];
       eachLine(decodeLog(await handle.readFile()), 0, (kind, line, pos) => lines.push({ kind, line, pos }));

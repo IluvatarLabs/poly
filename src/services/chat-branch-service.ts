@@ -11,7 +11,7 @@ import { createWorktree, notCopied } from '../worktree.ts';
 import {
   IMAGE_NAME, invalid, ofSession, type ChatEntry, type Meta, type Of, type Proc, type Run,
 } from './engine-types.ts';
-import { derive, shown, stateOf, withdrawnOf, type Derived } from './log-derive.ts';
+import { agentRecordFilter, derive, shown, stateOf, withdrawnOf, type Derived } from './log-derive.ts';
 import { raised, type ReaderPool } from './reader-pool.ts';
 import type { SettingsService } from './settings-service.ts';
 import { codexModel } from '../final-machines/provider-catalogue.ts';
@@ -31,6 +31,8 @@ export interface ChatBranchHost {
   title: (entry: ChatEntry) => string;
   summary: (entry: ChatEntry) => ChatSummary;
   load: (entry: ChatEntry) => LogRecord[];
+  facts: (entry: ChatEntry) => LogRecord[];
+  selectedAgent: (entry: ChatEntry) => Agent | null;
   wholeRecords: (entry: ChatEntry) => LogRecord[];
   pick: (d: Derived, input: Partial<Selection>) => Selection;
   append: (entry: ChatEntry, body: RecordBody) => void;
@@ -73,7 +75,7 @@ export class ChatBranchService {
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
       .map(side => ({
         id: side.id,
-        agent: side.run?.agent ?? derive(this.host.load(side)).selection?.agent ?? side.agent ?? null,
+        agent: side.run?.agent ?? this.host.selectedAgent(side) ?? side.agent ?? null,
         title: this.host.title(side),
         status: side.run ? 'running' : 'idle',
         at: side.updatedAt,
@@ -81,7 +83,7 @@ export class ChatBranchService {
   }
 
   sideForked(entry: ChatEntry): boolean {
-    const records = this.host.load(entry);
+    const records = this.host.facts(entry);
     const imported = new Set(records.flatMap(record => (record.type === 'turn' && record.cause === 'import' ? [record.turn] : [])));
     return records.some(record => record.type === 'session' && !imported.has(record.turn));
   }
@@ -251,20 +253,33 @@ export class ChatBranchService {
     return this.host.writeIn(chatId, async () => {
       const source = this.host.entry(chatId);
       const whole = this.host.wholeRecords(source);
-      const records = shown(whole, withdrawnOf(whole));
+      const withdrawn = withdrawnOf(whole);
+      const records = shown(whole, withdrawn);
       if (!records.some(r => r.type === 'message' && r.role === 'user')) throw invalid('There is no conversation to continue.');
+      const filter = agentRecordFilter(source, whole, withdrawn);
       const entry = await this.branchDestination(source, input.worktree === true);
-      const directory = this.host.attachments(entry);
-      fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-      const context = path.join(directory, 'prior-conversation.jsonl');
-      this.copyHistoryAttachments(source, entry, records);
-      fs.writeFileSync(context, records.map(r => JSON.stringify(r)).join('\n') + '\n', { flag: 'wx', mode: 0o600 });
-      const selection = this.host.pick(derive(records), {});
-      const reference = `References prior conversation: ${this.host.title(source)}\nPrevious context is saved at ${context}.`;
-      const draft = `${reference} Read it when needed to continue this work.`;
-      this.host.append(entry, { type: 'selection', ...selection });
-      this.host.setMeta(entry, { title: { text: `${this.host.title(source).slice(0, 185)} (continued)`, by: 'owner' } });
-      return { ...this.host.summary(entry), draft, reference, agent: selection.agent };
+      try {
+        const directory = this.host.attachments(entry);
+        fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+        const context = path.join(directory, 'prior-conversation.jsonl');
+        this.copyHistoryAttachments(source, entry, records);
+        const fd = fs.openSync(context, 'wx', 0o600);
+        try {
+          for (const record of records) {
+            const kept = filter(record);
+            if (kept) fs.writeFileSync(fd, JSON.stringify(kept) + '\n');
+          }
+        } finally { fs.closeSync(fd); }
+        const selection = this.host.pick(derive(records), {});
+        const reference = `References prior conversation: ${this.host.title(source)}\nPrevious context is saved at ${context}.`;
+        const draft = `${reference} Read it when needed to continue this work.`;
+        this.host.append(entry, { type: 'selection', ...selection });
+        this.host.setMeta(entry, { title: { text: `${this.host.title(source).slice(0, 185)} (continued)`, by: 'owner' } });
+        return { ...this.host.summary(entry), draft, reference, agent: selection.agent };
+      } catch (error) {
+        await this.host.discardChat(entry.id);
+        throw error;
+      }
     });
   }
 

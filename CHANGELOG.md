@@ -5,6 +5,15 @@ Poly follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.9] - 2026-12-15
+
+- Long chats open faster and use less memory.
+- **Open Anyway** now works for large remote HTML and PDF files.
+- Codex remembers **Persistent** on supported models.
+- Agent defaults sync across machines. Credentials stay on each machine.
+- Fixed drag and drop in the sidebar, Files and tabs.
+- Computer Use stays stopped when a usage limit resets.
+
 ## [0.3.8] - 2026-12-14
 
 ### Added

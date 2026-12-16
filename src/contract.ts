@@ -104,7 +104,7 @@ export type Approval = 'cli' | 'manual' | 'edits' | 'auto' | 'full' | `profile:$
 /** What a turn runs with. `model` and `effort` null mean the CLI's own default. */
 export interface Engine {
   observeConversationUsage(agent: Agent, reading: PlanUsage): void;
-  conversationNavigation(chatId: string): ConversationNavigation[];
+  conversationNavigation(chatId: string, window?: boolean, all?: boolean): ConversationNavigation[];
   /** `skipped`: files outside the checkout that the turn changed, which Git cannot apply and are left as they are. */
   applyConversationPatch(chatId: string, turn: string, undo: boolean): Promise<{ skipped: string[] }>;
   forkConflictedConversation(chatId: string): Promise<ChatSummary>;
@@ -122,7 +122,12 @@ export interface ConversationHookRun { event: string; name: string; status: stri
  * them: absolute, or relative to the chat's folder); `images`, the names of the images its agent made (the chat's
  * `images` route serves them); `reply`, the turn's last reply as written (Markdown), cut on a word near 300 characters,
  * a running turn's the last it has finished so far, absent where it has none. */
-export interface ConversationNavigation { turn: string; message: string; text: string; files: string[]; images: string[]; reply?: string }
+export interface ConversationNavigation { turn: string; message: string; text: string; files: string[]; images: string[]; reply?: string; seq?: number }
+export interface RecordRange {
+  after?: number; before?: number; limit?: number; window?: boolean; messageId?: string; turnId?: string;
+  briefs?: string; prompts?: string; history?: boolean; changes?: 'last';
+}
+export interface RecordPage { records: LogRecord[]; more: boolean; firstSeq?: number; importedTurn?: string; worked?: boolean }
 /** A side chat names its parent (and parent title for History); the UI keeps it separate from its project's chats, and the sidebar draws it only when pinned or nested under its parent chat. */
 export interface ChatSummary { sideParent?: string; sideParentTitle?: string | null }
 /** What a sub-agent or a piece of background work is doing, as its CLI reports it; each field is absent or null where the CLI gives none. */
@@ -1036,7 +1041,11 @@ export interface ChatState {
   /** What the chat's Sources panel lists, counted as the log is read when the chat is opened and as records are added. */
   sources: ChatSources;
   /** The last review's findings, from the newest message that carries `findings`, for Changes to draw; absent or null with none. */
-  review?: { turn: string; findings: ReviewFinding[] } | null;
+  review?: { turn: string; findings: ReviewFinding[]; target?: ReviewTarget } | null;
+  /** In a rolling view the referenced records can be off screen. */
+  patchSeq?: number;
+  changesSeq?: number;
+  cardSeqs?: { reply?: number; plan?: number };
 }
 /** A sub-agent that ended. `state` from its `agent` step's status: `ok` done, `failed` failed, `declined` or `interrupted` stopped. */
 export interface SourceFileActivity { path: string; activity: 'read' | 'created' | 'changed' | 'deleted' }
@@ -1270,22 +1279,24 @@ export interface ProjectAction { id: string; name: string; command: string }
 /** One of a project's folders; `name` its base name; `available` whether it exists as a directory now. */
 export interface ProjectFolder { path: string; name: string; available: boolean; primary: boolean }
 
-/**
- * Settings keys synced from the primary Mac to every connected remote machine unless listed in that machine's
- * `localOverrides`.
- */
+/** Poly's harness choices are one app-wide preference. A remote keeps a local copy so it can work while detached. */
+export const GLOBAL_HARNESS_SETTINGS_KEYS = [
+  'order', 'start', 'hidden', 'hiddenModels', 'agentDefaults', 'agents', 'atLimit',
+] as const;
+export type GlobalHarnessSettingKey = (typeof GLOBAL_HARNESS_SETTINGS_KEYS)[number];
+
+/** Other shared settings may still be overridden on one machine. Global harness settings may not. */
 export const SHARED_SETTINGS_KEYS = [
-  'tags', 'order', 'start', 'hidden', 'hiddenModels', 'agentDefaults', 'agents',
-  'atLimit', 'autoDeleteWorktrees', 'worktreesToKeep', 'upstreamRefresh', 'forcePush', 'deleteAgentHistory',
+  'tags', ...GLOBAL_HARNESS_SETTINGS_KEYS,
+  'autoDeleteWorktrees', 'worktreesToKeep', 'upstreamRefresh', 'forcePush', 'deleteAgentHistory',
 ] as const;
 export type SharedSettingKey = (typeof SHARED_SETTINGS_KEYS)[number];
 
 /**
- * User settings persisted in `settings.json` by the engine. Synced from the primary Mac to connected remote machines
- * unless listed in that machine's `localOverrides`: `SHARED_SETTINGS_KEYS` (`tags`, `order`, `start`, `hidden`,
- * `hiddenModels`, `agentDefaults`, `agents`, `atLimit`, `autoDeleteWorktrees`, `worktreesToKeep`, `upstreamRefresh`,
- * `forcePush`, `deleteAgentHistory`). Local to each machine: `keepAwake`, `programs`, `connections`, `worktreeRoot`,
- * `projectlessFolder`, `provider`, `sitrep`, `claudeChrome`, and `localOverrides`.
+ * User settings persisted in `settings.json`. `GLOBAL_HARNESS_SETTINGS_KEYS` always copy from the primary Mac.
+ * Other `SHARED_SETTINGS_KEYS` copy unless named in that machine's `localOverrides`. Local to each machine:
+ * `keepAwake`, `programs`, `connections`, `worktreeRoot`, `projectlessFolder`, `provider`, `sitrep`, `claudeChrome`,
+ * and `localOverrides`.
  */
 export interface ChecksReading {
   provider?: 'github' | 'gitlab';
@@ -1363,8 +1374,7 @@ export interface Settings {
    */
   worktreeRoot: string;
   /**
-   * Shared setting keys (`SHARED_SETTINGS_KEYS`) explicitly customized on this machine so synced updates from the
-   * primary Mac (`_sharedSync: true`) do not overwrite them. Clearing a key lets shared sync take effect again.
+   * Non-harness shared keys explicitly customized on this machine. Global harness keys from the primary always win.
    */
   localOverrides?: string[];
 }
@@ -1373,7 +1383,7 @@ export interface Settings {
  * own `<data folder>/worktrees`, absolute, for "Worktree root"'s placeholder; never written to `settings.json`, never
  * taken by `POST`, never carried to another machine.
  */
-export type SettingsAnswer = Settings & { worktreeRootDefault: string };
+export type SettingsAnswer = Settings & { worktreeRootDefault: string; syncWarnings?: string[] };
 /**
  * `model` and `effort` null mean the CLI's own defaults ("{agent} default", "Default"); `options`, an ACP agent's picks
  * among its selectors by id (`Selection.options`), its effort among them.
@@ -1385,7 +1395,7 @@ export interface StartWithModel { model: string | null; effort: string | null; o
 export interface Tag { id: string; name: string; color: TagColor }
 /** Tag swatch colours: grey, blue, amber, green, red, purple, teal and pink, each readable on every theme. */
 export type TagColor = 'grey' | 'blue' | 'amber' | 'green' | 'red' | 'purple' | 'teal' | 'pink';
-/** What `POST /api/settings` takes: any field except `connections`; a tag without `id` is new and gets one. `_sharedSync` marks a primary-to-remote sync push so keys in the remote's `localOverrides` are preserved; `_localOnly` saves on the primary Mac without pushing to remotes; `_markOverride` / `_clearOverride` manage per-machine overrides. */
+/** What `POST /api/settings` takes: any field except `connections`; a tag without `id` is new and gets one. `_sharedSync` marks a primary-to-remote copy (global harness keys win; other overrides stay); `_localOnly` keeps an ordinary shared change local; `_markOverride` / `_clearOverride` manage per-machine non-harness overrides. */
 export type SettingsPatch = Partial<Omit<Settings, 'tags' | 'connections'>> & {
   tags?: (Omit<Tag, 'id'> & { id?: string })[];
   _sharedSync?: boolean;
@@ -1934,8 +1944,8 @@ export interface Remotes {
   update(connections: Connection[], options?: { stop?: ReadonlySet<string> }): void;
   /** Connects immediately, resetting backoff. Throws `not-found`. */
   connect(id: string): void;
-  /** Syncs shared fields of `settings.json` to every connected engine now and on future connects (`POST /api/settings`). */
-  settings(fields: SettingsPatch): void;
+  /** Syncs shared fields now and on future connects. Answers warnings from machines connected for this save. */
+  settings(fields: SettingsPatch): Promise<string[]>;
   /**
    * Carries one request to the machine's engine as one line and resolves with its answer. Refused with
    * `unavailable`, "{name} is not connected.", while it is not Connected; `not-found` for no such connection.
@@ -2148,12 +2158,16 @@ export interface Engine {
   /** Searches message text across chat logs; newest first, at most `limit` (default 50). */
   search(query: string, options?: { projectId?: string; limit?: number }): Promise<SearchHit[]>;
 
-  chat(chatId: string): ChatState;
+  /** The location needed by Files and Git, without opening the chat or reading its transcript. */
+  chatFolder(chatId: string): Pick<ChatState, 'id' | 'project' | 'cwd' | 'worktree'>;
+  chat(chatId: string, window?: boolean): ChatState;
   /**
    * Records in `seq` order, at most `limit` (default 200): with no bound the newest; with `after` the oldest that
    * follow it; with `before` the newest that precede it. `more` says whether records remain in that direction.
+   * `window` budgets a page by serialized bytes as well, admitting a single oversized line. `messageId` or `turnId`
+   * ends a window at that record. `prompts` or `briefs` pages forward over that turn's matching records only.
    */
-  records(chatId: string, range?: { after?: number; before?: number; limit?: number }): { records: LogRecord[]; more: boolean };
+  records(chatId: string, range?: RecordRange): RecordPage;
   /** A step's whole output, by its record's `seq` (`outputLength`). */
   stepOutput(chatId: string, seq: number): { output: string | null };
 

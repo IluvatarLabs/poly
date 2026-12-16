@@ -50,7 +50,7 @@ function emit(type, ...args) {
 
 // ---- State ------------------------------------------------------------------------------------------------------------
 // `project` and `chat` are what is on screen: `chatId` null is a new chat in `project`, created on its first send.
-// `records` is the chat's log read so far; `more` says whether older records remain. `usage` is each agent's last
+// `records` is the chat's bounded live tail; `more` says whether older records remain. `usage` is each agent's last
 // plan-usage reading, kept across restarts. `connected`: whether the engine's event stream is open.
 // `failedChat`: the id of the chat whose read failed, until a chat is opened (`openChat`); `failedReason`: that failure's
 // words, where the screen had moved to the chat, which the conversation then shows in its own place.
@@ -842,7 +842,7 @@ function makePanel(name, host) {
     Object.assign(dropLine.style, { left: `${Math.round(left)}px`, top: `${Math.round(box.top + 4)}px`, width: '2px', height: `${Math.round(box.height - 8)}px` });
   }
   const hideDrop = () => dropLine?.remove();
-  strip.addEventListener('dragover', event => {
+  for (const type of ['dragenter', 'dragover']) strip.addEventListener(type, event => {
     if (!event.dataTransfer?.types.includes(DRAG_TYPE)) return;
     event.preventDefault();
     event.dataTransfer.dropEffect = 'move';
@@ -1299,9 +1299,9 @@ async function openChat(id, { reveal = false, focus = false } = {}) {
   if (summary) { state.project = projectById(summary.project) || state.project; askRemoved(); announceRoute({ reveal }); emit('chat', { replace: true }); if (focus) focusOpened(); }
   loading = true;
   try {
-    const view = await get(`/api/chats/${enc(id)}`);
+    const view = await get(`/api/chats/${enc(id)}?window=1`);
     if (version !== route) return;
-    Object.assign(state, { chat: view.chat, records: view.records || [], more: Boolean(view.more) });
+    takeTail(state, view, true);
     const project = projectById(view.chat?.project);
     if (!summary || (project && project !== state.project)) { state.project = project || state.project; askRemoved(); announceRoute({ reveal }); }
     else if (view.chat?.folderMissing) askRemoved();
@@ -1627,28 +1627,40 @@ async function chooseChatFolder(folder) {
   readProjects().catch(fail);
   return summary;
 }
-// Older records, a page at a time (`limit` records, else the engine's page); resolves with whether any came, and false
-// too for a read that no longer applies (another chat, or the focus moved to another pane, while it ran). A read that
-// fails throws, for its one reader to say (`conversation.js` `loadEarlier`, the only caller, with this and `moreOther`).
-const olderPage = (first, limit) => `?before=${first}${Number.isSafeInteger(limit) && limit > 0 ? `&limit=${limit}` : ''}`;
-// The `route` the read under way was made for: one made before the focus moved to another pane, dropped when it ends,
-// holds back none of the pane now in focus.
-let loadingOlder = null;
-async function more(limit) {
-  const first = state.records[0]?.seq;
-  const id = state.chatId;
-  if (!id || !state.more || !first || loadingOlder === route) return false;
-  const version = route;
-  loadingOlder = version;
-  try {
-    const view = await get(`/api/chats/${enc(id)}${olderPage(first, limit)}`);
-    if (version !== route || state.records[0]?.seq !== first) return false;
-    state.records = [...(view.records || []), ...state.records];
-    state.more = Boolean(view.more);
-    if (view.chat) state.chat = view.chat;
-    emit('chat', { older: true });
-    return (view.records || []).length > 0;
-  } finally { if (loadingOlder === version) loadingOlder = null; }
+// Orca's structured session retention: keep 1,024 items and allow a 128-item live burst before trimming.
+// A Poly record owns one seq. Count its encoded size once so a run of large tool outputs is bounded too.
+// Keep at least one whole record even if it alone exceeds the budget. Weak keys hold no discarded payload.
+const recordBytes = new WeakMap();
+const encoder = new TextEncoder();
+function sizeOfRecord(record) {
+  let bytes = recordBytes.get(record);
+  if (bytes === undefined) {
+    bytes = encoder.encode(JSON.stringify(record)).byteLength;
+    recordBytes.set(record, bytes);
+  }
+  return bytes;
+}
+export function trimChatRecords(records, direction = 'newer', live = false) {
+  if (records.length < 2) return records;
+  const older = direction === 'older';
+  let bytes = 0;
+  let keep = 0;
+  for (let i = 0; i < records.length; i++) {
+    bytes += sizeOfRecord(records[older ? i : records.length - i - 1]);
+    if (!i || (i < 1024 && bytes <= 8 * 1024 * 1024)) keep = i + 1;
+    if (i >= (live ? 1152 : 1024) || bytes > (live ? 9 : 8) * 1024 * 1024) {
+      return older ? records.slice(0, keep) : records.slice(-keep);
+    }
+  }
+  return records;
+}
+export function takeTail(target, view, replace) {
+  target.chat = view.chat;
+  if (view.importedTurn && target.chat) target.chat.importedTurn = view.importedTurn;
+  if (!replace && !view.records?.length) return;
+  const rows = replace ? view.records || [] : target.records.concat(view.records);
+  target.records = trimChatRecords(rows, 'newer', true);
+  target.more = target.records !== rows || Boolean(replace ? view.more : target.more);
 }
 
 // ---- Live updates -----------------------------------------------------------------------------------------------------
@@ -1671,13 +1683,11 @@ function refresh() {
   const version = route;
   refreshing = (async () => {
     try {
-      let view = await get(`/api/chats/${enc(id)}?after=${state.records.at(-1)?.seq ?? 0}`);
+      let view = await get(`/api/chats/${enc(id)}?window=1&after=${state.records.at(-1)?.seq ?? 0}`);
       const replace = Boolean(view.more);
-      if (replace) view = await get(`/api/chats/${enc(id)}`);
+      if (replace) view = await get(`/api/chats/${enc(id)}?window=1`);
       if (version !== route) return;
-      if (replace) { state.records = view.records || []; state.more = Boolean(view.more); }
-      else if (view.records?.length) state.records = state.records.concat(view.records);
-      state.chat = view.chat;
+      takeTail(state, view, replace);
       emit('chat', { replace });
     } catch (error) {
       // Disconnected remote chats already show an inline status screen; skip duplicating it as a toast.
@@ -1793,7 +1803,16 @@ async function readSettings() {
   emit('settings', state.settings);
 }
 const settingsByHost = new Map(), settingsReadsByHost = new Map();
-export const settingsForHost = connection => connection ? settingsByHost.get(connection) ?? null : state.settings;
+// A remote owns its CLI configuration and credentials. Poly's harness preferences always come from this
+// window's primary engine, including while a previous read of a remote's settings is still in flight.
+export const HARNESS_KEYS = new Set(['order', 'start', 'hidden', 'hiddenModels', 'agentDefaults', 'agents', 'atLimit']);
+export function withHarnessSettings(host) {
+  if (!host || !state.settings || host === state.settings) return host;
+  const merged = { ...host };
+  for (const key of HARNESS_KEYS) merged[key] = state.settings[key];
+  return merged;
+}
+export const settingsForHost = connection => connection ? withHarnessSettings(settingsByHost.get(connection)) ?? null : state.settings;
 export function rememberHostSettings(connection, value) {
   if (connection) { settingsByHost.set(connection, value); settingsReadsByHost.delete(connection); }
   else state.settings = value;
@@ -4019,7 +4038,7 @@ new MutationObserver(() => emit('theme', document.documentElement.dataset.theme)
 
 export const poly = {
   get, post, raw, url, state, on,
-  openChat, openProject, newChat, ensureChat, more,
+  openChat, openProject, newChat, ensureChat,
   ui: { el, icon, toast, notice, confirm, prompt, menu, place, time, sash },
   panels, commands, store,
   nonce: document.querySelector('meta[name="poly-style-nonce"]')?.getAttribute('content') || '',
@@ -4499,7 +4518,7 @@ function createScope({ panel = null } = {}) {
     panel, record: first ? chatRecord : makeChatRecord(`chat-tab-${scopes.length}`), enabled: first,
     own: Object.assign(Object.create(state), emptyChat()), commands: new Map(), listeners: new Map(), parts: {}, place: null,
     nav: { route: scopes.length * 1e9, loading: false, pendingRefresh: false, startAsk: null, removed: null },
-    composer: null, workbench: null, refreshing: null, again: false, timer: 0, older: false, stale: false,
+    composer: null, workbench: null, refreshing: null, again: false, timer: 0, stale: false,
   };
   const mine = () => !activeScope || activeScope === scope;
   // Files, Git and `/api/open` in the chat's own folder where it asks while another has the focus (`address`).
@@ -4553,7 +4572,6 @@ function createScope({ panel = null } = {}) {
     // A chat opened or made new from a chat on screen opens as from the sidebar (`openChat`, `newChat`); the chat a tab
     // without the focus makes for itself is its own.
     ensureChat: () => { if (!mine()) focusScope(scope); return ensureChat(); },
-    more: limit => (mine() ? more(limit) : moreOther(scope, limit)),
   });
   scopes.push(scope);
   return scope;
@@ -4626,22 +4644,20 @@ function refreshOther(scope) {
   scope.refreshing = (async () => {
     try {
       const whole = !scope.own.chat;
-      let view = await get(`/api/chats/${enc(id)}${whole ? '' : `?after=${scope.own.records.at(-1)?.seq ?? 0}`}`);
+      let view = await get(`/api/chats/${enc(id)}?window=1${whole ? '' : `&after=${scope.own.records.at(-1)?.seq ?? 0}`}`);
       const replace = whole || Boolean(view.more);
-      if (replace && !whole) view = await get(`/api/chats/${enc(id)}`);
+      if (replace && !whole) view = await get(`/api/chats/${enc(id)}?window=1`);
       if (scope.own.chatId !== id) return;
       if (scope === activeScope) {
         // The focus came to it before its first read landed (opened to the side and given the focus): that read is the
         // page's; any later one is `refresh`'s.
         if (whole && !state.chat && state.chatId === id) {
-          Object.assign(state, { records: view.records || [], more: Boolean(view.more), chat: view.chat });
+          takeTail(state, view, true);
           emit('chat', { replace: true });
         }
         return;
       }
-      if (replace) Object.assign(scope.own, { records: view.records || [], more: Boolean(view.more) });
-      else if (view.records?.length) scope.own.records = scope.own.records.concat(view.records);
-      scope.own.chat = view.chat;
+      takeTail(scope.own, view, replace);
       scopeEmit(scope, 'chat', { replace });
     } catch (error) {
       const machine = scope.own.project?.connection;
@@ -4652,20 +4668,6 @@ function refreshOther(scope) {
       if (scope.again) { scope.again = false; refreshOther(scope); }
     }
   })();
-}
-async function moreOther(scope, limit) {
-  const first = scope.own.records[0]?.seq;
-  const id = scope.own.chatId;
-  if (!id || !scope.own.more || !first || scope.older) return false;
-  scope.older = true;
-  try {
-    const view = await get(`/api/chats/${enc(id)}${olderPage(first, limit)}`);
-    if (scope === activeScope || scope.own.chatId !== id || scope.own.records[0]?.seq !== first) return false;
-    Object.assign(scope.own, { records: [...(view.records || []), ...scope.own.records], more: Boolean(view.more) });
-    if (view.chat) scope.own.chat = view.chat;
-    scopeEmit(scope, 'chat', { older: true });
-    return (view.records || []).length > 0;
-  } finally { scope.older = false; }
 }
 on('chat-changed', data => {
   if (!activeScope || !data?.chat) return;

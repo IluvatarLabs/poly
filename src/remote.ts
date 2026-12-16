@@ -105,6 +105,7 @@ const DETACH_TIME = 1_500;
 const WAKE_TICK_MS = 2_000;
 const WAKE_JUMP_MS = 4_000;
 const PONG_TIMEOUT_MS = 3_000;
+const SETTINGS_SYNC_TIMEOUT_MS = 15_000;
 const UNCACHEABLE_POST = /^\/api\/terminals\/[^/]+\/(?:write|resize)$/;
 const REUSE_REQUEST_ID = /^\/api\/chats\/[^/]+\/(?:send|edit|answer)$/;
 /**
@@ -251,6 +252,10 @@ interface Machine {
   lastEventId: number;
   linger: ConnectionLinger | null;
   upgradePending: boolean;
+  /** Settings writes are serialized so an older save can never arrive after a newer one. */
+  settingsSync: Promise<void>;
+  /** The desired settings object this bridge last confirmed. */
+  settingsApplied: SettingsPatch | null;
 }
 
 // Answers that can name a chat or a terminal this engine has not heard of: the project list, a project's chats and a
@@ -341,6 +346,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
       conn: { ...conn }, state: 'off', line: null, details: null, held: false, attempts: 0, signInAttempts: 0, readyAt: 0, timer: null, turn: 0,
       busy: false, step: null, engine: null, heartbeat: null, pongTimer: null, pending: new Map(), streams: new Map(), next: 0, running: new Set(), mastered: false,
       home: null, transfers: new Set(), bootId: null, lastEventId: 0, linger: null, upgradePending: false,
+      settingsSync: Promise.resolve(), settingsApplied: null,
     };
   }
 
@@ -677,6 +683,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
         { stdio: ['pipe', 'pipe', 'pipe'] },
       );
       m.engine = child;
+      m.settingsApplied = null;
       m.mastered = true;
       let ready = false;
       let refusedInUse = false;
@@ -830,17 +837,33 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
     : null;
   wakeWatch?.unref();
 
-  /** Ready there: the user's settings first, then the 5 s heartbeat line, then Connected. */
+  const SETTINGS_SYNC_LINE = 'Harness settings could not sync.';
+  /** Ready there: start the heartbeat, copy settings, then report Connected (with a warning if the copy failed). */
   function connected(m: Machine): void {
     m.readyAt = performance.now();
     m.held = true;
     m.signInAttempts = 0;
     m.busy = false;
-    if (fields) giveSettings(m);
     stopHeartbeat(m);
     m.heartbeat = setInterval(() => m.engine?.stdin?.write('{}\n'), HEARTBEAT);
     m.heartbeat.unref();
-    set(m, 'connected');
+    const bridge = m.engine;
+    const turn = m.turn;
+    if (!fields) {
+      if (m.engine === bridge && m.turn === turn) set(m, 'connected');
+      return;
+    }
+    void giveSettings(m).then(
+      () => {
+        if (m.engine === bridge && m.turn === turn) set(m, 'connected');
+      },
+      error => {
+        if (m.engine !== bridge || m.turn !== turn) return;
+        const message = error instanceof Error ? error.message : String(error);
+        console.error(`[${m.conn.name}] ${SETTINGS_SYNC_LINE} ${message}`);
+        set(m, 'connected', SETTINGS_SYNC_LINE, message);
+      },
+    );
   }
 
   /** The link is gone, and that machine's engine with it; Poly tries again by itself. */
@@ -909,7 +932,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
     );
   }
 
-  function send(m: Machine, request: { method: 'GET' | 'POST'; path: string; body?: string; range?: string }): Promise<RelayReply> {
+  function send(m: Machine, request: { method: 'GET' | 'POST'; path: string; body?: string; range?: string }, timeoutMs = 0): Promise<RelayReply> {
     const stdin = m.engine?.stdin;
     if (!stdin || stdin.destroyed || !stdin.writable) return Promise.reject(notConnected(m));
     const id = ++m.next;
@@ -924,7 +947,8 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
       }
       cmdId ??= randomUUID();
     }
-    return new Promise<RelayReply>((resolve, reject) => {
+    let timer: NodeJS.Timeout | null = null;
+    const answer = new Promise<RelayReply>((resolve, reject) => {
       const entry = { resolve, reject, method: request.method, written: false };
       m.pending.set(id, entry);
       try {
@@ -941,7 +965,17 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
         m.pending.delete(id);
         reject(notConnected(m));
       }
-    }).then(reply => {
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          if (m.pending.get(id) !== entry) return;
+          m.pending.delete(id);
+          try { m.engine?.stdin?.write(`${JSON.stringify({ cancel: id })}\n`); } catch { /* The timeout is reported below. */ }
+          reject(new PolyError('unavailable', `${m.conn.name} did not answer in ${timeoutMs / 1000} s.`));
+        }, timeoutMs);
+        timer.unref();
+      }
+    });
+    return answer.finally(() => { if (timer) clearTimeout(timer); }).then(reply => {
       const where = request.path.split('?')[0];
       if (typeof reply.body === 'string' && reply.status < 300 && reply.type.startsWith('application/json') && NAMING.test(where)) {
         try { learn(m, JSON.parse(reply.body), 0); } catch { /* Not JSON after all: nothing to learn. */ }
@@ -950,11 +984,30 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
     });
   }
 
-  function giveSettings(m: Machine): void {
-    if (!fields) return;
-    send(m, { method: 'POST', path: '/api/settings', body: JSON.stringify(fields) })
-      .then(reply => { if (reply.status >= 300) console.error(`[${m.conn.name}] Its engine did not take the settings: ${String(reply.body).slice(0, 300)}`); })
-      .catch(() => { /* The link went: they are given again at the next connect. */ });
+  function settingsError(reply: RelayReply): Error | null {
+    if (reply.status < 300) return null;
+    let said = '';
+    try {
+      const parsed = JSON.parse(String(reply.body)) as { error?: unknown };
+      if (typeof parsed.error === 'string') said = parsed.error;
+    } catch { /* Use the bounded raw answer below. */ }
+    return new Error(said || `Its engine answered ${reply.status}: ${String(reply.body).slice(0, 300)}`);
+  }
+
+  /** Sends the latest desired settings in order. A change while one request runs is sent before this queue item ends. */
+  function giveSettings(m: Machine): Promise<void> {
+    const run = m.settingsSync.catch(() => {}).then(async () => {
+      while (fields && m.settingsApplied !== fields) {
+        const wanted = fields;
+        const reply = await send(m, { method: 'POST', path: '/api/settings', body: JSON.stringify(wanted) }, SETTINGS_SYNC_TIMEOUT_MS);
+        const failure = settingsError(reply);
+        if (failure) throw failure;
+        m.settingsApplied = wanted;
+      }
+    });
+    // A failed request is reported by its caller. The next save or reconnect must still be able to use this queue.
+    m.settingsSync = run.catch(() => {});
+    return run;
   }
 
   function answered(m: Machine, message: Record<string, unknown>): void {
@@ -1115,9 +1168,25 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
       void attempt(m, m.held ? 'reconnecting' : 'connecting');
     },
 
-    settings(given) {
+    async settings(given) {
       fields = structuredClone(given);
-      for (const m of machines.values()) if (m.state === 'connected' && m.engine) giveSettings(m);
+      const wanted = fields;
+      const active = [...machines.values()].filter(m => m.state === 'connected' && m.engine);
+      const settled = await Promise.allSettled(active.map(m => giveSettings(m)));
+      // A newer live save owns the connection warning and its response. Its queued write has already followed this one.
+      if (fields !== wanted) return [];
+      const warnings: string[] = [];
+      settled.forEach((result, index) => {
+        const m = active[index];
+        if (result.status === 'fulfilled') {
+          if (m.state === 'connected' && m.line === SETTINGS_SYNC_LINE) set(m, 'connected');
+          return;
+        }
+        const message = result.reason instanceof Error ? result.reason.message : String(result.reason);
+        warnings.push(`${m.conn.name}: ${message}`);
+        if (m.state === 'connected') set(m, 'connected', SETTINGS_SYNC_LINE, message);
+      });
+      return warnings;
     },
 
     request(id: string, request: { method: 'GET' | 'POST'; path: string; body?: string; range?: string }) {

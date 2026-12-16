@@ -1354,7 +1354,7 @@ async function renameClaudeSession(id: string, title: string, folder: string): P
 /**
  * Claude Code's own file rewind (`Query.rewindFiles`, what its `/rewind` restores code by) where no process of the chat
  * holds the session: Claude Code started on it with no prompt, which resumes it as it stands and finds the file checkpoints
- * its earlier processes kept (run 2026-12-10 on 2.1.340: `claude-native-035-2026-12-10/probes`). It reaches no model and
+ * its earlier processes kept (Claude Code 2.1.340). It reaches no model and
  * runs none of the person's hooks or MCP servers, as Poly's reading of Claude's commands starts it (`providers.ts`); it ends
  * with the answer.
  */
@@ -1704,7 +1704,7 @@ export async function readSession(
  * the folder it is given and the roots of that repository's worktrees, and gives no message at all for a session it does
  * not find there (`getSessionMessages`: "empty array if session not found"; SDK 0.3.318 `ws`): a session begun in a
  * subfolder of another worktree read 0 messages from the repository's or that worktree's root, and all 5 from its own
- * folder or with no folder (`…/probes/sdk-dir-probe.out`). So the file is looked for under the chat's folder first,
+ * folder or with no folder. So the file is looked for under the chat's folder first,
  * else among every project folder's transcripts (`claudeFiles`), as the reader does when given no folder (`dir` null).
  */
 async function claudeTranscript(id: string, folderPath: string): Promise<{ file: string | null; dir: string | null }> {

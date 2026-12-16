@@ -8,13 +8,33 @@ import type { LogRecord } from './contract.ts';
 /** How much of a log one read takes when it is read from an end (`scanLog`). */
 const CHUNK = 64 * 1024;
 const gzipped = (bytes: Buffer) => bytes[0] === 0x1f && bytes[1] === 0x8b;
-export const decodeLog = (bytes: Buffer): Buffer => gzipped(bytes) ? gunzipSync(bytes) : bytes;
+export function decodeLog(bytes: Buffer): Buffer {
+  if (!gzipped(bytes)) return bytes;
+  const plain = gunzipSync(bytes);
+  if (!plain.length || plain.at(-1) === 10) return plain;
+  // Never join the next append to a complete, unterminated record. A malformed gzip tail must fail
+  // before expand() can replace the original file.
+  JSON.parse(plain.toString('utf8', plain.lastIndexOf(10) + 1));
+  return Buffer.concat([plain, Buffer.from('\n')]);
+}
 function compressed(file: string): boolean {
   flushLog(file);
   let fd: number;
   try { fd = fs.openSync(file, 'r'); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; }
-  try { const head = Buffer.alloc(2); fs.readSync(fd, head, 0, 2, 0); return gzipped(head); }
+  try { return fs.fstatSync(fd).size >= 2 && gzipped(readAt(fd, 0, 2)); }
   finally { fs.closeSync(fd); }
+}
+
+/** Positional reads keep the handle at the start for readFile, including when the header takes two reads. */
+export async function compressedLog(handle: fs.promises.FileHandle, size: number): Promise<boolean> {
+  if (size < 2) return false;
+  const head = Buffer.alloc(2);
+  for (let at = 0; at < head.length;) {
+    const { bytesRead } = await handle.read(head, at, head.length - at, at);
+    if (!bytesRead) throw new Error('The chat log ended during a read.');
+    at += bytesRead;
+  }
+  return gzipped(head);
 }
 function replaceLog(file: string, bytes: Buffer): void {
   const temporary = `${file}.${process.pid}.tmp`;
@@ -133,6 +153,17 @@ function expand(file: string): void {
   if (compressed(file)) replaceLog(file, decodeLog(fs.readFileSync(file)));
 }
 
+/** A short read must never become a torn record, especially during last-line repair. */
+function readAt(fd: number, position: number, length: number): Buffer {
+  const bytes = Buffer.allocUnsafe(length);
+  for (let done = 0; done < length;) {
+    const count = fs.readSync(fd, bytes, done, length - done, position + done);
+    if (!count) throw new Error('The chat log ended during a read.');
+    done += count;
+  }
+  return bytes;
+}
+
 /**
  * A crash can tear only the last append, so only a last line with no newline is repaired: it gets its newline when it
  * is a complete record and is removed when it is not.
@@ -144,23 +175,23 @@ function repair(file: string): void {
   try {
     const size = fs.fstatSync(fd).size;
     if (!size) return;
-    const last = Buffer.alloc(1);
-    fs.readSync(fd, last, 0, 1, size - 1);
+    const last = readAt(fd, size - 1, 1);
     if (last[0] === 0x0a) return;
     // The torn line starts after the last newline before it.
     let start = 0;
     for (let position = size; position > 0 && !start;) {
       const length = Math.min(CHUNK, position);
       position -= length;
-      const chunk = Buffer.alloc(length);
-      fs.readSync(fd, chunk, 0, length, position);
+      const chunk = readAt(fd, position, length);
       const newline = chunk.lastIndexOf(0x0a);
       if (newline >= 0) start = position + newline + 1;
     }
-    const line = Buffer.alloc(size - start);
-    fs.readSync(fd, line, 0, line.length, start);
+    const line = readAt(fd, start, size - start);
     let whole = true;
-    try { JSON.parse(line.toString('utf8')); } catch { whole = false; }
+    try { JSON.parse(line.toString('utf8')); } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      whole = false;
+    }
     if (whole) fs.writeSync(fd, '\n', size);
     else fs.ftruncateSync(fd, start);
     fs.fsyncSync(fd);
@@ -169,17 +200,31 @@ function repair(file: string): void {
   }
 }
 
-/** Reads a chat's log whole, its torn last line repaired first. */
-export function readLog(file: string): LogRecord[] {
-  flushLog(file);
-  repair(file);
-  const lines = decodeLog(fs.readFileSync(file)).toString('utf8').split('\n').filter(Boolean);
-  return lines.map((line, index) => {
-    let record: LogRecord;
-    try { record = JSON.parse(line) as LogRecord; } catch (error) { throw new Error(`The chat log ${file} cannot be read at line ${index + 1}: ${(error as Error).message}`); }
-    if (record?.seq !== index + 1) throw new Error(`The chat log ${file} is out of order at line ${index + 1}.`);
-    return record;
+/** Validate in order and keep each record as it arrives, so even a log larger than one JS string can open. */
+export function readLog(file: string, keep?: (record: LogRecord) => LogRecord): LogRecord[] {
+  const records: LogRecord[] = [];
+  scanLog(file, 'all', line => {
+    const record = numberedLine(file, line, records.length + 1);
+    records.push(keep ? keep(record) : record);
+    return true;
   });
+  return records;
+}
+
+export function numberedLine(file: string, line: Buffer, seq: number): LogRecord {
+  const record = parseLine(file, line, seq);
+  if (record?.seq !== seq) throw new Error(`The chat log ${file} is out of order at line ${seq}.`);
+  return record;
+}
+
+/** One handle per page. The index addresses decoded JSONL bytes even before a legacy log's first append. */
+export function readLogAt<T>(file: string, visit: (read: (start: number, length: number) => Buffer) => T): T {
+  flushLog(file);
+  const fd = fs.openSync(file, 'r');
+  try {
+    const plain = fs.fstatSync(fd).size >= 2 && gzipped(readAt(fd, 0, 2)) ? decodeLog(fs.readFileSync(fd)) : null;
+    return visit((start, length) => plain ? plain.subarray(start, start + length) : readAt(fd, start, length));
+  } finally { fs.closeSync(fd); }
 }
 
 /** A line's record type, read from its first bytes: every record is written with `type` first (`appendRecord`). */
@@ -188,20 +233,55 @@ export function typeOf(line: Buffer): string | null {
 }
 
 /** One line of a log as its record. */
-export function parseLine(file: string, line: Buffer): LogRecord {
+export function parseLine(file: string, line: Buffer, seq?: number): LogRecord {
   try {
     return JSON.parse(line.toString('utf8')) as LogRecord;
   } catch (error) {
-    throw new Error(`The chat log ${file} cannot be read: ${(error as Error).message}`);
+    throw new Error(`The chat log ${file} cannot be read${seq ? ` at line ${seq}` : ''}: ${(error as Error).message}`);
   }
 }
 
-/**
- * Reads a log from one end, a chunk at a time, giving each whole line to `visit` with the byte offset where it ends,
- * oldest first from the start or newest first from the end, until `visit` returns false or the other end is reached; the
- * rest of the file is not read. The torn last line is repaired first. Returns the file's size.
- */
-export function scanLog(file: string, from: 'start' | 'end', visit: (line: Buffer, end: number) => boolean): number {
+type LineVisitor = (line: Buffer, end: number) => boolean;
+
+/** Split on LF bytes before decoding UTF-8. Join a line spanning chunks just once, when its end is known. */
+function forwardLines(visit: LineVisitor) {
+  const parts: Buffer[] = [];
+  return (bytes: Buffer, offset: number, last: boolean): boolean => {
+    for (let start = 0; start < bytes.length;) {
+      const newline = bytes.indexOf(10, start);
+      const tail = bytes.subarray(start, newline < 0 ? bytes.length : newline);
+      if (newline < 0 && !last) { parts.push(tail); break; }
+      const line = parts.length ? Buffer.concat([...parts, tail]) : tail;
+      parts.length = 0;
+      start = newline < 0 ? bytes.length : newline + 1;
+      if (line.length && !visit(line, offset + start)) return false;
+    }
+    return true;
+  };
+}
+
+/** History's fallback when its index fails. Read the snapshot asynchronously, without repairing or changing the log. */
+export async function scanLogReadOnly(file: string, visit: LineVisitor): Promise<void> {
+  const handle = await fs.promises.open(file, 'r');
+  try {
+    const { size } = await handle.stat();
+    const feed = forwardLines(visit);
+    if (await compressedLog(handle, size)) {
+      feed(decodeLog(await handle.readFile()), 0, true);
+      return;
+    }
+    for (let offset = 0; offset < size;) {
+      const chunk = Buffer.allocUnsafe(Math.min(CHUNK, size - offset));
+      const { bytesRead } = await handle.read(chunk, 0, chunk.length, offset);
+      if (!bytesRead) throw new Error(`The chat log ${file} ended during a read.`);
+      if (!feed(chunk.subarray(0, bytesRead), offset, offset + bytesRead === size)) break;
+      offset += bytesRead;
+    }
+  } finally { await handle.close(); }
+}
+
+/** Scan from either end until the visitor stops. For a full forward read (`all`), inflate a legacy gzip only once. */
+export function scanLog(file: string, from: 'start' | 'end' | 'all', visit: LineVisitor): number {
   flushLog(file);
   repair(file);
   if (compressed(file)) {
@@ -213,9 +293,8 @@ export function scanLog(file: string, from: 'start' | 'end', visit: (line: Buffe
         const size = fs.fstatSync(fd).size;
         let start = 0;
         for (let take = CHUNK; ; take *= 4) {
-          const head = Buffer.alloc(Math.min(take, size));
-          fs.readSync(fd, head, 0, head.length, 0);
-          const bytes = head.length < size ? gunzipSync(head, { finishFlush: zlibConstants.Z_SYNC_FLUSH }) : gunzipSync(head);
+          const head = readAt(fd, 0, Math.min(take, size));
+          const bytes = head.length < size ? gunzipSync(head, { finishFlush: zlibConstants.Z_SYNC_FLUSH }) : decodeLog(head);
           for (let end = bytes.indexOf(10, start); end >= 0; end = bytes.indexOf(10, start)) {
             if (end > start && !visit(bytes.subarray(start, end), end + 1)) return bytes.length;
             start = end + 1;
@@ -225,7 +304,8 @@ export function scanLog(file: string, from: 'start' | 'end', visit: (line: Buffe
       } finally { fs.closeSync(fd); }
     }
     const bytes = decodeLog(fs.readFileSync(file));
-    for (let end = bytes.length - 1; end > 0;) {
+    if (from === 'all') forwardLines(visit)(bytes, 0, true);
+    else for (let end = bytes.length - 1; end > 0;) {
       const start = bytes.lastIndexOf(10, end - 1) + 1;
       if (end > start && !visit(bytes.subarray(start, end), end + 1)) break;
       end = start - 1;
@@ -235,42 +315,31 @@ export function scanLog(file: string, from: 'start' | 'end', visit: (line: Buffe
   const fd = fs.openSync(file, 'r');
   try {
     const size = fs.fstatSync(fd).size;
-    if (from === 'start') {
-      let rest = Buffer.alloc(0);
-      for (let offset = 0; offset < size;) {
-        const chunk = Buffer.alloc(Math.min(CHUNK, size - offset));
-        const read = fs.readSync(fd, chunk, 0, chunk.length, offset);
-        if (!read) break;
-        offset += read;
-        const data = rest.length ? Buffer.concat([rest, chunk.subarray(0, read)]) : chunk.subarray(0, read);
-        const base = offset - data.length;
-        let start = 0;
-        for (let newline = data.indexOf(0x0a); newline >= 0; newline = data.indexOf(0x0a, start)) {
-          if (newline > start && !visit(data.subarray(start, newline), base + newline + 1)) return size;
-          start = newline + 1;
-        }
-        rest = Buffer.from(data.subarray(start));
+    if (from !== 'end') {
+      const feed = forwardLines(visit);
+      for (let offset = 0; offset < size; offset += CHUNK) {
+        const chunk = readAt(fd, offset, Math.min(CHUNK, size - offset));
+        if (!feed(chunk, offset, offset + chunk.length === size)) break;
       }
       return size;
     }
-    // From the end: each chunk is read before the part of a line the previous one began with (`carry`), whose newline
-    // the previous chunk already passed. The file ends with a newline (`repair`).
-    let carry = Buffer.alloc(0);
+    // From the end: keep the line's absolute end (just past LF) while collecting its pieces in reverse.
+    const parts: Buffer[] = [];
+    let end = size;
     for (let position = size; position > 0;) {
       const length = Math.min(CHUNK, position);
       position -= length;
-      const chunk = Buffer.alloc(length);
-      fs.readSync(fd, chunk, 0, length, position);
-      const data = carry.length ? Buffer.concat([chunk, carry]) : chunk;
-      let lineEnd = position + length === size ? data.length - 1 : data.length;
-      while (lineEnd > 0) {
-        const newline = data.lastIndexOf(0x0a, lineEnd - 1);
-        if (newline < 0) break;
-        if (lineEnd > newline + 1 && !visit(data.subarray(newline + 1, lineEnd), position + lineEnd + 1)) return size;
-        lineEnd = newline;
+      const chunk = readAt(fd, position, length);
+      for (let tail = length; tail > 0;) {
+        const newline = chunk.lastIndexOf(10, tail - 1);
+        const head = chunk.subarray(newline + 1, tail);
+        if (newline < 0 && position > 0) { parts.push(head); break; }
+        const line = parts.length ? Buffer.concat([head, ...parts.reverse()]) : head;
+        parts.length = 0;
+        if (line.length && !visit(line, end)) return size;
+        end = position + newline + 1;
+        tail = newline;
       }
-      carry = Buffer.from(data.subarray(0, lineEnd));
-      if (!position && carry.length) visit(carry, lineEnd + 1);
     }
     return size;
   } finally {

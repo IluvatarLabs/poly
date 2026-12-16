@@ -300,18 +300,6 @@ export async function downloadMarkdown(view, id, turnsOf, options = {}) {
   } catch (error) { view.fail(error); return false; }
 }
 
-export async function copyLastCode(view, log, hasEarlier, loadEarlier) {
-  let code = log.querySelectorAll('.message-reply .code-block pre code');
-  while (!code.length && hasEarlier()) {
-    if (!await loadEarlier()) break;
-    code = log.querySelectorAll('.message-reply .code-block pre code');
-  }
-  if (!code.length) { view.fail('This chat has no code block.'); return true; }
-  try { await navigator.clipboard.writeText(code[code.length - 1].textContent); view.announce('Copied code'); }
-  catch (error) { view.fail(error); }
-  return true;
-}
-
 // Hook runs for an ended turn appear as an icon in the turn's message actions (the prompt's, or the reply's when there
 // is no prompt), highlighted in the warning colour if any run blocked or failed (`conversation.js`, `drawTurn`).
 // Clicking it opens the "Hook stats" dialog showing counts (ran, blocked, failed) and run history (status, event, source,

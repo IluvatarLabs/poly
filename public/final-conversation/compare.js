@@ -1042,7 +1042,7 @@ export async function openCompareDialog(options = {}) {
       el('div', { class: 'compare-prompt-bar' }, attachBtn, promptHint),
       fileInput,
     );
-    promptBox.addEventListener('dragover', event => {
+    for (const type of ['dragenter', 'dragover']) promptBox.addEventListener(type, event => {
       if (![...(event.dataTransfer?.types || [])].includes('Files')) return;
       event.preventDefault();
       promptBox.classList.add('dropping');

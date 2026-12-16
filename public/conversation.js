@@ -5,7 +5,7 @@ import { createBackground } from './background.js';
 import { createBrief } from './brief.js';
 import { createCards } from './cards.js';
 import { createComposer, phoneIcon, taskCount, taskSteps } from './composer.js';
-import { poly as page, settingsForHost, shell } from './core.js';
+import { poly as page, settingsForHost, shell, trimChatRecords } from './core.js';
 import { fileIcon } from './files.js';
 import { createFind } from './find.js';
 import { subagentName } from './final-frame/agents.js';
@@ -52,7 +52,7 @@ export const copySelection = text => ({
   label: 'Copy', key: '⌘C',
   run: () => navigator.clipboard.writeText(text).catch(() => page.ui.toast('Copy failed', { error: true })),
 });
-// Agents whose providers' keys are their own, kept in Settings' key window (`agent-keys.md`): a refused key is that key's.
+// Agents whose providers' keys are their own, kept in Settings' key window: a refused key is that key's.
 const KEYED = new Set(['opencode', 'kilo', 'pi-acp']);
 // Whether a chat's waiting messages offer Send now (`waitingNode`) while its turn runs (`POST …/send-now`): Claude by
 // Claude Code's send-now request, Codex as its screen's Esc sends waiting messages (interrupt, then send them); skipped
@@ -227,6 +227,20 @@ function textTop(message, char) {
   };
   const top = find(words);
   return top !== null && top < words.getBoundingClientRect().bottom ? top : null;
+}
+// Keep the reader's current visible message anchored by id when content above re-renders. Skip whole turns above the
+// viewport before inspecting messages inside the first visible turn.
+export function transcriptAnchor(log, scroller) {
+  const frame = scroller.getBoundingClientRect().top;
+  for (const child of log.children) {
+    if (child.getBoundingClientRect().bottom <= frame) continue;
+    const candidates = child.dataset.seq ? [child] : child.querySelectorAll('[data-seq], .message[id]');
+    for (const node of candidates) {
+      const box = node.getBoundingClientRect();
+      if (box.height && box.bottom > frame) return { id: node.id || `record:${node.dataset.seq}`, offset: box.top - frame, node };
+    }
+  }
+  return null;
 }
 // The place of a reader whose view's top is at `frame` and whose first message in sight is `message`: its id and how far
 // below the top it starts, and, where it starts above it, the text at the top (`textPlace`).
@@ -1920,13 +1934,21 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
   const expandedPrompts = new Set();
   let nodes = new Map();
   let blocks = new Map();
+  // Before build 26, `give` wrote its process-ended warning as a turnless notice even though the new turn had already
+  // been accepted. Put those kept records back inside that preceding turn at render time. The text stays in the log and
+  // History, while the notice now folds, scrolls and leaves the bounded window with the turn it describes.
+  const PROCESS_ENDED_NOTICE = /'s process was ended for this turn\. With it ended: .+\.$/;
   function turnsOf(records, chat = view.chat()) {
     const turns = new Map();
     const order = [];
+    // The turn whose records are currently passing. Its header normally sets it; a bound record also sets it when an
+    // earlier records page left the header out. It is cleared at that turn's end so a later loose notice cannot drift
+    // backward onto an unrelated turn.
+    let currentTurnId = null;
     const turnOf = (id, agent) => {
       let turn = turns.get(id);
       if (!turn) {
-        turn = { id, agent: agent || null, model: null, effort: null, cause: null, review: null, clearContext: false, at: null, prompt: null, items: [], end: null, reported: false, files: new Map(), switched: null };
+        turn = { id, agent: agent || null, model: null, effort: null, cause: id === chat?.importedTurn ? 'import' : null, review: null, clearContext: false, at: null, prompt: null, items: [], end: null, reported: false, files: new Map(), switched: null };
         turns.set(id, turn);
         order.push(turn);
       }
@@ -1939,7 +1961,11 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
     // turn's start clears: `log-derive.ts`), marked `lastList` (`drawTurn`).
     let listed = null;
     for (const record of records) {
-      if (record.turn && withdrawn.has(record.turn)) continue;
+      const boundTurn = typeof record.turn === 'string' ? record.turn : null;
+      if (record.type === 'turn' || (boundTurn && currentTurnId !== boundTurn)) {
+        currentTurnId = boundTurn;
+      }
+      if (boundTurn && withdrawn.has(boundTurn)) continue;
       if (record.type === 'turn') {
         // Suppress the loose automatic-switch notice written before a limit-switch turn; the switch divider displays it.
         if (record.cause === 'limit' && order.at(-1)?.loose?.role === 'notice') order.pop();
@@ -1963,7 +1989,15 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
         }
       } else if (record.type === 'message') {
         // Attach the provider's refused-turn error as the failover divider's tooltip.
-        if (!record.turn) { order.push(record.keys ? { loose: record, tip: order.findLast(entry => !entry.loose)?.end?.error?.message || null } : { loose: record }); continue; }
+        if (!record.turn) {
+          const processEnded = record.role === 'notice' && record.agent === null && PROCESS_ENDED_NOTICE.test(record.text || '');
+          if (processEnded && currentTurnId && withdrawn.has(currentTurnId)) continue;
+          const owner = processEnded && currentTurnId ? turns.get(currentTurnId) : null;
+          if (owner) owner.items.push(record);
+          else if (record.keys) order.push({ loose: record, tip: order.findLast(entry => !entry.loose)?.end?.error?.message || null });
+          else order.push({ loose: record });
+          continue;
+        }
         const turn = turnOf(record.turn, record.agent);
         if (record.generated) { (turn.generated ||= []).push(record); continue; }
         if (record.hook || record.hooks) { (turn.hooks ||= []).push(record); continue; }
@@ -1977,8 +2011,13 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
         // A task list is kept once, the turn's last, where the agent last changed it (`tasksLine`).
         if (record.kind === 'plan' && !record.sub) { turn.items = [...turn.items.filter(item => !(item.type === 'step' && item.kind === 'plan')), record]; listed = turn; }
         else if (record.kind !== 'plan' && !(record.sub && record.kind !== 'agent')) turn.items.push(record);
-      } else if (record.type === 'answer') turnOf(record.turn, record.agent).items.push(record);
-      else if (record.type === 'turn-end') turnOf(record.turn, null).end = record;
+      } else if (record.type === 'answer') {
+        const turn = turnOf(record.turn, record.agent);
+        turn.items.push(record);
+      } else if (record.type === 'turn-end') {
+        turnOf(record.turn, null).end = record;
+        if (currentTurnId === record.turn) currentTurnId = null;
+      }
       // Render hand-off checkout notices inline between turns (`handoffNode`).
       else if (record.type === 'checkout') order.push({ loose: record });
       else if (record.type === 'meta' && record.turnPatch) turnOf(record.turnPatch.turn).patch = record.turnPatch;
@@ -2276,6 +2315,7 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
     const kept = nodes.get(record.seq);
     if (kept) return kept;
     const node = build();
+    if (node && record.seq) node.dataset.seq = record.seq;
     nodes.set(record.seq, node);
     return node;
   };
@@ -2311,11 +2351,19 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
       if (item.type === 'step' && item.kind === 'plan') { add(cached(item, () => steps.tasksLine(item, opened)), item.id); continue; }
       if (item.type === 'step' && item.kind !== 'agent') { add(stepLineOf(item), item.id); continue; }
       flush();
-      if (item.type === 'step') out.push(steps.agentLine(item, false));
+      if (item.type === 'step') {
+        const node = steps.agentLine(item, false);
+        if (item.seq) node.dataset.seq = item.seq;
+        out.push(node);
+      }
       else if (item.type === 'answer') out.push(cached(item, () => answerNode(item)));
       else if (item.role === 'user' || item.role === 'assistant') out.push(cached(item, () => messageNode(item)));
       else if (item.to) out.push(cached(item, () => sentNode(item)));
-      else if (item === actionAt) out.push(noteNode(item, actions, diagnostics));
+      else if (item === actionAt) {
+        const node = noteNode(item, actions, diagnostics);
+        node.dataset.seq = item.seq;
+        out.push(node);
+      }
       else out.push(cached(item, () => noteNode(item)));
     }
     for (const line of liveNodes || []) add(line.node, line.id);
@@ -2491,7 +2539,8 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
   // toggling restores the clicked summary's viewport position (`place`).
   const folds = new Map();
   function foldFor(turn, running) {
-    const key = `fold:${turn.id}`;
+    const id = turn.id;
+    const key = `fold:${id}`;
     let kept = folds.get(key);
     if (!kept) {
       const fold = make('details', 'turn-fold');
@@ -2525,7 +2574,7 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
         if (fold.open === kept.drawn) return;
         opened.set(key, fold.open);
         kept.drawn = fold.open;
-        if (kept.rebuilds || (view.chat()?.status === 'running' && view.chat().turn?.id === turn.id)) render();
+        if (kept.rebuilds || (view.chat()?.status === 'running' && view.chat().turn?.id === id)) render();
         // After this drawing, which a reader at the end follows to the end.
         kept.place?.();
       });
@@ -2762,7 +2811,7 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
       : signIn?.command ? [{ label: 'Sign in…', run: () => signInTo(turn.agent, signIn).catch(view.fail) }] : [];
     // Keep sub-agent rows updated in place as their task state changes after the parent turn finishes.
     const agentStates = turn.items.filter(item => item.type === 'step' && item.kind === 'agent').map(item => chat?.background?.find(task => task.id === item.id)?.state || '');
-    const signature = running ? null : JSON.stringify([agentStates, Boolean(chat?.archived), Boolean(opened.get(`fold:${turn.id}`)), turn.items.map(item => item.seq), turn.hooks?.map(item => item.seq), turn.generated?.map(item => item.seq), turn.end?.seq, turn.prompt?.seq, Boolean(turn.carried), Boolean(turn.under), turn.switched, turn.switched ? providerWords(turn.agent, turn.ranOn) : null, turn.modelChanged, turn.patch?.undone, isLast, idle, signIn?.command || null, keyed?.id || null, Boolean(turn.lastList) && Boolean(chat?.plan?.length),
+    const signature = running ? null : JSON.stringify([agentStates, turn.cause, Boolean(chat?.archived), Boolean(opened.get(`fold:${turn.id}`)), turn.items.map(item => item.seq), turn.hooks?.map(item => item.seq), turn.generated?.map(item => item.seq), turn.end?.seq, turn.prompt?.seq, Boolean(turn.carried), Boolean(turn.under), turn.switched, turn.switched ? providerWords(turn.agent, turn.ranOn) : null, turn.modelChanged, turn.patch?.undone, isLast, idle, signIn?.command || null, keyed?.id || null, Boolean(turn.lastList) && Boolean(chat?.plan?.length),
       isLast ? [composer.pending(), composer.busy(), composer.selection().agent, composer.selection().model, poly.prompts?.enabled?.('continue')] : null, composer.picker.names()]);
     const kept = blocks.get(turn.id);
     if (kept && signature && kept.signature === signature) return kept.node;
@@ -2777,7 +2826,7 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
       return node;
     }
     const parts = [];
-    let switchCache = kept?.switchCache || null;
+    let switchCache = turn.switched ? kept?.switchCache || null : null;
     if (turn.switched) {
       const model = turn.model || (running ? live?.model : turn.end?.effectiveModel) || null;
       const on = providerWords(turn.agent, turn.ranOn);
@@ -2785,7 +2834,7 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
       if (!switchCache || switchCache.key !== sKey) switchCache = { key: sKey, node: switchNode(turn, running ? live : null) };
       parts.push(switchCache.node);
     }
-    let promptPin = kept?.promptPin || null;
+    let promptPin = turn.prompt ? kept?.promptPin || null : null;
     if (turn.prompt) {
       const msg = cached(turn.prompt, () => messageNode(turn.prompt));
       if (!promptPin || promptPin.firstChild !== msg) {
@@ -2836,20 +2885,33 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
       try { await poly.post(view.chatPath(chat.id, 'force-quit'), { turn: live.id }); }
       catch (error) { quitting.delete(live.id); render(); view.fail(error); }
     };
-    // Retrying a failed native review re-invokes `POST /api/chats/:id/review` rather than a regular send.
-    const retry = () => {
-      if (turn.cause === 'review' && turn.review) {
-        return Promise.resolve(poly.post(view.chatPath(chat.id, 'review'), { target: turn.review, delivery: 'inline' })).catch(error => view.fail(error));
+    // The failure can be thousands of records after the request. Retry the original
+    // operation, never infer Continue from the absence of a prompt on this page.
+    const retry = async () => {
+      let original = turn;
+      let worked = turn.items.some(item => item.type === 'step' || (item.type === 'message' && item.role === 'assistant'));
+      if (!turn.cause || (turn.cause === 'send' && !turn.prompt)) {
+        try {
+          const saved = await view.turnRecords(chat.id, turn.id, 'prompts');
+          const now = view.chat();
+          if (now?.id !== chat.id || now.last?.turn !== turn.id || now.status === 'running' || now.archived || composer.busy()) return;
+          original = turnsOf(saved.rows, now).find(entry => entry.id === turn.id);
+          worked ||= saved.worked;
+        } catch (error) { view.fail(error); return; }
       }
-      // Retrying a Continue re-runs Continue; otherwise re-send the exact original text and images so the engine detects
-      // a retry of a pre-acceptance refusal (`session-archived`, `session-busy`) and withdraws the duplicate turn.
-      const redoClear = turn.clearContext && !turn.items.some(item => item.type === 'step' || (item.type === 'message' && item.role === 'assistant'));
-      if (turn.prompt && turn.cause !== 'continue') {
+      if (!original?.cause || (original.cause === 'send' && !original.prompt) || (original.cause === 'review' && !original.review)) {
+        view.fail('The original request could not be read from this chat.');
+        return;
+      }
+      if (original.cause === 'review') {
+        return poly.post(view.chatPath(chat.id, 'review'), { target: original.review, delivery: 'inline' }).catch(error => view.fail(error));
+      }
+      if (original.prompt && original.cause !== 'continue') {
         return composer.send({
-          text: turn.prompt.text,
-          images: turn.prompt.images,
-          imageNames: turn.prompt.imageNames,
-          ...(redoClear ? { plan: false, clearContext: true } : {}),
+          text: original.prompt.text,
+          images: original.prompt.images,
+          imageNames: original.prompt.imageNames,
+          ...(original.clearContext && !worked ? { plan: false, clearContext: true } : {}),
         });
       }
       return composer.send({ continuing: true });
@@ -3001,15 +3063,26 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
     }
     setChildren(node, parts);
     if (!running && liveTailState && !liveTailState.node.isConnected) clearLiveTail();
-    // Offer Rewind on user messages of ended turns while idle (`final-conversation/rewind.js`).
+    // Rewind targets a send or Continue by id. Its prompt and end need never share a page.
     const own = node.querySelector(':scope > .prompt-pin > .message > .message-actions');
     own?.querySelector('.rewind-btn')?.remove();
-    if (!session && own && turn.end && idle && !chat?.archived && !['import', 'review'].includes(turn.cause)) {
-      const back = button('copy-btn rewind-btn', '', () => rewinding().then(module => module.openRewind(view, back, turn.id)).catch(view.fail));
-      back.title = 'Rewind';
-      back.setAttribute('aria-label', 'Rewind to before this message');
-      back.append(svg('undo'));
-      own.insertBefore(back, own.querySelector(':scope > .copy-btn'));
+    if (!session && own && idle && !chat?.archived) {
+      const id = turn.id;
+      const offer = cause => {
+        if (cause !== 'send' && cause !== 'continue') return;
+        const back = button('copy-btn rewind-btn', '', () => rewinding().then(module => module.openRewind(view, back, id)).catch(view.fail));
+        back.title = 'Rewind';
+        back.setAttribute('aria-label', 'Rewind to before this message');
+        back.append(svg('undo'));
+        own.insertBefore(back, own.querySelector(':scope > .copy-btn'));
+      };
+      const cause = turn.cause || (chat.last?.turn === id && chat.last.cause);
+      if (cause) offer(cause);
+      else view.turnRecords(chat.id, id, 'prompts').then(({ rows }) => {
+        if (view.chat()?.id === chat.id && blocks.get(id)?.signature === signature && node.contains(own) && !own.querySelector('.rewind-btn')) {
+          offer(rows.find(row => row.type === 'turn')?.cause);
+        }
+      }).catch(view.fail);
     }
     // Show hook-runs icon in the prompt's actions (or reply's if prompt-less) for ended turns (`later.js`, `hookStats`).
     const row = node.querySelector(':scope > .prompt-pin > .message > .message-actions') || [...node.querySelectorAll(':scope > .message-reply > .message-actions')].at(-1);
@@ -3089,11 +3162,28 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
     }
     waitingNodes = kept;
     const listed = Boolean(sending) && waiting.some(item => (sending.id ? item.id === sending.id : item.text === sending.text));
-    const settled = Boolean(sending?.taken) && (listed || records.some(record => record.type === 'message' && record.role === 'user' && (sending.id ? record.id === sending.id : record.seq > sending.after)));
+    // A regular send returns a durable turn id. Its prompt may already precede the
+    // tail on reopen. A steer has a separate id and remains pending until reconciled.
+    const acknowledged = sending?.turn && !sending.id && records[0]?.seq > sending.after + 1;
+    const settled = Boolean(sending?.taken) && (listed || acknowledged || records.some(record => record.type === 'message'
+      && record.role === 'user' && (sending.id ? record.id === sending.id : sending.turn ? record.turn === sending.turn : record.seq > sending.after)));
     return { nodes: out, listed, settled };
   }
   return {
     turnsOf, drawTurn, failedTurn, noteNode, keyLine, handoffNode, messageNode, cached, drawProgress, tick, opened, folds, sendingNode, waitingAtEnd,
+    // Detached Find probes use the same Markdown and labels, without retaining nodes in the
+    // transcript caches, loading attachments, or fetching unabridged step outputs.
+    findNode(item) {
+      if (item.type === 'checkout') return handoffNode(item);
+      if (item.type === 'answer') return answerNode(item);
+      if (item.type === 'step') {
+        if (item.kind === 'agent') return null;
+        if (item.kind === 'plan') return steps.tasksLine(item, opened);
+        return steps.stepLine({ ...item, outputLength: undefined }, opened);
+      }
+      if (item.role === 'user' || item.role === 'assistant') return messageNode({ ...item, images: null });
+      return item.to ? sentNode(item) : noteNode(item);
+    },
     ticking: () => ticking, nodes: () => nodes, blocks: () => blocks,
     // Evict detached DOM caches for turns outside the active rendered window while preserving user toggle state (`opened`).
     prune(usedTurns, usedSeqs) {
@@ -3359,7 +3449,7 @@ export function createRail(view, { scroller, log, rows, reveal }) {
       // Smooth-scroll only when the target is within one viewport height (otherwise jump immediately; always immediate
       // under Reduce motion).
       const mark = before.get(row.message) || button('message-rail-jump', '', async () => {
-        const target = await reveal(row.message);
+        const target = await reveal(row.message, row.seq);
         if (!target) return;
         const far = Math.abs(target.getBoundingClientRect().top - scroller.getBoundingClientRect().top) > scroller.clientHeight;
         target.scrollIntoView({ block: 'start', behavior: far || matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
@@ -3599,6 +3689,32 @@ export function mount(poly) {
   });
   // Edit button moved onto the last editable user message's action row on each render (`composer.edit`).
   const editButton = button('icon-btn', '', () => composer.edit());
+  let editTarget = null;
+  function placeEdit(chat, records) {
+    const turn = chat?.last?.cause === 'send' && chat.status !== 'running' && !chat.archived && !composer.busy() ? chat.last.turn : null;
+    const candidate = turn && records.findLast(item => item.type === 'message' && item.turn === turn && item.role === 'user');
+    let id = null;
+    if (candidate && records.some(item => item.type === 'turn' && item.turn === turn)
+        && records.some(item => item.type === 'turn-end' && item.turn === turn)) {
+      id = editableMessage(records, chat)?.id;
+    } else if (candidate) {
+      // A long final turn may straddle the page. Locate its last user message before offering
+      // Edit, including any later steers outside this page. Retain only the id.
+      if (editTarget?.turn !== turn) {
+        const target = { turn, id: null };
+        editTarget = target;
+        view.turnRecords(chat.id, turn, 'prompts').then(({ rows }) => {
+          if (editTarget !== target || view.chat()?.last?.turn !== turn) return;
+          target.id = editableMessage(rows, view.chat())?.id;
+          placeEdit(view.chat(), currentPage().records);
+        }, error => { if (editTarget === target) view.fail(error); });
+      }
+      id = editTarget.id;
+    }
+    const row = id && messageInLog(`message-${id}`)?.querySelector(':scope > .message-actions');
+    if (!row) editButton.remove();
+    else if (editButton.parentNode !== row) row.insertBefore(editButton, row.querySelector(':scope > .copy-btn'));
+  }
   editButton.title = 'Edit message';
   editButton.setAttribute('aria-label', 'Edit message');
   editButton.append(svg('pencil'));
@@ -3618,17 +3734,14 @@ export function mount(poly) {
   // to the target turn (loading earlier pages on demand when needed) without mounting all intermediate turns.
   const messageRail = createRail(view, {
     scroller, log,
-    rows: () => poly.get(view.chatPath(view.chat().id, 'navigation')),
-    reveal: async id => {
+    rows: () => poly.get(`${view.chatPath(view.chat().id, 'navigation')}?window=1`),
+    reveal: async (id, seq) => {
       const chatId = view.chat()?.id;
       if (!chatId || poly.state.chatId !== chatId) return null;
       const existing = log.querySelector(`#message-${CSS.escape(id)}`);
       if (existing) { stopSettling(); return existing; }
-      await revealByPredicate(
-        chatId,
-        record => record.type === 'message' && record.id === id,
-        entry => entryHasMessageId(entry, id),
-      );
+      stopSettling();
+      await revealAt(chatId, { id, seq });
       const target = poly.state.chatId === chatId ? log.querySelector(`#message-${CSS.escape(id)}`) : null;
       if (target) stopSettling();
       return target;
@@ -3686,11 +3799,13 @@ export function mount(poly) {
   };
   view.noAgent = () => Boolean(noAgent?.shown());
   composerHost.replaceChildren(composer.node);
-  // Dropping files anywhere in the conversation area forwards to the composer's drop handler.
+  // WebKit can drop on entry, before dragover. The transcript and message box share a single attachment hint.
   for (const area of [host, composerHost]) {
-    area.addEventListener('dragover', event => composer.dragOver(event));
+    for (const type of ['dragenter', 'dragover']) area.addEventListener(type, composer.dragOver);
     area.addEventListener('drop', event => composer.drop(event));
-    area.addEventListener('dragleave', event => { if (!area.contains(event.relatedTarget)) composer.dragEnd(); });
+    area.addEventListener('dragleave', event => {
+      if (!host.contains(event.relatedTarget) && !composerHost.contains(event.relatedTarget)) composer.dragEnd();
+    });
   }
 
   // Shared turn renderer (`createTurns`) wired to this chat's composer, Brief, cards, and render callback.
@@ -3725,7 +3840,49 @@ export function mount(poly) {
   let winTotal = 0;
   let winAnchorKey = null;
   let winEntries = [];
-  let suppressWindowRender = false;
+  // As in Orca, the record page a reader is browsing is independent of the live tail. A route,
+  // jump or return to live invalidates outstanding page reads. Only the current page owns its rows.
+  let browsing = null;
+  let drawn = null;
+  let generation = 0;
+  let reading = null;
+  let failedBefore = null;
+  let pausedFill = null;
+  const livePage = () => ({ records: poly.state.records, more: poly.state.more });
+  const currentPage = () => browsing || livePage();
+  const tip = () => poly.state.records.at(-1)?.seq || 0;
+  const hasNewer = () => Boolean(browsing && (browsing.records.at(-1)?.seq || 0) < tip());
+  const hasEarlierServer = () => Boolean(view.chat() && currentPage().more);
+  const pageOf = (id, query) => poly.get(`${view.chatPath(id)}?window=1&${query}`);
+  // Read just the user messages or sent notes of a single turn. A remote engine predating
+  // the selectors answers ordinary forward pages, so filter every response by turn and kind.
+  view.turnRecords = async (chatId, turn, kind) => {
+    const rows = [];
+    let worked = false;
+    let after = 0;
+    for (;;) {
+      const page = await pageOf(chatId, `${kind}=${enc(turn)}&after=${after}`);
+      let ended = false;
+      worked ||= Boolean(page.worked);
+      for (const row of page.records) {
+        if (row.turn !== turn) continue;
+        if (row.type === 'step' || (row.type === 'message' && row.role === 'assistant')) worked = true;
+        if (row.type === 'turn-end') ended = true;
+        if (row.type === 'turn' || row.type === 'turn-end' || (kind === 'briefs' ? row.type === 'brief' : row.type === 'message' && row.role === 'user')) rows.push(row);
+      }
+      if (ended || !page.more) return { rows, worked };
+      const next = page.records.at(-1)?.seq;
+      if (!(next > after)) throw new Error('Could not read the complete turn.');
+      after = next;
+    }
+  };
+  function cancelPages() {
+    generation += 1;
+    reading = null;
+    failedBefore = null;
+    pausedFill = null;
+    loadingTop.hidden = true;
+  }
   const entryKey = entry => (entry.loose ? `loose:${entry.loose.seq}` : `turn:${entry.id}`);
   const entryHasSeq = (entry, seq) => (entry.loose
     ? entry.loose.seq === seq
@@ -3744,7 +3901,7 @@ export function mount(poly) {
     if (entry.hooks) for (const item of entry.hooks) if (item.seq) set.add(item.seq);
     if (entry.end?.seq) set.add(entry.end.seq);
   }
-  const hasLater = () => winEnd < winTotal;
+  const hasLater = () => winEnd < winTotal || hasNewer();
   function entriesOf(records, live = null) {
     const list = turnsOf(records);
     if (live && !list.some(entry => entry.id === live.id)) {
@@ -3774,39 +3931,12 @@ export function mount(poly) {
     } else if (winAnchorKey === null || sent) {
       snapWindowToTail(total);
       winAnchorKey = firstKey;
-    } else if (firstKey !== winAnchorKey) {
-      const shifted = entries.findIndex(entry => entryKey(entry) === winAnchorKey);
-      if (shifted > 0) {
-        if (nearEnd) {
-          snapWindowToTail(total);
-        } else {
-          winStart += shifted;
-          winEnd += shifted;
-          winStart = Math.max(0, winStart - WINDOW_CHUNK);
-          if (!find.isOpen() && winEnd - winStart > WINDOW_MAX && scroller.scrollHeight > scroller.clientHeight * 2) {
-            winEnd = winStart + WINDOW_MAX;
-          }
-        }
-      } else {
-        snapWindowToTail(total);
-      }
+    } else if (firstKey !== winAnchorKey || (nearEnd && winEnd >= winTotal && total > winTotal)) {
+      snapWindowToTail(total);
       winAnchorKey = firstKey;
-    } else {
-      const wasAtTail = winEnd >= winTotal;
-      if (total < winTotal) {
-        winEnd = Math.min(winEnd, total);
-        winStart = Math.min(winStart, winEnd);
-        if (wasAtTail) {
-          winEnd = total;
-          winStart = Math.max(0, Math.min(winStart, total - WINDOW_TURNS));
-        }
-      } else if (wasAtTail) {
-        winEnd = total;
-        if (nearEnd && !find.isOpen() && winEnd - winStart > WINDOW_TURNS
-            && (scroller.scrollHeight > scroller.clientHeight * 1.5 || winEnd - winStart > WINDOW_MAX)) {
-          winStart = Math.max(winStart, winEnd - WINDOW_TURNS);
-        }
-      }
+    } else if (winEnd >= winTotal) {
+      winEnd = Math.min(total, winStart + WINDOW_MAX);
+      if (winStart >= winEnd) snapWindowToTail(total);
     }
     winEnd = Math.max(0, Math.min(winEnd, total));
     winStart = Math.max(0, Math.min(winStart, winEnd));
@@ -3833,6 +3963,7 @@ export function mount(poly) {
   let goingUp = false;
   // Scoped message lookup so forked Compare panes sharing identical `message-<uuid>` DOM ids always target this log.
   const messageInLog = domId => {
+    if (domId?.startsWith('record:')) return log.querySelector(`[data-seq="${CSS.escape(domId.slice(7))}"]`);
     const n = domId && document.getElementById(domId);
     return n && log.contains(n) ? n : domId ? log.querySelector(`#${CSS.escape(domId)}`) : null;
   };
@@ -3868,16 +3999,28 @@ export function mount(poly) {
   // Another part of the page moving the view (find's jump to a match) is the person's navigation, as T3's `navigate`.
   view.navigate = stopSettling;
   function toEnd() {
+    stopSettling();
+    cancelPages();
+    goingUp = false;
     toBottom.hidden = true;
-    holding = null;
-    if (hasLater()) {
-      snapWindowToTail(winTotal);
-      render({ full: true, preserveWindow: true });
+    if (browsing || hasLater()) {
+      // A deliberate return to live must not pin the previous page as a rolled-off tail.
+      drawn = null;
+      browsing = null;
+      winAnchorKey = null;
+      render({ full: true });
     }
     settle(endOffset);
   }
   const SCROLL_KEYS = new Set(['PageUp', 'PageDown', 'Home', 'End', 'ArrowUp', 'ArrowDown', ' ']);
-  scroller.addEventListener('wheel', event => { if (!event.ctrlKey) stopSettling(); }, { passive: true });
+  scroller.addEventListener('wheel', event => {
+    if (event.ctrlKey) return;
+    stopSettling();
+    // A collapsed turn or a page containing only bookkeeping can be shorter than the viewport.
+    // A wheel at that edge must still make progress even when the browser fires no scroll event.
+    if (event.deltaY < 0 && scroller.scrollTop <= 1) { goingUp = true; loadEarlier(); }
+    if (event.deltaY > 0 && fromEnd() <= 1) { goingUp = false; loadLater(); }
+  }, { passive: true });
   scroller.addEventListener('touchmove', stopSettling, { passive: true });
   scroller.addEventListener('pointerdown', stopSettling, { passive: true });
   document.addEventListener('keydown', event => {
@@ -3888,31 +4031,25 @@ export function mount(poly) {
   // Loads earlier pages automatically if the saved message lies above the currently loaded page.
   function placeNow() {
     const held = atEnd(fromEnd()) ? null : anchor();
-    return held ? placeIn(held.node, scroller.getBoundingClientRect().top) : 'end';
+    return held ? { ...placeIn(held.node, scroller.getBoundingClientRect().top), id: held.id, seq: Number(held.node.dataset.seq) || undefined } : 'end';
   }
   async function placeAsLeft(chatId) {
     const saved = poly.store.get(`scroll:${chatId}`, null);
     const id = typeof saved?.id === 'string' ? saved.id : null;
-    const drawn = () => messageInLog(id);
+    const target = () => messageInLog(id);
     if (!id) {
-      if (hasLater()) { snapWindowToTail(winTotal); render({ full: true, preserveWindow: true }); }
-    } else if (!drawn()) {
-      const rawId = id.replace(/^message-/, '');
+      if (hasLater()) { toEnd(); return; }
+    } else if (!target()) {
       const loading = settle(null, true);
-      const found = await revealByPredicate(
-        chatId,
-        record => record.type === 'message' && record.id === rawId,
-        entry => entryHasMessageId(entry, rawId),
-        () => loading.cancelled,
-      );
+      const found = await revealAt(chatId, { id: id.startsWith('record:') ? null : id.replace(/^message-/, ''), seq: saved.seq }, () => loading.cancelled);
       if (loading.cancelled || shownChat !== chatId) return;
-      if (!found && hasLater()) { snapWindowToTail(winTotal); render({ full: true, preserveWindow: true }); }
+      if (!found && hasLater()) { toEnd(); return; }
     }
     // The message is found again at each frame, as T3 finds its row: a redraw can replace its node. Its text at the top is
     // put where it was, as the text wraps now (`placeTop`).
     const at = node => node ? Math.max(0, Math.min(endOffset(), scroller.scrollTop + placeTop(node, saved) - scroller.getBoundingClientRect().top)) : undefined;
     // The end is held by following new text (`follow`), which puts a long reply's first line at the stop line.
-    holding = drawn() ? () => at(drawn()) : null;
+    holding = target() ? () => at(target()) : null;
     settle(holding || endOffset, true);
   }
   new ResizeObserver(() => { if (holding && !settling) settle(holding, true); }).observe(log);
@@ -3952,20 +4089,7 @@ export function mount(poly) {
     const reply = latestReply();
     return reply && startOf(reply) < scroller.scrollTop - 1 ? reply.id : null;
   }
-  // Keep the reader's current visible message anchored by id when content above re-renders. Skip whole turns above the
-  // viewport before inspecting messages inside the first visible turn.
-  function anchor() {
-    const frame = scroller.getBoundingClientRect().top;
-    for (const child of log.children) {
-      if (child.getBoundingClientRect().bottom <= frame) continue;
-      if (child.classList.contains('message') && child.id) return { id: child.id, offset: child.getBoundingClientRect().top - frame, node: child };
-      for (const node of child.querySelectorAll('.message[id]')) {
-        const box = node.getBoundingClientRect();
-        if (box.bottom > frame) return { id: node.id, offset: box.top - frame, node };
-      }
-    }
-    return null;
-  }
+  const anchor = () => transcriptAnchor(log, scroller);
   // Pin the active turn's prompt once its bubble scrolls above the bar's position while >60 px of the turn remains visible.
   let pinFrame = 0;
   function pin() {
@@ -4026,7 +4150,6 @@ export function mount(poly) {
     return `${Boolean(chat?.archived)}:${Boolean(chat?.rewound)}:${chat?.plan?.length || 0}:${own?.waitingFor || ''}:${qKey}:${sKey}:${composer.pending() || ''}`;
   }
   function render(opts = null) {
-    if (suppressWindowRender) return;
     const full = Boolean(opts?.full);
     const keepAnchor = Boolean(opts?.keepAnchor);
     const preserveWindow = Boolean(opts?.preserveWindow);
@@ -4050,7 +4173,21 @@ export function mount(poly) {
     renderStale = false;
     const { project, chatId } = poly.state;
     const chat = view.chat();
-    const records = chat ? poly.state.records || [] : [];
+    const pendingNow = composer.pending();
+    const sent = (pendingNow === 'send' || pendingNow === 'continue') && pendingNow !== sentWith;
+    const tailRecords = chat ? poly.state.records : [];
+    if (sent) {
+      cancelPages();
+      browsing = null;
+    } else if (!opts?.preserveWindow && drawn && chat && !restoreFor && placedFor && !wasStale) {
+      // Keep a reader's current page when the live cursor rolls past its first row. A reader
+      // following the bottom returns to the live page as soon as new content arrives.
+      const following = winEnd >= winTotal && drawn.following && fromEnd() < 110;
+      if (following && hasNewer()) { browsing = null; winAnchorKey = null; }
+      else if (!following && !browsing && drawn.records.length && tailRecords[0]?.seq !== drawn.records[0].seq) browsing = drawn;
+    }
+    drawn = { ...currentPage(), following: !hasNewer() };
+    const records = chat ? drawn.records : [];
     const off = view.away();
     const failed = off ? null : view.failed();
     const live = chat?.status === 'running' ? chat.turn : null;
@@ -4063,7 +4200,7 @@ export function mount(poly) {
     // non-user records belonging solely to `live.id`), patch only that turn in place instead of rebuilding the whole log.
     if (!full && !keepAnchor && !preserveWindow && !wasStale && project && chat && chatId === shownChat
         && !restoreFor && !off && !failed && placedFor > 0 && live && wasRunning && lastLiveTurnId === live.id
-        && !hasLater() && tSig === lastTailSig && cachedRecLen > 0 && records.length >= cachedRecLen
+        && !browsing && !hasLater() && tSig === lastTailSig && cachedRecLen > 0 && records.length >= cachedRecLen
         && records[0]?.seq === firstSeq && records[cachedRecLen - 1]?.seq === cachedLastSeq) {
       const liveEntry = winEntries.at(-1);
       const liveNode = liveEntry && !liveEntry.loose && liveEntry.id === live.id ? turns.blocks().get(live.id)?.node : null;
@@ -4130,12 +4267,11 @@ export function mount(poly) {
     const held = !nearEnd && !restoreFor ? anchor() : null;
     // Whether a following reader is already past the latest reply's stop line, read before anything moves.
     const past = nearEnd && !restoreFor ? passed() : null;
-    const entries = entriesOf(records, live);
-    const pendingNow = composer.pending();
-    const sent = (pendingNow === 'send' || pendingNow === 'continue') && pendingNow !== sentWith;
+    const shownLive = hasNewer() ? null : live;
+    const entries = entriesOf(records, shownLive);
     reconcileWindow(entries, { nearEnd, sent, preserveWindow });
     const slice = entries.slice(winStart, winEnd);
-    const lastTurn = entries.findLast(entry => !entry.loose) || null;
+    const lastTurn = hasNewer() ? null : entries.findLast(entry => !entry.loose) || null;
     const used = new Set();
     const usedSeqs = new Set();
     // A turn's Continue and fork name the agent chosen: the composer takes up the opened chat's selection first.
@@ -4144,12 +4280,12 @@ export function mount(poly) {
       collectEntrySeqs(entry, usedSeqs);
       if (entry.loose) return cached(entry.loose, () => (entry.loose.type === 'checkout' ? handoffNode(entry.loose) : entry.loose.keys ? keyLine(entry.loose, entry.tip) : noteNode(entry.loose)));
       used.add(entry.id);
-      try { return drawTurn(entry, chat, live, entry === lastTurn); } catch (error) { return failedTurn(entry, error); }
+      try { return drawTurn(entry, chat, shownLive, entry === lastTurn); } catch (error) { return failedTurn(entry, error); }
     });
     // Append pending steered messages and this chat's own in-flight send at the true end (`waitingAtEnd`).
     const takesBack = (live?.agent || own?.agent) === 'claude';
     const sendNow = sendsNow(chat, live) ? id => poly.post(view.chatPath(chatId, 'send-now'), { id }).catch(view.fail) : null;
-    const waiting = turns.waitingAtEnd({ records, queued: own?.queued, sending: currentSending, takeBack: takesBack ? () => shell.emit('take-back', chatId) : null, sendNow });
+    const waiting = turns.waitingAtEnd({ records: tailRecords, queued: own?.queued, sending: currentSending, takeBack: takesBack ? () => shell.emit('take-back', chatId) : null, sendNow });
     const { listed } = waiting;
     if (waiting.settled) {
       view.deleteSending(sKey, currentSending);
@@ -4163,7 +4299,7 @@ export function mount(poly) {
       currentSending = null;
       announcer.textContent = '';
     }
-    const goalNotice = goalEdit?.key === sKey ? records.find(record => record.type === 'message' && record.role === 'notice' && record.seq > goalEdit.after) : null;
+    const goalNotice = goalEdit?.key === sKey ? tailRecords.find(record => record.type === 'message' && record.role === 'notice' && record.seq > goalEdit.after) : null;
     if (goalNotice) {
       goalEdit = null;
       const objective = /^Objective: (.+)$/m.exec(goalNotice.text || '')?.[1]?.trim();
@@ -4181,10 +4317,7 @@ export function mount(poly) {
     log.querySelector('.last-reply')?.classList.remove('last-reply');
     if (!hasLater()) [...log.querySelectorAll('.message-reply')].filter(node => !node.closest('.turn-fold, .turn-live')).at(-1)?.classList.add('last-reply');
     // Position the Edit button on the last editable user message (`Engine.editLast`) when idle with no send in flight.
-    const editable = !hasLater() && chat && !chat.archived && !live && !composer.busy() ? editableMessage(records, chat) : null;
-    const editRow = editable ? messageInLog(`message-${editable.id}`)?.querySelector(':scope > .message-actions') : null;
-    if (!editRow) editButton.remove();
-    else if (editButton.parentNode !== editRow) editRow.insertBefore(editButton, editRow.querySelector(':scope > .copy-btn'));
+    placeEdit(chat, records);
     cards.update(chat);
     setChildren(tail, [cards.node]);
     // Withdrawn turns do not count as started conversation content.
@@ -4192,7 +4325,7 @@ export function mount(poly) {
     // A chat rewound to its first message is non-empty while Redo is available, and a chat with unloaded earlier pages
     // may still have visible content above (`readEarlierAtTop`). A chat still being read whose summary says it holds a
     // conversation is never drawn as a new one: until its records come its log stays blank and the box at the pane's foot.
-    empty.hidden = !project || started || Boolean(live) || Boolean(chat?.rewound) || hasEarlierServer()
+    empty.hidden = !project || started || Boolean(live) || Boolean(chat?.rewound) || hasEarlierServer() || hasLater()
       || (!chat && !off && !failed && holdsConversation(openSummary()));
     if (project && projectName.textContent !== `${project.name}?`) projectName.textContent = `${project.name}?`;
     // While those are read with nothing drawn, the empty chat's layout stays, its heading held back: the box does not
@@ -4246,117 +4379,138 @@ export function mount(poly) {
     readEarlierAtTop();
   }
 
-  // Load earlier records as the reader approaches the top, showing a spinner while fetching from the engine.
-  // First expands the in-memory rendered window (`winStart > 0`), then fetches earlier pages via `poly.more(limit)`.
-  // Serialize concurrent loads (rail jump, restore, find, Copy Last Code Block) so in-flight requests never race.
-  let earlierRead = null;
-  // The first record held when a read of the earlier page failed (core.js `more` threw), the chat still on screen: said
-  // once, with Retry; no drawing reads it again, only Retry, the person's own scroll up, or opening the chat again.
-  let failedBefore = null;
-  const hasEarlierServer = () => Boolean(view.chat()) && (poly.state.records?.[0]?.seq ?? 1) > 1;
-  const hasEarlier = () => winStart > 0 || hasEarlierServer();
-  async function fetchEarlierServer(limit) {
-    while (earlierRead) await earlierRead;
-    if (!hasEarlierServer()) return false;
-    const chatId = poly.state.chatId;
-    const before = poly.state.records[0].seq;
-    const focused = poly.isFocused?.() ?? true;
-    loadingTop.hidden = false;
-    earlierRead = Promise.resolve().then(() => poly.more(limit)).then(got => {
-      // A read dropped as the focus moved to or from this pane (its records then the page's, or its own) wrote nowhere and
-      // nothing draws again: the place is checked again, once for each move of the focus, which is the person's click.
-      if (!got && (poly.isFocused?.() ?? true) !== focused) readEarlierAtTop();
-    }, error => {
-      if (poly.state.chatId !== chatId) return;
-      failedBefore = before;
-      view.fail(error, () => { if (poly.state.chatId !== chatId) return; failedBefore = null; loadEarlier(); });
-    }).finally(() => { earlierRead = null; loadingTop.hidden = true; });
-    await earlierRead;
-    return (poly.state.records?.[0]?.seq ?? before) < before;
-  }
-  async function loadEarlier(limit) {
-    while (earlierRead) await earlierRead;
-    if (winStart > 0) {
-      const prevStart = winStart;
+  // Grow the DOM in either direction. At the record boundary fetch one adjacent page, evict
+  // the opposite end, and find the old edge by turn key. A single long turn can span many pages:
+  // its key stays put while its step/message seqs (and the cursor) move in both directions.
+  function grow(older, total) {
+    if (older) {
       winStart = Math.max(0, winStart - WINDOW_CHUNK);
-      if (!find.isOpen() && winEnd - winStart > WINDOW_MAX && scroller.scrollHeight > scroller.clientHeight * 2) {
-        winEnd = winStart + WINDOW_MAX;
-      }
-      if (winStart !== prevStart) {
-        render({ full: true, keepAnchor: true, preserveWindow: true });
-        return true;
-      }
-      return false;
+      winEnd = Math.min(total, winStart + WINDOW_MAX, Math.max(winEnd, winStart + WINDOW_CHUNK));
+    } else {
+      winEnd = Math.min(total, winEnd + WINDOW_CHUNK);
+      winStart = Math.max(0, winEnd - WINDOW_MAX, Math.min(winStart, winEnd - WINDOW_CHUNK));
     }
-    return fetchEarlierServer(limit);
-  }
-  // Expand the rendered window downward when scrolling back toward newer turns (`hasLater()`), trimming offscreen top
-  // turns past `WINDOW_MAX` while anchoring on the current top visible message for a seamless zero-jump scroll.
-  function loadLater() {
-    if (!hasLater() || settling || restoreFor) return false;
-    const prevEnd = winEnd;
-    winEnd = Math.min(winTotal, winEnd + WINDOW_CHUNK);
-    if (!find.isOpen() && winEnd - winStart > WINDOW_MAX && scroller.scrollHeight > scroller.clientHeight * 2) {
-      winStart = winEnd - WINDOW_MAX;
-    }
-    if (winEnd !== prevEnd) {
-      render({ full: true, keepAnchor: true, preserveWindow: true });
-      return true;
-    }
-    return false;
-  }
-  // Locate a target record (already loaded or on the engine) and jump the rendered window directly around its turn
-  // without mounting intermediate turns into the DOM.
-  async function revealByPredicate(chatId, matchRecord, matchEntry, isCancelled = () => false) {
-    const locateInLoaded = () => {
-      const chat = view.chat();
-      const live = chat?.status === 'running' ? chat.turn : null;
-      const list = entriesOf(poly.state.records || [], live);
-      const idx = list.findIndex(matchEntry);
-      return idx >= 0 ? { list, idx } : null;
-    };
-    let found = locateInLoaded();
-    if (!found) {
-      let fetched = false;
-      suppressWindowRender = true;
-      try {
-        while (!isCancelled() && chatId && poly.state.chatId === chatId && !(poly.state.records || []).some(matchRecord) && hasEarlierServer()) {
-          if (!await fetchEarlierServer(1000)) break;
-          fetched = true;
-        }
-      } finally { suppressWindowRender = false; }
-      if (isCancelled() || poly.state.chatId !== chatId) {
-        if (fetched && poly.state.chatId === chatId) render({ full: true });
-        return null;
-      }
-      found = locateInLoaded();
-      if (!found) {
-        if (fetched) render({ full: true });
-        return null;
-      }
-    }
-    focusWindowAt(found.idx, found.list.length);
-    winAnchorKey = found.list.length ? entryKey(found.list[0]) : null;
-    winTotal = found.list.length;
-    winEntries = found.list;
     render({ full: true, keepAnchor: true, preserveWindow: true });
-    return found.list[found.idx];
   }
-  // Trigger an earlier-page load when within 120 px of the top (if not settling, not already loading, and not failed).
-  const nearTop = () => !settling && !earlierRead && scroller.clientHeight > 0 && scroller.scrollTop < 120;
-  const readable = () => winStart > 0 || (hasEarlierServer() && poly.state.records[0].seq !== failedBefore);
-  // Scroll alone will not fire when the rendered content does not overflow (e.g. a long run of invisible `selection`
-  // records or a collapsed long turn), so re-check after layout/settle/load until the viewport fills or seq 1 is reached.
-  // While nothing is visible yet, scale the page size up from 200 to 1,000 (200, 400, 800, 1,000) to skip bookkeeping
-  // runs quickly, then drop back to 200 once visible turns appear.
-  const pageWhileBlank = () => Math.min(1000, Math.max(200, poly.state.records.length));
+  const shortView = () => scroller.scrollHeight <= scroller.clientHeight + 1 && log.getBoundingClientRect().height > 0;
+  async function movePage(older, automatic = false) {
+    if (reading || settling || restoreFor || !view.chat() || !poly.tabs.isShown('chat')) return;
+    if (older ? winStart > 0 : winEnd < winTotal) { grow(older, winTotal); return; }
+    if (older ? !hasEarlierServer() : !hasNewer()) return;
+    const chatId = poly.state.chatId;
+    const page = currentPage();
+    const cursor = page.records.at(older ? 0 : -1)?.seq;
+    if (!cursor || (automatic && failedBefore === cursor)) return;
+    if (automatic && pausedFill?.cursor === cursor && pausedFill.older === older && shortView()) return;
+    const mine = ++generation;
+    reading = mine;
+    loadingTop.hidden = !older;
+    try {
+      const limit = log.childElementCount ? 200 : 1000;
+      const next = await pageOf(chatId, `${older ? 'before' : 'after'}=${cursor}&limit=${limit}`);
+      if (mine !== generation || chatId !== poly.state.chatId || !poly.tabs.isShown('chat')) return;
+      if (cursor !== currentPage().records.at(older ? 0 : -1)?.seq) return;
+      const fresh = next.records || [];
+      if (!fresh.length || (older ? fresh.at(-1).seq >= cursor : fresh[0].seq <= cursor)) {
+        throw new Error('Could not read the next page of this conversation.');
+      }
+      const base = currentPage();
+      const rows = older ? fresh.concat(base.records) : base.records.concat(fresh);
+      const records = trimChatRecords(rows, older ? 'older' : 'newer');
+      // Auto-fill short views without paging the visible reply away under a collapsed fold.
+      // A deliberate scroll can always continue in either direction.
+      if (automatic && records !== rows && shortView()) {
+        pausedFill = { cursor, older };
+        return;
+      }
+      pausedFill = null;
+      const oldEdge = winEntries.at(older ? 0 : -1);
+      const count = winEnd - winStart;
+      browsing = { records, more: older ? Boolean(next.more) : base.more || rows !== records };
+      const chat = view.chat();
+      const entries = entriesOf(records, !hasNewer() && chat?.status === 'running' ? chat.turn : null);
+      const edge = oldEdge ? entries.findIndex(entry => entryKey(entry) === entryKey(oldEdge)) : -1;
+      if (older) {
+        winStart = edge < 0 ? entries.length : edge;
+        winEnd = Math.min(entries.length, winStart + count);
+      } else {
+        winEnd = edge + 1;
+        winStart = Math.max(0, winEnd - count);
+      }
+      if (hasNewer() && chat?.turn && folds.get(`fold:${chat.turn.id}`)?.fold.open) opened.set(`fold:${chat.turn.id}`, true);
+      failedBefore = null;
+      grow(older, entries.length);
+      if (!older) readLaterAtBottom();
+    } catch (error) {
+      if (generation !== mine) return;
+      failedBefore = cursor;
+      view.fail(error, () => { if (generation === mine) movePage(older); });
+    } finally {
+      if (reading === mine) { reading = null; loadingTop.hidden = true; }
+    }
+  }
+  const loadEarlier = () => movePage(true);
+  const loadLater = () => movePage(false);
+
+  // Jump by stable identity without reading or mounting intervening pages. Retain a little
+  // context on either side of the target. An older connected engine may lack id lookups.
+  async function revealAt(chatId, { id, seq }, cancelled = () => false) {
+    cancelPages();
+    const mine = generation;
+    const stale = () => generation !== mine || poly.state.chatId !== chatId || cancelled();
+    const matches = entry => id ? entryHasMessageId(entry, id) : entryHasSeq(entry, seq);
+    const locate = rows => entriesOf(rows).findIndex(matches);
+    reading = mine;
+    try {
+      let page = currentPage();
+      if (locate(page.records) < 0) {
+        page = livePage();
+        if (locate(page.records) < 0) {
+          const bySeq = Number.isSafeInteger(seq);
+          const query = bySeq ? `before=${seq + 1}` : `messageId=${enc(id)}`;
+          page = await pageOf(chatId, query);
+          if (stale()) return null;
+          while (!bySeq && page.firstSeq == null && page.more && page.records.length && locate(page.records) < 0) {
+            const before = page.records[0].seq;
+            page = await pageOf(chatId, `before=${before}`);
+            if (stale() || page.records[0]?.seq >= before) return null;
+          }
+          if (locate(page.records) < 0) return null;
+          const after = page.records.at(-1).seq;
+          if (after < tip()) {
+            const next = await pageOf(chatId, `after=${after}`);
+            if (stale()) return null;
+            if (next.records?.[0]?.seq > after) page.records = trimChatRecords(page.records.concat(next.records), 'older');
+          }
+        }
+      }
+      if (stale()) return null;
+      browsing = page.records === poly.state.records ? null : { records: page.records, more: Boolean(page.more) };
+      const chat = view.chat();
+      const entries = entriesOf(page.records, !hasNewer() && chat?.status === 'running' ? chat.turn : null);
+      const index = entries.findIndex(matches);
+      if (index < 0) return null;
+      const target = entries[index];
+      // A saved step can lie inside a fold which has not yet been opened in this run.
+      if (!id && !target.loose && target.items.some(item => item.seq === seq)) opened.set(`fold:${target.id}`, true);
+      focusWindowAt(index, entries.length);
+      render({ full: true, keepAnchor: true, preserveWindow: true });
+      return target;
+    } catch (error) {
+      if (!stale()) view.fail(error, () => revealAt(chatId, { id, seq }));
+      return null;
+    } finally {
+      if (reading === mine) reading = null;
+    }
+  }
+  const nearTop = () => !settling && !reading && scroller.clientHeight > 0 && scroller.scrollTop < 120;
+  const readable = () => winStart > 0 || (hasEarlierServer() && currentPage().records[0]?.seq !== failedBefore);
   let topFrame = 0;
   function readEarlierAtTop() {
     if (topFrame) return;
     topFrame = requestAnimationFrame(() => {
       topFrame = 0;
-      if (earlierRead) { earlierRead.then(readEarlierAtTop); return; }
-      if (nearTop() && readable()) loadEarlier(log.childElementCount ? undefined : pageWhileBlank());
+      if (nearTop() && readable() && (goingUp || !hasLater())) movePage(true, true);
     });
   }
   let bottomFrame = 0;
@@ -4365,13 +4519,64 @@ export function mount(poly) {
     bottomFrame = requestAnimationFrame(() => {
       bottomFrame = 0;
       if (!goingUp && !settling && !restoreFor && scroller.clientHeight > 0 && hasLater() && fromEnd() < Math.max(240, scroller.clientHeight * 0.5)) {
-        loadLater();
+        movePage(false, true);
       }
     });
   }
-  view.loadEarlier = loadEarlier;
-  view.hasEarlier = hasEarlier;
-  // Jump to a specific search-matched record (`seq`, invoked by `final-sidebar/palette.js`): loads earlier pages until
+  // Stream one page at a time without disturbing the on-screen page or the live cursor. Used
+  // by Find and Copy Last Code Block, including the unmounted part of a very large single turn.
+  async function scan(chatId, direction, cursor, stop, visit, cancelled) {
+    const older = direction < 0;
+    while (!cancelled() && poly.state.chatId === chatId && (older ? cursor > stop + 1 : cursor < stop - 1)) {
+      const page = await pageOf(chatId, `${older ? 'before' : 'after'}=${cursor}`);
+      if (cancelled() || poly.state.chatId !== chatId) break;
+      const next = page.records.at(older ? 0 : -1)?.seq;
+      if (!next || (older ? next >= cursor : next <= cursor)) {
+        if (page.more) throw new Error('Could not read the complete conversation.');
+        break;
+      }
+      const entries = turnsOf(page.records);
+      if (older) entries.reverse();
+      for (const entry of entries) {
+        const items = entry.loose ? [entry.loose] : [entry.prompt, ...entry.items];
+        if (older) items.reverse();
+        for (const item of items) {
+          if (!item || (older ? item.seq <= stop : item.seq >= stop)) continue;
+          const found = visit(item);
+          if (found != null) return found;
+        }
+      }
+      if (!page.more) break;
+      cursor = next;
+    }
+    return null;
+  }
+  view.findElsewhere = async (direction, matches, cancelled, wrap) => {
+    const chatId = view.chat()?.id;
+    if (!chatId || (!hasLater() && !hasEarlierServer() && !winStart)) return null;
+    const covered = new Set();
+    for (const entry of winEntries.slice(winStart, winEnd)) collectEntrySeqs(entry, covered);
+    const low = covered.size ? Math.min(...covered) : currentPage().records[0]?.seq;
+    const high = covered.size ? Math.max(...covered) : currentPage().records.at(-1)?.seq;
+    const end = tip() + 1;
+    if (!low || !high) return null;
+    await loadMarked();
+    const test = item => {
+      const node = turns.findNode(item);
+      return node && matches(node) ? item.seq : null;
+    };
+    const before = () => scan(chatId, -1, low, 0, test, cancelled);
+    const after = () => scan(chatId, 1, high, end, test, cancelled);
+    let seq = await (direction < 0 ? before() : after());
+    if (!seq && !cancelled()) {
+      if (!wrap) seq = await after();
+      else seq = await (direction < 0 ? scan(chatId, -1, end, high, test, cancelled) : scan(chatId, 1, 0, low, test, cancelled));
+    }
+    if (!seq || cancelled() || chatId !== poly.state.chatId) return null;
+    stopSettling();
+    return await revealAt(chatId, { seq }, cancelled) ? seq : null;
+  };
+  // Jump to a specific search-matched record (`seq`, invoked by `final-sidebar/palette.js`): loads the target if not
   // present, expands its fold if collapsed, centers it in view, and highlights the matched text (or the message if
   // Markdown altered the wording) until clicked or replaced.
   let revealed = 0;
@@ -4407,11 +4612,7 @@ export function mount(poly) {
     poly.tabs.front('chat');
     restoreFor = null;
     stopSettling();
-    const entry = await revealByPredicate(
-      chatId,
-      record => record.seq === seq,
-      each => entryHasSeq(each, seq),
-    );
+    const entry = await revealAt(chatId, { seq });
     if (poly.state.chatId !== chatId || !entry) return false;
     // Opened on its element too: a turn whose records have not changed is not drawn again (`drawTurn`'s signature).
     if (!entry.loose && entry.items.some(item => item.seq === seq)) {
@@ -4454,14 +4655,15 @@ export function mount(poly) {
     left = null;
   }
   scroller.addEventListener('scroll', () => {
-    goingUp = scroller.scrollTop < lastTop && fromEnd() > 1;
+    const moved = scroller.scrollTop !== lastTop;
+    if (moved) goingUp = scroller.scrollTop < lastTop && fromEnd() > 1;
     lastTop = scroller.scrollTop;
     toBottom.hidden = !hasLater() && fromEnd() < 240;
     // A move up tries again a place whose read failed (`failedBefore`); a scroll of the page's own, following new text
     // down, does not.
     if (goingUp) failedBefore = null;
-    if (nearTop() && readable()) loadEarlier();
-    if (!goingUp && hasLater() && fromEnd() < Math.max(240, scroller.clientHeight * 0.5)) readLaterAtBottom();
+    if (moved && goingUp && nearTop() && readable()) loadEarlier();
+    if (moved && !goingUp && hasLater() && fromEnd() < Math.max(240, scroller.clientHeight * 0.5)) readLaterAtBottom();
     if (!pinFrame) pinFrame = requestAnimationFrame(pin);
     clearTimeout(saving);
     // Nor at a width the observer below has not seen yet: that scroll is the browser's, clamping a text the new width made
@@ -4529,11 +4731,16 @@ export function mount(poly) {
     stopSettling();
     shownChat = poly.state.chatId;
     restoreFor = shownChat;
+    cancelPages();
+    browsing = null;
+    drawn = null;
+    editTarget = null;
     turns.reset();
     clearRevealed();
     firstSeq = null;
     failedBefore = null;
     wasRunning = false;
+    goingUp = false;
     winStart = 0;
     winEnd = 0;
     winTotal = 0;
@@ -4620,8 +4827,6 @@ export function mount(poly) {
     title: 'Find in Chat', key: '⌘F',
     run: () => {
       if (!here()) return false;
-      // Ensure newer turns past the current window are mounted so in-chat Find covers the full loaded tail too.
-      if (hasLater()) { winEnd = winTotal; render({ full: true, keepAnchor: true, preserveWindow: true }); }
       find.open();
       return true;
     },
@@ -4657,26 +4862,20 @@ export function mount(poly) {
     title: 'Copy Last Code Block', key: '⇧⌘;',
     run: async () => {
       if (!here()) return false;
-      // When viewing older windowed turns (`hasLater()`), inspect unmounted newer replies directly via Marked's lexer
-      // without DOM rendering or `rich.js` so `$`, `\`, and Mermaid/KaTeX replies copy deterministically.
-      if (hasLater()) {
+      const id = view.chat()?.id;
+      const writing = view.chat()?.turn?.text;
+      try {
         if (!globalThis.marked) await loadMarked().catch(() => {});
-        for (let i = winEntries.length - 1; i >= winEnd; i -= 1) {
-          const entry = winEntries[i];
-          if (entry.loose) continue;
-          for (let j = entry.items.length - 1; j >= 0; j -= 1) {
-            const item = entry.items[j];
-            if (item.type !== 'message' || item.role !== 'assistant' || !item.text) continue;
-            const code = lastCodeInMarkdown(item.text);
-            if (code !== null) {
-              try { await navigator.clipboard.writeText(code); view.announce('Copied code'); }
-              catch (error) { view.fail(error); }
-              return true;
-            }
-          }
+        let code = writing?.text ? lastCodeInMarkdown(writing.text) : null;
+        if (id && code === null) {
+          code = await scan(id, -1, tip() + 1, 0, item => item.type === 'message' && item.role === 'assistant' && item.text
+            ? lastCodeInMarkdown(item.text) : null, () => false);
         }
-      }
-      return (await later()).copyLastCode(view, log, hasEarlier, loadEarlier);
+        if (id !== view.chat()?.id) return false;
+        if (code === null) view.fail('This chat has no code block.');
+        else { await navigator.clipboard.writeText(code); view.announce('Copied code'); }
+      } catch (error) { view.fail(error); }
+      return true;
     },
   });
   poly.commands.register('composer.addFiles', {

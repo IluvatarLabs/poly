@@ -1182,8 +1182,8 @@ export async function listAcpSessions(agent: string, bin: string, args: string[]
  * (`sessionCapabilities.options`), that, which "MUST NOT create or resume a session" nor add an entry to `session/list`
  * (`docs/rfds/session-options.mdx`); else `extension`, a session-free method of the agent's own (Cursor's
  * `cursor/list_available_models`), its answer as it is; else, only with `probe`, for an agent shown to list no session it
- * opened and left unused, a `session/new`, never deleted (AGENTS.md lets Poly delete a CLI's session only at the user's
- * act). `none` where its `initialize` offers none of these; null where it speaks no protocol 1; an agent's refusal is
+ * opened and left unused, a `session/new`. Only the user can request deletion.
+ * `none` where its `initialize` offers none of these; null where it speaks no protocol 1; an agent's refusal is
  * thrown in its own words.
  */
 export async function readAcpSettings(agent: string, bin: string, args: string[], cwd: string, { probe = false, extension }: { probe?: boolean; extension?: string } = {}):

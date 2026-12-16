@@ -84,6 +84,11 @@ const modeIn = (settings: Record<string, unknown> | null): string | null => {
   return typeof mode === 'string' && Object.hasOwn(CLAUDE_MODES, mode) ? mode : null;
 };
 const KNOWN_EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+/** Codex ReasoningEffort accepts any nonempty model-defined string (openai_models.rs). Its model list drives the menu. */
+export function isEffort(agent: string, value: unknown): value is string {
+  return typeof value === 'string' && (agent === 'codex' ? value.length > 0 : KNOWN_EFFORTS.has(value));
+}
+
 function normalizeEffort(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const raw = value.trim().toLowerCase();
@@ -183,7 +188,7 @@ export async function codexStarting(client: CodexClient, cwd: string | null): Pr
   const read = await client.request<ConfigRead>('config/read', { includeLayers: false, ...(cwd ? { cwd } : {}) });
   const config = read.config ?? {};
   const defaultModel = text(config.model);
-  const defaultEffort = normalizeEffort(config.model_reasoning_effort);
+  const defaultEffort = text(config.model_reasoning_effort);
   const offered = { approveForMe: await codexApproveForMe(client), ...await codexProfiles(client, cwd) };
   // A profile named by `default_permissions`, in the words Codex's `/permissions` gives it (`permissions_menu.rs`).
   const profile = text(config.default_permissions);
@@ -613,13 +618,11 @@ export interface SubagentDefaults {
   file: string | null;
 }
 
-const SUBAGENT_EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
-
-function normalizeSubagentInput(next: { model: string | null; effort: string | null }): { model: string | null; effort: string | null } {
+function normalizeSubagentInput(agent: SubagentDefaults['agent'], next: { model: string | null; effort: string | null }): { model: string | null; effort: string | null } {
   if (!next || typeof next !== 'object') throw new PolyError('invalid', 'Send sub-agent default model and effort.');
   const model = line(next.model, 'The sub-agent default model', 200);
-  const effort = line(next.effort, 'The sub-agent default effort', 40);
-  if (effort !== null && !SUBAGENT_EFFORTS.has(effort)) {
+  const effort = line(next.effort, 'The sub-agent default effort', 200);
+  if (effort !== null && !isEffort(agent, effort)) {
     throw new PolyError('invalid', 'Choose a supported reasoning effort, or null for the CLI default.');
   }
   return { model, effort };
@@ -644,7 +647,7 @@ export function claudeSubagentDefaults(): SubagentDefaults {
  * touching `CLAUDE_CODE_EFFORT_LEVEL`).
  */
 export function writeClaudeSubagentDefaults(next: { model: string | null; effort: string | null }): SubagentDefaults {
-  const { model, effort } = normalizeSubagentInput(next);
+  const { model, effort } = normalizeSubagentInput('claude', next);
   const file = userSettings();
   let settings: Record<string, unknown> = {};
   if (fs.existsSync(file)) {
@@ -686,7 +689,7 @@ export async function codexSubagentDefaults(client: CodexClient, cwd: string | n
 
 /** Writes Codex's native `[agents].default_subagent_model` and `default_subagent_reasoning_effort` via `config/batchWrite`. */
 export async function writeCodexSubagentDefaults(client: CodexClient, next: { model: string | null; effort: string | null }): Promise<SubagentDefaults> {
-  const { model, effort } = normalizeSubagentInput(next);
+  const { model, effort } = normalizeSubagentInput('codex', next);
   // Codex's `[agents]` takes a model and no provider: a maker's model, Poly's joined id (`codexModel`), is no model Codex's
   // configuration knows, and never reaches its file.
   if (codexModel(model).provider) throw new PolyError('invalid', 'A sub-agent default is one of Codex’s own models.');
