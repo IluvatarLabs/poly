@@ -159,16 +159,6 @@ async function nativeKinds(cwd: string, input: IntegrationInput, programs: Integ
   }
   const dirExists = (dir: string) => { try { return statSync(dir).isDirectory(); } catch { return false; } };
   const safeCwd = dirExists(cwd) ? cwd : os.homedir();
-  const maybeCodex = async <T>(call: (client: CodexClient | null) => Promise<T>): Promise<T> => {
-    if (!programs.codex) return call(null);
-    if (withCodex) {
-      const wrapped = await withCodex(safeCwd, async client => ({ value: await call(client) }));
-      return wrapped === null ? call(null) : wrapped.value;
-    }
-    const client = new CodexClient({ bin: programs.codex, cwd: safeCwd, isolated: true });
-    try { await client.initialize(); return await call(client); }
-    finally { client.close(); }
-  };
   if (input.kind === 'subagent-defaults') {
     const payload = input.value && typeof input.value === 'object' && !Array.isArray(input.value)
       ? input.value as { model?: unknown; effort?: unknown } : {};
@@ -195,7 +185,12 @@ async function nativeKinds(cwd: string, input: IntegrationInput, programs: Integ
     return runWithCodex(programs.codex, safeCwd, withCodex, client =>
       writes ? permissions.writeCodexStarting(client, input.mode ?? null) : permissions.codexStarting(client, dirExists(cwd) ? cwd : null));
   }
-  return maybeCodex(client => customize(cwd, client, { action: input.action, item: input.item, enabled: input.enabled, trusted: input.trusted, text: input.text ?? undefined, description: input.description }));
+  // Customize needs the user's actual hooks setting. The shared status reader starts with features.hooks=false.
+  const client = programs.codex ? new CodexClient({ bin: programs.codex, cwd: safeCwd, isolated: false }) : null;
+  try {
+    await client?.initialize();
+    return await customize(cwd, client, { action: input.action, item: input.item, enabled: input.enabled, trusted: input.trusted, text: input.text ?? undefined, description: input.description });
+  } finally { client?.close(); }
 }
 
 // ---- OpenCode, Kilo and Pi: their MCP servers and plugins as each reads them, and their configuration file ------------

@@ -61,8 +61,16 @@ final class ClosePolicy: NSObject, NSWindowDelegate {
 }
 
 extension AppDelegate {
-    func macAction(_ action: String, fields: [String: Any], bridge _: Bridge) async -> (Any?, String?) {
+    func macAction(_ action: String, fields: [String: Any], bridge: Bridge) async -> (Any?, String?) {
         switch action {
+        // The window's zoom in percent, after a step of it where one is given (1, -1, or 0 for actual size): the page's
+        // ⌘+, ⌘- and ⌘0 with no tab to take them, and its status bar's reset (`workbench.js` `zoomWindow`).
+        case "zoom":
+            if let step = fields["step"] as? Int {
+                guard [-1, 0, 1].contains(step) else { return (nil, "A zoom step is 1, -1 or 0.") }
+                bridge.zoom(step)
+            }
+            return (bridge.zoomLevel, nil)
         case "notificationClaim":
             guard let chat = fields["chat"] as? String, let signature = fields["signature"] as? String else {
                 return (nil, "A notification needs its chat update.")

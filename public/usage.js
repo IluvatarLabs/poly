@@ -144,7 +144,7 @@ function scheduleFailure(agent, connection, message, detail, resetStreak = false
 function connectionReady(connection) {
   if (!connection) return true;
   const status = (poly.state.connections || []).find(item => item.id === connection);
-  return status?.state === 'connected' && (poly.state.projects || []).some(project => project.connection === connection);
+  return status?.state === 'connected';
 }
 function maybeAutoRetry(key, force = false) {
   const fail = failures.get(key);
@@ -209,18 +209,17 @@ export function note(agent, connection = null) {
   return answer?.reason && answer.reason !== 'Not reported' ? answer.reason : null;
 }
 // Serialize usage reads per agent and host (shared by Refresh, Retry, and initial reads): the engine queries the CLI
-// without sending a prompt (remote hosts route through a project on that host). Successful readings are stored by
-// core.js `get`; failed reads preserve any prior reading. Emits `usage` on start and finish.
+// without sending a prompt (remote hosts route directly via `?connection=`, with optional `?projectId=` when one exists).
+// Successful readings are stored by core.js `get`; failed reads preserve any prior reading. Emits `usage` on start and finish.
 async function ask(agent, connection, query, { resetStreak = false } = {}) {
   const key = keyOf(agent, connection);
   if (refreshing.has(key)) return;
   const projectId = connection ? (poly.state.projects || []).find(project => project.connection === connection)?.id : null;
-  if (connection && !projectId) return;
   const told = { type: 'usage', agent, ...(connection ? { connection } : {}) };
   refreshing.add(key);
   shell.emit('usage', told);
   try {
-    const result = await poly.get(`/api/providers/${enc(agent)}/usage?${query}${projectId ? `&projectId=${enc(projectId)}` : ''}`);
+    const result = await poly.get(`/api/providers/${enc(agent)}/usage?${query}${connection ? `&connection=${enc(connection)}` : ''}${projectId ? `&projectId=${enc(projectId)}` : ''}`);
     const prev = answers.get(key);
     const isUnreachable = result?.errorKind === 'unreachable'
       || (result?.available === false && !result?.offPlan && result?.errorKind !== 'account' && isUnstructuredError(result?.reason));
@@ -258,7 +257,6 @@ export function retry(agent, connection = null) {
 // Initial usage reading after startup, once per installed native agent per machine.
 const firstAsked = new Set();
 function firstReadings(agents, connection = null) {
-  if (connection && !(poly.state.projects || []).some(project => project.connection === connection)) return;
   for (const agent of agents) {
     const key = keyOf(agent, connection);
     if (firstAsked.has(key)) continue;
@@ -272,8 +270,9 @@ const usageIds = list => (list || []).filter(agent => reportsPlanUsage(agent) &&
 function remoteFirstReadings() {
   for (const status of poly.state.connections || []) {
     if (status?.state !== 'connected') continue;
-    const listed = poly.state.remoteAgents?.[status.id] || [];
-    firstReadings(listed.length ? usageIds(listed) : ['claude', 'codex'], status.id);
+    const listed = poly.state.remoteAgents?.[status.id];
+    if (!Array.isArray(listed)) continue;
+    firstReadings(usageIds(listed), status.id);
   }
 }
 function retryFailuresFor(connection = null, reset = false) {
@@ -329,7 +328,8 @@ function syncAutoRefresh() {
 // Until the engine has listed the agents, nothing is said of them (not "No agents installed").
 let agentsListed = false;
 poly.on('agents', agents => { agentsListed = true; firstReadings(usageIds(agents)); remoteFirstReadings(); syncAutoRefresh(); });
-poly.on('connection', status => {
+poly.on('connection', event => {
+  const status = event?.status || event;
   remoteFirstReadings();
   if (status?.state === 'connected' && status.id) retryFailuresFor(status.id, true);
 });
@@ -357,8 +357,8 @@ poly.on('agent-lists', event => {
 // ---- Per-machine agent groups ------------------------------------------------------------------------------------------
 // This Mac first, then each remote host from Settings › Connections in order; within each host, agents follow the
 // configured order (host settings `order`, falling back to local): local installed native agents plus any ACP agent
-// reporting usage, and remote installed native agents. Disconnected hosts or hosts without a project display their
-// connection status (`STATE_WORDS`) with no stale figures, since remote usage is queried through a project on that host.
+// reporting usage, and remote installed native agents. Disconnected hosts display their connection status
+// (`STATE_WORDS`) with no stale figures; connected hosts query usage directly via `?connection=` even without a project.
 function ranked(list, connection) {
   const order = settingsForHost(connection)?.order || settingsForHost(null)?.order || [];
   const rank = id => { const at = order.indexOf(id); return at < 0 ? Infinity : at; };
@@ -375,7 +375,6 @@ export function usageGroups() {
     const group = { id: status.id, name: status.name || status.id, words: null, entries: [] };
     groups.push(group);
     if (status.state !== 'connected') group.words = STATE_WORDS[status.state] || status.state || 'Not connected';
-    else if (!(poly.state.projects || []).some(project => project.connection === status.id)) group.words = 'No project on this machine';
     else {
       const listed = poly.state.remoteAgents?.[status.id];
       group.entries = ranked((listed || []).filter(shown(status.id)), status.id).map(agent => entry(agent, status.id));

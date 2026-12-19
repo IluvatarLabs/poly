@@ -6,7 +6,7 @@
 // leave what they wrap.
 import path from 'node:path';
 import { audioNote } from './final-media/input.ts';
-import { PolyError, type Agent, type BriefKind, type ErrorCategory, type LogRecord, type PlanStep, type FileChange } from './contract.ts';
+import { PolyError, type Agent, type BriefKind, type BriefPin, type ErrorCategory, type LogRecord, type PlanStep, type FileChange } from './contract.ts';
 import { gitHead, gitIn, workspaceGit } from './git.ts';
 
 /** The whole prompt, brief and message, stays within this limit. */
@@ -192,6 +192,8 @@ export interface BriefInput {
   message: string;
   /** The user's own notes on the chat, carried whole in every switch's note; '' for none. */
   notes?: string;
+  /** Excerpts explicitly pinned by the user from this chat, carried under a bounded budget in `<pinned-context>`. */
+  pins?: BriefPin[];
 }
 
 const bytes = (text: string) => Buffer.byteLength(text);
@@ -286,7 +288,7 @@ function stepBody(record: Step, words: Words): string {
       : record.kind === 'plan' ? planWords(input?.steps)
         : input ? JSON.stringify(record.kind === 'agent' ? Object.fromEntries(Object.entries(input).filter(([key]) => !['ms', 'tokens', 'tools'].includes(key))) : input) : '';
   const outcome = record.status === 'ok' ? '' : record.status === 'failed'
-    ? ` — failed${record.exitCode !== null ? ` (exit ${record.exitCode})` : ''}` : ` — ${record.status}`;
+    ? ` — failed${record.exitCode !== null ? ` (exit ${record.exitCode})` : ''}` : record.status === 'background' ? ' — moved to the background' : ` — ${record.status}`;
   return `${words.names(record.agent)} ${record.title}${detail ? `: ${detail}` : ''}${outcome}${record.output ? `\n${record.output}` : ''}`;
 }
 
@@ -378,8 +380,43 @@ function unfinishedTask(records: LogRecord[], from: number, words: Words): strin
   return part('unfinished-task', lines.join('\n'));
 }
 
+/** Bounded byte budget for Switch Brief pinned excerpts so pins never crowd out recent turns or the live prompt. */
+export const PIN_BUDGET = 16_000;
+const PIN_ITEM_MAX = 2_000;
+
+function pinnedContext(pins: BriefPin[]): string {
+  if (!pins.length) return '';
+  const lead = 'Excerpts the user pinned from this conversation to preserve across the handoff:';
+  const entries: string[] = [];
+  for (const pin of pins) {
+    const clean = pin.quote.replace(/\r\n/g, '\n').trim();
+    if (!clean) continue;
+    const bounded = bytes(clean) > PIN_ITEM_MAX ? boundedText(clean, PIN_ITEM_MAX, '…', 'bytes') : clean;
+    const indented = bounded.split('\n').map((line, idx) => (idx === 0 ? line : `  ${line}`)).join('\n');
+    entries.push(`- [record ${pin.recordSeq}, ${pin.role}]: ${indented}`);
+  }
+  if (!entries.length) return '';
+  const overhead = bytes('<pinned-context>\n') + bytes(lead) + bytes('\n</pinned-context>');
+  const totalBytes = overhead + entries.reduce((sum, entry) => sum + 1 + bytes(entry), 0);
+  if (totalBytes <= PIN_BUDGET) return part('pinned-context', [lead, ...entries].join('\n'));
+  const droppedLine = (count: number) => `(${count} more pinned ${count === 1 ? 'excerpt' : 'excerpts'} left out to keep the handoff bounded.)`;
+  const limit = PIN_BUDGET - (1 + bytes(droppedLine(entries.length)));
+  const lines: string[] = [lead];
+  let spent = overhead;
+  let dropped = 0;
+  for (const entry of entries) {
+    const cost = 1 + bytes(entry);
+    if (spent + cost > limit) { dropped += 1; continue; }
+    lines.push(entry);
+    spent += cost;
+  }
+  if (lines.length === 1) return '';
+  if (dropped) lines.push(droppedLine(dropped));
+  return part('pinned-context', lines.join('\n'));
+}
+
 /** The brief for an agent, as plain text. Throws `invalid` when the prompt cannot stay within its limit. */
-export function brief({ records: all, kind, lacked, unread, afterEdit = false, continuing, agent, names, workspace: read, attachments, logPath, parent, message, notes = '' }: BriefInput): string {
+export function brief({ records: all, kind, lacked, unread, afterEdit = false, continuing, agent, names, workspace: read, attachments, logPath, parent, message, notes = '', pins = [] }: BriefInput): string {
   const words: Words = { names, attachments, ...(parent ? { parent: parent.attachments } : {}) };
   const records = standing(all).filter(record => record.type !== 'message' || (!record.displayOnly && (!record.autoReview || record.autoReview.approved === true)));
   const range = kind === 'full' ? records : records.filter(record => lacked?.has(record.seq));
@@ -391,10 +428,11 @@ export function brief({ records: all, kind, lacked, unread, afterEdit = false, c
   const opener = continuing && kind === 'full' ? lastRequest(records) : undefined;
   const taskFrom = opener?.seq ?? Infinity;
 
-  // The user's own notes, whole, beside the note's opening: they are the user's, not the log's.
+  // The user's own notes and explicitly pinned excerpts, beside the note's opening: they are the user's, not the log's.
   // After the user's edited note, which already opens it, include only a line that says what follows.
+  const pinnedBlock = afterEdit ? '' : pinnedContext(pins);
   const head = afterEdit ? 'After the note above was written, the chat went on:'
-    : [opening(records, range, kind, agent, words, unread), ...(notes.trim() ? [part('owner-notes', notes.trim())] : [])].join('\n\n');
+    : [opening(records, range, kind, agent, words, unread), ...(notes.trim() ? [part('owner-notes', notes.trim())] : []), ...(pinnedBlock ? [pinnedBlock] : [])].join('\n\n');
   const task = opener ? unfinishedTask(records, opener.seq, words) : '';
   const tail = [
     workspace(read, kind === 'delta' ? range : null),

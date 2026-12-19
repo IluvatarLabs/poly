@@ -8,7 +8,7 @@
 //   host → app   {"id": 7, "status": 202, "headers": {…}, "body": "<the response body, as text>"}
 //   host → app   {"id": 8, "status": 200, "headers": {…}, "body64": "<the response's bytes, in base64>"}
 //   host → app   {"id": 9, "status": 206, "headers": {…}, "more": true}       a large answer's head, then its pieces:
-//   host → app   {"id": 9, "piece64": "<the next bytes, at most 1 MiB, in base64>"}
+//   host → app   {"id": 9, "piece64": "<the next bytes, at most 256 KiB, in base64>"}   small lines and events go first
 //   host → app   {"id": 9, "end": true}                    or, where reading failed after the head, with "error": "<words>"
 //   app → host   {"id": 9, "method": "GET", "path": "/api/files/media?…", "range": "bytes=0-"}   the page's `Range`
 //   app → host   {"cancel": 9}                             the page gave up: that answer stops, and nothing more comes
@@ -21,7 +21,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { Engine, RemoteMailboxRequest } from '../src/index.ts';
-import type { InflightEntry, ProtocolWriter } from './protocol.ts';
+import type { InflightEntry } from './protocol.ts';
 
 // stdout carries protocol lines and nothing else. Whatever writes to stdout in JavaScript (`console.log`, `.info`,
 // `.debug`, `.dir`, `.table`, `process.stdout.write`) calls the `write` of the one `process.stdout` object; from here on
@@ -37,17 +37,15 @@ import { constants, enableCompileCache } from 'node:module';
 const cache = enableCompileCache();
 if (cache.status === constants.compileCacheStatus.FAILED) console.error(`Poly: no module compile cache: ${cache.message}`);
 const { openEngine } = await import('../src/index.ts');
-const { answerRequest, removeOtherVersions, writeReply } = await import('./protocol.ts');
+const { LineWriter, answerRequest, removeOtherVersions, writeReply } = await import('./protocol.ts');
 const { eachLine } = await import('../src/final-machines/lines.ts');
 const { FolderInUse, closing: closingHolder, endStaleHolder, heard: heardHolder } = await import('../src/lock.ts');
 
-const writer: ProtocolWriter = {
-  write: line => protocol(line),
-  waitDrain: () => new Promise(resolve => stdout.once('drain', resolve)),
-};
+// Answers' pieces take turns behind small lines and events (`protocol.ts` `LineWriter`).
+const writer = new LineWriter({ write: line => protocol(line), stream: stdout });
 
 function send(message: Record<string, unknown>): void {
-  protocol(`${JSON.stringify(message)}\n`);
+  writer.line(`${JSON.stringify(message)}\n`);
 }
 
 async function main(): Promise<void> {

@@ -53,6 +53,63 @@ export interface ChatBranchHost {
   discardChat: (id: string) => Promise<void>;
 }
 
+const SKIP_FORK_RECORD_TYPES = new Set<LogRecord['type']>([
+  'chat', 'meta', 'checkout', 'session', 'remote-fork', 'rewind', 'selection', 'restore', 'rewind-undo', 'note-edit',
+]);
+
+/**
+ * Copies standing records into a forked chat as they stand, as before Trace View. Only Trace View's pins are remapped
+ * through the new log's sequence numbers (capturing `entry.lastSeq + 1` before each append so automatic `META_SPAN`
+ * meta writes never skew `seqMap`), with any pins/unpins recorded after `afterSeq` that reference copied records.
+ */
+export function copyForkRecords(
+  entry: ChatEntry,
+  records: LogRecord[],
+  all: LogRecord[],
+  afterSeq: number,
+  append: (entry: ChatEntry, body: RecordBody) => void,
+): void {
+  const seqMap = new Map<number, number>();
+  const copiedPins = new Set<string>();
+  const appendOne = (oldSeq: number, body: RecordBody) => {
+    const nextSeq = entry.lastSeq + 1;
+    append(entry, body);
+    seqMap.set(oldSeq, nextSeq);
+  };
+  for (const record of records) {
+    if (SKIP_FORK_RECORD_TYPES.has(record.type)) continue;
+    const { seq: oldSeq, at: _at, ...body } = record;
+    if (body.type === 'brief-pin') {
+      const mapped = seqMap.get(body.recordSeq);
+      if (!mapped) continue;
+      appendOne(oldSeq, { ...body, recordSeq: mapped });
+      copiedPins.add(body.id);
+      continue;
+    }
+    if (body.type === 'brief-unpin') {
+      if (!copiedPins.has(body.id)) continue;
+      appendOne(oldSeq, body);
+      copiedPins.delete(body.id);
+      continue;
+    }
+    appendOne(oldSeq, body);
+  }
+  for (const record of all) {
+    if (record.seq <= afterSeq) continue;
+    if (record.type === 'brief-pin') {
+      const mapped = seqMap.get(record.recordSeq);
+      if (!mapped) continue;
+      const { seq: oldSeq, at: _at, ...body } = record;
+      appendOne(oldSeq, { ...body, recordSeq: mapped });
+      copiedPins.add(body.id);
+    } else if (record.type === 'brief-unpin' && copiedPins.has(record.id)) {
+      const { seq: oldSeq, at: _at, ...body } = record;
+      appendOne(oldSeq, body);
+      copiedPins.delete(body.id);
+    }
+  }
+}
+
 export class ChatBranchService {
   private readonly host: ChatBranchHost;
 
@@ -364,6 +421,10 @@ export class ChatBranchService {
     };
   }
 
+  private copyRecordsToFork(entry: ChatEntry, records: LogRecord[], all: LogRecord[], afterSeq: number): void {
+    copyForkRecords(entry, records, all, afterSeq, (target, body) => this.host.append(target, body));
+  }
+
   async forkChat(chatId: string, input: BranchChatInput): Promise<ChatSummary> {
     if (input.agent !== undefined && (typeof input.agent !== 'string' || !this.host.settings.known(input.agent))) throw invalid('Choose an agent Poly knows.');
     const into = input.agent;
@@ -380,11 +441,7 @@ export class ChatBranchService {
           const records = shown(all.filter(r => r.seq <= end.seq), d.withdrawn);
           const entry = await this.branchDestination(source, input.worktree === true);
           this.copyHistoryAttachments(source, entry, records);
-          for (const record of records) {
-            if (['chat', 'meta', 'checkout', 'session', 'remote-fork', 'rewind', 'selection', 'restore', 'rewind-undo', 'note-edit'].includes(record.type)) continue;
-            const { seq: _seq, at: _at, ...body } = record;
-            this.host.append(entry, body);
-          }
+          this.copyRecordsToFork(entry, records, all, end.seq);
           this.host.append(entry, { type: 'selection', ...this.host.pick(derive(records), { agent: into }) });
           this.host.setMeta(entry, this.forkedOf(source));
           return this.host.summary(entry);
@@ -415,11 +472,7 @@ export class ChatBranchService {
       const entry = early ?? await this.branchDestination(source, false);
       try {
         this.copyHistoryAttachments(source, entry, records);
-        for (const record of records) {
-          if (['chat', 'meta', 'checkout', 'session', 'remote-fork', 'rewind', 'selection', 'restore', 'rewind-undo', 'note-edit'].includes(record.type)) continue;
-          const { seq: _seq, at: _at, ...body } = record;
-          this.host.append(entry, body);
-        }
+        this.copyRecordsToFork(entry, records, all, end.seq);
         // Native fork succeeded (Claude, Codex, or ACP `session/fork`); when an ACP agent does not advertise
         // `sessionCapabilities.fork`, `forked` is null so the first turn opens a new session with the switch note.
         if (forked) {

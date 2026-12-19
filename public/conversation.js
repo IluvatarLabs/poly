@@ -229,7 +229,9 @@ function textTop(message, char) {
   return top !== null && top < words.getBoundingClientRect().bottom ? top : null;
 }
 // Keep the reader's current visible message anchored by id when content above re-renders. Skip whole turns above the
-// viewport before inspecting messages inside the first visible turn.
+// viewport before inspecting messages inside the first visible turn. Only a node drawn on screen is held: WebKit gives a
+// step line in a shut "Worked for" fold a box of its own (`checkVisibility` is false), and an earlier page that brings
+// the turn's first steps adds them above it in the fold, so holding it moved the text in sight up by every step added.
 export function transcriptAnchor(log, scroller) {
   const frame = scroller.getBoundingClientRect().top;
   for (const child of log.children) {
@@ -237,7 +239,7 @@ export function transcriptAnchor(log, scroller) {
     const candidates = child.dataset.seq ? [child] : child.querySelectorAll('[data-seq], .message[id]');
     for (const node of candidates) {
       const box = node.getBoundingClientRect();
-      if (box.height && box.bottom > frame) return { id: node.id || `record:${node.dataset.seq}`, offset: box.top - frame, node };
+      if (box.height && box.bottom > frame && node.checkVisibility()) return { id: node.id || `record:${node.dataset.seq}`, offset: box.top - frame, node };
     }
   }
   return null;
@@ -254,6 +256,69 @@ export function placeTop(message, place) {
   const line = Number.isSafeInteger(place.char) && Number.isFinite(place.charOffset) ? textTop(message, place.char) : null;
   return line === null ? message.getBoundingClientRect().top - place.offset : line - place.charOffset;
 }
+// Whether a reader still follows a chat's end, decided as T3 Code's timeline decides it (`timelineViewport.ts`
+// `navigationReleasesFollow`, `transitionTimelineFollow`; `timelineScrollTarget.ts`): the person's own move up (a wheel, a
+// finger, Page Up, ↑, Home or ⇧Space, a press on the scroll bar, a jump: `letGo`) lets the end go at once, however near
+// it they still are, wherever the area itself would scroll up. It is taken again once they have left the end and scrolled
+// back to it (within T3's 40 px, `TIMELINE_FOLLOW_REARM_THRESHOLD_PX`), or asked for it (`take`). Distance alone held a
+// reader within 110 px of the end, and a running turn's next drawing took them back down there: a slow scroll up was
+// taken back to the end again and again. Keys with nothing focused count where `bodyKeys()` says they are this chat's
+// (the focused pane's, as T3 gives them only to the main timeline); otherwise only keys inside the chat do.
+export function stickToEnd(scroller, bodyKeys = null) {
+  let released = null; // null while following; 'end' let go at the end and not yet left; 'away' let go and left it
+  const atEnd = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 40;
+  const letGo = () => { if (!released) released = atEnd() ? 'end' : 'away'; };
+  // The person's own input lets go only where the chat itself scrolls up; a jump (`letGo`) always does.
+  const moveUp = () => { if (scroller.scrollTop > 0) letGo(); };
+  // A move an inner area takes (a step's output scrolling, or stopping at its own edge) is that area's, not the chat's.
+  const inner = target => {
+    for (let node = target instanceof Element ? target : null; node && node !== scroller; node = node.parentElement) {
+      const style = getComputedStyle(node);
+      if ((style.overflowY === 'auto' || style.overflowY === 'scroll')
+        && (node.scrollTop > 0 || style.overscrollBehaviorY === 'contain' || style.overscrollBehaviorY === 'none')) return true;
+    }
+    return false;
+  };
+  scroller.addEventListener('wheel', event => {
+    if (!event.ctrlKey && !event.shiftKey && event.deltaY < 0 && Math.abs(event.deltaX) <= -event.deltaY && !inner(event.target)) moveUp();
+  }, { passive: true });
+  // A finger moving down pulls the chat up; measured from its highest point since the touch began, so a slow drag adds up,
+  // past the drift of a tap (10 px, about where iOS starts a scroll).
+  let touchY = null;
+  scroller.addEventListener('touchstart', event => { touchY = event.touches[0]?.clientY ?? null; }, { passive: true });
+  scroller.addEventListener('touchmove', event => {
+    const y = event.touches[0]?.clientY ?? null;
+    if (touchY === null || y === null) return;
+    if (y < touchY) touchY = y;
+    else if (y > touchY + 10 && !inner(event.target)) moveUp();
+  }, { passive: true });
+  scroller.addEventListener('pointerdown', event => {
+    const bar = Math.max(16, (scroller.offsetWidth - scroller.clientWidth) / 2);
+    if (event.target === scroller && scroller.getBoundingClientRect().right - event.clientX <= bar) moveUp();
+  }, { passive: true });
+  (bodyKeys ? document : scroller).addEventListener('keydown', event => {
+    if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.isComposing) return;
+    const up = event.key === ' ' ? event.shiftKey : !event.shiftKey && ['PageUp', 'ArrowUp', 'Home'].includes(event.key);
+    // ↑ with nothing focused scrolls no scroll area in WebKit (Page Up does), so there it moves nothing to let go for.
+    const own = scroller.contains(event.target) ? !event.target.closest?.('input, textarea, select, [contenteditable]')
+      : Boolean(bodyKeys) && event.target === document.body && event.key !== 'ArrowUp' && bodyKeys();
+    if (up && own) moveUp();
+  });
+  // Every scroll, the person's or the page's own, says whether the end has been left, or come back to after leaving it.
+  scroller.addEventListener('scroll', () => {
+    if (!released) return;
+    if (!atEnd()) released = 'away';
+    else if (released === 'away') released = null;
+  }, { passive: true });
+  return {
+    // Let go at the end and since left by what was drawn below (no scroll says so): coming back to the end takes it again.
+    released: () => { if (released === 'end' && !atEnd()) released = 'away'; return Boolean(released); },
+    letGo,
+    take: () => { released = null; },
+    // Put back at a message rather than the end: following waits until the reader reaches the end.
+    leave: () => { released = 'away'; },
+  };
+}
 let markedLoad;
 const loadMarked = () => {
   markedLoad ||= import('./final-conversation/marked.min.js');
@@ -268,6 +333,24 @@ const loadRich = () => {
 };
 // Active chat views keyed by chat id for `final-conversation/side.js` `openSideConversation(chatId, agent)`.
 export const chatViews = new Set();
+// Per-chat Trace View mode: off by default so resting chats stay 100% clean.
+const traceModeByChat = new Map();
+page.trace ||= {
+  isOn: chatId => Boolean(chatId && traceModeByChat.get(chatId)),
+  set(chatId, on) {
+    if (!chatId) return false;
+    const next = Boolean(on);
+    if (Boolean(traceModeByChat.get(chatId)) === next) return next;
+    if (next) traceModeByChat.set(chatId, true); else traceModeByChat.delete(chatId);
+    for (const v of chatViews) if (v.alive() && v.poly.state.chatId === chatId) v.syncTraceMode?.(next);
+    shell.emit('trace-mode', { chatId, on: next });
+    return next;
+  },
+  toggle(chatId) {
+    if (!chatId) return false;
+    return page.trace.set(chatId, !traceModeByChat.get(chatId));
+  },
+};
 // What is drawn or done only when a person asks, loaded at that first use (`final-conversation/later.js`).
 let laterLoad;
 const later = () => (laterLoad ||= import('./final-conversation/later.js').catch(error => { laterLoad = null; throw error; }));
@@ -1078,7 +1161,7 @@ function createText(view, base = '', place = null) {
     }
     if (last < text.length) parent.append(text.slice(last));
   }
-  // Resolve Markdown images safely under our CSP (`img-src 'self' data:`): `data:` images render directly; project files
+  // Resolve Markdown images safely under our CSP (`img-src 'self' data: blob:`): `data:` images render directly; project files
   // load through the engine's raw-file route (`files.js`); remote URLs and broken images fall back to clickable links
   // using their alt text. While a reply is streaming, keep images as links to avoid repeated uncached (`no-store`) fetches.
   let writing = false;
@@ -1448,7 +1531,7 @@ export function pageView(session) {
     away: () => null,
     windowsFor: () => [],
     announce: () => {},
-    fail: (error, retry = null) => poly.ui.toast(typeof error === 'string' ? error : error?.message || String(error), retry ? { action: 'Retry', run: retry } : {}),
+    fail: (error, retry = null) => poly.ui.toast(typeof error === 'string' ? error : error?.message || String(error), retry && error?.code !== 'changed' ? { action: 'Retry', run: retry } : {}),
     background: { open: () => false },
     openFile: (path, options = {}) => poly.workbench?.openFile(path, { ...options, folder: view.folder(), connection: view.connection(), ...(session.id ? { chatId: session.id } : {}) }),
     openFolder: (path, options = {}) => poly.workbench?.openFolder?.(path, { ...options, folder: view.folder(), connection: view.connection(), ...(session.id ? { chatId: session.id } : {}) }),
@@ -1491,10 +1574,32 @@ export function phaseIn(live, agentName) {
   // "Retry in {seconds}s" beside the turn clock; no Retry button since the CLI retries automatically.
   const retryIn = Date.parse(live.retry?.at) - Date.now();
   if (retryIn > 0) return { text: `Retry in ${Math.ceil(retryIn / 1000)}s`, since: live.startedAt, wait: true };
+  // A hook at work is the person's own and says nothing while it runs: it is never a wait for the agent.
+  const hook = hookWords(live);
   const last = live.lastEventAt || live.startedAt;
-  if (Date.now() - Date.parse(last) > 30000) return { text: `Waiting for ${agentName}`, since: last, wait: true };
-  return { text: live.phase === 'starting' ? `Starting ${agentName}` : PHASE_WORDS[live.phase] || 'Working', since: live.startedAt, wait: false };
+  if (!hook && Date.now() - Date.parse(last) > 30000) return { text: `Waiting for ${agentName}`, since: last, wait: true };
+  const text = live.phase === 'starting' ? `Starting ${agentName}` : PHASE_WORDS[live.phase] || 'Working';
+  return { text: hook ? `${text} · ${hook}` : text, since: live.startedAt, wait: false };
 }
+// Hook runs at work (`LiveTurn.hooks`) as Codex's status row says them (`tui/src/history_cell/hook_cell.rs`
+// `running_status_summary`): only once a run has gone on 300 ms (`HOOK_RUN_REVEAL_DELAY`), so quick ones never flash;
+// the runs' status message where they share one, else "Running hook" or "Running hooks". Never a line of the turn.
+const HOOK_REVEAL_MS = 300;
+function hookWords(live) {
+  const shown = (live.hooks || []).filter(hook => hook.status === 'running' && Date.now() - Date.parse(hook.at) >= HOOK_REVEAL_MS);
+  if (!shown.length) return '';
+  const messages = new Set(shown.map(hook => hook.statusMessage || ''));
+  const [message] = messages;
+  return messages.size === 1 && message ? message : shown.length > 1 ? 'Running hooks' : 'Running hook';
+}
+// A hook run kept as its own record (`src/turn.ts` `keepConversationHook`: a Codex run that blocked, failed or stopped, or
+// said something) is drawn where it ran, among the turn's steps (`hookLine`); one that blocked the person's message is
+// said under that message instead ("Hook blocked this message", `drawTurn`), as the Codex app says it. Only a Codex run
+// is drawn: Claude's runs are counted only, as are the per-run records an earlier development build wrote for them.
+const hookSaid = hook => String(hook.output || '').replace(/^(warning|feedback|error|stop): /gm, '').trim();
+const hookShown = record => Boolean(record.hook) && record.agent === 'codex' && (!/^(completed|success)$/.test(record.hook.status) || Boolean(hookSaid(record.hook)))
+  && !(record.hook.status === 'blocked' && String(record.hook.event).toLowerCase() === 'userpromptsubmit');
+const hookItem = record => ({ ...record, type: 'hook' });
 
 // ---- Tool steps: colour tones, icons, and expandable output boxes --------------------------------------------------
 // Each step renders as a single row with its verb coloured by tool kind (read/search blue, command purple, edit amber,
@@ -1613,7 +1718,8 @@ export function createSteps(view) {
       }
     }
   }
-  const STEP_WORD = { failed: 'failed', declined: 'declined', interrupted: 'stopped' };
+  // A call the CLI moved to the background to give the model a message sent now runs on there (`src/turn.ts`, `detached`).
+  const STEP_WORD = { failed: 'failed', declined: 'declined', interrupted: 'stopped', background: 'moved to the background' };
   // A step of the log (src/contract.ts, the `step` record), or one of the running turn's, as what its line shows.
   function stepView(step) {
     const given = step.input && typeof step.input === 'object' ? step.input : {};
@@ -1934,6 +2040,8 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
   const expandedPrompts = new Set();
   let nodes = new Map();
   let blocks = new Map();
+  // Each turn's generated images, by turn id: the images it names (`key`) and the box drawn for them.
+  let generatedBoxes = new Map();
   // Before build 26, `give` wrote its process-ended warning as a turnless notice even though the new turn had already
   // been accepted. Put those kept records back inside that preceding turn at render time. The text stays in the log and
   // History, while the notice now folds, scrolls and leaves the bounded window with the turn it describes.
@@ -2000,7 +2108,7 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
         }
         const turn = turnOf(record.turn, record.agent);
         if (record.generated) { (turn.generated ||= []).push(record); continue; }
-        if (record.hook || record.hooks) { (turn.hooks ||= []).push(record); continue; }
+        if (record.hook || record.hooks) { (turn.hooks ||= []).push(record); if (hookShown(record)) turn.items.push(hookItem(record)); continue; }
         if (record.role === 'user' && !record.steer && !turn.prompt && !turn.items.length && turn.cause !== 'import') turn.prompt = record;
         else turn.items.push(record);
         if (record.role === 'error') turn.reported = true;
@@ -2094,16 +2202,141 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
     }
     return shown;
   }
-  // Render message attachments and agent-generated images via `poly.url`, each clickable to open in its own tab.
+  // The images of messages this conversation drew, by address, each with the element that showed it, least recently drawn
+  // first. A message drawn again (its chat opened again, its turn drawn anew) shows its image by the element that already
+  // holds it: an image put back in the page is not loaded again (WebKit and Chromium load an image when its source is set,
+  // or on insertion only where it has none yet), where a new element asks the engine, and another machine's link, for
+  // every byte again, its answers being `no-store`. An image that failed is asked for again; one on screen twice at once,
+  // or drawn twice in one drawing (`handed`, until the drawing's task ends), gets a second element. Only a chat's own
+  // images (`/api/chats/:id/images/`) are kept: the engine names each anew and never changes it (`saveImage`), where a
+  // Markdown image of a project file may change on disk between two drawings. Bounded by count and by the pixels of those
+  // off screen (about eight full-screen Retina screenshots), whose encoded bytes the browser keeps while an element holds them.
+  // A chat on another machine reads its images with `fetch` (`fetchImage`) and shows each from its bytes as they came, a
+  // `Blob` behind an object address of the element's own (`showBytes`; the page's `img-src` takes `blob:`), decoded off
+  // the main thread as any image is, off screen bounded by those bytes too; a second element for one of its images takes
+  // the first's bytes, or waits on its load, never reading it again. An element's object address goes (`release`) when a
+  // later drawing finds it on neither the page nor in the cache (`sweep`: left off screen, or the chat left), and when
+  // the tab closes.
+  const keptImages = new Map();
+  const handed = new Set();
+  const KEPT_IMAGES = 48;
+  const KEPT_PIXELS = 40e6;
+  const KEPT_DATA = 64 * 1024 * 1024;
+  const bytesOf = new WeakMap();
+  const objectAddresses = new Map();
+  function showBytes(image, blob) {
+    release(image);
+    bytesOf.set(image, blob);
+    const own = URL.createObjectURL(blob);
+    objectAddresses.set(image, own);
+    image.src = own;
+  }
+  function release(image) {
+    const own = objectAddresses.get(image);
+    if (!own) return;
+    objectAddresses.delete(image);
+    URL.revokeObjectURL(own);
+  }
+  // Only once its load is over: an element showing its image keeps it put back on the page, its address gone.
+  function sweep() {
+    const kept = new Set(keptImages.values());
+    for (const image of [...objectAddresses.keys()]) {
+      if (image.complete && !image.isConnected && !handed.has(image) && !kept.has(image)) release(image);
+    }
+  }
+  function keptImage(address, build) {
+    const held = keptImages.get(address);
+    const usable = held && !held.isConnected && !handed.has(held)
+      && (loading(held) || (held.getAttribute('src') && !(held.complete && !held.naturalWidth)));
+    const image = usable ? held : build();
+    if (!handed.size) queueMicrotask(() => handed.clear());
+    handed.add(image);
+    keptImages.delete(address);
+    keptImages.set(address, image);
+    const list = [...keptImages];
+    let pixels = 0;
+    let data = 0;
+    for (let at = list.length - 1; at >= 0; at -= 1) {
+      const [key, each] = list[at];
+      // Off screen: neither on the page nor drawn in this drawing (whose elements are not on the page yet).
+      const off = !each.isConnected && !handed.has(each);
+      if (off) { pixels += each.naturalWidth * each.naturalHeight; data += bytesOf.get(each)?.size || 0; }
+      if (list.length - at > KEPT_IMAGES || (off && (pixels > KEPT_PIXELS || data > KEPT_DATA))) {
+        keptImages.delete(key);
+        if (off) stopImage(each);
+      }
+    }
+    sweep();
+    return image;
+  }
+  // Loads of a chat's images from another machine, by address, each with the chat it is for, what stops it, and the
+  // elements waiting for it (a second element for an address waits on the load already going, as the browser shares one
+  // `<img>` load). Neither WebKit nor Chromium stops an `<img>`'s load when it leaves the page (nor WebKit when its `src`
+  // is emptied), so a chat left before its images came kept the machine's link busy with them, every later read on it
+  // waiting behind; a `fetch` stopped by its `AbortController` (`poly.raw`, the page's own requests) stops the reply where
+  // it is (the engine and the link cancel a request let go of).
+  const remoteLoads = new Map();
+  const loading = image => [...remoteLoads.values()].some(load => load.images.has(image));
+  function fetchImage(image, path, address) {
+    const going = remoteLoads.get(address);
+    if (going) { going.images.add(image); return; }
+    const load = { chat: poly.state.chatId, stop: new AbortController(), images: new Set([image]) };
+    remoteLoads.set(address, load);
+    const mine = () => remoteLoads.get(address) === load && remoteLoads.delete(address);
+    poly.raw(path, { signal: load.stop.signal, priority: 'low' })
+      .then(reply => reply.blob())
+      // Come: shown from its bytes. Failed (not stopped): asked for as an `<img>` asks, to show what it shows.
+      .then(blob => {
+        if (mine()) for (const each of load.images) showBytes(each, blob);
+      }, () => { if (mine()) for (const each of load.images) each.src = address; });
+  }
+  // An element let go of: its load stops once no element waits on it.
+  function stopImage(image) {
+    for (const [address, load] of remoteLoads) {
+      if (!load.images.delete(image) || load.images.size) continue;
+      remoteLoads.delete(address);
+      load.stop.abort();
+    }
+  }
+  // Every load but those for the chat `keep` (one opened again while its images come keeps them coming).
+  function stopImages(keep = null) {
+    for (const [address, load] of [...remoteLoads]) {
+      if (load.chat === keep) continue;
+      remoteLoads.delete(address);
+      load.stop.abort();
+    }
+  }
+  // Render message attachments and agent-generated images via `poly.url`, each clickable to open in its own tab: by its
+  // own address (`data-src` where it is shown from its bytes), and shown there from the bytes already come. Dragged out,
+  // one shown from its bytes carries that address, as one shown by it does, not its object address, which is the page's
+  // alone.
   function imagesNode(record, label = null) {
     const box = make('div', 'message-images');
+    const remote = Boolean(view.connection?.());
     for (const file of record.images) {
-      const image = make('img', 'message-image');
-      image.alt = label || file;
-      image.src = poly.url(`${view.chatPath(poly.state.chatId, 'images')}/${enc(file)}`);
-      view.clickable(image, () => openConversationImage(view, image.src, label || record.imageNames?.[record.images.indexOf(file)] || file));
-      image.title = 'Open image in new tab';
-      box.append(image);
+      const path = `${view.chatPath(poly.state.chatId, 'images')}/${enc(file)}`;
+      const address = poly.url(path);
+      box.append(keptImage(address, () => {
+        const image = make('img', 'message-image');
+        image.alt = label || file;
+        if (remote) {
+          image.dataset.src = new URL(address, document.baseURI).href;
+          // Shown at once from the bytes of the element already showing it (still on screen, so not reused), else read.
+          const bytes = bytesOf.get(keptImages.get(address));
+          if (bytes) showBytes(image, bytes);
+          else fetchImage(image, path, address);
+          image.addEventListener('dragstart', event => {
+            if (!event.dataTransfer || !objectAddresses.has(image)) return;
+            event.dataTransfer.setData('text/uri-list', image.dataset.src);
+            event.dataTransfer.setData('text/plain', image.dataset.src);
+          });
+        } else image.src = address;
+        view.clickable(image, () => {
+          openConversationImage(view, image.dataset.src || image.src, label || record.imageNames?.[record.images.indexOf(file)] || file, bytesOf.get(image) || null);
+        });
+        image.title = 'Open image in new tab';
+        return image;
+      }));
     }
     return box;
   }
@@ -2304,10 +2537,12 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
       return node;
     }
     const denied = isDenial(record);
-    const node = make('div', `answer ${denied ? 'answer-denied' : 'answer-allowed'}`);
+    // One the CLI withdrew (`turn.ts` `relay.request-closed`) holds no decision of the person's: it says what happened.
+    const closed = !record.choice && /^(withdrawn|answered on another device)/i.test(record.answered);
+    const node = make('div', `answer ${closed ? '' : denied ? 'answer-denied' : 'answer-allowed'}`);
     const root = view.folder().replace(/\/+$/, '');
     const asked = String(record.asked).split('\n')[0];
-    node.append(svg(denied ? 'close' : 'check'), make('span', '', `${denied ? 'Denied' : 'Allowed'}: ${root ? asked.replaceAll(`${root}/`, '') : asked}`));
+    node.append(svg(closed ? 'minus' : denied ? 'close' : 'check'), make('span', '', `${closed ? record.answered : denied ? 'Denied' : 'Allowed'}: ${root ? asked.replaceAll(`${root}/`, '') : asked}`));
     node.title = record.answered;
     return node;
   }
@@ -2348,6 +2583,7 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
         continue;
       }
       denial = item.type === 'answer' && isDenial(item) ? item : null;
+      if (item.type === 'hook') { add(cached(item, () => hookLine(item)), item.id); continue; }
       if (item.type === 'step' && item.kind === 'plan') { add(cached(item, () => steps.tasksLine(item, opened)), item.id); continue; }
       if (item.type === 'step' && item.kind !== 'agent') { add(stepLineOf(item), item.id); continue; }
       flush();
@@ -2372,42 +2608,28 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
   }
   // Hide pending question steps while their interactive card is showing; render once answered.
   const liveStepsOf = live => (live?.steps || []).filter(step => step.kind !== 'plan' && !(step.sub && step.kind !== 'agent') && step.title !== 'AskUserQuestion');
-  // Active turn steps in start order with stable DOM nodes: running sub-agents sit inline inside the turn fold alongside
-  // regular steps (staying in place when completed and collapsing cleanly with the fold); the last non-sub-agent step
-  // carries the shimmer highlight.
-  const HOOK_STATUS = { running: 'Running', completed: 'Completed', success: 'Completed', blocked: 'Blocked', failed: 'Failed', error: 'Failed', stopped: 'Stopped', cancelled: 'Stopped' };
-  // Active or recently completed hook run of the live turn: spinner while running, replaced in place on completion.
-  function liveHookLine(hook, opened, kept) {
-    const status = String(hook.status || 'unknown');
-    const running = status === 'running';
-    const failed = /^(blocked|failed|error)$/.test(status);
-    const eventLabel = hook.event ? hook.event[0].toUpperCase() + hook.event.slice(1) : 'Hook';
-    const output = String(hook.output || '').replace(/^(warning|feedback|error|stop): /gm, (_, kind) => `${{ warning: 'Message', feedback: 'Feedback', error: 'Error', stop: 'Stop reason' }[kind]}: `).trim();
-    const stateWord = HOOK_STATUS[status] || status;
-    const id = `hook:${hook.id}`;
-    const key = JSON.stringify([eventLabel, status, output]);
-    const old = kept.get(id);
-    if (old?.hook && old.key === key) return old;
+  // A hook run where it ran, in Codex's words for it (`tui/src/history_cell/hook_cell.rs` `output_lines`): "Blocked by
+  // hook", "Hook failed", "Hook stopped", else "Hook" before what it said; its event in the tooltip; all it said on a click.
+  const HOOK_WORDS = { blocked: 'Blocked by hook', failed: 'Hook failed', error: 'Hook failed', stopped: 'Hook stopped', cancelled: 'Hook stopped' };
+  function hookLine(item) {
+    const { hook } = item;
+    const failed = /^(blocked|failed|error|stopped|cancelled)$/.test(hook.status);
+    const said = hookSaid(hook);
+    const event = hook.event ? hook.event[0].toUpperCase() + hook.event.slice(1) : '';
     const entry = make('div', `step step-hook${failed ? ' step-error' : ''}`);
-    const expandable = Boolean(output);
-    const line = make(expandable ? 'button' : 'div', 'step-line');
-    if (running) {
-      const spin = make('span', 'spinner');
-      spin.setAttribute('aria-hidden', 'true');
-      line.append(spin);
-    } else {
-      const glyph = svg(failed ? 'warning' : 'check');
-      glyph.classList.add('step-icon');
-      line.append(glyph);
-    }
-    line.append(make('span', 'step-verb', 'Hook'), make('span', 'step-detail', eventLabel), make('span', 'step-state', stateWord));
+    const line = make(said ? 'button' : 'div', 'step-line');
+    const glyph = svg(failed ? 'warning' : 'check');
+    glyph.classList.add('step-icon');
+    line.append(glyph, make('span', 'step-verb', HOOK_WORDS[hook.status] || 'Hook'));
+    if (said) line.append(make('span', 'step-detail', said.split('\n')[0]));
+    line.title = [event && `${event} hook`, said].filter(Boolean).join('\n');
     entry.append(line);
-    if (expandable) {
+    if (said) {
       line.type = 'button';
-      const body = make('pre', 'step-output', output);
-      const open = opened.get(id) === true;
-      body.hidden = !open;
-      line.setAttribute('aria-expanded', String(open));
+      const id = `hook:${item.id}`;
+      const body = make('pre', 'step-output', said);
+      body.hidden = opened.get(id) !== true;
+      line.setAttribute('aria-expanded', String(!body.hidden));
       line.addEventListener('click', () => {
         body.hidden = !body.hidden;
         opened.set(id, !body.hidden);
@@ -2415,8 +2637,11 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
       });
       entry.append(body);
     }
-    return { key, node: entry, hook: true };
+    return entry;
   }
+  // Active turn steps in start order with stable DOM nodes: running sub-agents sit inline inside the turn fold alongside
+  // regular steps (staying in place when completed and collapsing cleanly with the fold); the last non-sub-agent step
+  // carries the shimmer highlight.
   function liveStepLines(live) {
     const under = liveStepsOf(live);
     const shining = under.findLast(step => step.kind !== 'agent')?.id;
@@ -2427,13 +2652,6 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
       if (!line) continue;
       kept.set(step.id, line);
       lines.push({ id: step.id, node: line.node });
-    }
-    for (const hook of live?.hooks || []) {
-      if (!hook?.id) continue;
-      const id = `hook:${hook.id}`;
-      const line = liveHookLine(hook, opened, liveLines);
-      kept.set(id, line);
-      lines.push({ id, node: line.node });
     }
     liveLines = kept;
     return lines;
@@ -2761,13 +2979,14 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
     box.append(split);
     return box;
   }
-  // Collect hook runs for a turn from its summary record (`src/turn.ts`) or legacy per-run records.
+  // Collect hook runs for a turn from its summary record and the runs kept as their own records (`src/turn.ts`); a Codex
+  // run's id names its handler and, for a tool's hook, the call, so a Stop hook run twice keeps one id: count by record.
   function hookRuns(records) {
     const runs = [];
     const seen = new Set();
     for (const record of records) {
       if (record.hooks) for (const run of record.hooks) for (let n = 0; n < (run.count || 1); n++) runs.push(run);
-      else if (!seen.has(record.hook.id)) { seen.add(record.hook.id); runs.push(record.hook); }
+      else if (!seen.has(record.id)) { seen.add(record.id); runs.push(record.hook); }
     }
     return runs;
   }
@@ -2811,7 +3030,11 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
       : signIn?.command ? [{ label: 'Sign in…', run: () => signInTo(turn.agent, signIn).catch(view.fail) }] : [];
     // Keep sub-agent rows updated in place as their task state changes after the parent turn finishes.
     const agentStates = turn.items.filter(item => item.type === 'step' && item.kind === 'agent').map(item => chat?.background?.find(task => task.id === item.id)?.state || '');
-    const signature = running ? null : JSON.stringify([agentStates, turn.cause, Boolean(chat?.archived), Boolean(opened.get(`fold:${turn.id}`)), turn.items.map(item => item.seq), turn.hooks?.map(item => item.seq), turn.generated?.map(item => item.seq), turn.end?.seq, turn.prompt?.seq, Boolean(turn.carried), Boolean(turn.under), turn.switched, turn.switched ? providerWords(turn.agent, turn.ranOn) : null, turn.modelChanged, turn.patch?.undone, isLast, idle, signIn?.command || null, keyed?.id || null, Boolean(turn.lastList) && Boolean(chat?.plan?.length),
+    // A Claude sub-agent this turn started in the background, still at work after the turn ended: its row stays in the
+    // turn, as Claude Code's terminal keeps the backgrounded agent's line, till its end writes its step (`late`).
+    const working = running ? [] : (chat?.background || []).filter(task => task.kind === 'agent' && task.turn === turn.id && !turn.items.some(item => item.type === 'step' && item.id === task.id))
+      .map(task => ({ type: 'step', kind: 'agent', id: task.id, turn: turn.id, agent: task.agent, title: task.type || task.title, input: { type: task.type, task: task.task }, status: null }));
+    const signature = running ? null : JSON.stringify([agentStates, working.map(step => `${step.id}:${chat.background.find(task => task.id === step.id)?.state}`), turn.cause, Boolean(chat?.archived), Boolean(opened.get(`fold:${turn.id}`)), turn.items.map(item => item.seq), turn.hooks?.map(item => item.seq), turn.generated?.map(item => item.seq), turn.end?.seq, turn.prompt?.seq, Boolean(turn.carried), Boolean(turn.under), turn.switched, turn.switched ? providerWords(turn.agent, turn.ranOn) : null, turn.modelChanged, turn.patch?.undone, isLast, idle, signIn?.command || null, keyed?.id || null, Boolean(turn.lastList) && Boolean(chat?.plan?.length),
       isLast ? [composer.pending(), composer.busy(), composer.selection().agent, composer.selection().model, poly.prompts?.enabled?.('continue')] : null, composer.picker.names()]);
     const kept = blocks.get(turn.id);
     if (kept && signature && kept.signature === signature) return kept.node;
@@ -2845,12 +3068,18 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
     }
     if (!turn.switched && turn.modelChanged) parts.push(make('div', 'note', `Model changed from ${composer.picker.modelName(turn.agent, turn.modelChanged.from)} to ${composer.picker.modelName(turn.agent, turn.modelChanged.to)}.`));
     const hooks = hookRuns(turn.hooks || []);
-    for (const hook of hooks.filter(hook => hook.status === 'blocked' && hook.event.toLowerCase() === 'userpromptsubmit')) parts.push(make('div', 'note note-error', `Hook blocked this message${hook.output ? `: ${hook.output}` : ''}`));
+    for (const hook of hooks.filter(hook => hook.status === 'blocked' && hook.event.toLowerCase() === 'userpromptsubmit')) parts.push(make('div', 'note note-error', `Hook blocked this message${hookSaid(hook) ? `: ${hookSaid(hook)}` : ''}`));
     // Codex native reviews (`review/start`) have no user prompt: open with a muted notice "Code review started: {hint}".
     if (turn.cause === 'review' && turn.review) {
       const hint = turn.review.type === 'baseBranch' ? `changes against '${turn.review.branch}'` : 'current changes';
       parts.push(make('div', 'note', `Code review started: ${hint}`));
     }
+    // Background sub-agents' ends Claude Code took first in the turn, as a turn it started by itself for them does, lead
+    // it, as its terminal shows them above Claude's answer ("Agent "…" finished · 15s"; `agentEnd`); later ones keep
+    // their place among the turn's steps, out of its fold once it ended.
+    const leadEnd = turn.items.findIndex(item => !(item.type === 'message' && item.agentEnd));
+    const leading = turn.items.slice(0, leadEnd < 0 ? turn.items.length : leadEnd);
+    for (const item of leading) parts.push(make('div', 'note', item.text || ''));
     // Suppress redundant agent heading on empty failed attempts replaced by API-key failover (keep it if the failed
     // attempt already produced work, omitting the heading on the continuation instead).
     let headCache = kept?.headCache || null;
@@ -2934,7 +3163,13 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
     const pinned = Boolean(turn.lastList) && Boolean(chat?.plan?.length);
     // A message sent while the reply on screen is still being written (`during`, `turnsOf`) follows its words (`liveTail`).
     const trailing = running && live.text ? turn.items.filter(item => item.type === 'message' && item.during === live.text.id) : [];
-    const items = (callout ? turn.items.filter(item => item.role !== 'error') : turn.items).filter(item => !(pinned && item.type === 'step' && item.kind === 'plan') && !trailing.includes(item));
+    // A sub-agent of this turn's that outlived it keeps its call's place, before the turn's last reply, at work
+    // (`working`) and once its end is recorded after the turn's, as one that ended within its turn is drawn.
+    const late = turn.end ? turn.items.filter(item => item.type === 'step' && item.kind === 'agent' && item.seq > turn.end.seq) : [];
+    const rest = late.length ? turn.items.filter(item => !late.includes(item)) : turn.items;
+    const reply = late.length || working.length ? rest.findLastIndex(item => item.type === 'message' && item.role === 'assistant') : -1;
+    const shown = reply < 0 ? [...rest, ...late, ...working] : [...rest.slice(0, reply), ...late, ...working, ...rest.slice(reply)];
+    const items = (callout ? shown.filter(item => item.role !== 'error') : shown).filter(item => !(pinned && item.type === 'step' && item.kind === 'plan') && !trailing.includes(item) && !leading.includes(item));
     const completed = turn.end?.status === 'completed';
     const stoppedWords = endWords(turn);
     // A turn consisting solely of a user `!` shell command (`message.shell`) ends with "Worked for" / "You stopped after"
@@ -2962,7 +3197,20 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
       // (steps, live steps, sub-agents, notices, non-fatal errors) stay inside the fold so collapsing hides new activity
       // cleanly, leaving only user steers, plans, and the latest streaming reply (`reply`, `liveTail`) outside; once ended,
       // sub-agents, errors, and reply-less notices remain visible outside the fold.
-      const outside = item => (item.type === 'step' && (item.input?.user === true || (item.kind === 'agent' && !running)))
+      // A hook that stopped a turn with no reply says why, in sight, as an error would (`hookLine`); hook lines, like
+      // notices, don't count as the reply before a message.
+      // A reply the person had before them when they sent a message into the turn (a note, a Steer, one from another
+      // device) stays out of the fold too, in its place, as Claude Code's terminal shows it: that reply, the message, then
+      // what came after. It is the agent's last item before the message, notices aside, being its words and not a step;
+      // tool steps fold as ever, and a turn with no such message folds as before.
+      const seen = new Set();
+      let latest = null;
+      for (const item of items) {
+        if (item.type === 'message' && item.role === 'user') { if (latest?.type === 'message' && latest.role === 'assistant' && !latest.plan && !latest.to) seen.add(latest); }
+        else if (!(item.type === 'message' && item.role === 'notice') && item.type !== 'hook') latest = item;
+      }
+      const outside = item => seen.has(item) || (item.type === 'step' && (item.input?.user === true || (item.kind === 'agent' && !running))) || (item.agentEnd && !running)
+        || (item.type === 'hook' && !running && !reply && item.hook.status === 'stopped')
         || (item.type === 'message' && (item.role === 'user' || (item.role === 'error' && !completed && !running) || Boolean(item.plan) || Boolean(item.to) || (!running && !reply && item.role === 'notice')));
       const at = reply ? items.indexOf(reply) : items.length;
       const before = items.filter((item, index) => outside(item) && index < at);
@@ -3056,8 +3304,14 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
     }
     if (turn.generated?.length) {
       // Render any images generated during this turn (`imagesNode`).
+      // Drawn once while they stay the same, as `cached` keeps a message: a turn drawn again (each live update) keeps
+      // the same elements, so no image is decoded, or on another machine read, again.
       const images = turn.generated.flatMap(record => record.images || []);
-      if (images.length) parts.push(imagesNode({ images }, 'Generated image'));
+      if (images.length) {
+        const key = images.join('\n');
+        if (generatedBoxes.get(turn.id)?.key !== key) generatedBoxes.set(turn.id, { key, node: imagesNode({ images }, 'Generated image') });
+        parts.push(generatedBoxes.get(turn.id).node);
+      }
       // An image that could not be kept says so, in its place (the engine's record of it, `keepConversationImage`).
       for (const record of turn.generated) if (!record.images?.length && record.text) parts.push(noteNode({ role: 'error', text: record.text }));
     }
@@ -3176,6 +3430,7 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
     findNode(item) {
       if (item.type === 'checkout') return handoffNode(item);
       if (item.type === 'answer') return answerNode(item);
+      if (item.type === 'hook') return hookLine(item);
       if (item.type === 'step') {
         if (item.kind === 'agent') return null;
         if (item.kind === 'plan') return steps.tasksLine(item, opened);
@@ -3188,14 +3443,17 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
     // Evict detached DOM caches for turns outside the active rendered window while preserving user toggle state (`opened`).
     prune(usedTurns, usedSeqs) {
       for (const id of blocks.keys()) if (!usedTurns.has(id)) blocks.delete(id);
+      for (const id of generatedBoxes.keys()) if (!usedTurns.has(id)) generatedBoxes.delete(id);
       for (const key of folds.keys()) if (!usedTurns.has(key.slice(5))) folds.delete(key);
       for (const seq of nodes.keys()) if (!usedSeqs.has(seq)) nodes.delete(seq);
       for (const [key, box] of runBoxes) if (!box.isConnected) runBoxes.delete(key);
     },
     // Another chat on screen: what was drawn for the last one goes (`mount`'s `route`).
-    reset() { clearLiveTail(); nodes = new Map(); blocks = new Map(); runBoxes = new Map(); liveLines = new Map(); waitingNodes = new Map(); folds.clear(); },
-    // A tab that closes: its clock stops.
-    dispose() { clearLiveTail(); clearTimeout(ticking); ticking = null; },
+    // The images still coming for the chat left stop coming (`fetchImage`); the object addresses of its images not kept go
+    // once its drawing has left the page (`sweep`).
+    reset() { clearLiveTail(); nodes = new Map(); blocks = new Map(); generatedBoxes = new Map(); runBoxes = new Map(); liveLines = new Map(); waitingNodes = new Map(); folds.clear(); stopImages(poly.state.chatId); queueMicrotask(sweep); },
+    // A tab that closes: its clock stops, its images stop coming, and the images it kept go, with their object addresses.
+    dispose() { clearLiveTail(); clearTimeout(ticking); ticking = null; stopImages(); keptImages.clear(); for (const image of [...objectAddresses.keys()]) release(image); },
   };
 }
 
@@ -3239,6 +3497,17 @@ function plainWords(tokens, out) {
     } else out.push(plainDecode(token.text ?? token.raw));
   }
   return out;
+}
+// A rail row's message and reply as plain words, worked out once for each row read (with Marked): a rail put back draws
+// the same rows again (`show`), whose words then cost nothing, where `plainSeen` holds too few for a chat of thousands.
+const plainRows = new WeakMap();
+function plainOfRow(row) {
+  let plain = plainRows.get(row);
+  if (!plain) {
+    plain = { words: plainText(row.text), reply: plainText(row.reply) };
+    if (globalThis.marked) plainRows.set(row, plain);
+  }
+  return plain;
 }
 function plainText(source) {
   const text = String(source || '').slice(0, 1500);
@@ -3345,10 +3614,17 @@ export function createRail(view, { scroller, log, rows, reveal }) {
   // The card, where it is one of this rail's marks' (another chat on screen, the rail gone).
   const dropCard = () => { if (railMarks.get(railHover.mark)?.scroller === scroller) railCardHide(); };
   let items = [];
+  let lastRows = [];
+  let readId = 0;
+  let traceMode = false;
+  let causalFocus = null;
   let frame = 0;
   let disposed = false;
   let failed = false;
+  // The rows of a rail put back (`show`), drawn once the frame that shows its chat is drawn (`place`).
+  let waiting = null;
   const nodeOf = id => {
+    if (traceMode) return scroller.querySelector(`[data-trace-msg="${CSS.escape(id)}"]`);
     const target = document.getElementById(`message-${id}`);
     if (!target) return null;
     return log.contains(target) ? target : log.querySelector(`#message-${CSS.escape(id)}`);
@@ -3359,16 +3635,31 @@ export function createRail(view, { scroller, log, rows, reveal }) {
   const RAIL_PANE = 640;
   // The conversation's own place, the scroll area's parent (in the main chat, put there after the rail is made).
   const hostOf = () => scroller.parentElement;
+  function applyRailCausal() {
+    const active = Boolean(causalFocus && causalFocus.turns?.size);
+    for (const item of items) {
+      if (!active) { delete item.mark.dataset.causal; continue; }
+      const role = causalFocus.turns.get(item.turn);
+      item.mark.dataset.causal = role || 'dim';
+    }
+  }
   function place() {
     frame = 0;
+    // A rail put back takes its room in the frame that shows its chat, so the text is laid out once, and is drawn after
+    // that frame: working out and laying out thousands of marks does not hold the chat back.
+    if (waiting && !disposed) {
+      const rows = waiting;
+      setTimeout(() => { if (waiting === rows && !disposed) draw(rows); });
+    }
     if (disposed || failed) return;
     const height = scroller.scrollHeight;
-    const wanted = items.length >= 2 && scroller.clientHeight > 0 && height > scroller.clientHeight + 40 && document.documentElement.dataset.jumpRail !== 'off';
+    const wanted = (waiting || items).length >= 2 && scroller.clientHeight > 0 && (traceMode || height > scroller.clientHeight + 40) && document.documentElement.dataset.jumpRail !== 'off';
     const roomy = wanted && scroller.getBoundingClientRect().width >= RAIL_PANE;
     const host = hostOf();
     if (host && host.classList.contains('rail-room') !== roomy) host.classList.toggle('rail-room', roomy);
-    const room = log.getBoundingClientRect().left - scroller.getBoundingClientRect().left;
-    const shows = roomy && room >= RAIL_ROOM;
+    const activeSurface = traceMode ? (scroller.querySelector('.trace-host') || log) : log;
+    const room = activeSurface.getBoundingClientRect().left - scroller.getBoundingClientRect().left;
+    const shows = roomy && (traceMode || room >= RAIL_ROOM);
     if (node.hidden === shows) node.hidden = !shows;
     const carded = railCardShown() && railMarks.get(railHover.mark)?.scroller === scroller;
     if (!shows) { if (carded) railCardHide(); return; }
@@ -3410,7 +3701,7 @@ export function createRail(view, { scroller, log, rows, reveal }) {
   // where another shown has the same one.
   const plural = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`;
   const cut = (words, most) => (words.length > most ? `${words.slice(0, most - 1)}…` : words);
-  function cardOf(words, reply, files, images) {
+  function cardOf(words, reply, files, images, row) {
     return box => {
       const text = make('p', 'rail-card-text');
       if (words) text.textContent = cut(words, 400);
@@ -3425,7 +3716,21 @@ export function createRail(view, { scroller, log, rows, reveal }) {
       if (files.length > shown.length) parts.push(make('span', 'rail-card-more', `+${files.length - shown.length}`));
       const outputs = parts.length ? make('div', 'rail-card-outputs') : null;
       outputs?.append(...parts);
-      box.replaceChildren(...[text, said, outputs].filter(Boolean));
+      let traceMeta = null;
+      if (traceMode && row) {
+        const tok = Number.isFinite(row.tokens) ? (row.tokens >= 1000 ? `${(row.tokens / 1000).toFixed(1)}k tok` : `${row.tokens} tok`) : '';
+        const facts = [
+          row.agent ? view.agentName(row.agent) : '',
+          row.switched ? 'switched' : '',
+          row.reasoningCount ? `${row.reasoningCount} ${row.reasoningCount === 1 ? 'thought' : 'thoughts'}` : '',
+          row.failed ? 'failed' : '',
+          row.retries ? `${row.retries} ${row.retries === 1 ? 'retry' : 'retries'}` : '',
+          row.pinned ? 'pinned' : '',
+          tok,
+        ].filter(Boolean);
+        if (facts.length) traceMeta = make('p', 'rail-card-trace', facts.join(' · '));
+      }
+      box.replaceChildren(...[text, said, outputs, traceMeta].filter(Boolean));
     };
   }
   // A label's parts as sentences: each ends with a full stop unless it ends with its own mark already.
@@ -3435,11 +3740,12 @@ export function createRail(view, { scroller, log, rows, reveal }) {
   // order from one read to the next, so a kept mark is never moved; one whose message is gone (rewound) goes, and its
   // card and focus with it.
   function draw(list) {
+    waiting = null;
+    lastRows = Array.isArray(list) ? list : [];
     const was = railMarks.get(railHover.mark);
     const before = new Map(items.map(item => [item.id, item.mark]));
-    items = list.map((row, index) => {
-      const words = plainText(row.text);
-      const reply = plainText(row.reply);
+    items = lastRows.map((row, index) => {
+      const { words, reply } = plainOfRow(row);
       // A file as the chat's folder sees it, once (a turn's steps may name one file both ways).
       const files = [...new Set((row.files || []).map(path => view.shortPath(path) || path))];
       const images = row.images?.length || 0;
@@ -3454,15 +3760,24 @@ export function createRail(view, { scroller, log, rows, reveal }) {
         const far = Math.abs(target.getBoundingClientRect().top - scroller.getBoundingClientRect().top) > scroller.clientHeight;
         target.scrollIntoView({ block: 'start', behavior: far || matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
       });
+      // Trace View's marks (its rows carry these only while it is on); none on the rail at rest.
+      if (traceMode) {
+        mark.dataset.turn = row.turn || '';
+        if (row.failed) mark.dataset.failed = 'true'; else delete mark.dataset.failed;
+        if (row.switched) mark.dataset.switched = 'true'; else delete mark.dataset.switched;
+        if (row.pinned) mark.dataset.pinned = 'true'; else delete mark.dataset.pinned;
+      } else for (const key of ['turn', 'failed', 'switched', 'pinned']) delete mark.dataset[key];
       if (mark.getAttribute('aria-label') !== label) mark.setAttribute('aria-label', label);
       const own = railMarks.get(mark);
-      const same = Boolean(own) && own.words === words && own.reply === reply && own.images === images && own.files.length === files.length && own.files.every((file, at) => file === files[at]);
-      if (!same) railMarks.set(mark, { id: row.message, scroller, rail: node, words, reply, files, images, fill: cardOf(words, reply, files, images) });
-      return { id: row.message, mark, changed: !same };
+      const traceSig = `${traceMode}:${row.agent || ''}:${Boolean(row.failed)}:${Boolean(row.switched)}:${Boolean(row.pinned)}:${row.reasoningCount || 0}:${row.retries || 0}:${row.tokens ?? ''}`;
+      const same = Boolean(own) && own.words === words && own.reply === reply && own.images === images && own.traceSig === traceSig && own.files.length === files.length && own.files.every((file, at) => file === files[at]);
+      if (!same) railMarks.set(mark, { id: row.message, scroller, rail: node, words, reply, files, images, traceSig, fill: cardOf(words, reply, files, images, row) });
+      return { id: row.message, turn: row.turn, mark, changed: !same };
     });
     const kept = new Set(items.map(item => item.mark));
     for (const child of [...node.children]) if (!kept.has(child)) child.remove();
     items.forEach((item, index) => { if (node.children[index] !== item.mark) node.insertBefore(item.mark, node.children[index] || null); });
+    applyRailCausal();
     // The card of a mark drawn again (a turn added a step) stays on its message, with what the turn has made by now.
     if (was?.scroller === scroller && railCardShown()) {
       const again = items.find(item => item.id === was.id);
@@ -3474,8 +3789,15 @@ export function createRail(view, { scroller, log, rows, reveal }) {
   // The messages again (a turn added one, a page was read); where they cannot be read, a Retry in the rail's place. With
   // them Marked, for their words (`plainText`); where it cannot load, they are drawn as written.
   async function update() {
-    try { const [list] = await Promise.all([rows(), loadMarked().catch(() => null)]); failed = false; draw(list); }
-    catch (error) {
+    const mine = ++readId;
+    try {
+      const [list] = await Promise.all([rows(), loadMarked().catch(() => null)]);
+      if (disposed || mine !== readId) return;
+      failed = false;
+      draw(list);
+    } catch (error) {
+      if (disposed || mine !== readId) return;
+      lastRows = [];
       dropCard();
       items = [];
       failed = true;
@@ -3491,15 +3813,37 @@ export function createRail(view, { scroller, log, rows, reveal }) {
   return {
     node,
     update,
+    // Rows already read (the chat's when it was last on screen), any read under way given up: drawn after the frame that
+    // shows the chat, whose rail's room they take in it (`place`, `waiting`).
+    show(list) { readId += 1; failed = false; waiting = Array.isArray(list) ? list : []; schedule(); },
+    rowsData: () => waiting || lastRows,
+    setTraceMode(on) {
+      const next = Boolean(on);
+      if (traceMode === next) return;
+      traceMode = next;
+      node.classList.toggle('is-trace', traceMode);
+      // Trace View's cards sit beside the hidden transcript in its column: the marks follow the column while it shows.
+      const column = log.parentElement && log.parentElement !== scroller ? log.parentElement : null;
+      if (column) { if (traceMode) sizes.observe(column); else sizes.unobserve(column); }
+      if (lastRows.length) draw(lastRows);
+      else schedule();
+    },
+    setCausal(focus) {
+      causalFocus = focus || null;
+      applyRailCausal();
+    },
     // The marks put again where the conversation's drawing moved them.
     place: schedule,
     // No marks until the next `update` (another chat on screen).
-    clear() { dropCard(); items = []; failed = false; node.replaceChildren(); node.hidden = true; hostOf()?.classList.remove('rail-room'); },
+    clear() { readId += 1; dropCard(); waiting = null; items = []; lastRows = []; causalFocus = null; failed = false; node.replaceChildren(); node.hidden = true; hostOf()?.classList.remove('rail-room'); },
     dispose() { dropCard(); disposed = true; cancelAnimationFrame(frame); sizes.disconnect(); setting.disconnect(); scroller.removeEventListener('scroll', schedule); },
   };
 }
 
 export function mount(poly) {
+  // Marked is asked for as the chat is made, not when its first reply is drawn: every chat needs it, and a chat drawn
+  // before it comes waits for it (`render`).
+  loadMarked().catch(() => {});
   // This chat's own places, in its own tab's body (`poly.column`): the middle's own chat's are `#conversation` and
   // `#composer`; a chat beside it has its own, with no id, since an id is one on a page (shell.js `makeChatTab`).
   const host = poly.column.querySelector(':scope > .conversation');
@@ -3534,12 +3878,18 @@ export function mount(poly) {
     isAcp: id => view.agents().find(agent => agent.id === id)?.kind === 'acp',
     // Active chat, or null for an unsaved draft chat created on its first send.
     chat: () => (poly.state.chat && poly.state.chat.id === poly.state.chatId ? poly.state.chat : null),
+    // The chat on screen is drawn from what the page kept of it and not read since (`core.js` `openChat`, `unconfirmed`):
+    // its requests, offers and running turn are as it left the screen, perhaps answered, taken or ended elsewhere since.
+    // Nothing acts on them till its read lands (`core.js` `heldForRead`); meanwhile no card is drawn (`cards.update` is
+    // given no chat, as before a chat is read), Stop's button is off, and a typed message waits for the read as it waits
+    // for an unread chat's selection.
+    unconfirmed: () => Boolean(poly.state.chatId) && poly.state.unconfirmed === poly.state.chatId,
     chatPath: (id, action = '') => `/api/chats/${enc(id)}${action ? `/${action}` : ''}`,
     folder: () => view.chat()?.cwd || poly.state.project?.path || '',
     // File, Git, and `/api/open` operations target the chat's folder (or project folder before the chat is created).
     scope: () => (poly.state.chatId ? `chatId=${enc(poly.state.chatId)}` : `projectId=${enc(poly.state.project?.id || '')}`),
     announce: text => { announcer.textContent = ''; announcer.textContent = text; },
-    fail: (error, retry = null) => poly.ui.toast(typeof error === 'string' ? error : error?.message || String(error), retry ? { action: 'Retry', run: retry } : {}),
+    fail: (error, retry = null) => poly.ui.toast(typeof error === 'string' ? error : error?.message || String(error), retry && error?.code !== 'changed' ? { action: 'Retry', run: retry } : {}),
     copyButton: copyButtonOf(svg, text => view.announce(text)),
     // Plan usage readings from `poly.state.usage` (keyed as `{agent}@{connection}` for remotes) or explicit refreshes;
     // `used` is a percentage (`src/contract.ts`, `PlanUsage`), defaulting to the active project's machine.
@@ -3600,8 +3950,12 @@ export function mount(poly) {
   // Its place is the chat's to keep, by the message at its top or its end, across a move of its tab too (`tab-moved`,
   // below): the panes leave it alone (core.js `putScrollsBack`).
   scroller.dataset.keepsPlace = '';
-  const loadingTop = make('div', 'chat-loading');
+  // Shown at the top of the view while an earlier page is read, over the text and taking no room (`chat.css`,
+  // `.chat-loading-top`), as the side chat's is: in the column, it pushed the text in sight down as it came and pulled it
+  // back up as the page landed, after the place had been put back with it there.
+  const loadingTop = make('div', 'chat-loading-top');
   loadingTop.setAttribute('aria-hidden', 'true');
+  loadingTop.append(make('div', 'chat-loading'));
   loadingTop.hidden = true;
   const column = make('div', 'chat-column');
   const log = make('div', 'chat-log');
@@ -3622,9 +3976,11 @@ export function mount(poly) {
   empty.append('What should we build in ', projectChoice);
   // Expose this column's project picker button so the composer's ⌥⇧⌘O shortcut opens it.
   view.projectChoice = projectChoice;
+  // While a turn runs, its next drawing would stop a smooth scroll where it is (holding the message at the top): the end is
+  // then gone to and held by `toEnd`'s settle, as T3 Code's `scrollToEnd` settles on the measured end after its scroll.
   const toBottom = button('to-bottom', '', () => {
-    if (hasLater() || fromEnd() > scroller.clientHeight * 2) toEnd();
-    else { stopSettling(); scroller.scrollTo({ top: scroller.scrollHeight, behavior: 'smooth' }); }
+    if (hasLater() || fromEnd() > scroller.clientHeight * 2 || view.chat()?.status === 'running') toEnd();
+    else { stopSettling(); stick.take(); scroller.scrollTo({ top: scroller.scrollHeight, behavior: 'smooth' }); }
     composer.focus();
   });
   toBottom.append(svg('arrow-down'));
@@ -3643,9 +3999,13 @@ export function mount(poly) {
   barColumn.append(barBubble);
   bar.append(barColumn);
   pinHolder.append(bar);
-  column.append(loadingTop, log, tail);
-  scroller.append(empty, column);
+  // Trace View's place beside the transcript, put in the column only once Trace View is first opened (`ensureTraceView`).
+  const traceHost = make('div', 'trace-host');
+  traceHost.hidden = true;
+  column.append(log, tail);
+  scroller.append(loadingTop, empty, column);
   view.log = log;
+  view.searchRoot = () => (traceView?.isShown?.() ? traceHost : log);
   view.scroller = scroller;
   // Scroll newly arriving approval/question cards into view (`cards.js`) with minimal scrolling so they stay visible.
   view.reveal = node => {
@@ -3734,10 +4094,21 @@ export function mount(poly) {
   // to the target turn (loading earlier pages on demand when needed) without mounting all intermediate turns.
   const messageRail = createRail(view, {
     scroller, log,
-    rows: () => poly.get(`${view.chatPath(view.chat().id, 'navigation')}?window=1`),
+    // With Trace View's per-turn facts only while it is on for the chat (`trace=1`); the rail's own read is as before.
+    rows: () => poly.get(`${view.chatPath(view.chat().id, 'navigation')}?window=1${page.trace.isOn(view.chat().id) ? '&trace=1' : ''}`),
     reveal: async (id, seq) => {
       const chatId = view.chat()?.id;
       if (!chatId || poly.state.chatId !== chatId) return null;
+      stick.letGo();
+      if (traceView?.isShown()) {
+        stopSettling();
+        const existing = traceHost.querySelector(`[data-trace-msg="${CSS.escape(id)}"]`);
+        if (existing) return existing;
+        const entry = await revealAt(chatId, { id, seq });
+        if (poly.state.chatId !== chatId || !entry || !traceView.isShown()) return null;
+        traceView.ensureTurnVisible(entry.id);
+        return traceCardInHost(entry.id);
+      }
       const existing = log.querySelector(`#message-${CSS.escape(id)}`);
       if (existing) { stopSettling(); return existing; }
       stopSettling();
@@ -3769,18 +4140,116 @@ export function mount(poly) {
     }
     railScan.len = list.length;
     railScan.lastSeq = lastSeqNow;
-    return `${chat.id}:${chat.status || ''}:${chat.turn?.id || ''}:${railScan.lastUserSeq}:${railScan.lastTurnEndSeq}:${railScan.lastRewindSeq}:${chat.withdrawn?.length || 0}`;
+    // Trace View reads the rail with its facts, again as pins change; at rest the key is as before Trace View.
+    const traced = page.trace.isOn(chat.id) ? `:trace:${(chat.briefPins || []).map(pin => pin.id).join(',')}` : '';
+    return `${chat.id}:${chat.status || ''}:${chat.turn?.id || ''}:${railScan.lastUserSeq}:${railScan.lastTurnEndSeq}:${railScan.lastRewindSeq}:${chat.withdrawn?.length || 0}${traced}`;
   }
+  // The rail's rows of each of the chats last shown, as they were when it left the screen, with the state they were read at
+  // (`railStateKey`, `railDrawn`): a chat on screen again takes its rail's room in the frame that shows its messages (the
+  // room narrows the column, so a rail come later moves the text) and draws its rows after it (`show`), and reads them
+  // again only where they may have changed, as it would have had it stayed on screen.
+  const railRows = new Map();
+  let railDrawn = null;
   function updateRail() {
     const chat = view.chat();
     const key = railStateKey(chat, poly.state.records);
     if (railKey === key) { messageRail.place(); return; }
-    if (railKey.split(':')[0] !== (chat?.id || '')) messageRail.clear();
+    const another = railKey.split(':')[0] !== (chat?.id || '');
+    if (another) {
+      if (railDrawn) {
+        railRows.delete(railDrawn.id);
+        railRows.set(railDrawn.id, { key: railDrawn.key, rows: messageRail.rowsData() });
+        if (railRows.size > 12) railRows.delete(railRows.keys().next().value);
+      }
+      railDrawn = null;
+      messageRail.clear();
+    }
     railKey = key;
     if (!chat) return;
-    messageRail.update().catch(error => { if (railKey === key) view.fail(error); });
+    const known = another ? railRows.get(chat.id) : null;
+    if (known) {
+      railRows.delete(chat.id);
+      messageRail.show(known.rows);
+      railDrawn = { id: chat.id, key: known.key };
+      // Trace View was drawn just now without them: it is drawn again once this drawing is done.
+      if (traceView?.isShown()) queueMicrotask(() => { if (railKey === key) render({ full: true }); });
+      if (known.key === key) return;
+    }
+    const id = chat.id;
+    messageRail.update().then(() => {
+      if (railKey !== key) return;
+      railDrawn = { id, key };
+      if (traceView?.isShown()) render({ full: true });
+    }, error => { if (railKey === key) { railDrawn = null; view.fail(error); } });
   }
   host.replaceChildren(find.bar, archived, pinHolder, scroller, away, rail, toBottom, announcer);
+
+  // ---- Deterministic Causality Focus & Lazy-Loaded Trace View (`final-conversation/trace.js`) -----------------------
+  let causalFocus = null;
+  let traceModule = null;
+  let traceView = null;
+  let traceLoading = null;
+
+  // Trace View's hover or lock on a file, error, retry, sub-agent or switch lights its turns on the cards and the rail.
+  function setCausalFocus(focus) {
+    causalFocus = focus || null;
+    messageRail.setCausal(causalFocus);
+    if (traceView?.isShown?.()) traceView.applyCausal(causalFocus);
+  }
+
+  async function ensureTraceView() {
+    if (traceView) return traceView;
+    if (!traceLoading) {
+      traceLoading = (traceModule ||= import('./final-conversation/trace.js')).then(mod => {
+        traceView = mod.createTraceView(view, {
+          onClose: () => { if (poly.state.chatId) page.trace.set(poly.state.chatId, false); },
+          onFocus: focus => setCausalFocus(focus),
+          // Once rewind.js has loaded, only if the same chat is still in front and no longer running (Stop & Rewind waits
+          // for the turn to stop, but the person may have moved on meanwhile).
+          onOpenRewind: (anchor, turnId) => {
+            const chatId = view.chat()?.id;
+            return rewinding().then(m => {
+              if (!chatId || poly.state.chatId !== chatId || view.chat()?.status === 'running') return;
+              return m.openRewind(view, anchor, turnId);
+            }).catch(view.fail);
+          },
+          onOpenBrief: turnId => brief?.showTurn(turnId),
+          onRevealMessage: (seq, text) => { if (poly.state.chatId) revealMessage(poly.state.chatId, seq, text); },
+          onCardsDrawn: () => find.refresh(),
+          onPage: older => { stopSettling(); goingUp = older; return movePage(older); },
+          hasEarlier: () => winStart > 0 || hasEarlierServer(),
+          hasLater,
+          // The chat's own menu items and words, for Trace View's right-click menu and pinned excerpts.
+          menu: {
+            selection: (event, node) => shell.rightClickSelection(event, node),
+            copy: copySelection,
+            addToChat: text => composer.insert(text, true),
+            askInSide: text => side().then(module => module.askInSideConversation(view, text)).catch(view.fail),
+            record: seq => currentPage().records.find(item => item.seq === seq),
+          },
+          rangeOf,
+        });
+        traceHost.replaceChildren(traceView.node);
+        // Into the column only now: a chat never put in Trace View has no node of it.
+        column.insertBefore(traceHost, tail);
+        contentResize.observe(traceHost);
+        return traceView;
+      }).catch(error => { traceLoading = null; traceModule = null; view.fail(error); return null; });
+    }
+    return traceLoading;
+  }
+
+  view.syncTraceMode = on => {
+    stopSettling();
+    if (!on) {
+      if (causalFocus) setCausalFocus(null);
+      render({ full: true });
+      return;
+    }
+    ensureTraceView().then(tv => {
+      if (tv && page.trace.isOn(poly.state.chatId)) render({ full: true });
+    });
+  };
   // Onboarding panel shown beneath a new chat's composer when no agent CLI is installed (`final-conversation/no-agent.js`),
   // lazy-loaded only when needed so users with installed agents pay zero startup cost.
   let noAgent = null;
@@ -3945,8 +4414,10 @@ export function mount(poly) {
   }
   // ---- Drawing, and where the reader is ------------------------------------------------------------------------------
   const fromEnd = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-  // Readers within 110 px of the true bottom count as following the end and track new content / viewport resizes.
-  const atEnd = distance => !hasLater() && distance < 110;
+  // Made before the scroll handler below, so its every scroll is read first.
+  const stick = stickToEnd(scroller, () => poly.isFocused?.() !== false);
+  // A reader following the end (`stickToEnd`) within 110 px of the true bottom tracks new content / viewport resizes.
+  const atEnd = distance => !stick.released() && !hasLater() && distance < 110;
   // The scroll area's height the place was last set for, by `render` or by the observer of its size.
   let placedFor = 0;
   // The reader's place read at the last scroll and not yet kept, and its timer (`keepPlace`).
@@ -3966,6 +4437,13 @@ export function mount(poly) {
     if (domId?.startsWith('record:')) return log.querySelector(`[data-seq="${CSS.escape(domId.slice(7))}"]`);
     const n = domId && document.getElementById(domId);
     return n && log.contains(n) ? n : domId ? log.querySelector(`#${CSS.escape(domId)}`) : null;
+  };
+  const traceCardInHost = turnId => (turnId ? traceHost.querySelector(`.trace-card[data-turn="${CSS.escape(turnId)}"]`) : null);
+  const anchorTarget = ({ id, seq, node }) => {
+    if (!traceView?.isShown()) return messageInLog(id);
+    const at = seq || node?.dataset.seq || (id?.startsWith('record:') ? id.slice(7) : null);
+    return at ? traceHost.querySelector(`[data-seq="${CSS.escape(String(at))}"]`)
+      : id ? traceHost.querySelector(`[data-trace-msg="${CSS.escape(id.replace(/^message-/, ''))}"]`) : null;
   };
   const SETTLE_MAX_FRAMES = 60;
   let settling = null;
@@ -3997,10 +4475,11 @@ export function mount(poly) {
   let holding = null;
   const stopSettling = () => { holding = null; settling?.cancel(); };
   // Another part of the page moving the view (find's jump to a match) is the person's navigation, as T3's `navigate`.
-  view.navigate = stopSettling;
+  view.navigate = () => { stopSettling(); stick.letGo(); };
   function toEnd() {
     stopSettling();
     cancelPages();
+    stick.take();
     goingUp = false;
     toBottom.hidden = true;
     if (browsing || hasLater()) {
@@ -4036,13 +4515,14 @@ export function mount(poly) {
   async function placeAsLeft(chatId) {
     const saved = poly.store.get(`scroll:${chatId}`, null);
     const id = typeof saved?.id === 'string' ? saved.id : null;
-    const target = () => messageInLog(id);
+    const target = () => anchorTarget({ id, seq: saved?.seq });
     if (!id) {
       if (hasLater()) { toEnd(); return; }
     } else if (!target()) {
       const loading = settle(null, true);
       const found = await revealAt(chatId, { id: id.startsWith('record:') ? null : id.replace(/^message-/, ''), seq: saved.seq }, () => loading.cancelled);
       if (loading.cancelled || shownChat !== chatId) return;
+      if (found && traceView?.isShown()) traceView.ensureSeqVisible(saved.seq, found.id);
       if (!found && hasLater()) { toEnd(); return; }
     }
     // The message is found again at each frame, as T3 finds its row: a redraw can replace its node. Its text at the top is
@@ -4050,9 +4530,11 @@ export function mount(poly) {
     const at = node => node ? Math.max(0, Math.min(endOffset(), scroller.scrollTop + placeTop(node, saved) - scroller.getBoundingClientRect().top)) : undefined;
     // The end is held by following new text (`follow`), which puts a long reply's first line at the stop line.
     holding = target() ? () => at(target()) : null;
+    if (holding) stick.leave(); else stick.take();
     settle(holding || endOffset, true);
   }
-  new ResizeObserver(() => { if (holding && !settling) settle(holding, true); }).observe(log);
+  const contentResize = new ResizeObserver(() => { if (holding && !settling) settle(holding, true); });
+  contentResize.observe(log);
   // Fill the pinned message even while its holder is hidden. One another chat sent shows its sender and its words, as the
   // message itself is drawn (`messageNode`: "From <chat> (<agent>)"), never its record's header for the agent.
   let barFrom = null;
@@ -4067,6 +4549,7 @@ export function mount(poly) {
   }
   // The latest turn's reply: the one being written, or the one the turn ended with.
   function latestReply() {
+    if (traceView?.isShown?.()) return null;
     const turn = [...log.children].findLast(node => node.classList.contains('turn'));
     return (turn && [...turn.children].findLast(node => node.classList.contains('message-reply'))) || null;
   }
@@ -4089,11 +4572,21 @@ export function mount(poly) {
     const reply = latestReply();
     return reply && startOf(reply) < scroller.scrollTop - 1 ? reply.id : null;
   }
-  const anchor = () => transcriptAnchor(log, scroller);
+  const anchor = () => {
+    if (!traceView?.isShown()) return transcriptAnchor(log, scroller);
+    const frame = scroller.getBoundingClientRect().top;
+    const top = traceHost.querySelector('.trace-bar')?.getBoundingClientRect().bottom ?? frame;
+    for (const node of traceHost.querySelectorAll('[data-seq]')) {
+      const box = node.getBoundingClientRect();
+      if (box.height && box.bottom > top) return { id: `record:${node.dataset.seq}`, offset: box.top - frame, node };
+    }
+    return null;
+  };
   // Pin the active turn's prompt once its bubble scrolls above the bar's position while >60 px of the turn remains visible.
   let pinFrame = 0;
   function pin() {
     pinFrame = 0;
+    if (traceView?.isShown?.()) { pinHolder.hidden = true; bar.classList.remove('shown'); return; }
     // Measure relative to the bar's fixed origin rather than `scroller`'s shifting top so toggling the bar never oscillates
     // with browser scroll anchoring.
     const top = (pinHolder.hidden ? scroller : pinHolder).getBoundingClientRect().top;
@@ -4110,6 +4603,9 @@ export function mount(poly) {
   }
   let shownChat = null;
   let restoreFor = null;
+  // Marked on its way for a chat being put back (`render`), or failed to come (its replies are then drawn as written).
+  let markedWait = null;
+  let markedOut = false;
   let firstSeq = null;
   let wasRunning = false;
   let sentWith = null;
@@ -4124,7 +4620,7 @@ export function mount(poly) {
     for (const record of list) {
       if (record.type === 'message') {
         if (record.generated) { (turn.generated ||= []).push(record); continue; }
-        if (record.hook || record.hooks) { (turn.hooks ||= []).push(record); continue; }
+        if (record.hook || record.hooks) { (turn.hooks ||= []).push(record); if (hookShown(record)) turn.items.push(hookItem(record)); continue; }
         turn.items.push(record);
         if (record.role === 'error') turn.reported = true;
         if (typeof record.during === 'string' || record.role === 'assistant') hasDuring = true;
@@ -4147,7 +4643,9 @@ export function mount(poly) {
     const q = own?.queued;
     const qKey = Array.isArray(q) && q.length ? q.map(item => `${item.id}:${item.text}`).join('|') : '';
     const sKey = currentSending ? `${currentSending.text}:${currentSending.taken}:${currentSending.cancelling}` : '';
-    return `${Boolean(chat?.archived)}:${Boolean(chat?.rewound)}:${chat?.plan?.length || 0}:${own?.waitingFor || ''}:${qKey}:${sKey}:${composer.pending() || ''}`;
+    // In Trace View a pin's change redraws its cards; at rest the signature is as before Trace View.
+    const traced = chat && page.trace.isOn(chat.id) ? `:trace:${(chat.briefPins || []).map(pin => pin.id).join(',')}` : '';
+    return `${Boolean(chat?.archived)}:${Boolean(chat?.rewound)}:${chat?.plan?.length || 0}:${own?.waitingFor || ''}:${qKey}:${sKey}:${composer.pending() || ''}${traced}`;
   }
   function render(opts = null) {
     const full = Boolean(opts?.full);
@@ -4163,10 +4661,16 @@ export function mount(poly) {
       composer.update();
       background.update();
       brief.update();
-      if (wasRunning && !live && chat) {
+      if (wasRunning && !live && chat && !opts?.kept) {
         view.announce(chat.last?.status === 'completed' ? `${view.agentName(chat.last.agent)} finished its response.` : 'The turn stopped. You can continue this chat.');
       }
       wasRunning = Boolean(live);
+      return;
+    }
+    // A chat put back where it was left is placed by the height it is drawn at: its replies' Markdown is drawn with it, not
+    // after (the first chat a page opens can come before Marked does), so that no reply redrawn later takes the place away.
+    if (restoreFor && restoreFor === poly.state.chatId && view.chat() && poly.state.records.length && !globalThis.marked && !markedOut) {
+      markedWait ||= loadMarked().catch(() => { markedOut = true; }).then(() => { markedWait = null; if (restoreFor) render(); });
       return;
     }
     const wasStale = renderStale;
@@ -4182,7 +4686,7 @@ export function mount(poly) {
     } else if (!opts?.preserveWindow && drawn && chat && !restoreFor && placedFor && !wasStale) {
       // Keep a reader's current page when the live cursor rolls past its first row. A reader
       // following the bottom returns to the live page as soon as new content arrives.
-      const following = winEnd >= winTotal && drawn.following && fromEnd() < 110;
+      const following = winEnd >= winTotal && drawn.following && !stick.released() && fromEnd() < 110;
       if (following && hasNewer()) { browsing = null; winAnchorKey = null; }
       else if (!following && !browsing && drawn.records.length && tailRecords[0]?.seq !== drawn.records[0].seq) browsing = drawn;
     }
@@ -4195,15 +4699,15 @@ export function mount(poly) {
     const sKey = view.sendingKey(chatId, project?.id);
     let currentSending = view.sendingFor(sKey);
     const tSig = tailSignature(chat, own, currentSending);
+    const traceActive = Boolean(chat && page.trace.isOn(chat.id));
 
     // Incremental live-turn fast path: when only the active streaming turn changed (live text/steps or newly appended
     // non-user records belonging solely to `live.id`), patch only that turn in place instead of rebuilding the whole log.
-    if (!full && !keepAnchor && !preserveWindow && !wasStale && project && chat && chatId === shownChat
+    if (!full && !keepAnchor && !preserveWindow && !opts?.kept && !wasStale && project && chat && chatId === shownChat
         && !restoreFor && !off && !failed && placedFor > 0 && live && wasRunning && lastLiveTurnId === live.id
         && !browsing && !hasLater() && tSig === lastTailSig && cachedRecLen > 0 && records.length >= cachedRecLen
         && records[0]?.seq === firstSeq && records[cachedRecLen - 1]?.seq === cachedLastSeq) {
       const liveEntry = winEntries.at(-1);
-      const liveNode = liveEntry && !liveEntry.loose && liveEntry.id === live.id ? turns.blocks().get(live.id)?.node : null;
       const appended = records.length > cachedRecLen ? records.slice(cachedRecLen) : null;
       const simpleAppend = !appended || appended.every(record =>
         record.turn === live.id && (
@@ -4211,7 +4715,10 @@ export function mount(poly) {
           || (record.type === 'message' && record.role !== 'user')
           || record.type === 'answer'
         ));
-      if (liveNode && log.contains(liveNode) && simpleAppend) {
+      const inTrace = traceActive && traceView?.isShown();
+      const current = liveEntry && !liveEntry.loose && liveEntry.id === live.id;
+      const liveNode = current && !inTrace ? turns.blocks().get(live.id)?.node : null;
+      if (current && simpleAppend && (inTrace || (liveNode && log.contains(liveNode)))) {
         const nearEnd = atEnd(fromEnd());
         const top = scroller.scrollTop;
         const held = !nearEnd ? anchor() : null;
@@ -4221,8 +4728,11 @@ export function mount(poly) {
           cachedRecLen = records.length;
           cachedLastSeq = records.at(-1)?.seq ?? 0;
         }
-        try { drawTurn(liveEntry, chat, live, true); } catch (error) { liveNode.replaceWith(failedTurn(liveEntry, error)); }
-        cards.update(chat);
+        if (inTrace) traceView.updateLive({ entries: winEntries.slice(winStart, winEnd), chat, records, live, navRows: messageRail.rowsData(), focus: causalFocus });
+        else {
+          try { drawTurn(liveEntry, chat, live, true); } catch (error) { liveNode.replaceWith(failedTurn(liveEntry, error)); }
+        }
+        cards.update(view.unconfirmed() ? null : chat);
         composer.update();
         background.update();
         brief.update();
@@ -4230,7 +4740,7 @@ export function mount(poly) {
         else if (nearEnd) { follow(past); lastTop = scroller.scrollTop; }
         else {
           scroller.scrollTop = top;
-          const kept = held && messageInLog(held.id);
+          const kept = held && anchorTarget(held);
           if (kept) scroller.scrollTop += kept.getBoundingClientRect().top - scroller.getBoundingClientRect().top - held.offset;
           lastTop = scroller.scrollTop;
         }
@@ -4276,7 +4786,16 @@ export function mount(poly) {
     const usedSeqs = new Set();
     // A turn's Continue and fork name the agent chosen: the composer takes up the opened chat's selection first.
     composer.syncSelection();
-    const kids = slice.map(entry => {
+    if (traceActive && !traceView && !traceLoading) view.syncTraceMode(true);
+    const showingTrace = Boolean(traceActive && traceView);
+    if (!showingTrace) {
+      // The transcript, drawn as before Trace View; Trace View's cards, where it shows, are drawn below instead.
+      traceHost.hidden = true;
+      if (traceView?.isShown()) { traceView.show(false); traceView.resetForChat(); }
+      log.hidden = false;
+      messageRail.setTraceMode(false);
+    }
+    const kids = showingTrace ? [] : slice.map(entry => {
       collectEntrySeqs(entry, usedSeqs);
       if (entry.loose) return cached(entry.loose, () => (entry.loose.type === 'checkout' ? handoffNode(entry.loose) : entry.loose.keys ? keyLine(entry.loose, entry.tip) : noteNode(entry.loose)));
       used.add(entry.id);
@@ -4311,15 +4830,25 @@ export function mount(poly) {
       // Show the undoable rewind notice with Redo at the end of the conversation.
       if (chat?.rewound && !live) kids.push(rewoundNode(chat.rewound, records));
     }
-    setChildren(log, kids);
-    turns.prune(used, usedSeqs);
-    // Keep timestamp and Copy visible on the final reply (never on intermediate messages folded inside steps).
-    log.querySelector('.last-reply')?.classList.remove('last-reply');
-    if (!hasLater()) [...log.querySelectorAll('.message-reply')].filter(node => !node.closest('.turn-fold, .turn-live')).at(-1)?.classList.add('last-reply');
-    // Position the Edit button on the last editable user message (`Engine.editLast`) when idle with no send in flight.
-    placeEdit(chat, records);
-    cards.update(chat);
-    setChildren(tail, [cards.node]);
+    if (showingTrace) {
+      traceHost.hidden = false;
+      traceView.show(true);
+      log.hidden = true;
+      messageRail.setTraceMode(true);
+      traceView.render({ entries: slice, chat, records, live, navRows: messageRail.rowsData(), focus: causalFocus });
+    } else {
+      setChildren(log, kids);
+      turns.prune(used, usedSeqs);
+      // Keep timestamp and Copy visible on the final reply (never on intermediate messages folded inside steps).
+      log.querySelector('.last-reply')?.classList.remove('last-reply');
+      if (!hasLater()) [...log.querySelectorAll('.message-reply')].filter(node => !node.closest('.turn-fold, .turn-live')).at(-1)?.classList.add('last-reply');
+      // Position the Edit button on the last editable user message (`Engine.editLast`) when idle with no send in flight.
+      placeEdit(chat, records);
+    }
+    // A chat drawn from what was kept of it shows no cards till its read comes (`view.unconfirmed`).
+    cards.update(view.unconfirmed() ? null : chat);
+    // In Trace View the waiting messages and the send in flight stand under its cards.
+    setChildren(tail, showingTrace ? [...kids, cards.node] : [cards.node]);
     // Withdrawn turns do not count as started conversation content.
     const started = entries.some(entry => !entry.loose || entry.loose.type === 'message') || Boolean(currentSending);
     // A chat rewound to its first message is non-empty while Redo is available, and a chat with unloaded earlier pages
@@ -4330,7 +4859,7 @@ export function mount(poly) {
     if (project && projectName.textContent !== `${project.name}?`) projectName.textContent = `${project.name}?`;
     // While those are read with nothing drawn, the empty chat's layout stays, its heading held back: the box does not
     // drop to the pane's foot and come back up for a chat that turns out to hold no message.
-    host.classList.toggle('is-empty', !empty.hidden || (Boolean(project) && !log.childElementCount && hasEarlierServer()));
+    host.classList.toggle('is-empty', !empty.hidden || (Boolean(project) && !view.searchRoot().childElementCount && hasEarlierServer()));
     updateNoAgent();
     // Draw cards and footer controls before restoring scroll so viewport height is finalized first.
     composer.update();
@@ -4350,10 +4879,13 @@ export function mount(poly) {
       placeAsLeft(shownChat);
     } else if (sent) toEnd();
     else if (settling) { /* the settle places it, at its next frame */ }
+    // What came while a chat put back at its end was away is shown as opening it would have: at its very end, not at the
+    // first line of a long new reply as one being watched is (`follow`), unless the reader has moved since.
+    else if (nearEnd && opts?.kept && !stick.released()) settle(endOffset, true);
     else if (nearEnd) { follow(past); lastTop = scroller.scrollTop; }
     else if (held) {
       scroller.scrollTop = top;
-      const kept = messageInLog(held.id);
+      const kept = anchorTarget(held);
       if (kept) scroller.scrollTop += kept.getBoundingClientRect().top - scroller.getBoundingClientRect().top - held.offset;
       else if (first !== null && firstSeq !== null && first < firstSeq) scroller.scrollTop = top + (scroller.scrollHeight - height);
       lastTop = scroller.scrollTop;
@@ -4368,7 +4900,7 @@ export function mount(poly) {
     lastLiveTurnId = live?.id ?? null;
     lastTailSig = tailSignature(chat, own, currentSending);
     toBottom.hidden = Boolean(off) || (!hasLater() && fromEnd() < 240);
-    if (wasRunning && !live && chat) {
+    if (wasRunning && !live && chat && !opts?.kept) {
       view.announce(chat.last?.status === 'completed' ? `${view.agentName(chat.last.agent)} finished its response.` : 'The turn stopped. You can continue this chat.');
     }
     wasRunning = Boolean(live);
@@ -4392,9 +4924,10 @@ export function mount(poly) {
     }
     render({ full: true, keepAnchor: true, preserveWindow: true });
   }
-  const shortView = () => scroller.scrollHeight <= scroller.clientHeight + 1 && log.getBoundingClientRect().height > 0;
+  const shortView = () => scroller.scrollHeight <= scroller.clientHeight + 1 && view.searchRoot().getBoundingClientRect().height > 0;
   async function movePage(older, automatic = false) {
     if (reading || settling || restoreFor || !view.chat() || !poly.tabs.isShown('chat')) return;
+    if (automatic && traceView?.isShown() && traceView.filtered()) return;
     if (older ? winStart > 0 : winEnd < winTotal) { grow(older, winTotal); return; }
     if (older ? !hasEarlierServer() : !hasNewer()) return;
     const chatId = poly.state.chatId;
@@ -4406,7 +4939,7 @@ export function mount(poly) {
     reading = mine;
     loadingTop.hidden = !older;
     try {
-      const limit = log.childElementCount ? 200 : 1000;
+      const limit = view.searchRoot().childElementCount ? 200 : 1000;
       const next = await pageOf(chatId, `${older ? 'before' : 'after'}=${cursor}&limit=${limit}`);
       if (mine !== generation || chatId !== poly.state.chatId || !poly.tabs.isShown('chat')) return;
       if (cursor !== currentPage().records.at(older ? 0 : -1)?.seq) return;
@@ -4542,7 +5075,7 @@ export function mount(poly) {
         if (older) items.reverse();
         for (const item of items) {
           if (!item || (older ? item.seq <= stop : item.seq >= stop)) continue;
-          const found = visit(item);
+          const found = visit(item, entry);
           if (found != null) return found;
         }
       }
@@ -4561,8 +5094,8 @@ export function mount(poly) {
     const end = tip() + 1;
     if (!low || !high) return null;
     await loadMarked();
-    const test = item => {
-      const node = turns.findNode(item);
+    const test = (item, entry) => {
+      const node = traceView?.isShown() ? traceView.findNode(item, entry) : turns.findNode(item);
       return node && matches(node) ? item.seq : null;
     };
     const before = () => scan(chatId, -1, low, 0, test, cancelled);
@@ -4574,14 +5107,17 @@ export function mount(poly) {
     }
     if (!seq || cancelled() || chatId !== poly.state.chatId) return null;
     stopSettling();
-    return await revealAt(chatId, { seq }, cancelled) ? seq : null;
+    const target = await revealAt(chatId, { seq }, cancelled);
+    if (target && traceView?.isShown()) traceView.ensureSeqVisible(seq, target.id);
+    return target ? seq : null;
   };
   // Jump to a specific search-matched record (`seq`, invoked by `final-sidebar/palette.js`): loads the target if not
   // present, expands its fold if collapsed, centers it in view, and highlights the matched text (or the message if
   // Markdown altered the wording) until clicked or replaced.
   let revealed = 0;
   const clearRevealed = () => { revealed += 1; if (typeof CSS !== 'undefined' && CSS.highlights) CSS.highlights.delete('chat-revealed'); };
-  log.addEventListener('pointerdown', () => { if (CSS.highlights?.has('chat-revealed')) clearRevealed(); });
+  // A press anywhere in the chat's column (its messages, Trace View's cards, the cards at its end) ends the highlight.
+  column.addEventListener('pointerdown', () => { if (CSS.highlights?.has('chat-revealed')) clearRevealed(); });
   // The first place `text` stands in `root`'s text, whatever its case and however its spaces run, as a Range.
   function rangeOf(root, text) {
     const wanted = String(text || '').trim().replace(/\s+/g, ' ').toLowerCase();
@@ -4615,16 +5151,28 @@ export function mount(poly) {
     const entry = await revealAt(chatId, { seq });
     if (poly.state.chatId !== chatId || !entry) return false;
     // Opened on its element too: a turn whose records have not changed is not drawn again (`drawTurn`'s signature).
-    if (!entry.loose && entry.items.some(item => item.seq === seq)) {
+    let inTrace = Boolean(traceView?.isShown());
+    if (inTrace) {
+      traceView.ensureSeqVisible(seq, entry.id);
+      // Trace summarizes a turn. A note or an intermediate message might only appear in the transcript.
+      if (!traceHost.querySelector(`[data-seq="${seq}"]`)) {
+        page.trace.set(chatId, false);
+        inTrace = false;
+      }
+    }
+    if (!inTrace && !entry.loose && entry.items.some(item => item.seq === seq)) {
       opened.set(`fold:${entry.id}`, true);
       const kept = folds.get(`fold:${entry.id}`);
       if (kept) kept.fold.open = true;
       render({ full: true, keepAnchor: true, preserveWindow: true });
     }
-    const node = turns.nodes().get(seq);
-    if (!node || !log.contains(node)) return false;
+    // In Trace View, never fall back to `turns.nodes()` inside hidden `log`.
+    const node = inTrace ? traceHost.querySelector(`[data-seq="${seq}"]`) : turns.nodes().get(seq);
+    if (!node || !(inTrace ? traceHost : log).contains(node)) return false;
     stopSettling();
+    stick.letGo();
     clearRevealed();
+    if (node.classList.contains('step')) node.querySelector('.step-line[aria-expanded="false"]')?.click();
     const words = node.querySelector('.message-text') || node;
     const match = rangeOf(words, text);
     // Expand any collapsed long user message ("Show more") before highlighting matched text inside it.
@@ -4700,8 +5248,9 @@ export function mount(poly) {
       if (!restoreFor && shownChat && !settling?.hold) placeAsLeft(shownChat);
       return;
     }
-    // Follow only when the viewport shrinks and the user is not scrolling upward: growing viewports self-clamp at the
-    // end, and following during an upward rail jump near the bottom would yank the reader back down when the pinned bar toggles.
+    // Follow only when the viewport shrinks for a reader following the end (`stickToEnd`) and not scrolling upward:
+    // growing viewports self-clamp at the end, and following during an upward rail jump near the bottom would yank the
+    // reader back down when the pinned bar toggles.
     const shorter = scroller.clientHeight < placedFor;
     const before = fromEnd() + scroller.clientHeight - placedFor;
     placedFor = scroller.clientHeight;
@@ -4729,6 +5278,7 @@ export function mount(poly) {
   function route() {
     keepPlace();
     stopSettling();
+    stick.take();
     shownChat = poly.state.chatId;
     restoreFor = shownChat;
     cancelPages();
@@ -4737,6 +5287,8 @@ export function mount(poly) {
     editTarget = null;
     turns.reset();
     clearRevealed();
+    if (causalFocus) setCausalFocus(null);
+    traceView?.resetForChat?.();
     firstSeq = null;
     failedBefore = null;
     wasRunning = false;
@@ -4766,6 +5318,7 @@ export function mount(poly) {
   document.addEventListener('keydown', event => {
     if (event.key !== 'Escape' || event.shiftKey || event.metaKey || event.ctrlKey || event.altKey || event.defaultPrevented || event.isComposing || covered() || poly.isFocused?.() === false) return;
     if (find.isOpen()) { event.preventDefault(); find.close(); return; }
+    if (causalFocus?.locked && poly.tabs.isShown('chat')) { event.preventDefault(); setCausalFocus(null); return; }
     if (event.target?.closest?.('.xterm, .cm-editor')) return;
     if (!poly.state.project || !poly.tabs.isShown('chat')) return;
     if (cards.deny() || cards.skipFocused()) { event.preventDefault(); return; }
@@ -4820,6 +5373,12 @@ export function mount(poly) {
   poly.commands.register('downloadConversationMarkdown', { title: 'Download Chat as Markdown…', run: exportChat('downloadMarkdown', false) });
   poly.commands.register('copyConversationTranscript', { title: 'Copy Full Transcript as Markdown', run: exportChat('copyMarkdown', true) });
   poly.commands.register('downloadConversationTranscript', { title: 'Download Full Transcript as Markdown…', run: exportChat('downloadMarkdown', true) });
+  // Toggle Trace View: opt-in reasoning/causality lens + Live Reasoning Monitor. No `enabled`: View › Toggle Trace View
+  // reads it once at load (`keys.js` `off`), when no chat is open yet, and would stay disabled; with no chat it does nothing.
+  poly.commands.register('chat.trace', {
+    title: 'Toggle Trace View', key: '⌥⌘T',
+    run: () => { if (!here() || !view.chat()) return false; page.trace.toggle(view.chat().id); return true; },
+  });
   // Open the checkpoint rewind timeline (also triggered by `/rewind`).
   poly.commands.register('chat.rewind', { title: 'Rewind…', enabled: () => Boolean(view.chat() && !view.chat().archived && view.chat().status !== 'running'),
     run: () => (here() && view.chat() ? rewinding().then(module => module.openTimeline(view)).catch(view.fail) : false) });
@@ -4921,13 +5480,22 @@ export function mount(poly) {
     refreshBroadcast: () => composer.refreshBroadcast(),
     picker: composer.picker,
     memories: chatId => composer.memories(chatId),
+    // The pick in this box, as a new chat's first send names it (`compare.js`: Compare from a new chat).
+    pick: () => { composer.selection(); return composer.selectionBody(); },
   };
 
   // Export shared page controls (model/effort pickers used in Settings, and `poly.usage` from the composer).
   Object.assign(poly.models, { control: createModelControl(view) });
 
   poly.on('route', route);
-  poly.on('chat', () => render());
+  // A chat drawn from what the page kept of it, brought up to date (`core.js` `openChat`, `kept`): drawn as a chat being
+  // opened is, not as one being watched (`render`'s `kept`).
+  poly.on('chat', detail => {
+    // Read, and as it was drawn (`same`): only what waited for the read is drawn, as on a chat opened anew (its cards, the
+    // first blocking one taking the focus; the message box's Stop).
+    if (detail?.same) { if (poly.tabs.isShown('chat')) { cards.update(view.chat()); composer.update(); } else render(); return; }
+    render(detail?.kept ? { kept: true } : null);
+  });
   // Track visibility transitions for `.tab-body.behind` (`display: none`): flush any pending scroll save on hide so
   // returning from a hidden tab restores immediately without waiting for ResizeObserver, and refresh composer/rail sizing.
   let wasShown = poly.tabs.isShown('chat');
@@ -4945,6 +5513,8 @@ export function mount(poly) {
       }
       messageRail.place();
     }
+    // Trace View's pinned excerpts are painted only while its chat shows (`trace.js` `syncPins`).
+    if (wasShown !== shown) traceView?.syncPins();
     wasShown = shown;
   };
   poly.on('tabs', onVisibility);

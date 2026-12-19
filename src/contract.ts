@@ -104,7 +104,8 @@ export type Approval = 'cli' | 'manual' | 'edits' | 'auto' | 'full' | `profile:$
 /** What a turn runs with. `model` and `effort` null mean the CLI's own default. */
 export interface Engine {
   observeConversationUsage(agent: Agent, reading: PlanUsage): void;
-  conversationNavigation(chatId: string, window?: boolean, all?: boolean): ConversationNavigation[];
+  /** `trace`: with Trace View's per-turn facts (`ConversationNavigation.agent` on), asked only while it is on. */
+  conversationNavigation(chatId: string, window?: boolean, all?: boolean, trace?: boolean): ConversationNavigation[];
   /** `skipped`: files outside the checkout that the turn changed, which Git cannot apply and are left as they are. */
   applyConversationPatch(chatId: string, turn: string, undo: boolean): Promise<{ skipped: string[] }>;
   forkConflictedConversation(chatId: string): Promise<ChatSummary>;
@@ -115,14 +116,39 @@ export interface Engine {
   promoteSideChat(chatId: string): Promise<ChatSummary>;
 }
 export interface ConversationPatch { turn: string; patch: string; cwd: string; undone: boolean }
-export interface ConversationHook { id: string; event: string; name: string; status: string; output: string; source?: string }
+/** A hook run as its CLI reports it (`src/final-conversation/hooks.ts`): `output`, what the run said to the person;
+ *  `statusMessage`, the text Codex shows while the run is at work; `at`, when the engine heard a run start. */
+export interface ConversationHook { id: string; event: string; name: string; status: string; output: string; source?: string; statusMessage?: string; at?: string }
 /** A turn's hook runs as stored in one record: identical runs are collapsed with a count (absent means one). */
 export interface ConversationHookRun { event: string; name: string; status: string; source?: string; output?: string; count?: number }
 /** The rail's row of one of the person's messages: `files`, the paths its turn's steps changed (as each step keeps
  * them: absolute, or relative to the chat's folder); `images`, the names of the images its agent made (the chat's
  * `images` route serves them); `reply`, the turn's last reply as written (Markdown), cut on a word near 300 characters,
  * a running turn's the last it has finished so far, absent where it has none. */
-export interface ConversationNavigation { turn: string; message: string; text: string; files: string[]; images: string[]; reply?: string; seq?: number }
+export interface ConversationNavigation {
+  turn: string; message: string; text: string; files: string[]; images: string[]; reply?: string; seq?: number;
+  /** Deterministic trace & causality metadata derived from the chat log (zero LLM calls). */
+  agent?: Agent | null;
+  switched?: boolean;
+  switchedFrom?: Agent;
+  failed?: boolean;
+  retries?: number;
+  reads?: string[];
+  errors?: string[];
+  subagents?: { id: string; name: string }[];
+  reasoningCount?: number;
+  tokens?: number | null;
+  pinned?: boolean;
+  briefTurns?: string[];
+}
+/** A user-pinned text excerpt carried into `<pinned-context>` on harness switches (0 bytes on same-agent turns). */
+export interface BriefPin {
+  id: string;
+  recordSeq: number;
+  quote: string;
+  role: 'user' | 'assistant' | 'step';
+  at: string;
+}
 export interface RecordRange {
   after?: number; before?: number; limit?: number; window?: boolean; messageId?: string; turnId?: string;
   briefs?: string; prompts?: string; history?: boolean; changes?: 'last';
@@ -172,7 +198,8 @@ export interface Checkpoint {
  * What a rewind would do: each file it changes, the messages that leave, and, where Claude Code refuses to restore a
  * session's files (`rewindFiles`'s `canRewind` false), its words for each; the rest goes back without them.
  */
-export interface RewindPreview { files: { path: string; action: 'restore' | 'remove' | 'recreate' }[]; turns: number; refused?: string[] }
+/** A rewind's preview: each file and what happens to it, and how many messages leave the conversation (`messagesIn`). */
+export interface RewindPreview { files: { path: string; action: 'restore' | 'remove' | 'recreate' }[]; messages: number; refused?: string[] }
 /** Result of a completed rewind, including the turn's original message for the UI to restore into the composer. */
 export interface RewindAnswer { rewind: string; text: string | null; images: string[]; imageNames: string[] }
 /** At a usage limit, what the chat can do: the exhausted agent and model, when its window resets, and alternative models offered by the same agent. */
@@ -273,6 +300,8 @@ export interface ChatState {
   resumeAt?: string | null;
   /** The usage limit the last turn stopped at, while no turn is running; else null. */
   limit?: LimitState | null;
+  /** Active Switch Brief attention-lock pins on this chat, in pin order. */
+  briefPins?: BriefPin[];
 }
 export interface BriefPreview {
   /** Whether the text is a user-edited override of the next handoff note, sent in place of the generated one. */
@@ -281,6 +310,8 @@ export interface BriefPreview {
   editTurns?: number;
   /** User-authored notes kept with the chat and carried in every switch handoff note. */
   notes?: string;
+  /** Excerpts pinned from the conversation for inclusion in `<pinned-context>` on harness switches. */
+  pins?: BriefPin[];
 }
 /** Additional fields History attaches to a CLI session. */
 export interface HistorySession {
@@ -297,6 +328,12 @@ export interface CliSession {
 export interface Engine {
   /** The user's own notes on the chat. */
   chatNotes(chatId: string, text?: string): { text: string };
+  /** Active switch-brief attention-lock pins on the chat. */
+  briefPins(chatId: string): BriefPin[];
+  /** Pins a selected excerpt (by `recordSeq` and `quote`) into the switch brief's `<pinned-context>`. */
+  pinBrief(chatId: string, input: { recordSeq: number; quote: string; role?: 'user' | 'assistant' | 'step' }): BriefPin;
+  /** Removes a previously pinned switch-brief excerpt by id. */
+  unpinBrief(chatId: string, id: string): void;
   /** Sets or clears the user's edited next handoff note to `agent`; null drops the edit. Returns the updated preview. */
   editBrief(chatId: string, agent: Agent, text: string | null): Promise<BriefPreview>;
   /** The CLI sessions the chat holds and held. */
@@ -410,7 +447,7 @@ export interface Engine { approveDenied(chatId: string, reviewId: string): Promi
 export interface Engine { messageSubagent(chatId: string, subId: string, text: string, images?: string[]): Promise<void> }
 export interface HookTrust { key: string; currentHash: string }
 export interface HookMetadata extends HookTrust { eventName: string; handlerType: string; command?: string; server?: string; tool?: string;
-  sourcePath: string; trustStatus: string; enabled: boolean; isManaged: boolean; [key: string]: unknown }
+  sourcePath: string; source?: string; pluginId?: string | null; trustStatus: string; enabled: boolean; isManaged: boolean; [key: string]: unknown }
 export interface HookInventory { data: { cwd: string; hooks: HookMetadata[]; warnings: string[]; errors: { path: string; message: string }[] }[];
   write?: { status: string; overriddenMetadata?: unknown } }
 export interface Engine { reviewHooks(chatId: string, selected?: HookTrust[]): Promise<HookInventory> }
@@ -603,6 +640,9 @@ export type RecordBody =
       during?: string;
       agent: Agent | null; text: string; steer?: true; partial?: true; questions?: ReplyQuestion[];
       displayOnly?: true;
+      /** A `displayOnly` notice of a background sub-agent's end, as Claude Code's terminal shows it ("Agent \"…\" finished
+       *  · 15s"; `src/claude.ts`, `ends`): over the turn it leads, else in its place, never folded. */
+      agentEnd?: true;
       /** A `displayOnly` notice that a provider's key was refused and its next key put in its place (`src/engine.ts`
        *  `keyRefused`): drawn as one line in the style of a switch's, and in no note an agent is given. `continued`: the same
        *  turn went on by Continue, the turn just after it ("Z.ai: Key 1 ran out. Continued on Key 2."); without it nothing
@@ -642,12 +682,14 @@ export type RecordBody =
    * - `plan`: Claude's `TodoWrite`, Codex's plan update. `title` is `plan`; `input` is `{ steps: PlanStep[] }`.
    * - `tool`: every other tool.
    * `status`: `failed` when the tool reported an error or a non-zero exit code, `declined` when the user or the CLI's
-   * own reviewer refused it. `files` is empty and `exitCode` null where they do not apply.
+   * own reviewer refused it, `background` when the CLI moved the call to the background to give the model a message sent
+   * now (Claude Code's web fetch or search) and no result of its own follows. `files` is empty and `exitCode` null where
+   * they do not apply.
    */
   | {
       type: 'step'; id: string; turn: string; agent: Agent; kind: StepKind; title: string; input: unknown;
       sourceReads?: string[];
-      output: string | null; status: 'ok' | 'failed' | 'declined' | 'interrupted'; exitCode: number | null;
+      output: string | null; status: 'ok' | 'failed' | 'declined' | 'interrupted' | 'background'; exitCode: number | null;
       /**
        * On a record sent to the page alone, never in the log: the whole output's length in characters,
        * where `output` is a part of it (the first 60 % and the last 40 % of 16,000 characters, with a line saying what was
@@ -707,6 +749,10 @@ export type RecordBody =
   | { type: 'rewind-undo'; rewind: string }
   /** The user's own notes on the chat, whole; the last one stands. Carried in every switch's note. */
   | { type: 'notes'; text: string }
+  /** A pinned excerpt for a switch note. Only the rolling index adds `sourceTurn` for steps absent from its facts. */
+  | { type: 'brief-pin'; id: string; recordSeq: number; quote: string; role: 'user' | 'assistant' | 'step'; sourceTurn?: string }
+  /** Removes a previously pinned `<pinned-context>` excerpt by id. */
+  | { type: 'brief-unpin'; id: string }
   /** The next note to `agent`, as the user edited it, until a note goes to that agent; `text` null drops the edit. */
   | { type: 'note-edit'; agent: Agent; text: string | null }
   /** The chat's CLI sessions were deleted with it (the opt-in setting): brought back, its next turn on each agent begins a new session, given the note. */
@@ -956,7 +1002,7 @@ export interface LiveTurn {
   text: { id: string; text: string } | null;
   /** Steps that have started and not finished, with their output so far; `kind`, `title` and `input` as in the record. */
   steps: { id: string; kind: StepKind; title: string; input: unknown; output: string; sub?: string }[];
-  /** Live hook runs of this turn (`hook/started`, updated in place on `hook/completed`). */
+  /** Hook runs of this turn at work (`hook/started`), each gone at its `hook/completed` (`src/turn.ts` `keepConversationHook`). */
   hooks?: ConversationHook[];
   /** Latest active/unfinished task list reported in this turn; absent or null when none or all steps are done. */
   plan?: PlanStep[] | null;
@@ -1091,6 +1137,8 @@ export interface BackgroundTask {
   stoppable: boolean;
   /** Its latest output can be read (`taskOutput`). */
   output: boolean;
+  /** A Claude sub-agent at work after the turn that started it ended: that turn, which keeps its row (`engine.ts` `tasks`). */
+  turn?: string;
 }
 /**
  * A sub-agent's conversation as its CLI keeps it, in the shape of the chat's own records, so that its tab draws it with
@@ -1138,6 +1186,8 @@ export interface Engine {
   deleteReviewWorktree(id: string, options?: { safeOnly?: boolean }): Promise<void>;
   gitReviewDisplay(folder: WorkFolder, query: ReviewDisplayQuery): Promise<ReviewDisplay>;
   reviewIdle(folder: WorkFolder): void;
+  /** A turn, or a sub-agent at work after one, in the chat's folder now (`engine.ts` `atWork`). */
+  working(chatId: string): boolean;
   gitApplyCommand(folder: WorkFolder, query: { source: GitPatchSource; ref?: string }): Promise<{ command: string }>;
   gitReviewPdf(folder: WorkFolder, input: ReviewPdfQuery): Promise<Buffer | null>;
   gitReviewCommit(folder: WorkFolder, input: ReviewCommitOptions): Promise<ReviewCommitResult>;
@@ -1416,7 +1466,12 @@ export type ConnectionState =
  * {system}."), else null; `details`: extended output behind Details (`ssh`'s, the download's or npm's last 40 lines, or the
  * engine's words), else null; `signIn`: the interactive SSH sign-in command with this data folder's ControlPath.
  */
-export interface ConnectionLinger { keepsRunning: boolean | null; user: string | null }
+/**
+ * Whether the host keeps Poly's background work running after SSH logout (`server/remote-linger.ts` `checkLinger`);
+ * `reason` `kill-user-processes`: it runs in the login session, which logind ends at logout, and only an administrator
+ * can change that (`KillUserProcesses`), so lingering is no help.
+ */
+export interface ConnectionLinger { keepsRunning: boolean | null; user: string | null; reason?: 'kill-user-processes' }
 export interface ConnectionStatus extends Connection {
   state: ConnectionState;
   line: string | null;
@@ -1510,7 +1565,11 @@ export type EngineEvent =
   /** A connection's state changed, or it was added, renamed, turned on or off. */
   | { type: 'connection'; status: ConnectionStatus }
   /** Live CUA state or preview frame changed. */
-  | { type: 'cua'; status: CuaLiveStatus; frame?: CuaFrame | null };
+  | { type: 'cua'; status: CuaLiveStatus; frame?: CuaFrame | null }
+  /** Cross-device unread chat IDs changed. */
+  | { type: 'unread'; ids: string[] }
+  /** Remote Access status, pairing, devices, or push subscriptions changed. */
+  | { type: 'remote-access' };
 
 /**
  * Plan usage as a live session reported it. `used` is the share of the window used, as a percentage from 0 to 100,
@@ -1822,7 +1881,12 @@ export interface CuaPresetStatus {
     codex: boolean | null;
     antigravity: boolean | null;
   };
+  /** `poly-cua` only, in the Mac app: the CLIs whose settings still run Poly's own MCP servers through Node. */
   legacyAgents?: ('claude' | 'codex' | 'antigravity')[];
+  /** With `legacyAgents`: which of the servers, computer use's or Message other chats', still run through Node. */
+  legacyServers?: ('poly-cua' | 'poly-chats')[];
+  /** With `legacyAgents`: each of those CLIs' servers that still run through Node. */
+  legacyByAgent?: Partial<Record<'claude' | 'codex' | 'antigravity', ('poly-cua' | 'poly-chats')[]>>;
 }
 export interface CuaState {
   prerequisites: CuaPrerequisites;
@@ -2346,6 +2410,41 @@ export interface Engine {
   /** Connects a `--remote` engine's reverse mailbox RPC channel back to the primary Mac engine (`server/stdio.ts`). */
   setRemoteMailboxBridge(bridge: RemoteMailboxBridge | null): void;
 
+  /** Remote Access session info for the current client (local Mac or paired device). */
+  remoteAccessSession(deviceId?: string | null): RemoteAccessSession;
+  /** Full Remote Access status for Settings › Remote Access (Mac host only). */
+  remoteAccessStatus(): Promise<RemoteAccessStatus>;
+  /** Updates Remote Access settings and reconciles the HTTP listener / Tailscale serve. */
+  updateRemoteAccessSettings(patch: Partial<RemoteAccessSettings>): Promise<RemoteAccessStatus>;
+  /** Enables or disables `tailscale serve --https=443` proxying to the Remote Access listener. */
+  setRemoteAccessTailscale(on: boolean): Promise<RemoteAccessStatus>;
+  /** Generates a single-use 10-minute pairing QR URL and manual code. */
+  createRemoteAccessPairing(baseUrl?: string): Promise<{ pairing: RemoteAccessPairing; status: RemoteAccessStatus }>;
+  /** Cancels any active pairing ticket. */
+  cancelRemoteAccessPairing(): Promise<RemoteAccessStatus>;
+  /** Revokes a single paired device, its push subscriptions, and its SSE streams. */
+  revokeRemoteAccessDevice(id: string): Promise<RemoteAccessStatus>;
+  /** Revokes all paired devices, push subscriptions, and SSE streams. */
+  revokeAllRemoteAccessDevices(): Promise<RemoteAccessStatus>;
+  /** Current Web Push VAPID public key (null when Phone Push is disabled). */
+  pushVapidKey(): { enabled: boolean; publicKey: string | null };
+  /** Registers a Web Push subscription for the calling device. */
+  pushSubscribe(input: { endpoint: string; keys: { p256dh: string; auth: string } }, deviceId?: string | null): { ok: true; subscribed: boolean };
+  /** Removes a Web Push subscription (or all for the calling device when `endpoint` is omitted). */
+  pushUnsubscribe(endpoint?: string | null, deviceId?: string | null): { ok: true; subscribed: boolean };
+  /** Sends a test content-free Web Push notification to all subscribed devices. */
+  pushTest(): Promise<PushTestResult>;
+  /** Current cross-device unread chat IDs. */
+  unreadIds(): string[];
+  /** Marks a chat as read across devices. */
+  markUnreadRead(chatId: string): string[];
+  /** Explicitly marks a chat unread or read across devices. */
+  setUnread(chatId: string, unread: boolean): string[];
+  /** Clears all unread chats across devices. */
+  clearUnread(): string[];
+  /** Updates a client's active visible chat presence for cross-device unread and push suppression. */
+  setPresence(clientId: string, chatId: string | null, visible: boolean, chatIds?: string[], deviceId?: string): void;
+
   on(listener: (event: EngineEvent) => void): () => void;
   /** Stops every running turn and waits for their processes to end. */
   close(): Promise<void>;
@@ -2392,6 +2491,82 @@ export interface UpdateFromBaseResult {
   base: string;
   conflicts: number;
   message: string;
+}
+
+/** Settings for Poly's opt-in Mobile Remote Access listener, stored in `<dataDir>/remote-access.json` (mode 0600). */
+export interface RemoteAccessSettings {
+  enabled: boolean;
+  port: number;
+  lan: boolean;
+  tailscale: boolean;
+  tunnelHost: string;
+  pushEnabled: boolean;
+  keepAwake: boolean;
+}
+
+export interface RemoteAccessTailscaleStatus {
+  installed: boolean;
+  running: boolean;
+  dnsName: string | null;
+  serving: boolean;
+  serveTarget: string | null;
+  error: string | null;
+}
+
+export interface RemoteAccessDevice {
+  id: string;
+  name: string;
+  createdAt: string;
+  lastSeenAt: string;
+  userAgent: string;
+  pushSubscribed: boolean;
+}
+
+export interface RemoteAccessPairing {
+  url: string;
+  code: string;
+  expiresAt: string;
+  baseUrl: string;
+}
+
+export interface RemoteAccessUrls {
+  loopback: string | null;
+  lan: string[];
+  tailscale: string | null;
+  tunnel: string | null;
+  recommended: string | null;
+}
+
+export interface RemoteAccessStatus {
+  settings: RemoteAccessSettings;
+  running: boolean;
+  bindHost: string | null;
+  port: number | null;
+  error: string | null;
+  urls: RemoteAccessUrls;
+  tailscale: RemoteAccessTailscaleStatus;
+  devices: RemoteAccessDevice[];
+  activePairing: RemoteAccessPairing | null;
+  push: {
+    enabled: boolean;
+    publicKey: string | null;
+    subscriptionCount: number;
+  };
+}
+
+export interface RemoteAccessSession {
+  remote: boolean;
+  deviceId: string | null;
+  deviceName: string | null;
+  pushEnabled: boolean;
+  vapidPublicKey: string | null;
+  subscribed: boolean;
+}
+
+export interface PushTestResult {
+  sent: number;
+  failed: number;
+  results: { deviceId: string; status: number; ok: boolean; error?: string }[];
 }
 
 export type OpenEngine = (options: { dataDir: string; remote?: string; holder?: { socket: string; version: string } }) => Engine;

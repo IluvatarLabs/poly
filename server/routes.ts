@@ -22,7 +22,7 @@ import {
 import { PolyError, listModels, providerUsage } from '../src/index.ts';
 import type {
   Agent, Answer, ChatState, ChatSummary, CloneRepoInput, CuaControlInput, Editor, Engine, ErrorCode, HistoryAgent, Project, ProjectFolder, RelayReply,
-  SearchHit, Selection, SendInput, SettingsPatch, Terminals,
+  RemoteAccessSettings, SearchHit, Selection, SendInput, SettingsPatch, Terminals,
 } from '../src/index.ts';
 import type { CodexMemoriesInput, EditInput, FindOptions, FollowUpInput, GitPatchSource, GitView, HandoffInput, HunkInput, KeyAction, ReviewInput } from '../src/index.ts';
 import type { Readable } from 'node:stream';
@@ -40,6 +40,8 @@ export type Body = Record<string, unknown>;
 export interface Reply { status: number; type: string; body: string | Buffer | Readable; headers?: Record<string, string> }
 /** Extra GET metadata alongside the URL: the page's `Range` header for media streaming. */
 export interface Asked { range?: string }
+/** Transport metadata passed by HTTP hosts (for example, an authenticated paired remote device). */
+export interface RequestContext { remoteClient?: { deviceId: string } }
 type Folder = { id: string; name: string; path: string };
 /** The folder a request works in, plus lazy access to the project's other folders when needed. */
 interface Place { where: Folder; others(): Folder[] }
@@ -49,6 +51,7 @@ const UI_ROOT = path.join(PUBLIC, 'ui');
 const TYPES: Record<string, string> = {
   '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
   '.svg': 'image/svg+xml', '.map': 'application/json; charset=utf-8',
+  '.json': 'application/manifest+json; charset=utf-8', '.png': 'image/png', '.html': 'text/html; charset=utf-8',
 };
 const UI_ASSET_TYPES: Record<string, string> = {
   '.js': TYPES['.js'], '.mjs': TYPES['.mjs'], '.css': TYPES['.css'], '.map': TYPES['.map'],
@@ -108,6 +111,8 @@ STATIC['/final-conversation/later.js'] = ['final-conversation/later.js', TYPES['
 STATIC['/final-conversation/later.css'] = ['final-conversation/later.css', TYPES['.css']];
 STATIC['/final-conversation/compare.js'] = ['final-conversation/compare.js', TYPES['.js']];
 STATIC['/final-conversation/compare.css'] = ['final-conversation/compare.css', TYPES['.css']];
+STATIC['/final-conversation/trace.js'] = ['final-conversation/trace.js', TYPES['.js']];
+STATIC['/final-conversation/trace.css'] = ['final-conversation/trace.css', TYPES['.css']];
 STATIC['/final-conversation/session.css'] = ['final-conversation/session.css', TYPES['.css']];
 STATIC['/final-conversation/chat-style.css'] = ['final-conversation/chat-style.css', TYPES['.css']];
 STATIC['/final-conversation/diagram-frame.html'] = ['final-conversation/diagram-frame.html', 'text/html; charset=utf-8'];
@@ -116,6 +121,12 @@ const DIAGRAM_HEADERS = { 'Content-Security-Policy': "default-src 'none'; script
 STATIC['/final-files/html-preview.html'] = ['final-files/html-preview.html', 'text/html; charset=utf-8'];
 STATIC['/final-files/html-preview.js'] = ['final-files/html-preview.js', TYPES['.js']];
 const HTML_PREVIEW_HEADERS = { 'Content-Security-Policy': "default-src 'self' 'unsafe-inline' 'unsafe-eval' https: http: data: blob:; frame-ancestors 'self'" };
+for (const file of [
+  'manifest.json', 'sw.js', 'pair.js', 'icon-180.png', 'icon-192.png', 'icon-512.png',
+  'final-settings/remote-access.js', 'final-settings/qr.js',
+]) STATIC[`/${file}`] = [file, TYPES[path.extname(file)]];
+const SW_HEADERS = { 'Service-Worker-Allowed': '/', 'Cache-Control': 'no-cache' };
+const BINARY_STATIC_TYPES = new Set(['image/png']);
 
 /**
  * Safely validates a `/ui/*` path for compiled Vite bundle assets (`.js`, `.mjs`, `.css`, `.map`) with strict
@@ -157,8 +168,9 @@ function resolveUiAsset(where: string): { file: string; type: string } | null {
 /** The page's own files, which a browser fetches with no header of the page's (`server/main.ts`, the token). */
 export const isPageFile = (where: string): boolean => Object.hasOwn(STATIC, where) || parseUiAsset(where) !== null;
 // Base Content-Security-Policy. Two replies override it: `style-src` on the main page (per-load nonce) and
-// `frame-ancestors` on PDF responses and their errors rendered inside an iframe.
-const policy = (style: string, ancestors = "'none'") => `default-src 'self'; script-src 'self'; style-src ${style}; connect-src 'self'; img-src 'self' data:; frame-src 'self' https: http:; media-src 'self' blob: data:; object-src 'none'; frame-ancestors ${ancestors}; base-uri 'none'; form-action 'self'`;
+// `frame-ancestors` on PDF responses and their errors rendered inside an iframe. `img-src` takes `blob:` for the page's
+// own object addresses: a chat on another machine shows its images from the bytes it read (`conversation.js` `showBytes`).
+const policy = (style: string, ancestors = "'none'") => `default-src 'self'; script-src 'self'; style-src ${style}; connect-src 'self'; img-src 'self' data: blob:; frame-src 'self' https: http:; media-src 'self' blob: data:; object-src 'none'; frame-ancestors ${ancestors}; base-uri 'none'; form-action 'self'`;
 export const SECURITY_HEADERS: Record<string, string> = {
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer',
@@ -375,16 +387,16 @@ async function fileExists(poly: Engine, url: URL): Promise<Reply> {
   }
 }
 
-// Mutating Git operations (branch switch, pull, sync, abort) require no turn to be running in the target folder:
-// the chat's worktree, or the project folder shared by non-worktree chats.
+// Mutating Git operations (branch switch, pull, sync, abort) require no agent at work in the target folder: a turn, or a
+// sub-agent at work after one (`working`); the chat's worktree, or the project folder shared by non-worktree chats.
 function idleIn(poly: Engine, url: URL): void {
   if (url.searchParams.has('folder')) return poly.reviewIdle(folderOf(poly, url).where);
   const chatId = url.searchParams.get('chatId');
   const chat = chatId ? poly.chat(chatId) : null;
   const running = chat?.worktree
-    ? chat.status === 'running'
-    : poly.chats(chat ? chat.project : url.searchParams.get('projectId') ?? '').some(item => !item.worktree && item.status === 'running');
-  if (running) throw new PolyError('running', 'A turn is running in this folder.');
+    ? poly.working(chat.id)
+    : poly.chats(chat ? chat.project : url.searchParams.get('projectId') ?? '').some(item => !item.worktree && poly.working(item.id));
+  if (running) throw new PolyError('running', 'An agent is working in this folder.');
 }
 const IDLE_ONLY = new Set(['/api/git/branch', '/api/git/pull', '/api/git/abort', '/api/git/continue', '/api/git/update-base']);
 
@@ -1098,23 +1110,41 @@ async function openSnippetsFolder(poly: Engine): Promise<{ dir: string; snippets
   return listSnippets(poly);
 }
 
+function requireLocalAdmin(context?: RequestContext): Reply | null {
+  return context?.remoteClient ? json(403, { error: 'Manage Remote Access from Poly on your Mac.' }) : null;
+}
+
 /** Every GET but the event stream. */
-export async function get(poly: Engine, url: URL, asked: Asked = {}): Promise<Reply> {
+export async function get(poly: Engine, url: URL, asked: Asked = {}, context?: RequestContext): Promise<Reply> {
   if (url.pathname === '/api/schedules') return json(200, poly.schedules());
   const where = url.pathname;
   const query = url.searchParams;
-  if (where === '/') return page();
+  if (where === '/' || where === '/index.html') return page();
+  if (where === '/pair') return page('pair.html');
+  if (where === '/sw.js') {
+    const full = path.join(PUBLIC, 'sw.js');
+    if (!fs.existsSync(full)) return json(404, { error: 'Not found.' });
+    return { status: 200, type: TYPES['.js'], body: fs.readFileSync(full, 'utf8'), headers: SW_HEADERS };
+  }
   if (where === '/final-conversation/diagram-frame.html') return { status: 200, type: STATIC[where][1], body: fs.readFileSync(path.join(PUBLIC, STATIC[where][0]), 'utf8'), headers: DIAGRAM_HEADERS };
   if (where === '/final-files/html-preview.html') return { status: 200, type: STATIC[where][1], body: fs.readFileSync(path.join(PUBLIC, STATIC[where][0]), 'utf8'), headers: HTML_PREVIEW_HEADERS };
   if (Object.hasOwn(STATIC, where)) {
     const [file, type] = STATIC[where];
     const full = path.join(PUBLIC, file);
     if (!fs.existsSync(full)) return json(404, { error: 'Not found.' });
-    return { status: 200, type, body: fs.readFileSync(full, 'utf8') };
+    return { status: 200, type, body: BINARY_STATIC_TYPES.has(type) ? fs.readFileSync(full) : fs.readFileSync(full, 'utf8') };
   }
   const uiAsset = resolveUiAsset(where);
   if (uiAsset) return { status: 200, type: uiAsset.type, body: fs.readFileSync(uiAsset.file, 'utf8') };
   if (where === '/favicon.ico') return { status: 204, type: '', body: '' };
+  if (where === '/api/remote-access/session') {
+    return json(200, poly.remoteAccessSession(context?.remoteClient?.deviceId ?? null));
+  }
+  if (where === '/api/remote-access') {
+    return requireLocalAdmin(context) ?? json(200, await poly.remoteAccessStatus());
+  }
+  if (where === '/api/push/vapid-key') return json(200, poly.pushVapidKey());
+  if (where === '/api/unread') return json(200, { ids: poly.unreadIds() });
   // Merges local projects with live status and chats from connected remote machines (`listReply`).
   if (where === '/api/projects') return listReply(await projectList(poly), query.get('unless'));
   // Public provider catalogue offered in Settings › Agents (`provider-catalogue.ts`); `?connection=<id>` reads a remote
@@ -1363,12 +1393,13 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}): Promise<Re
   if (where === '/api/git/references') return json(200, await routeHandler<(folder: Folder, query: string) => Promise<unknown>>(checksModule, 'listReferences')(folderOf(poly, url).where, query.get('query') || ''));
   const trees = /^\/api\/projects\/([^/]+)\/trees$/.exec(where);
   if (trees) return json(200, await poly.projectTrees(segment(trees[1])));
-  const engineChat = /^\/api\/chats\/([^/]+)\/(checkpoints|sessions|notes|sitrep|subagents\/([^/]+)\/resume-command)$/.exec(where);
+  const engineChat = /^\/api\/chats\/([^/]+)\/(checkpoints|sessions|notes|brief-pins|sitrep|subagents\/([^/]+)\/resume-command)$/.exec(where);
   if (engineChat) {
     const id = segment(engineChat[1]);
     if (engineChat[2] === 'checkpoints') return json(200, poly.checkpoints(id));
     if (engineChat[2] === 'sessions') return json(200, poly.chatSessions(id));
     if (engineChat[2] === 'notes') return json(200, poly.chatNotes(id));
+    if (engineChat[2] === 'brief-pins') return json(200, poly.briefPins(id));
     if (engineChat[2] === 'sitrep') return json(200, await poly.chatSitrep(id));
     return json(200, await poly.subagentResumeCommand(id, segment(engineChat[3])));
   }
@@ -1414,7 +1445,7 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}): Promise<Re
     return remote ? carried(poly, remote, url) : json(200, await poly.compareStatus(group));
   }
   const navigation = /^\/api\/chats\/([^/]+)\/navigation$/.exec(where);
-  if (navigation) return json(200, poly.conversationNavigation(segment(navigation[1]), query.get('window') === '1', query.get('all') === '1'));
+  if (navigation) return json(200, poly.conversationNavigation(segment(navigation[1]), query.get('window') === '1', query.get('all') === '1', query.get('trace') === '1'));
   async function conversationUsage(agent: Agent, options: Parameters<typeof providerUsage>[1]) {
     const answer = await providerUsage(agent, options);
     if (answer.reading) poly.observeConversationUsage(agent, answer.reading);
@@ -1437,8 +1468,63 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}): Promise<Re
   return json(404, { error: 'Not found.' });
 }
 
-export async function post(poly: Engine, url: URL, body: Body): Promise<Reply> {
+export async function post(poly: Engine, url: URL, body: Body, context?: RequestContext): Promise<Reply> {
   const where = url.pathname;
+  if (where === '/api/remote-access/settings') {
+    return requireLocalAdmin(context) ?? json(200, await poly.updateRemoteAccessSettings(
+      pick(body, ['enabled', 'port', 'lan', 'tailscale', 'tunnelHost', 'pushEnabled', 'keepAwake']) as Partial<RemoteAccessSettings>,
+    ));
+  }
+  if (where === '/api/remote-access/tailscale') {
+    return requireLocalAdmin(context) ?? json(200, await poly.setRemoteAccessTailscale(body.on as boolean));
+  }
+  if (where === '/api/remote-access/pair') {
+    return requireLocalAdmin(context) ?? json(200, await poly.createRemoteAccessPairing(body.baseUrl as string | undefined));
+  }
+  if (where === '/api/remote-access/pair/cancel') {
+    return requireLocalAdmin(context) ?? json(200, await poly.cancelRemoteAccessPairing());
+  }
+  if (where === '/api/remote-access/devices/revoke-all') {
+    return requireLocalAdmin(context) ?? json(200, await poly.revokeAllRemoteAccessDevices());
+  }
+  const revokeDevice = /^\/api\/remote-access\/devices\/([^/]+)\/revoke$/.exec(where);
+  if (revokeDevice) {
+    return requireLocalAdmin(context) ?? json(200, await poly.revokeRemoteAccessDevice(segment(revokeDevice[1])));
+  }
+  if (where === '/api/push/subscribe') {
+    return json(200, poly.pushSubscribe(
+      pick(body, ['endpoint', 'keys']) as { endpoint: string; keys: { p256dh: string; auth: string } },
+      context?.remoteClient?.deviceId ?? null,
+    ));
+  }
+  if (where === '/api/push/unsubscribe') {
+    return json(200, poly.pushUnsubscribe(
+      typeof body.endpoint === 'string' ? body.endpoint : undefined,
+      context?.remoteClient?.deviceId ?? null,
+    ));
+  }
+  if (where === '/api/push/test') {
+    return requireLocalAdmin(context) ?? json(200, await poly.pushTest());
+  }
+  if (where === '/api/unread/read') {
+    return json(200, { ids: poly.markUnreadRead(body.chatId as string) });
+  }
+  if (where === '/api/unread/mark') {
+    return json(200, { ids: poly.setUnread(body.chatId as string, body.unread as boolean) });
+  }
+  if (where === '/api/unread/clear') {
+    return json(200, { ids: poly.clearUnread() });
+  }
+  if (where === '/api/presence') {
+    poly.setPresence(
+      body.clientId as string,
+      (body.chatId ?? null) as string | null,
+      body.visible as boolean,
+      body.chatIds as string[] | undefined,
+      context?.remoteClient?.deviceId,
+    );
+    return json(200, { ok: true });
+  }
   if (where === '/api/client-error') {
     const clean = (value: unknown, limit: number) => (typeof value === 'string' ? value.replace(/[\r\n]+/g, ' | ').trim().slice(0, limit) : '');
     const message = clean(body.message, 2000);
@@ -1729,11 +1815,13 @@ export async function post(poly: Engine, url: URL, body: Body): Promise<Reply> {
   if (turnPatch) return json(200, await poly.applyConversationPatch(segment(turnPatch[1]), body.turn as string, body.undo as boolean));
   const remote = /^\/api\/chats\/([^/]+)\/remote-control$/.exec(where);
   if (remote) return json(200, await poly.remoteControl(segment(remote[1]), body.on as boolean));
-  const engineChat = /^\/api\/chats\/([^/]+)\/(brief|notes|rewind|rewind-undo|continue-at-reset)$/.exec(where);
+  const engineChat = /^\/api\/chats\/([^/]+)\/(brief|brief-pins|brief-unpin|notes|rewind|rewind-undo|continue-at-reset)$/.exec(where);
   if (engineChat) {
     const id = segment(engineChat[1]);
     switch (engineChat[2]) {
       case 'brief': return json(200, await poly.editBrief(id, body.agent as Agent, (body.text ?? null) as string | null));
+      case 'brief-pins': return json(201, poly.pinBrief(id, pick(body, ['recordSeq', 'quote', 'role']) as unknown as Parameters<Engine['pinBrief']>[1]));
+      case 'brief-unpin': poly.unpinBrief(id, body.id as string); return json(200, {});
       case 'notes': return json(200, poly.chatNotes(id, body.text as string));
       case 'rewind': return json(200, await poly.rewind(id, pick(body, ['turn', 'code', 'conversation', 'preview']) as Parameters<Engine['rewind']>[1]));
       case 'rewind-undo': await poly.undoRewind(id, body.rewind as string); return json(200, {});

@@ -56,9 +56,13 @@ const SWIFT_PATTERNS = [
 
 // Explicit allowlist of every permitted network or socket call site, keyed by repo-relative POSIX path.
 const ALLOWLIST = {
-  'server/main.ts': {
+  'server/http-server.ts': {
     patterns: ['createServer', 'net-import'],
-    reason: 'Loopback-only (127.0.0.1) backup HTTP server for `npm start`',
+    reason: 'Shared HTTP+SSE server for `npm start` backup (127.0.0.1) and opt-in Remote Access listener',
+  },
+  'src/services/web-push.ts': {
+    patterns: ['https.request', 'net-import'],
+    reason: 'Opt-in content-free encrypted Web Push POSTs to allowlisted browser push services (public IPs only)',
   },
   'server/remote-holder.ts': {
     patterns: ['createServer', 'net-import'],
@@ -95,6 +99,10 @@ const ALLOWLIST = {
   'public/composer.js': {
     patterns: ['fetch('],
     reason: 'Page-to-engine file staging upload (`/api/files/stage`)',
+  },
+  'public/pair.js': {
+    patterns: ['fetch('],
+    reason: 'Remote device pairing claim POST (`/api/remote-access/claim`)',
   },
   'macos/Poly/FinalMac/Updates.swift': {
     patterns: ['SPUStandardUpdaterController'],

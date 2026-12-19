@@ -10,7 +10,7 @@
 // default to Local unless Worktree is explicitly chosen. While a turn runs, Return and Tab steer or queue follow-ups
 // according to Settings' "Follow-up behavior", and ↑ recalls pending follow-ups in Claude chats. Exposes
 // `poly.worktree.mode` and `.options`.
-import { shell } from './core.js';
+import { randomId, shell } from './core.js';
 import { subagentName } from './final-frame/agents.js';
 import { confirmFull, createPicker, effortWord } from './model-picker.js';
 import * as usage from './usage.js';
@@ -686,12 +686,17 @@ export function createComposer(view) {
   // The chat on screen is one whose own selection the box does not hold yet: a chat just switched to, read from its
   // machine; never a chat made from this box's draft, which holds its selection.
   const unsettled = () => Boolean(poly.state.chatId) && selOf !== poly.state.chatId && !(selOf === 'new' && shell.chatSummary(poly.state.chatId)?.empty === true);
-  // Waits until the box holds the chat's own selection: true then, false where another chat comes on screen meanwhile
-  // or the chat cannot be read (the person's words stay in the box).
-  async function selectionReady() {
+  // What the box does waits as for an unread chat while the chat on screen is drawn from what was kept of it and not read
+  // since (`view.unconfirmed`): a message typed goes, queues or steers, and a pick is kept, by the chat as it is, not as it
+  // was when it left the screen. Its chips stay drawn meanwhile. What answers the chat as drawn (Continue, Retry, a reply
+  // to a question) is not held here but where every request on the chat is (`core.js` `heldForRead`).
+  const held = () => unsettled() || Boolean(view.unconfirmed?.());
+  // Waits until the box holds the chat's own selection (`waiting`: `held`, or `unsettled` alone): true then, false where
+  // another chat comes on screen meanwhile or the chat cannot be read (the person's words stay in the box).
+  async function selectionReady(waiting = held) {
     const chatId = poly.state.chatId;
     const until = Date.now() + 15000;
-    while (unsettled()) {
+    while (waiting()) {
       if (poly.state.chatId !== chatId || poly.state.failedChat === chatId) return false;
       if (Date.now() > until) { view.fail('This chat is still loading. Try again in a moment.'); return false; }
       await new Promise(resolve => setTimeout(resolve, 20));
@@ -712,7 +717,7 @@ export function createComposer(view) {
   // A choice applies to the next message and is saved on the chat; a new chat carries it with its first send.
   // A pick made before the chat's own selection is read is not kept: there is nothing of the chat's to lay it over.
   function save() {
-    if (unsettled()) { update(); return Promise.resolve(); }
+    if (held()) { update(); return Promise.resolve(); }
     picked = true;
     picker.remember();
     const chatId = poly.state.chatId;
@@ -730,7 +735,7 @@ export function createComposer(view) {
   // An ACP agent's picks come back with it: those it last had in this chat, else its Settings default's (the engine keeps
   // a chat's own when none are sent, `pick`).
   function selectModel(agent, model) {
-    if (unsettled()) return Promise.resolve();
+    if (held()) return Promise.resolve();
     const switched = agent !== sel.agent;
     const applyDefaults = useSettingsDefaults();
     const defaults = applyDefaults ? settingsDefaultFor(agent) : null;
@@ -764,7 +769,7 @@ export function createComposer(view) {
   // An ACP agent's effort is its own selector's pick (`options`), never `effort`, which takes Poly's effort names alone.
   // With its effort not known yet (its list unread), an ACP agent's value is dropped: `effort` takes Poly's names alone.
   const setEffort = value => {
-    if (unsettled()) return Promise.resolve();
+    if (held()) return Promise.resolve();
     const key = isGenericAcp(sel.agent) ? picker.effortKey(sel.agent, sel.model) : null;
     if (key) return setOption(key, value || null);
     if (isGenericAcp(sel.agent)) return Promise.resolve();
@@ -772,11 +777,11 @@ export function createComposer(view) {
     return save();
   };
   // A pick of null takes the agent's own back ("Default"); the engine drops it from the chat's picks (`pick`).
-  const setOption = (id, value) => { if (unsettled()) return Promise.resolve(); sel.options = { ...(sel.options || {}), [id]: value ?? null }; return save(); };
+  const setOption = (id, value) => { if (held()) return Promise.resolve(); sel.options = { ...(sel.options || {}), [id]: value ?? null }; return save(); };
   // Set a model-supported service tier (or null for CLI default) and toggle plan mode ("Implement this plan?" calls
   // `setPlan(false)` before sending).
-  const setSpeed = value => { if (unsettled()) return Promise.resolve(); sel.speed = value || null; return save(); };
-  const setPlan = value => { if (unsettled()) return Promise.resolve(); sel.plan = Boolean(value); return save(); };
+  const setSpeed = value => { if (held()) return Promise.resolve(); sel.speed = value || null; return save(); };
+  const setPlan = value => { if (held()) return Promise.resolve(); sel.plan = Boolean(value); return save(); };
   // Apply updates to "New chats start with" or newly loaded remote agent lists to an untouched empty chat.
   for (const name of ['settings', 'agents', 'models']) poly.on(name, () => { if (!picked && !unsettled() && !view.chat()?.selection) adopt(); update(); });
 
@@ -863,7 +868,14 @@ export function createComposer(view) {
   action.type = 'submit';
 
   const self = { node, selection, selectionBody, unsettled, locked, off: away, selectModel, setEffort, setOption, setSpeed, setPlan, cliDefaults: agent => cliPermissions(agent), focus: () => focus() };
-  const picker = createPicker(view, self);
+  // Compare from this box (its model menu, `/compare`): this box's own chat, or none for its new chat, whose first agent
+  // is the one picked in this box (`compare.js` `defaultTargetsFor`).
+  const compareFrom = () => {
+    if (poly.state.chatId) return { chatId: poly.state.chatId };
+    selection();
+    return { chatId: null, selection: selectionBody() };
+  };
+  const picker = createPicker(view, self, { compare: () => poly.commands.run('chat.compare', compareFrom()) });
   poly.commands.register('composer.openRecentModels', { title: 'Recent models', key: '⌃⌘M', run: () => picker.recent() });
   poly.commands.register('composer.openProjectPicker', { title: 'Choose chat project', key: '⌥⇧⌘O', run: () => projectChoosable() ? openProjects() : false });
   for (const [id, title, direction] of [['increaseReasoningEffort', 'Increase reasoning effort', 1], ['decreaseReasoningEffort', 'Decrease reasoning effort', -1], ['cycleReasoningEffort', 'Cycle reasoning effort', 0]]) {
@@ -2173,7 +2185,7 @@ export function createComposer(view) {
     // Offered for ACP chats too: Fork chat's dialog lets the user pick the target agent, copying history and preparing a
     // switch brief when forking across agents (`src/engine.ts` `forkChat`).
     add('fork', 'Fork this conversation', () => poly.commands.run('chat.fork'), !made || stuck);
-    list.push({ name: 'compare', description: 'Compare 2–3 agents side by side', hint: '[prompt]', aliases: [], app: true, takesWords: true, disabled: !poly.state.project || away(), run: words => poly.commands.run('chat.compare', { prompt: words }) });
+    list.push({ name: 'compare', description: 'Compare 2–3 agents side by side', hint: '[prompt]', aliases: [], app: true, takesWords: true, disabled: !poly.state.project || away(), run: words => poly.commands.run('chat.compare', { ...compareFrom(), prompt: words }) });
     return [...list, ...frameSideCommands()];
   }
   // `/side`: offered in every chat (explaining why when unavailable via `conversation.js` `openSideChat`). With multiple
@@ -2443,7 +2455,7 @@ export function createComposer(view) {
   }
   const listNames = names => (names.length < 3 ? names.join(' and ') : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`);
   async function sendBroadcast() {
-    if (unsettled() && !(await selectionReady())) return;
+    if (held() && !(await selectionReady())) return;
     const startKey = chatKeyOf();
     if (!startKey || pendingByChat.has(startKey) || off() || noAgent() || missing()) return;
     const text = composedText().trim();
@@ -2471,10 +2483,13 @@ export function createComposer(view) {
       if (chatKeyOf() === startKey) focus();
     }
   }
-  // Return, the round button and Tab: broadcast when Compare broadcast applies, else to the queue or `send`.
-  const submit = (queueing = returnQueues(), { broadcastOverride = null } = {}) => {
+  // Return, the round button and Tab: broadcast when Compare broadcast applies, else to the queue or `send`. `queueing`
+  // decides as the message goes: a chat drawn from what was kept of it goes once read (`held`), queued only where it
+  // still runs then.
+  const submit = (queueing = returnQueues, { broadcastOverride = null } = {}) => {
+    if (view.unconfirmed?.()) return selectionReady().then(ready => (ready ? submit(queueing, { broadcastOverride }) : undefined));
     if (shouldBroadcast(broadcastOverride)) return sendBroadcast();
-    return queueing ? queue() : send();
+    return queueing() ? queue() : send();
   };
   input.addEventListener('input', () => { edited(); updateMention(); });
   input.addEventListener('blur', boxBlur);
@@ -2735,12 +2750,12 @@ export function createComposer(view) {
         if (!off() && !currentPending() && !noAgent()) {
           const imageless = !unsettled() && attachments.some(item => typeof item.text !== 'string') ? imagelessName(sel.agent) : null;
           if (imageless) { poly.ui.toast(`${imageless} doesn’t take images`, { error: true }); return; }
-          submit(returnQueues(), { broadcastOverride: false });
+          submit(returnQueues, { broadcastOverride: false });
         }
       } else if (!localReason) {
-        if (!off() && !currentPending() && !noAgent()) submit(returnQueues(), { broadcastOverride: true });
+        if (!off() && !currentPending() && !noAgent()) submit(returnQueues, { broadcastOverride: true });
       } else if (!action.disabled) {
-        submit(returnQueues(), { broadcastOverride: false });
+        submit(returnQueues, { broadcastOverride: false });
       }
       return;
     }
@@ -2751,7 +2766,7 @@ export function createComposer(view) {
     }
     // Tab, with no @ or / list open; ⇧← in an empty box takes the last queued follow-up back into it, as Codex's own
     // screen does (`pending_input_preview.rs:46`, `chatwidget/input_restore.rs:300`).
-    if (event.key === 'Tab' && plain && !mention.open && canTab()) { event.preventDefault(); submit(!returnQueues(), { broadcastOverride: false }); return; }
+    if (event.key === 'Tab' && plain && !mention.open && canTab()) { event.preventDefault(); submit(() => canTab() && !returnQueues(), { broadcastOverride: false }); return; }
     if (event.key === 'Tab' && event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey && !mention.open && cycleMode()) { event.preventDefault(); return; }
     if (event.key === 'ArrowLeft' && event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey && !input.value && followUps().some(item => !item.from)) {
       event.preventDefault();
@@ -2816,8 +2831,10 @@ export function createComposer(view) {
   // `POST …/edit` (`EditInput`); retries (`conversation.js` `retry`) reuse engine-saved `images` and `imageNames`.
   async function send({ continuing = false, offer = null, text: given = null, images: again = null, imageNames: againNames = null, selection: chosen = null, background = false, plan = undefined, clearContext = false } = {}) {
     // A message right after another chat comes on screen goes once that chat's own agent, model, effort and permissions
-    // are read, never with the new chat's defaults the box held meanwhile.
-    if (unsettled() && !(await selectionReady())) return;
+    // are read, never with the new chat's defaults the box held meanwhile; one typed, once a chat drawn from what was kept
+    // of it is read (`held`).
+    const waiting = given === null && !continuing ? held : unsettled;
+    if (waiting() && !(await selectionReady(waiting))) return;
     const project = poly.state.project;
     const startChatId = poly.state.chatId;
     const startKey = chatKeyOf(startChatId, project?.id);
@@ -2853,7 +2870,7 @@ export function createComposer(view) {
     const sending = fromBox ? attachments.slice() : [];
     const fingerprintBody = { ...body };
     const fingerprint = JSON.stringify([project.id, startChatId, fingerprintBody, sending.map(item => item.text ?? item.path ?? item.url)]);
-    const requestId = retry?.key === fingerprint ? retry.id : crypto.randomUUID();
+    const requestId = retry?.key === fingerprint ? retry.id : randomId();
     retry = { key: fingerprint, id: requestId };
     const name = view.agentName(offer || (busyTurn ? chat.turn.agent : body.agent));
     const after = poly.state.records?.at(-1)?.seq ?? 0;
@@ -3015,6 +3032,8 @@ export function createComposer(view) {
     } catch (error) {
       if (settled) return;
       if (error?.code === 'cancelled') { await dropped(); return; }
+      // The chat read otherwise than drawn when this was asked (`core.js` `heldForRead`): not sent, nor offered again.
+      if (error?.code === 'changed') { await dropped(); poly.ui.toast(error.message); return; }
       settled = true;
       pendingEntry.cancel = null;
       const uncertain = error?.code === 'uncertain';
@@ -3063,6 +3082,8 @@ export function createComposer(view) {
     if (canCancelSend()) { currentPending().cancel(); return; }
     const chat = view.chat();
     const stopKey = chatKeyOf();
+    // A turn drawn as running from what was kept of the chat is stopped once its read finds it still running (`core.js`
+    // `heldForRead`).
     if (chat?.status !== 'running' || !stopKey || pendingByChat.has(stopKey)) return;
     const entry = { kind: 'stop' };
     pendingByChat.set(stopKey, entry);
@@ -3452,7 +3473,7 @@ export function createComposer(view) {
   // below them. Remains usable while a turn runs: the engine applies live mode changes when supported by the CLI, or on
   // the next turn.
   function openPermissions() {
-    if (locked() || away() || unsettled()) return;
+    if (locked() || away() || held()) return;
     // An ACP agent's mode in the permissions control's place (`acpMode`): each mode it offers, the one it runs checked
     // (with none picked, the one it starts with), a divider, then Full access. Its modes that run without asking
     // (`AgentInfo.fullModes`) are Full access in its own words, asked once as it is (`confirmFull`). A Read only or
@@ -3491,7 +3512,7 @@ export function createComposer(view) {
   }
   // Read only carried into an ACP agent whose modes are its own (`acpCarried`), turned off from its chip or menu.
   function setReadOnly(on) {
-    if (locked() || away() || unsettled()) return;
+    if (locked() || away() || held()) return;
     sel.access = on ? 'read' : 'edit';
     save();
   }
@@ -3504,7 +3525,7 @@ export function createComposer(view) {
   // Antigravity's Default → Accept edits → Auto → Plan (→ Full access once turned on here); Codex toggles its Plan while
   // idle, as its collaboration mode cycles; any other ACP agent its own modes (Pi its effort).
   function cycleMode() {
-    if (unsettled()) return false;
+    if (held()) return false;
     // An agent whose own app's ⇧Tab cycles its effort (Pi, `AgentInfo.cycle`): its effort, from the level it runs.
     if (view.agents().find(item => item.id === sel.agent)?.cycle === 'thought_level') {
       const said = currentPending() || away() || noAgent() ? null : picker.cycleEffort();
@@ -3597,7 +3618,7 @@ export function createComposer(view) {
   // Full access on or off for an agent whose Full access is its launch setting (`launchFull`): on, Read only and Plan
   // off, and a pick of its own read-only or plan mode given back to its default.
   function setLaunchFull(own, on) {
-    if (locked() || away() || unsettled()) return;
+    if (locked() || away() || held()) return;
     if (!on) { sel.approval = 'cli'; save(); return; }
     Object.assign(sel, { access: 'edit', plan: false, approval: 'full' });
     if (launchBarred()) setOption(own.selector.id, null);
@@ -3834,7 +3855,7 @@ export function createComposer(view) {
       action.disabled = currentPending().cancelling;
     } else if (stopping) {
       action.title = pKind === 'stop' ? 'Stopping…' : stopWords();
-      action.disabled = Boolean(pKind);
+      action.disabled = Boolean(pKind) || Boolean(view.unconfirmed?.());
     } else if (effectiveBroadcast) {
       const command = sendKey() === 'cmd' || (sendKey() === 'cmd-multiline' && multiline());
       const gone = missing();
@@ -3865,7 +3886,7 @@ export function createComposer(view) {
     if (!stopButton.hidden) {
       stopButton.title = pKind === 'stop' ? 'Stopping…' : stopWords();
       stopButton.setAttribute('aria-label', stopButton.title);
-      stopButton.disabled = Boolean(pKind);
+      stopButton.disabled = Boolean(pKind) || Boolean(view.unconfirmed?.());
     }
     broadcast?.onStateChange?.({ localOnly: Boolean(localReason), localReason, hasImages, editing: editing !== null });
   }

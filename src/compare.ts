@@ -19,13 +19,11 @@ import {
   IMAGE_NAME, IMAGE_TYPES, invalid, isDirectory, type ChatEntry, type Meta, type Of, type SendAnswer,
 } from './services/engine-types.ts';
 import { derive, shown, withdrawnOf, type Derived } from './services/log-derive.ts';
+import { copyForkRecords } from './services/chat-branch-service.ts';
 import type { SettingsService } from './services/settings-service.ts';
 
 const MAX_TARGETS = 3;
 const MIN_TARGETS = 2;
-const SKIP_FORK_RECORD_TYPES = new Set([
-  'chat', 'meta', 'checkout', 'session', 'remote-fork', 'rewind', 'selection', 'restore', 'rewind-undo', 'note-edit',
-]);
 
 export interface CompareHost {
   entries: Map<string, ChatEntry>;
@@ -284,11 +282,7 @@ export class CompareService {
             copied.add(file);
           }
         }
-        for (const record of records) {
-          if (SKIP_FORK_RECORD_TYPES.has(record.type)) continue;
-          const { seq: _seq, at: _at, ...body } = record;
-          this.host.append(entry, body);
-        }
+        copyForkRecords(entry, records, all, end.seq, (target, body) => this.host.append(target, body));
         this.host.append(entry, { type: 'selection', ...this.host.pick(derive(records), { agent }) });
         this.host.setMeta(entry, {
           title: { text: this.host.title(source).slice(0, 200), by: 'owner' },

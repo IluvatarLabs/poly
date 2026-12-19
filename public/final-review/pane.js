@@ -152,7 +152,8 @@ export function review(poly, kit) {
     // Feeds Files tree colouring, sidebar chat diff counts, and the Changes tab badge count.
     kit.emit('git', { folder: scope.folder, repo: repoOf(kept.result) });
     if (scope.folder === home.scope()?.folder) drawBadge();
-    shell.emit('review', { chat: scope.param[0] === 'chatId' ? scope.param[1] : null });
+    // With what it read, so the status bar need not read the same folder's Git again (`status-bar.js`).
+    shell.emit('review', { chat: scope.param[0] === 'chatId' ? scope.param[1] : null, folder: scope.folder, repo: kept.error ? null : repoOf(kept.result) });
   }
   // Update the Changes tab badge count from the active chat's own reading (blank until read, never stale from another
   // chat).

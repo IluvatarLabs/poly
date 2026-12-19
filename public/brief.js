@@ -155,6 +155,49 @@ export function createBrief(view) {
       if (notes.draft === undefined) draw();
     } catch { /* the field stays empty; a save says why it failed */ }
   }
+  // The pins made in Trace View, listed while any stand, Trace View on or off (they go with the next note); none, none.
+  function pinsPart(chatId) {
+    const pins = Array.isArray(view.chat()?.briefPins) ? view.chat().briefPins : Array.isArray(preview?.pins) ? preview.pins : [];
+    if (!pins.length) return null;
+    const part = make('section', 'brief-pins');
+    const head = make('div', 'brief-meta');
+    const title = make('h4', 'brief-subheading', 'Pinned for switch');
+    const count = make('span', 'brief-pins-count', `${pins.length} / 24`);
+    count.title = 'Up to 2 KB per excerpt. Generated switch notes include up to 16 KB of pinned context.';
+    head.append(title, count);
+    const list = make('ul', 'brief-pins-list');
+    const roleLabel = { user: 'You', assistant: 'Reply', step: 'Step' };
+    for (const pin of pins) {
+      const row = make('li', 'brief-pin-item');
+      const jump = button('brief-pin-body', '', () => {
+        if (typeof view.revealMessage === 'function') view.revealMessage(chatId, pin.recordSeq, pin.quote.slice(0, 60));
+      });
+      jump.title = `Jump to this excerpt in the chat\n\n${pin.quote}`;
+      const badge = make('span', 'brief-pin-badge', roleLabel[pin.role] || 'Excerpt');
+      const quote = make('span', 'brief-pin-quote', pin.quote.replace(/\s+/g, ' ').trim());
+      jump.append(badge, quote);
+      const remove = button('icon-btn brief-pin-remove', '', async () => {
+        remove.disabled = true;
+        try {
+          await poly.post(view.chatPath(chatId, 'brief-unpin'), { id: pin.id });
+          view.announce('Unpinned from switch brief');
+          load();
+        } catch (error) {
+          remove.disabled = false;
+          if (view.fail) view.fail(error);
+          else poly.ui.toast(error.message, { error: true });
+        }
+      });
+      remove.title = 'Unpin from switch brief';
+      remove.setAttribute('aria-label', 'Unpin from switch brief');
+      remove.append(poly.ui.icon('close'));
+      row.append(jump);
+      if (!view.chat()?.archived) row.append(remove);
+      list.append(row);
+    }
+    part.append(head, list);
+    return part;
+  }
   function notesPart(chatId) {
     const part = make('section', 'brief-notes');
     const title = make('h4', 'brief-subheading', 'Your notes');
@@ -218,7 +261,8 @@ export function createBrief(view) {
     if (element.contains(document.activeElement) && document.activeElement.matches('textarea')) { key = null; return; }
     const head = heading('Next message to', agent);
     const chatId = poly.state.chatId;
-    const mine = chatId ? [notesPart(chatId)] : [];
+    const pinned = chatId ? pinsPart(chatId) : null;
+    const mine = chatId ? [...(pinned ? [pinned] : []), notesPart(chatId)] : [];
     if (chatId) readNotes(chatId);
     // A message sent while its agent's turn runs goes into that turn (a steer, or the queue after it): no note goes.
     const chat = view.chat();
@@ -234,7 +278,9 @@ export function createBrief(view) {
   }
   // Fetch only while the tab is visible, since previewing a brief inspects Git: refresh when brought to front, when a
   // turn starts or ends, when switching chats, or when selecting another agent while visible.
-  const keyNow = () => `${poly.state.chatId}:${view.chat()?.last?.turn || ''}:${view.chat()?.status || ''}:${view.composer.selection().agent}`;
+  // A pin's change changes the note (`<pinned-context>`): read again then. A chat without pins keys as before Trace View.
+  const pinKey = () => (view.chat()?.briefPins || []).map(pin => `:${pin.id}`).join('');
+  const keyNow = () => `${poly.state.chatId}:${view.chat()?.last?.turn || ''}:${view.chat()?.status || ''}:${view.composer.selection().agent}${pinKey()}`;
   // A chat with no messages yet sends no brief, even if the chat record already exists (e.g. created by a terminal).
   const started = () => Boolean(poly.state.chatId) && (Boolean(view.chat()?.last) || view.chat()?.status === 'running'
     || (poly.state.records || []).some(record => record.type === 'turn'));
@@ -287,9 +333,10 @@ export function createBrief(view) {
     draw();
   }
   function route() { turnShown = null; preview = null; key = null; }
-  // Opens the Brief tab on the next note (the status bar's context item, `status-bar.js` `openBrief`).
+  // Opens the Brief tab on the next note (the status bar's context item, `status-bar.js` `openBrief`; Trace View's pins),
+  // read again even where the tab already shows an earlier switch's note (`showTurn` keyed it as current).
   Object.assign(poly.brief, {
-    open() { turnShown = null; poly.panels.right.open('brief'); },
+    open() { turnShown = null; key = null; poly.panels.right.open('brief'); update(); },
   });
   return { update, route, showTurn };
 }
@@ -365,7 +412,7 @@ function writeNote(items) {
   return `${out}${NOTE_TAIL}`;
 }
 // Each part by what it holds, in words; a part this page does not know by its tag, its dashes read as spaces.
-const TITLES = { 'owner-notes': 'Your notes', conversation: 'The conversation', 'work-done': 'Work done', 'unfinished-task': 'The unfinished task',
+const TITLES = { 'owner-notes': 'Your notes', 'pinned-context': 'Pinned for switch', conversation: 'The conversation', 'work-done': 'Work done', 'unfinished-task': 'The unfinished task',
   'files-the-request-names': 'Files the request names', 'workspace-now': 'The folder now', 'full-record': 'The whole record' };
 function partTitle(item) {
   const title = TITLES[item.name] || item.name.replace(/-/g, ' ').replace(/^./, letter => letter.toUpperCase());

@@ -67,11 +67,13 @@ function fileSize(filePath: string): number {
   try { return fs.statSync(filePath).size; } catch { return 0; }
 }
 
+/** What the holder wrote to its log since it was `fromOffset` long; all of it where the holder has since capped it (`capLog`). */
 function readNewLogTail(logPath: string, fromOffset: number): string {
   try {
     const size = fs.statSync(logPath).size;
-    if (size <= fromOffset) return '';
-    const start = Math.max(fromOffset, size - 16_384);
+    const from = size < fromOffset ? 0 : fromOffset;
+    if (size <= from) return '';
+    const start = Math.max(from, size - 16_384);
     const fd = fs.openSync(logPath, 'r');
     try {
       const buf = Buffer.alloc(size - start);

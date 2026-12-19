@@ -9,26 +9,122 @@ import { review } from './review.js';
 import { checks } from './checks.js';
 import { portsPanel } from './ports.js';
 import { mountCompare } from './final-conversation/compare.js';
+import { shell } from './core.js';
 
-// Capture-phase Ctrl+=/Ctrl++/Ctrl+-/Ctrl+0 listener installed once for the window so in-document zoom works even
-// inside CodeMirror/inputs without double-firing across side-by-side chat tabs, while leaving terminals untouched.
-let zoomKeyBound = false;
-const ZOOM_KEYS = {
-  Equal: 'doc.zoom-in',
-  NumpadAdd: 'doc.zoom-in',
-  Minus: 'doc.zoom-out',
-  NumpadSubtract: 'doc.zoom-out',
-  Digit0: 'doc.zoom-reset',
-  Numpad0: 'doc.zoom-reset',
+// ---- Zoom of the tab in focus (⌘+ or ⌘= / ⌘- / ⌘0) ------------------------------------------------------------------
+// ⌘+ (⌘=) / ⌘- / ⌘0, matched by the character typed (`keys.js` `TYPED_ZOOM`), zoom the tab in front of the pane in focus,
+// else of the pane last in focus (`poly.tabs.active`): a chat's reading text and the code in its messages (`chatZoom`),
+// an agent's conversation's the same way, a terminal's font (`terminals.js` `zoom`), a document's or a browser tab's own
+// zoom, and a diff's, an output's or the computer-use viewer's whole content (`BODY_ZOOM`). With no tab to take them (a
+// dialog or Settings open over the panes, no tab shown) they zoom the window, as they did before tabs had a zoom: in the
+// app its page zoom (`zoomWindow`, `Bridge.zoom`, also View › Zoom Window In, ⌥⌘=), in a browser the browser's own.
+// Every level but a document's and a browser tab's is kept per tab across reloads and launches, as a browser tab keeps
+// its own (`browser.js` `save`): `tab-zoom`, `{ 'chat:<chat id>' | <tab id>: percent | [percent, owner chat id] }`, none
+// at 100 %, read once and kept here (`levels`), each change written through; a tab's level goes when the tab closes for
+// good (`tab-closed`), and every level of a chat, its tabs' with it, when the chat is deleted (`chat-deleted`). The
+// documents' steps and limits (`final-files/pane.js`): 10 % from 50 % to 300 %.
+const TAB_ZOOM = 'tab-zoom';
+let levels = null;
+const savedLevels = store => {
+  const saved = store.get(TAB_ZOOM, null);
+  const map = new Map();
+  if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return map;
+  for (const [key, value] of Object.entries(saved)) {
+    const [pct, chat] = Array.isArray(value) ? value : [value, null];
+    const whole = Math.round(Number(pct));
+    if (Number.isFinite(whole)) map.set(key, { pct: Math.min(300, Math.max(50, whole)), chat: typeof chat === 'string' ? chat : null });
+  }
+  return map;
 };
+// Another window of the page (the browser backup) changed them: read again at the next use.
+addEventListener('storage', event => { if (event.key === null || event.key?.endsWith(`:${TAB_ZOOM}`)) levels = null; });
+const tabZoom = {
+  of(poly, key) {
+    levels ||= savedLevels(poly.store);
+    return levels.get(key)?.pct ?? 100;
+  },
+  // Keeps `key` at `pct` (`chat`: the chat whose tab it is, where its id does not name it; none for a tab of no one chat),
+  // tells the status bar (`status-bar.js` `drawZoom`), and answers `pct`. Written over what is stored now, so another
+  // window's are kept.
+  set(poly, key, pct, chat = null) {
+    levels = savedLevels(poly.store);
+    if (pct === 100) levels.delete(key); else levels.set(key, { pct, chat });
+    poly.store.set(TAB_ZOOM, levels.size ? Object.fromEntries([...levels].map(([name, level]) => [name, level.chat ? [level.pct, level.chat] : level.pct])) : undefined);
+    shell.emit('tab-zoom', { key, pct });
+    return pct;
+  },
+  // Every level of the chat `id`: its own, and its tabs' (by their owner, or an id naming it: `side:<chat>:…`).
+  forget(poly, id) {
+    levels ||= savedLevels(poly.store);
+    for (const [key, level] of [...levels]) if (level.chat === id || key.split(/[:|]/).includes(id)) tabZoom.set(poly, key, 100);
+  },
+  next: (pct, step) => (step === 0 ? 100 : Math.min(300, Math.max(50, pct + 10 * Math.sign(step)))),
+};
+// The tabs zoomed on their body (`poly.tabs.body`), by the class that says how (`styles.css`): an agent's conversation (a
+// side chat, a History session, a sub-agent) as a chat is, its reading text; a diff, an output (a command's, a check's
+// log, Projects) and the computer-use viewer whole, as the window's zoom drew them, their rows, gutters and line heights
+// being set in pixels (and the viewer's text: `ui/src/index.css`).
+const BODY_ZOOM = { agent: 'tab-zoomed', diff: 'tab-scaled', output: 'tab-scaled', cua: 'tab-scaled' };
+// Shows `pct` on `body` by `--tab-zoom` and the class `how`. `keep`: the reader's place is put back as when the tab moves
+// to a pane of another width (`tab-moved`, `conversation.js` `placeAsLeft`, `side.js` `sessionLog`): the message at the
+// top and its line of text where they were, or the end.
+function showZoom(body, pct, how, { keep = false } = {}) {
+  const value = pct === 100 ? '' : String(pct / 100);
+  if (body.style.getPropertyValue('--tab-zoom') === value) return;
+  if (value) body.style.setProperty('--tab-zoom', value); else body.style.removeProperty('--tab-zoom');
+  body.classList.toggle(how, Boolean(value));
+  if (keep) for (const keeper of body.querySelectorAll('[data-keeps-place]')) keeper.dispatchEvent(new Event('tab-moved'));
+}
+// Each chat tab's zoom (`mount`), and each chat's terminals' (`terminals.js`), across the chats on screen.
+const chatZooms = new Set();
+const terminalZooms = new Set();
+const dialogOpen = () => [...document.body.children].some(node => node.localName === 'dialog' && node.open);
+// The tab the keys zoom: shown, in front of the pane in focus or last in focus; none with a dialog open, or where the tab
+// cannot be reached (Settings over the panes makes them `inert`, `final-settings/pages.js` `open`).
+function zoomedTab(poly) {
+  if (dialogOpen()) return null;
+  const id = poly.tabs.active();
+  const tab = id ? poly.tabs.list().find(each => each.id === id && each.shown) || null : null;
+  return tab && !poly.tabs.body?.(tab.id)?.closest('[inert]') ? tab : null;
+}
+// The app's window zoomed a step, as its View › Zoom Window In does (`Bridge.zoom`, through `macAction` `zoom`); false in
+// a browser, whose own zoom then takes the key.
+function zoomWindow(step) {
+  const mac = window.webkit?.messageHandlers?.mac;
+  if (!mac) return false;
+  mac.postMessage({ action: 'zoom', step }).catch(shell.fail);
+  return true;
+}
+// Once for the page: each tab zoomed on its body shows its kept level as it comes (opened, brought back after a reload or
+// with its chat); a tab closed for good takes its level with it (`core.js` `closeTab`, `tab-closed`), and a deleted chat
+// its own and its tabs' (`projects.js` `deleteOne`).
+let bodyZoomsBound = false;
+function bindBodyZooms(poly) {
+  if (bodyZoomsBound) return;
+  bodyZoomsBound = true;
+  poly.on('layout', () => {
+    for (const tab of poly.tabs.list()) {
+      const body = BODY_ZOOM[tab.kind] ? poly.tabs.body?.(tab.id) : null;
+      if (body) showZoom(body, tabZoom.of(poly, tab.id), BODY_ZOOM[tab.kind]);
+    }
+  });
+  poly.on('tab-closed', event => { if (event?.id && tabZoom.of(poly, event.id) !== 100) tabZoom.set(poly, event.id, 100); });
+  poly.on('chat-deleted', event => { if (event?.id) tabZoom.forget(poly, event.id); });
+}
+const chatZoomIn = tab => [...chatZooms].find(chat => chat.shownIn(tab.pane)) || null;
+
+// Capture-phase ⌃= / ⌃+ / ⌃- / ⌃0 listener installed once for the window so in-document zoom works even inside
+// CodeMirror/inputs without double-firing across side-by-side chat tabs, while leaving terminals untouched. The keys are
+// known by the character typed, as ⌘'s are (`shell.zoomStep`): ⌃+ on a Swedish or German layout zooms in, never out.
+let zoomKeyBound = false;
+const ZOOM_KEYS = { 1: 'doc.zoom-in', [-1]: 'doc.zoom-out', 0: 'doc.zoom-reset' };
 function bindDocZoomKeys(poly) {
   if (zoomKeyBound) return;
   zoomKeyBound = true;
   document.addEventListener('keydown', event => {
     if (event.defaultPrevented || event.isComposing) return;
     if (!event.ctrlKey || event.metaKey || event.altKey) return;
-    if (event.shiftKey && event.code !== 'Equal' && event.code !== 'NumpadAdd') return;
-    const id = ZOOM_KEYS[event.code];
+    const id = ZOOM_KEYS[shell.zoomStep(event)];
     if (!id) return;
     if (event.target?.closest?.('.wb-term, .xterm, [data-kind="terminal"]')) return;
     for (const n of document.body.children) if (n.localName === 'dialog' && n.open) return;
@@ -157,12 +253,90 @@ export function mount(poly) {
     if (tree.zoomDoc(step)) return true;
     if (zoomCustomTarget(poly, step)) return true;
     if (poly.browser?.zoom?.(step)) return true;
-    return false;
+    // No document, image or browser tab on screen to take them: zoom the active chat or agent tab instead of the window.
+    return frontTab?.kind === 'chat' || frontTab?.kind === 'agent' ? zoomTab(step) : false;
   }
   poly.commands.register('doc.zoom-in', { title: 'Zoom Document In', key: '⌃=, ⌃⇧=', run: () => zoomActiveDoc(1) });
   poly.commands.register('doc.zoom-out', { title: 'Zoom Document Out', key: '⌃-', run: () => zoomActiveDoc(-1) });
   poly.commands.register('doc.zoom-reset', { title: 'Reset Document Zoom', key: '⌃0', run: () => zoomActiveDoc(0) });
   bindDocZoomKeys(poly);
+
+  // This chat tab's zoom: Appearance's Chat font size, and the code in its messages, times the tab's level (`styles.css`
+  // `.tab-zoomed`), the composer's text with them; the window's chrome and the tab's other rows keep their size. A new
+  // chat's level is its tab's until the chat is made (`ensureChat`, no `route`), then the chat's; another chat in the tab
+  // (`route`) shows its own.
+  const column = poly.column;
+  const chatKey = () => (poly.state.chatId ? `chat:${poly.state.chatId}` : null);
+  let shownKey = chatKey();
+  let shownPct = shownKey ? tabZoom.of(poly, shownKey) : 100;
+  const chatPct = () => {
+    const key = chatKey();
+    if (key !== shownKey) {
+      // Taken as this chat's before it is kept: keeping it tells the status bar, which asks here again.
+      const made = !shownKey && key && shownPct !== 100;
+      shownKey = key;
+      if (made) tabZoom.set(poly, key, shownPct);
+    }
+    shownPct = key ? tabZoom.of(poly, key) : shownPct;
+    return shownPct;
+  };
+  const showChatZoom = ({ keep = false } = {}) => { if (column) showZoom(column, shownPct, 'tab-zoomed', { keep }); };
+  if (column) {
+    chatZooms.add({
+      shownIn: pane => !column.classList.contains('behind') && column.closest('.pane')?.dataset.pane === String(pane),
+      pct: chatPct,
+      zoom(step) {
+        const pct = tabZoom.next(chatPct(), step);
+        if (shownKey) tabZoom.set(poly, shownKey, pct);
+        else shell.emit('tab-zoom', { key: null, pct });
+        shownPct = pct;
+        showChatZoom({ keep: true });
+        return true;
+      },
+    });
+    // Before the conversation draws the chat now in the tab (mounted after the workbench), so that it opens at its zoom.
+    poly.on('route', () => {
+      shownKey = chatKey();
+      shownPct = shownKey ? tabZoom.of(poly, shownKey) : 100;
+      showChatZoom();
+    });
+    poly.on('chat', () => { if (chatKey() !== shownKey) { chatPct(); showChatZoom(); } });
+    showChatZoom();
+  }
+  terminalZooms.add(shells.zoom);
+  bindBodyZooms(poly.root || poly);
+  function zoomTab(step) {
+    const tab = zoomedTab(poly);
+    if (!tab) return false;
+    if (tab.kind === 'chat') return Boolean(chatZoomIn(tab)?.zoom(step));
+    if (tab.kind === 'terminal') return [...terminalZooms].some(zoom => zoom(tab.id, step));
+    if (tab.kind === 'file') return Boolean(zoomCustomTarget(poly, step, { tabId: tab.id }) || tree.zoomDoc(step, { tabId: tab.id }));
+    if (tab.kind === 'browser') return Boolean(poly.browser?.zoom?.(step));
+    const body = BODY_ZOOM[tab.kind] ? poly.tabs.body?.(tab.id) : null;
+    if (!body) return false;
+    // Kept with the chat whose tab it is, which takes it when deleted: one of its sub-agents' or commands' (`item:<task>`,
+    // `background.js`); a tab whose id names its chat (a side chat's, its diffs', its checks') is known by that, and one
+    // of no one chat (Projects, the computer-use viewer, a project's diff or check) is kept for every chat.
+    const owner = tab.id.startsWith('item:') ? poly.state.chatId : null;
+    showZoom(body, tabZoom.set(poly, tab.id, tabZoom.next(tabZoom.of(poly, tab.id), step), owner), BODY_ZOOM[tab.kind], { keep: true });
+    return true;
+  }
+  // ⌘+ is the key shown (the menu bar's, Safari's); ⌘= types no + on a US layout and zooms in too, as every typed = or +
+  // does (`keys.js` `TYPED_ZOOM`). No tab to take them: the window (`zoomWindow`).
+  poly.commands.register('tab.zoom-in', { title: 'Zoom In', key: '⌘+, ⌘=', run: () => zoomTab(1) || zoomWindow(1) });
+  poly.commands.register('tab.zoom-out', { title: 'Zoom Out', key: '⌘-', run: () => zoomTab(-1) || zoomWindow(-1) });
+  poly.commands.register('tab.zoom-reset', { title: 'Actual Size', key: '⌘0', run: () => zoomTab(0) || zoomWindow(0) });
+  // The status bar's zoom (`status-bar.js` `drawZoom`): the level of the tab the keys zoom, where it is kept here (not a
+  // document's or a browser tab's, which show their own), and its reset.
+  (poly.root || poly).tabZoom ||= {
+    level() {
+      const tab = zoomedTab(poly.root || poly);
+      if (tab?.kind === 'chat') { const chat = chatZoomIn(tab); return chat ? { kind: 'chat', pct: chat.pct() } : null; }
+      if (tab?.kind === 'terminal' || BODY_ZOOM[tab?.kind]) return { kind: tab.kind, pct: tabZoom.of(poly, tab.id) };
+      return null;
+    },
+    reset: () => (poly.root || poly).commands.run('tab.zoom-reset'),
+  };
 
   // What the page's events mean here: another chat on screen; files on disk that a step of the chat changed; the end
   // of a turn; the window coming to the front. Review and the file tabs refresh only on these events.
@@ -225,6 +399,12 @@ function toolkit(poly) {
   const kit = {
     make, icon, button, iconButton, base,
     openFile: null,
+    // A tab's kept zoom (`tabZoom`, above): a terminal's level by its tab's id.
+    tabZoom: {
+      of: key => tabZoom.of(poly, key),
+      set: (key, pct, chat = null) => tabZoom.set(poly, key, pct, chat),
+      next: tabZoom.next,
+    },
     on(type, fn) {
       if (!listeners.has(type)) listeners.set(type, new Set());
       listeners.get(type).add(fn);

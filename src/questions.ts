@@ -457,10 +457,14 @@ export function elicitationQuestions(params: ElicitationParams): { questions: un
   if (fields?.length === 0) return confirm('Continue', 'Cancel', {});
   if (!fields || fields.some(([, schema]) => !['string', 'number', 'integer', 'boolean', 'array'].includes(schema.type || '')
     || (schema.type === 'array' && !schema.items?.enum && !schema.items?.anyOf && !schema.items?.oneOf))) return null;
-  const ready: Question[] = fields.map(([name, schema]) => ({
+  // The server and its own words lead the form, as both terminals show them above its fields: Claude Code's
+  // "MCP Server “<name>” requests your input" over the request's message (its `ElicitationDialog`), Codex's
+  // "Server: <name>" over it (`tui/src/bottom_pane/mcp_server_elicitation.rs` `current_prompt_text`).
+  const ready: Question[] = fields.map(([name, schema], index) => ({
     id: name, header: String(schema.title || name), question: String(schema.description || schema.title || name),
     options: [], multiple: false, other: true, secret: false,
     field: { schema, required: params.requestedSchema?.required?.includes(name) === true },
+    ...(index === 0 && (header || message) ? { intro: { server: header, message } } : {}),
   }));
   return {
     questions: ready,
@@ -476,9 +480,9 @@ export function elicitationQuestions(params: ElicitationParams): { questions: un
   };
 }
 export const elicitationCancelled = () => elicitationAnswer('cancel');
-export const cannotShow = (params: ElicitationParams) => {
+export const cannotShow = (params: ElicitationParams, cli = 'Codex') => {
   const detail = oneLineOf(params?.message, 300);
-  return `${serverLabel(params) || 'A connector'} asked for something this app can't show, so it was cancelled${detail ? `: ${detail}` : '.'} To answer it, run this from Codex directly.`;
+  return `${serverLabel(params) || 'A connector'} asked for something this app can't show, so it was cancelled${detail ? `: ${detail}` : '.'} To answer it, run this from ${cli} directly.`;
 };
 
 /** What the timeline shows for a connector or MCP tool: its input while it runs, then its answer or why it failed. */

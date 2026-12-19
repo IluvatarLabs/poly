@@ -306,7 +306,7 @@ export function open() {
     // Avoid listing the same action twice when Settings › Keyboard shortcuts has a row with the same title.
     const commands = actions();
     const named = new Set(commands.map(command => command.title));
-    const middle = [...settingsRows.filter(setting => !(setting.page === 'keys' && named.has(setting.title))).map(setting => ({ setting })),
+    const middle = [...settingsRows.filter(setting => !(setting.shortcut && named.has(setting.title))).map(setting => ({ setting })),
       ...commands.map(command => ({ command }))];
     return [
       { id: 'tabs', title: 'Open tabs', items: ranked(query, tabs, tab => [tab.title, (KINDS[tab.kind] || [])[1]]), row: tabItem },

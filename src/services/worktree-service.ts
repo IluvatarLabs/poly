@@ -18,7 +18,7 @@ import {
 } from '../worktree.ts';
 import * as worktreeModule from '../worktree.ts';
 import {
-  NEWBORN_MS, foldersOf, holdsWork, invalid, isDirectory, ofSession, primaryOf,
+  NEWBORN_MS, foldersOf, holdsWork, invalid, isDirectory, leftRunning, ofSession, primaryOf,
   type ChatEntry, type Meta, type Proc, type Run, type StoredProject,
 } from './engine-types.ts';
 import type { ProjectService } from './project-service.ts';
@@ -452,6 +452,11 @@ export class WorktreeService {
     return removeCheckout(top, path.dirname(top), id, reason);
   }
 
+  // A turn, or a sub-agent at work after one (`leftRunning`): an agent at work in the chat's folder now.
+  private atWork(entry: ChatEntry): boolean {
+    return Boolean(entry.run) || [...this.host.procs].some(proc => proc.chat === entry.id && leftRunning(proc));
+  }
+
   reviewIdle(folder: WorkFolder): void {
     const checkout = (dir: string): string => {
       const real = fs.realpathSync.native(dir);
@@ -461,7 +466,7 @@ export class WorktreeService {
       }
     };
     const target = checkout(folder.path);
-    if ([...this.host.entries.values()].some(entry => entry.run && checkout(this.host.cwd(entry)) === target)) throw new PolyError('running', 'A turn is running in this folder.');
+    if ([...this.host.entries.values()].some(entry => this.atWork(entry) && checkout(this.host.cwd(entry)) === target)) throw new PolyError('running', 'An agent is working in this folder.');
   }
 
   async removeWorktree(id: string, reason: 'archive' | 'delete' | 'cleanup', given: string | null = null): Promise<string | null> {
@@ -866,7 +871,7 @@ export class WorktreeService {
       throw new PolyError('unavailable', 'This chat moved while its handoff was being prepared. Try again.');
     }
     if ([...this.host.entries.values()].some(other => other.id !== entry.id
-      && (other.run || this.host.hasOfflineWork(other.id) || this.writes.get(other.id)?.size) && checkout(this.host.cwd(other)))) {
+      && (this.atWork(other) || this.host.hasOfflineWork(other.id) || this.writes.get(other.id)?.size) && checkout(this.host.cwd(other)))) {
       throw new PolyError('running', 'Another chat is working or writing in the source or destination checkout. Wait for it to finish or stop it before handing off.');
     }
     const terminals = this.host.getTerminals();

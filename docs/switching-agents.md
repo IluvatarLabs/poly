@@ -26,7 +26,21 @@ Switching agents is quiet. Whenever you want to inspect or edit what the next ag
 - **Persistent chat notes:** use the **Your notes** box at the bottom of the **Brief** tab to keep standing context (constraints, architecture decisions, or test commands) that is carried into every future switch in that chat.
 - **Audit past switches:** click any switch marker inside the conversation transcript to open the exact brief that turn received.
 
-When you switch back to Claude Code or Codex (or another agent whose session can resume) in a chat where it already worked earlier, Poly resumes its existing session and sends only what happened while it was away.
+When you return to an agent that can resume its session, Poly fills in what it missed. A generated handoff includes your notes and pinned excerpts.
+
+## Pin an excerpt for the next agent
+
+Select a short passage in a message or step, right-click it and choose **Pin to switch brief**. In **Brief** under **Pinned for switch**, click an excerpt to jump back to its source or click **×** to unpin it. Pins stay with the chat across handoffs. Pinning alone never sends a message.
+
+Pin up to 24 excerpts of 2,000 bytes each. The preview tells you if any won’t fit in the 16 KB handoff section. If you saved a custom brief, **Reset** restores the generated brief with your current pins.
+
+## Trace a change across turns
+
+Click **Trace View** in the chat toolbar or press `⌥⌘T`. Filter by **Files** to find a change, then hover over a filename to highlight related reads and edits. Click it to hold the highlight while you scroll. Press `Esc` to clear it.
+
+- Choose **Errors** to inspect failed steps or **Switches** to see handoffs. Click **Brief** on a switch to read what the agent received.
+- While a turn runs, follow the tool activity and any reasoning the agent shares. **Stop & Rewind** stops the turn and opens the rewind choices. You choose what to restore.
+- If you use SITREP, expand a session under **Agents › Sessions** and click a linked step to open it in SITREP.
 
 ## Automatic and prompted limit handoffs
 

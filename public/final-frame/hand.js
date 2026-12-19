@@ -582,7 +582,8 @@ const FIXED = [
   ['Edit the last queued message', '⇧←'],
   ['Allow once · deny', '⏎ · Esc'],
   ['Close a menu, deny, or stop', 'Esc'],
-  ['Zoom in · out · actual size', '⌘+ · ⌘− · ⌘0'],
+  // ⌘= ⌘- ⌘0 zoom the tab in focus, a command listed above (`workbench.js`); the window's own zoom is the app's.
+  ...(poly.app.native ? [['Zoom window in · out · actual size', '⌥⌘= · ⌥⌘− · ⌥⌘0']] : []),
   ['Full screen', '⌃⌘F'],
   ['Quit · hide', '⌘Q · ⌘H'],
 ];

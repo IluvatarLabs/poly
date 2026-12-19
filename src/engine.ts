@@ -16,7 +16,7 @@ import { approveCodexDenial, CODEX_COMPACT, codexHookInventory, nameThread, read
 import { CompareService, normalizeCompareMeta } from './compare.ts';
 import {
   GLOBAL_HARNESS_SETTINGS_KEYS, PolyError, SHARED_SETTINGS_KEYS, type Agent, type AgentCommand, type AgentInfo, type AgentSelector, type AgentState, type Answer,
-  type ApprovalChoice, type BackgroundTask, type BranchChatInput, type BranchPoint, type BriefKind, type BriefPreview,
+  type ApprovalChoice, type BackgroundTask, type BranchChatInput, type BranchPoint, type BriefPin, type BriefPreview,
   type ChatCheckout, type ChatSession, type ChatSitrep, type ChatSources, type ChatState, type ChatSummary,
   type Checkpoint, type CloneRepoInput, type CommandsAnswer, type CompareCreateInput, type CompareCreateResult,
   type CompareGroupStatus, type CompareResolveInput, type CompareResolveResult, type CompareSendInput,
@@ -28,7 +28,9 @@ import {
   type HookTrust, type HostAgent, type HunkInput, type ImportSources, type KeyAction, type KeyGroupRows, type AgentKeysView, type LimitState, type LogRecord, type MailboxDeliverResult, type MailboxSenderMeta, type McpServer,
   type NativeConfigAction, type NativeConfigResult, type OpenEngine, type PendingRequest, type PlanUsage, type Plugin,
   type PrAction, type PrActionResult, type PrComment, type PrInput, type Project, type ProjectAppearance,
-  type ProjectPorts, type ProjectTree, type PullRequestSummary, type RecordBody, type RecordPage, type RecordRange, type RelayReply, type RemoteMailboxBridge, type RemoteMailboxRequest, type Remotes, type ReviewFinding, type ReviewInput, type ReviewWrite,
+  type ProjectPorts, type ProjectTree, type PullRequestSummary, type PushTestResult, type RecordBody, type RecordPage, type RecordRange, type RelayReply,
+  type RemoteAccessPairing, type RemoteAccessSession, type RemoteAccessSettings, type RemoteAccessStatus,
+  type RemoteMailboxBridge, type RemoteMailboxRequest, type Remotes, type ReviewFinding, type ReviewInput, type ReviewWrite,
   type RewindAnswer, type RewindPreview, type SearchHit, type Selection, type SendInput, type Settings,
   type SettingsAnswer, type SettingsPatch, type SideChat, type SitrepStatus, type SourceFileActivity,
   type StartWithModel, type StorageReport, type SubagentRecord, type Terminals, type TurnCause, type Usage,
@@ -52,7 +54,7 @@ import { Schedules, scheduledResult, type ScheduleInput } from './schedules.ts';
 import { openTerminals } from './terminal.ts';
 import { closeSubSteps, endSub, planProgressOf, POLY_STOPPED, Turn } from './turn.ts';
 import { unknownUsage } from './usage.ts';
-import type { ApprovalAnswer, ApprovalAsk, ChildMessage, ClaudeRewindFiles, ParentMessage, QuestionAsk, SendNowOutcome, WorkerConfig } from './worker-types.ts';
+import type { ApprovalAnswer, ApprovalAsk, ChildMessage, ClaudeRewindFiles, ParentMessage, ProviderEvent, QuestionAsk, SendNowOutcome, WorkerConfig } from './worker-types.ts';
 import { CLEANUP } from './worktree.ts';
 import { codexHome, refusedPaths } from '../server/explorer.ts';
 import { ChatIndex, logVersion, sideRecords } from './services/chat-index.ts';
@@ -60,7 +62,7 @@ import { ChatBranchService } from './services/chat-branch-service.ts';
 import { CuaStreamService } from './services/cua-stream.ts';
 import {
   IMAGE_BYTES, IMAGE_NAME, IMAGE_TYPES, SELECTION_FIELDS, TOO_LARGE, foldersOf, holdsWork, imageExtension, invalid, isDirectory,
-  isNative, isTranscript, ofSession, primaryOf, running, subagentSide,
+  isNative, isTranscript, leftRunning, ofSession, primaryOf, running, subagentSide,
   type ChatEntry, type DeferredNote, type EngineWorkerConfig, type HeldNote, type Meta, type Of, type OwnRead, type OwnRecord, type Proc, type Run,
   type SendAnswer, type Setup,
 } from './services/engine-types.ts';
@@ -81,9 +83,11 @@ import { claudeProvider } from './final-machines/permissions.ts';
 import { carried, profileOf, settled } from './permission-modes.ts';
 import { ProjectService } from './services/project-service.ts';
 import { ReaderPool } from './services/reader-pool.ts';
+import { RemoteAccessService } from './services/remote-access.ts';
 import { RemoteService } from './services/remote-service.ts';
 import { RewindService } from './services/rewind-service.ts';
 import { SettingsService } from './services/settings-service.ts';
+import { UnreadService, type SummarySnapshot } from './services/unread-service.ts';
 import { WorktreeService } from './services/worktree-service.ts';
 
 export { splitTurnPatch };
@@ -109,9 +113,16 @@ const READ_MS = 30_000;
  * the CLI takes, as its own client waits: neither Codex's TUI nor Claude Code's sets a limit (`tui/src/app_server_session.rs`).
  */
 const CONTROL_MS = 15_000;
-/** The adapter's reads that change nothing, bounded by `CONTROL_MS`: what a command printed, a sub-agent's steps, the MCP servers' state. */
-const PROBES = new Set(['task-output', 'subagent', 'mcp-status']);
+/** Bounded reads and refreshes. Hook approval writes wait for Codex, only the subsequent reload in other workers is bounded. */
+const PROBES = new Set(['task-output', 'subagent', 'mcp-status', 'reload-hooks']);
 const META_SPAN = 64 * 1024;
+/**
+ * How much heap the chat indexes kept beyond the six used last may hold together (`chatIndex`, `ChatIndex.weight`). An
+ * index holds about 0.2 to 0.8 KB a record while its log takes 1 to 18 KB a record, and a whole read of a log holds the
+ * engine's one thread 1.3 to 8 ms a MB: this keeps dozens of ordinary chats, or a 250 MB chat and its 880 MB side chat,
+ * from being read again whole when a person switches among them (`perf-20261218/remote/`).
+ */
+const INDEX_BUDGET = 64 * 1024 * 1024;
 /**
  * At most this many messages from other chats wait in one chat (`mailboxDeliver`): each is kept in the chat's log until it
  * goes, written again with every change of its queue (`metaRecord`); the next is refused, its sender told to tell its person.
@@ -182,6 +193,9 @@ class PolyEngine implements Engine {
   /** Mac-side cache of remote chat id → connection id learned from `/api/mailbox/chats`. */
   private readonly remoteChatOwners = new Map<string, string>();
   private readonly cuaStream: CuaStreamService;
+  private readonly unreadService: UnreadService | null = null;
+  private readonly remoteAccess: RemoteAccessService | null = null;
+  private readonly lastSummaries = new Map<string, SummarySnapshot>();
   private readonly offlineSubs = new Map<string, { chatId: string; subId: string; title: string; cwd: string; startedAt: string; handle: OfflineSubagentHandle }>();
   private readonly offlineSubLocks = new Map<string, Promise<void>>();
   private readonly entries = new Map<string, ChatEntry>();
@@ -205,6 +219,10 @@ class PolyEngine implements Engine {
   private scheduledTasks: Schedules | null = null;
   private lastDeleted: { id: string; sides: string[] } | null = null;
   private readonly pages = new Map<ChatEntry, ChatIndex>();
+  /** Kept indexes only a parent's poll of its sides read (`sessionList`), never a use of their own (`chatIndex`). */
+  private readonly polledOnly = new WeakSet<ChatEntry>();
+  // Chats whose Trace View asked for its facts in this run: their index is rebuilt with them (`ChatIndex` `trace`).
+  private readonly traced = new WeakSet<ChatEntry>();
   private awakeGuard: AwakeGuard | null = null;
   private pendingIndex = false;
   private scheduled = false;
@@ -505,6 +523,8 @@ class PolyEngine implements Engine {
       onIndex: () => this.index(),
     });
     this.remotes = this.remoteService.remotes;
+    // Only now that `remotes` is held: the connections it lists tell of themselves at once, and Keep awake counts their turns.
+    this.remoteService.start();
     if (this.remote === null) {
       this.remotes.setMailboxHandler((connectionId, request) => this.handleRemoteMailbox(connectionId, request));
       void this.syncRemoteSettings().then(warnings => {
@@ -529,6 +549,23 @@ class PolyEngine implements Engine {
             console.error('Poly could not read whether computer use is on:', (error as Error).message);
           });
       });
+    }
+    if (this.remote === null) {
+      for (const entry of this.entries.values()) {
+        const waitingFor = entry.setup?.held?.failed ? 'setup' : entry.limited ? 'limit' : null;
+        this.lastSummaries.set(entry.id, { status: 'idle', waitingFor });
+      }
+      this.unreadService = new UnreadService(root, event => this.emit(event));
+      this.remoteAccess = new RemoteAccessService({
+        dataDir: root,
+        engine: this,
+        emit: event => this.emit(event),
+        onAwake: () => this.awake(),
+        onDisconnect: id => this.unreadService?.disconnectRemote(id),
+      });
+      if (process.env.POLY_NO_REMOTE_ACCESS !== '1') {
+        queueMicrotask(() => { this.remoteAccess?.startIfEnabled(); });
+      }
     }
   }
 
@@ -705,6 +742,19 @@ class PolyEngine implements Engine {
     for (const listener of [...this.listeners]) {
       try { listener(event); } catch (error) { console.error('A Poly listener failed:', error); }
     }
+    if (event.type === 'summary' && this.remote === null) {
+      this.observeSummaryEvent(event.summary);
+    }
+  }
+
+  private observeSummaryEvent(next: ChatSummary): void {
+    // The sidebar tracks side chats through their last subagent, excluding History session previews.
+    if (next.sideParent?.startsWith('session:')) return;
+    if (next.sideParent && next.subagents > 0 && next.status !== 'running') next = { ...next, status: 'running' };
+    const prev = this.lastSummaries.get(next.id);
+    this.lastSummaries.set(next.id, { status: next.status, waitingFor: next.waitingFor });
+    this.unreadService?.observeSummary(prev, next);
+    this.remoteAccess?.notifySummary(prev, next, chatId => this.unreadService?.isLookedAt(chatId) ?? false);
   }
 
   /** What changed goes out once per step: each chat's `chat`, its `summary` where its row changed, and `index`. */
@@ -784,6 +834,18 @@ class PolyEngine implements Engine {
     const offline = [...this.offlineSubs.values()].filter(item => item.chatId === chatId);
     for (const item of offline) item.handle.close();
     await Promise.all(offline.map(item => item.handle.done));
+  }
+  /**
+   * At work in its folder now: a turn, or a sub-agent at work after one (`leftRunning`), such as a Claude background
+   * sub-agent the turn no longer waits for. Keep awake and the Git guards (`working`) count it; the chat's status shows
+   * only the turn.
+   */
+  private atWork(entry: ChatEntry): boolean {
+    return Boolean(entry.run) || [...this.procs].some(proc => proc.chat === entry.id && leftRunning(proc));
+  }
+  working(chatId: string): boolean {
+    const entry = this.entries.get(chatId);
+    return Boolean(entry && this.atWork(entry));
   }
   /**
    * Work that archiving, deleting, or quitting would stop: a turn, a background command, a running sub-agent,
@@ -872,9 +934,10 @@ class PolyEngine implements Engine {
   applyConversationPatch(chatId: string, turn: string, undo: boolean): Promise<{ skipped: string[] }> {
     return this.rewindService.applyConversationPatch(chatId, turn, undo);
   }
-  conversationNavigation(chatId: string, window = false, all = false): ConversationNavigation[] {
+  conversationNavigation(chatId: string, window = false, all = false, trace = false): ConversationNavigation[] {
     const entry = this.entry(chatId);
-    return this.chatIndex(entry).navigation(entry, window, all);
+    if (trace && !all) this.traced.add(entry);
+    return this.chatIndex(entry).navigation(entry, window, all, trace);
   }
 
   /** Each agent's latest plan-usage reading in this run, from its turns and from a Refresh. */
@@ -905,7 +968,7 @@ class PolyEngine implements Engine {
     if (!this.holds(entry)) return;
     body = this.conversationMeta(entry, body);
     const record = { ...body, seq: entry.lastSeq + 1, at: new Date().toISOString() } as LogRecord;
-    const index = this.pages.has(entry) ? this.chatIndex(entry) : null;
+    const index = this.pages.has(entry) ? this.chatIndex(entry, this.polledOnly.has(entry)) : null;
     entry.size = appendRecord(entry.file, record);
     index?.appended(entry, [record]);
     entry.lastSeq = record.seq;
@@ -956,7 +1019,7 @@ class PolyEngine implements Engine {
       else if (metaAt !== null && size - metaAt > META_SPAN) add(this.metaRecord(entry));
     };
     for (const body of bodies) add(body);
-    const index = this.pages.has(entry) ? this.chatIndex(entry) : null;
+    const index = this.pages.has(entry) ? this.chatIndex(entry, this.polledOnly.has(entry)) : null;
     entry.size = appendLines(entry.file, lines);
     index?.appended(entry, records, lines);
     for (const record of records) {
@@ -1193,16 +1256,44 @@ class PolyEngine implements Engine {
     }
   }
 
-  private chatIndex(entry: ChatEntry): ChatIndex {
+  /**
+   * The chat's index: kept, read on from where it was where its log has only grown (`ChatIndex.extend`), else read whole.
+   * ChatEntry lives as long as the project, so not every chat ever opened keeps one: the six used last are kept whatever
+   * their size (as before there was a budget), and more while all kept weigh under `INDEX_BUDGET`, oldest use going first.
+   * `polled` (a parent reading its sides' sessions, `sessionList`; an append to such a side) is no use of the chat's: an
+   * index only polled is never one of the six and, past the budget, goes before any used one at the next switch.
+   */
+  private chatIndex(entry: ChatEntry, polled = false): ChatIndex {
     const cached = this.pages.get(entry);
-    const index = cached?.current(entry) ? cached : new ChatIndex(entry);
-    // ChatEntry lives as long as the project. Keep indexes for recent switches, not every chat ever opened.
-    this.pages.delete(entry);
-    this.pages.set(entry, index);
-    if (this.pages.size > 6) {
-      const oldest = this.pages.keys().next().value!;
-      this.pages.delete(oldest);
-      this.chatCache.delete(oldest);
+    const kept = cached?.current(entry) === true;
+    const index = kept ? cached! : cached?.extend(entry) ? cached : new ChatIndex(entry, this.traced.has(entry));
+    if (polled) {
+      if (!cached) this.polledOnly.add(entry);
+      this.pages.set(entry, index);
+    } else {
+      this.polledOnly.delete(entry);
+      this.pages.delete(entry);
+      this.pages.set(entry, index);
+    }
+    if (!kept) {
+      let weight = 0;
+      let used = 0;
+      for (const [each, held] of this.pages) {
+        weight += held.weight;
+        if (!this.polledOnly.has(each)) used += 1;
+      }
+      // Oldest first: indexes only polled while over the budget, then used ones past the six used last.
+      for (const onlyPolled of [true, false]) {
+        for (const [oldest, held] of [...this.pages]) {
+          if (weight <= INDEX_BUDGET || (!onlyPolled && used <= 6)) break;
+          if (oldest === entry || this.polledOnly.has(oldest) !== onlyPolled) continue;
+          this.pages.delete(oldest);
+          this.polledOnly.delete(oldest);
+          this.chatCache.delete(oldest);
+          weight -= held.weight;
+          if (!onlyPolled) used -= 1;
+        }
+      }
     }
     return index;
   }
@@ -1517,12 +1608,26 @@ class PolyEngine implements Engine {
     if (record?.type === 'turn' && record.requestId) this.scheduledTasks.finish(record.requestId, outcome.status, outcome.error?.message ?? null, turn, reply);
     this.scheduledTasks.completeTurn(entry.id, turn, outcome.status, outcome.error?.message ?? null, reply);
   }
-  async reviewHooks(chatId: string, selected?: import('./contract.ts').HookTrust[]): Promise<import('./contract.ts').HookInventory> {
+  /** A Codex approval is user-wide, but reloadUserConfig reaches only the writing app-server's threads. */
+  private async reloadHooks(keys: string[], warnings: string[], writer?: string): Promise<void> {
+    const others = [...this.procs].filter(proc => proc.agent === 'codex' && proc.chat !== writer && !proc.closing && !proc.exiting && proc.child.connected);
+    await Promise.all(others.map(async proc => {
+      try {
+        await this.control(proc.chat, 'reload-hooks', { ids: keys }, 'codex');
+      } catch (error) {
+        const chat = this.entries.get(proc.chat);
+        if (chat && !proc.closing && !proc.exiting) warnings.push(`Approval saved, but Codex could not reload it in “${this.title(chat)}”. ${(error as Error).message}`);
+      }
+    }));
+  }
+  async reviewHooks(chatId: string, selected?: HookTrust[]): Promise<HookInventory> {
     const entry = this.entry(chatId);
     const action = async () => {
-      const live = [...this.procs].some(proc => proc.chat === chatId && proc.agent === 'codex' && !proc.exiting && !proc.closing);
-      return live ? await this.control(chatId, 'review-hooks', { ...(selected === undefined ? {} : { value: JSON.stringify(selected) }) }, 'codex') as import('./contract.ts').HookInventory
-        : codexHookInventory(this.cwd(entry), selected);
+      const live = [...this.procs].some(proc => proc.chat === chatId && proc.agent === 'codex' && !proc.exiting && !proc.closing && proc.child.connected);
+      const inventory = live ? await this.control(chatId, 'review-hooks', { ...(selected === undefined ? {} : { value: JSON.stringify(selected) }) }, 'codex') as HookInventory
+        : await codexHookInventory(this.cwd(entry), selected);
+      if (selected) await this.reloadHooks(selected.map(item => item.key), inventory.data[0].warnings, live ? chatId : undefined);
+      return inventory;
     };
     return selected === undefined ? action() : this.writeIn(chatId, action);
   }
@@ -1819,7 +1924,11 @@ class PolyEngine implements Engine {
   private tasks(entry: ChatEntry): BackgroundTask[] {
     const live: BackgroundTask[] = [...this.procs]
       .filter(proc => proc.chat === entry.id && !proc.exiting)
-      .flatMap(proc => proc.tasks.filter(running).map(task => ({ ...task, agent: proc.agent })));
+      .flatMap(proc => proc.tasks.filter(running).map(task => {
+        // A Claude sub-agent in the background outlives the turn that started it (`claude.ts`): the turn keeps its row.
+        const turn = proc.agent === 'claude' && task.kind === 'agent' ? entry.subs.get(task.id)?.turn : undefined;
+        return { ...task, agent: proc.agent, ...(turn && turn !== entry.run?.id ? { turn } : {}) };
+      }));
     const liveIds = new Set(live.map(task => task.id));
     const waitingSubs = new Set(
       (this.offlineAsks.get(entry.id)?.turn.live.requests ?? [])
@@ -2333,10 +2442,13 @@ class PolyEngine implements Engine {
     if (sessions.length) this.append(entry, { type: 'sessions-deleted' });
     this.entries.delete(chatId);
     this.pages.delete(entry);
+    this.polledOnly.delete(entry);
     this.chatCache.delete(entry);
     clearTimeout(entry.liveTimer);
     this.rewindService.forget(chatId);
     this.mailbox.forget(chatId);
+    this.lastSummaries.delete(chatId);
+    this.unreadService?.forget(chatId);
     for (const [id, kept] of this.mailboxHops) if (kept.chat === chatId) this.mailboxHops.delete(id);
     // A deleted chat's sessions are held by no log: History reads the logs again when it is next entered.
     if (entry.lastTurn !== null) this.historyService.invalidateHeld();
@@ -2516,7 +2628,7 @@ class PolyEngine implements Engine {
     // Written from the log as it stands now (`remoteControl` read it again just before): its last record is where what the
     // session lacks later is read from (`lackedSince`).
     const note: HeldNote | null = choice.brief === 'none' || !text ? null : {
-      text, session: choice.session, why: choice.why, brief: choice.brief as 'full' | 'delta', upTo: entry.lastSeq, withdrawn: [...d.withdrawn].sort(), edit: d.edits.claude ?? null,
+      text, session: choice.session, why: choice.why, brief: choice.brief as 'full' | 'delta', upTo: entry.lastSeq, withdrawn: [...d.withdrawn].sort(), edit: d.edits.claude ?? null, pins: d.pins.map(pin => pin.id),
     };
     // A resumed session given the note is forked under an id of Poly's (`WorkerConfig.fork`), which the log names at once.
     const fork = note && session && !this.forksAtStart(entry, session) ? randomUUID() : null;
@@ -2961,6 +3073,8 @@ class PolyEngine implements Engine {
       resumeAt: entry.meta.resumeAt ?? null,
       ...(entry.meta.compare ? { compare: entry.meta.compare } : {}),
       limit: this.limitOf(entry, records, d),
+      // Trace View's pins, only where the chat has any: a chat without pins is sent as before Trace View.
+      ...(d.pins.length ? { briefPins: d.pins } : {}),
       // An agent session's queue, whose summary no project's list holds.
       ...(entry.meta.sideParent ? {
         followUps: entry.meta.followUps.map(copyFollowUp),
@@ -3301,7 +3415,7 @@ class PolyEngine implements Engine {
     const next = await this.nextNote(chatId, agent);
     const { entry, selection, d, records, choice, text } = next;
     // While a turn of this agent runs, the next message goes into it, with no note.
-    if (next.running) return { session: 'resume', why: 'same-agent', brief: 'none', text: '', bytes: 0, edited: false, notes: d.notes };
+    if (next.running) return { session: 'resume', why: 'same-agent', brief: 'none', text: '', bytes: 0, edited: false, notes: d.notes, ...previewPins(d) };
     // The next send to a process started for Remote Control that holds the chat's note (`startBare`) carries only what
     // its session lacks since that note, normally nothing (`lackedSince`), where that process takes it: where the send's
     // start, by the session it chooses (`choice`), is one that process takes (`bareTakes`, as `give` asks). Else that
@@ -3311,14 +3425,14 @@ class PolyEngine implements Engine {
       ? this.lackedSince(holder.note, d, records) : null;
     if (holder?.note && since !== null) {
       const read = since.size ? next.read ?? await readWorkspace(this.cwd(entry)) : null;
-      const lacks = read ? this.noteText(entry, d, records, selection, 'delta', since, read, '', false, false) : '';
-      return { session: holder.note.session, why: 'same-agent', brief: lacks ? 'delta' : 'none', text: lacks, bytes: Buffer.byteLength(lacks), edited: false, notes: d.notes };
+      const lacks = read ? this.noteText(entry, d, records, selection, { brief: 'delta', why: 'same-agent', lacked: since }, read, '', false, false) : '';
+      return { session: holder.note.session, why: 'same-agent', brief: lacks ? 'delta' : 'none', text: lacks, bytes: Buffer.byteLength(lacks), edited: false, notes: d.notes, ...previewPins(d) };
     }
     const edit = choice.brief === 'none' ? undefined : d.edits[selection.agent];
     // An edit stands until the switch that sends it or Reset; `editTurns` counts turns begun since it was saved (omitted when 0).
     const editedAt = edit === undefined ? Infinity : records.findLast(record => record.type === 'note-edit' && record.agent === selection.agent)?.seq ?? Infinity;
     const editTurns = records.filter(record => record.type === 'turn' && record.seq > editedAt).length;
-    return { session: choice.session, why: choice.why, brief: choice.brief, text, bytes: Buffer.byteLength(text), edited: edit !== undefined, ...(editTurns ? { editTurns } : {}), notes: d.notes };
+    return { session: choice.session, why: choice.why, brief: choice.brief, text, bytes: Buffer.byteLength(text), edited: edit !== undefined, ...(editTurns ? { editTurns } : {}), notes: d.notes, ...previewPins(d) };
   }
 
   /**
@@ -3356,7 +3470,7 @@ class PolyEngine implements Engine {
         read = await readWorkspace(this.cwd(entry));
         continue;
       }
-      const text = choice.brief === 'none' || read === null ? '' : this.noteText(entry, d, records, selection, choice.brief, choice.lacked, read, '', false, true, choice.unread);
+      const text = choice.brief === 'none' || read === null ? '' : this.noteText(entry, d, records, selection, choice, read, '', false);
       return { entry, selection, d, records, running: false, choice, text, basis, read };
     }
   }
@@ -3371,11 +3485,17 @@ class PolyEngine implements Engine {
    * it started (`startBare`, `HeldNote`): that session has the conversation through that note (the handoff note sent when
    * a conversation moves into a session that has not seen it), so it lacks only the records carried since the note was
    * written, which a turn in it is given as any resumed session is given what it lacks (`decide`), and nothing of the
-   * switch again. Null where it holds what the chat no longer says: a turn withdrawn or put back since, or the next note
-   * edited since, whose words go with a turn that carries a note (`give` then ends that process).
+   * switch again. Null where it holds what the chat no longer says: a turn withdrawn or put back since, pinned excerpts
+   * changed since, or the next note edited since, whose words go with a turn that carries a note (`give` then ends that process).
    */
   private lackedSince(note: HeldNote, d: Derived, records: LogRecord[]): Set<number> | null {
-    if (JSON.stringify([...d.withdrawn].sort()) !== JSON.stringify(note.withdrawn) || (d.edits.claude ?? null) !== note.edit) return null;
+    const pins = d.pins.map(pin => pin.id);
+    if (
+      JSON.stringify([...d.withdrawn].sort()) !== JSON.stringify(note.withdrawn)
+      || (d.edits.claude ?? null) !== note.edit
+      || pins.length !== note.pins.length
+      || pins.some((id, index) => id !== note.pins[index])
+    ) return null;
     return new Set(records.filter(record => record.seq > note.upTo && carriedRecord(record) && (record as { earlier?: number }).earlier === undefined).map(record => record.seq));
   }
 
@@ -3428,7 +3548,9 @@ class PolyEngine implements Engine {
    * it lacks), so that the next agent misses nothing. `edits` false: built ignoring any edit, for a session given the
    * edited note already (`lackedSince`).
    */
-  private noteText(entry: ChatEntry, d: Derived, records: LogRecord[], selection: Selection, kind: BriefKind, lacked: ReadonlySet<number> | undefined, read: Workspace, message: string, continuing: boolean, edits = true, unread?: Choice['unread']): string {
+  private noteText(entry: ChatEntry, d: Derived, records: LogRecord[], selection: Selection,
+    choice: Pick<Choice, 'brief' | 'why' | 'lacked' | 'unread'>, read: Workspace, message: string, continuing: boolean, edits = true): string {
+    const { brief: kind, lacked, unread } = choice;
     const parent = this.parentLog(entry, records);
     // The note names the chat's record as its agents read it, written now (`writeRecord`).
     this.writeRecord(entry, d.withdrawn);
@@ -3436,6 +3558,8 @@ class PolyEngine implements Engine {
     const input = {
       records, continuing, agent: selection.agent, names: (agent: Agent) => this.name(agent), workspace: read, attachments: this.attachments(entry),
       logPath: this.recordFile(entry), ...(parent ? { parent: { logPath: this.recordFile(parent), attachments: this.attachments(parent), upTo: lastEarlier(records) } } : {}), message, notes: d.notes,
+      // Recovering missing messages in this same session, including a Remote Control supplement, is no switch.
+      pins: choice.why === 'same-agent' ? [] : d.pins,
     };
     const edited = edits ? d.edits[selection.agent] : undefined;
     if (edited === undefined) return brief({ ...input, kind: kind as 'full' | 'delta', lacked, unread });
@@ -3516,6 +3640,52 @@ class PolyEngine implements Engine {
     return { text };
   }
 
+  /** Visible pins for this chat, including steps outside the current page. */
+  briefPins(chatId: string): BriefPin[] {
+    const entry = this.entry(chatId);
+    return this.chatDerived(entry, this.facts(entry)).derived.pins;
+  }
+
+  /** Pins a selected text excerpt from `recordSeq` into the switch brief's `<pinned-context>` (0 bytes on same-agent turns). */
+  pinBrief(chatId: string, input: { recordSeq: number; quote: string; role?: 'user' | 'assistant' | 'step' }): BriefPin {
+    const entry = this.unarchivedEntry(chatId);
+    const rawSeq = input?.recordSeq as unknown;
+    const recordSeq = typeof rawSeq === 'number' ? rawSeq : typeof rawSeq === 'string' && /^\d+$/.test(rawSeq.trim()) ? Number(rawSeq) : NaN;
+    const quote = typeof input?.quote === 'string' ? input.quote.trim() : '';
+    if (!Number.isSafeInteger(recordSeq) || recordSeq < 1) throw invalid('Choose a message or step in this chat to pin.');
+    if (!quote) throw invalid('Select text to pin to the switch brief.');
+    if (Buffer.byteLength(quote) > 2_000) throw invalid('A pinned excerpt may be at most 2 KB.');
+    if (recordSeq > entry.lastSeq) throw new PolyError('not-found', 'That message is not in this chat.');
+    const index = this.chatIndex(entry);
+    const target = index.one(recordSeq);
+    const pinnable = (target.type === 'message' && !target.displayOnly && (!target.autoReview || target.autoReview.approved === true))
+      || (target.type === 'step' && target.kind !== 'plan')
+      || (target.type === 'turn' && typeof target.words === 'string');
+    if (!pinnable) throw invalid('Choose a message or step in this chat to pin.');
+    const d = this.chatDerived(entry, index.facts).derived;
+    if ('turn' in target && typeof target.turn === 'string' && d.withdrawn.has(target.turn)) {
+      throw invalid('Cannot pin text from a rewound turn.');
+    }
+    const existing = d.pins.find(pin => pin.recordSeq === recordSeq && pin.quote === quote);
+    if (existing) return existing;
+    if (d.pins.length >= 24) throw invalid('At most 24 excerpts may be pinned to a switch brief. Unpin an older one first.');
+    const role: 'user' | 'assistant' | 'step' = target.type === 'step' ? 'step'
+      : (target.type === 'turn' || (target.type === 'message' && target.role === 'user')) ? 'user' : 'assistant';
+    const id = randomUUID();
+    this.append(entry, { type: 'brief-pin', id, recordSeq, quote, role });
+    const added = this.briefPins(chatId).find(pin => pin.id === id);
+    if (!added) throw new PolyError('unavailable', 'The pinned excerpt is missing from the chat.');
+    return added;
+  }
+
+  /** Unpins a previously pinned switch-brief excerpt by id. */
+  unpinBrief(chatId: string, id: string): void {
+    const entry = this.unarchivedEntry(chatId);
+    if (typeof id !== 'string' || !id.trim()) throw invalid('Name the pinned excerpt to remove.');
+    if (!this.briefPins(chatId).some(pin => pin.id === id)) return;
+    this.append(entry, { type: 'brief-unpin', id });
+  }
+
   /** Sets or clears the user's edited next note to `agent`, sent in place of the generated one on the next turn carrying a note to it; null drops the edit. */
   async editBrief(chatId: string, agent: Agent, text: string | null): Promise<BriefPreview> {
     const entry = this.entry(chatId);
@@ -3535,15 +3705,16 @@ class PolyEngine implements Engine {
     }
     return [...found.values()].sort((a, b) => a.at.localeCompare(b.at));
   }
-  /** A parent polls all its sides. Cache just each side's session list and agent so even dozens of unopened
-   * sides cannot evict the parent's index or make the next poll reread them. */
+  /** A parent polls all its sides. Keep each side's session list and agent by its log's version, so an unchanged side is
+   * not read at all; a changed one is read through its kept index (`chatIndex`: kept up by its appends, or read on from
+   * where it was), never whole again. The derived state of a side never opened is not kept (`chatDerived`). */
   private sessionList(chat: ChatEntry) {
     const version = logVersion(chat.file);
     const kept = this.sessionLists.get(chat);
     if (kept?.version === version) return kept;
-    const active = this.pages.has(chat);
-    const records = active ? this.facts(chat) : new ChatIndex(chat).facts;
-    const d = active ? this.chatDerived(chat, records).derived : derive(records);
+    const opened = this.chatCache.has(chat);
+    const records = this.chatIndex(chat, true).facts;
+    const d = opened ? this.chatDerived(chat, records).derived : derive(records);
     const sessions: Omit<ChatSession, 'kind'>[] = [];
     for (const record of records) {
       if (record.type !== 'session' || sessions.some(item => item.id === record.id)) continue;
@@ -4197,7 +4368,7 @@ class PolyEngine implements Engine {
       return whole;
     };
     // The note as the user edited it, else built, with their notes (`noteText`).
-    const write = (read: Workspace) => this.noteText(entry, noteD, noteRecords, selection, choice.brief, choice.lacked, read, message, how.cause !== 'send', true, choice.unread);
+    const write = (read: Workspace) => this.noteText(entry, noteD, noteRecords, selection, choice, read, message, how.cause !== 'send');
     // A process started for Remote Control holds the chat's note (`startBare`): whether it takes this turn is known only
     // when the turn is given (`give`). Its session has the conversation through that note, so in it the turn is given what
     // that session lacks since (`lackedSince`), as any resumed session is given what it lacks, never the switch's note again;
@@ -4207,7 +4378,7 @@ class PolyEngine implements Engine {
     const since = holder?.note && how.cause === 'send' ? this.lackedSince(holder.note, noteD, noteRecords) : null;
     const notes = (read: Workspace | null) => ({
       brief: choice.brief === 'none' ? '' : write(read!),
-      since: since === null ? null : since.size ? this.noteText(entry, noteD, noteRecords, selection, 'delta', since, read!, message, false, false) : '',
+      since: since === null ? null : since.size ? this.noteText(entry, noteD, noteRecords, selection, { brief: 'delta', why: 'same-agent', lacked: since }, read!, message, false, false) : '',
     });
     const ready = choice.brief === 'none' && !since?.size ? notes(null) : workspace ? notes(workspace) : null;
     if (ready !== null) {
@@ -4779,6 +4950,22 @@ class PolyEngine implements Engine {
     };
   }
 
+  /**
+   * Claude Code withdrew a request it had put to the person (`relay.request-closed`; its `control_cancel_request` says
+   * nothing of why): its questions go, its card closes in whichever turn holds it, and that turn records why as far as
+   * can be told (`reason`): another device can have answered it only while the chat's Remote Control is on; otherwise
+   * Claude Code withdrew it (an MCP server took its form back, or its call ended or timed out).
+   */
+  private requestClosed(entry: ChatEntry, proc: Proc, event: ProviderEvent): void {
+    const id = String(event.id ?? '');
+    entry.questions.delete(id);
+    const run = proc.run && !proc.run.finished ? proc.run : null;
+    const turn = [run?.turn, entry.idle?.proc === proc ? entry.idle.turn : null].find(held => held?.live.requests.some(request => request.id === id));
+    if (!turn) return;
+    turn.event({ ...event, reason: entry.meta.remote?.on ? 'elsewhere' : 'withdrawn' });
+    this.syncChildWaiting(entry);
+  }
+
   /** Where a request goes: the running turn of this process, else, for a sub-agent's, the chat's held requests. */
   private holder(entry: ChatEntry, proc: Proc, sub: boolean): Turn | null {
     const run = proc.run;
@@ -4816,6 +5003,7 @@ class PolyEngine implements Engine {
         case 'tasks':
           proc.tasks = Array.isArray(message.list) ? message.list : [];
           this.subsLeft(entry, proc);
+          this.awake();
           // Every list is a `chat` event, the same as before or not: the page reads an open command's output again on it.
           this.touched(entry);
           return;
@@ -4902,6 +5090,10 @@ class PolyEngine implements Engine {
           this.agentTurn(entry, proc);
           return;
         case 'event':
+          if (message.event?.type === 'relay.request-closed') {
+            this.requestClosed(entry, proc, message.event);
+            return;
+          }
           if (message.idle && !proc.run) {
             this.idleTurn(entry, proc).event(message.event);
             return;
@@ -5499,6 +5691,9 @@ class PolyEngine implements Engine {
     const helper = this.cuaStream.helper;
     const seq = helper && input?.kind === 'cua' ? this.cuaStream.reading() : 0;
     const result = await this.settingsService.integrations(input, projectId, options);
+    if (input.kind === 'customize' && input.action === 'trust' && input.item?.key) {
+      await this.reloadHooks([input.item.key], (result as { warnings: string[] }).warnings);
+    }
     if (helper && input?.kind === 'cua') {
       const act = input.action === 'toggle-preset' && (input.preset ?? input.name) === 'poly-cua'
         ? (input.enabled === true ? 'on' : 'off') : null;
@@ -5621,6 +5816,7 @@ class PolyEngine implements Engine {
       }
       this.procs.delete(proc);
       proc.resolve();
+      this.awake();
       if (live) {
         this.touched(entry);
         this.syncChildWaiting(entry);
@@ -5848,14 +6044,15 @@ class PolyEngine implements Engine {
 
   /**
    * "Keep the machine awake while an agent works": holds an OS sleep-prevention guard (`caffeinate -i -w` on macOS,
-   * `systemd-inhibit` on Linux, `SetThreadExecutionState` on Windows) while any local or connected remote turn runs
-   * and the setting is on, releasing it when none does.
+   * `systemd-inhibit` on Linux, `SetThreadExecutionState` on Windows) while any local or connected remote turn runs, or a
+   * local sub-agent at work after its turn (`atWork`), and the setting is on, releasing it when none does.
    */
   private awake(): void {
-    const want = this.current.keepAwake && !this.closed
-      && ([...this.entries.values()].some(entry => entry.run) || this.remotes.turns() > 0);
+    const turnRunning = [...this.entries.values()].some(entry => this.atWork(entry)) || this.remotes.turns() > 0;
+    const remoteAwake = Boolean(this.remoteAccess?.wantsAwake());
+    const want = !this.closed && ((this.current.keepAwake && turnRunning) || remoteAwake);
     if (want && (!this.awakeGuard || !this.awakeGuard.active)) {
-      const guard = keepAwake('Poly agent turn running');
+      const guard = keepAwake(remoteAwake && !turnRunning ? 'Poly Remote Access active' : 'Poly agent turn running');
       this.awakeGuard = guard.supported ? guard : null;
     } else if (!want && this.awakeGuard) {
       this.awakeGuard.stop();
@@ -5951,6 +6148,9 @@ class PolyEngine implements Engine {
     const readers = this.readerPool.close();
     this.unhear();
     const machines = this.remoteService.close().catch(error => console.error('Poly could not end its other machines:', (error as Error).message));
+    const remoteAccessClose = this.remoteAccess
+      ? this.remoteAccess.close().catch(error => console.error('Poly could not stop Remote Access:', (error as Error).message))
+      : Promise.resolve();
     for (const entry of this.entries.values()) {
       const run = entry.run;
       if (!run) continue;
@@ -5970,9 +6170,89 @@ class PolyEngine implements Engine {
       this.terminals.endAll(),
       endGit(),
       machines,
+      remoteAccessClose,
     ]);
     flushAllLogs();
     this.unlock();
+  }
+
+  // ---- Mobile Remote Access, Web Push & Cross-Device Unread ---------------------------------------------------------
+
+  private requireRemoteAccess(): RemoteAccessService {
+    if (!this.remoteAccess) throw new PolyError('unavailable', 'Remote Access is managed on your primary Mac.');
+    return this.remoteAccess;
+  }
+
+  remoteAccessSession(deviceId?: string | null): RemoteAccessSession {
+    if (!this.remoteAccess) {
+      return { remote: false, deviceId: null, deviceName: null, pushEnabled: false, vapidPublicKey: null, subscribed: false };
+    }
+    return this.remoteAccess.sessionInfo(deviceId);
+  }
+
+  remoteAccessStatus(): Promise<RemoteAccessStatus> {
+    return this.requireRemoteAccess().status();
+  }
+
+  updateRemoteAccessSettings(patch: Partial<RemoteAccessSettings>): Promise<RemoteAccessStatus> {
+    return this.requireRemoteAccess().updateSettings(patch);
+  }
+
+  setRemoteAccessTailscale(on: boolean): Promise<RemoteAccessStatus> {
+    return this.requireRemoteAccess().setTailscale(on);
+  }
+
+  createRemoteAccessPairing(baseUrl?: string): Promise<{ pairing: RemoteAccessPairing; status: RemoteAccessStatus }> {
+    return this.requireRemoteAccess().createPairing(baseUrl);
+  }
+
+  cancelRemoteAccessPairing(): Promise<RemoteAccessStatus> {
+    return this.requireRemoteAccess().cancelPairing();
+  }
+
+  revokeRemoteAccessDevice(id: string): Promise<RemoteAccessStatus> {
+    return this.requireRemoteAccess().revokeDevice(id);
+  }
+
+  revokeAllRemoteAccessDevices(): Promise<RemoteAccessStatus> {
+    return this.requireRemoteAccess().revokeAllDevices();
+  }
+
+  pushVapidKey(): { enabled: boolean; publicKey: string | null } {
+    if (!this.remoteAccess) return { enabled: false, publicKey: null };
+    return this.remoteAccess.pushVapidKey();
+  }
+
+  pushSubscribe(input: { endpoint: string; keys: { p256dh: string; auth: string } }, deviceId?: string | null): { ok: true; subscribed: boolean } {
+    return this.requireRemoteAccess().pushSubscribe(input, deviceId ?? null);
+  }
+
+  pushUnsubscribe(endpoint?: string | null, deviceId?: string | null): { ok: true; subscribed: boolean } {
+    return this.requireRemoteAccess().pushUnsubscribe(endpoint, deviceId ?? null);
+  }
+
+  pushTest(): Promise<PushTestResult> {
+    return this.requireRemoteAccess().pushTest();
+  }
+
+  unreadIds(): string[] {
+    return this.unreadService ? this.unreadService.list() : [];
+  }
+
+  markUnreadRead(chatId: string): string[] {
+    return this.unreadService ? this.unreadService.markRead(chatId) : [];
+  }
+
+  setUnread(chatId: string, unread: boolean): string[] {
+    return this.unreadService ? this.unreadService.setUnread(chatId, unread) : [];
+  }
+
+  clearUnread(): string[] {
+    return this.unreadService ? this.unreadService.clearAll() : [];
+  }
+
+  setPresence(clientId: string, chatId: string | null, visible: boolean, chatIds?: string[], deviceId?: string): void {
+    this.unreadService?.setPresence(clientId, chatId, visible, chatIds, deviceId);
   }
 
   // ---- Follow-ups (delegated to FollowUpService) --------------------------------------------------------------------
@@ -6802,14 +7082,17 @@ type StartFields = Pick<EngineWorkerConfig, 'provider' | 'sessionId' | 'rewind' 
  */
 function noteBasis(all: LogRecord[], d: Derived, agent: Agent): string {
   const read = shown(all, d.withdrawn).filter(record => carriedRecord(record) || record.type === 'turn' || record.type === 'turn-end');
-  return JSON.stringify([read.length, read.at(-1)?.seq ?? null, [...d.withdrawn].sort(), d.notes, d.edits[agent] ?? null]);
+  return JSON.stringify([read.length, read.at(-1)?.seq ?? null, [...d.withdrawn].sort(), d.notes, d.pins.map(pin => pin.id), d.edits[agent] ?? null]);
 }
+
+/** A note preview's pins (Trace View's), only where the chat has any: a preview without pins is as before Trace View. */
+const previewPins = (d: Derived): Pick<BriefPreview, 'pins'> => (d.pins.length ? { pins: d.pins } : {});
 
 /** The last of a side chat's parent's records its agent is given, by its number in the parent's log (`sideBefore`). */
 const lastEarlier = (records: LogRecord[]): number => Math.max(...records.map(record => (record as { earlier?: number }).earlier ?? -Infinity));
 
 /** The records of a side chat's parent that only the parent's own sessions and screen read, which its agent is not given (`sideBefore`). */
-const PARENT_ONLY = new Set<LogRecord['type']>(['chat', 'meta', 'checkout', 'session', 'rewind', 'selection', 'restore', 'rewind-undo', 'note-edit']);
+const PARENT_ONLY = new Set<LogRecord['type']>(['chat', 'meta', 'checkout', 'session', 'rewind', 'selection', 'restore', 'rewind-undo', 'note-edit', 'brief-pin', 'brief-unpin']);
 
 /** A side chat's own first message: the first user message after its first `selection` record (`open`). */
 function sideFirst(file: string): string | undefined {

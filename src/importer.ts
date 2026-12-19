@@ -1366,7 +1366,7 @@ async function claudeRewindFiles(bin: string, folder: string, session: string, c
   })() as AsyncIterable<never>;
   const stream = query({ prompt: silent, options: {
     cwd: folder, pathToClaudeCodeExecutable: bin, resume: session, enableFileCheckpointing: true,
-    settingSources: ['user', 'project', 'local'], settings: { disableAllHooks: true }, mcpServers: {}, strictMcpConfig: true,
+    settingSources: ['user', 'project', 'local'], settings: { disableAllHooks: true }, settingsDelivery: 'argv', mcpServers: {}, strictMcpConfig: true,
     env: cleanClaudeEnv(), abortController: controller,
   } });
   try {

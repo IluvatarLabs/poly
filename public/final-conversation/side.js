@@ -17,12 +17,12 @@
 // Open in SITREP). Direct messaging uses each CLI's native path: Codex messages the sub-agent thread directly (`POST
 // …/subagents/:sub/message`), while Claude Code continues from the transcript in its own session (`POST
 // …/subagents/:sub/session`, `src/engine.ts` `subagentSession`), queuing messages sent while active.
-import { poly as rootPoly, settingsForHost, shell, takeTail, trimChatRecords } from '../core.js';
+import { poly as rootPoly, randomId, settingsForHost, shell, takeTail, trimChatRecords } from '../core.js';
 import { createCards } from '../cards.js';
 import {
   cliEntry, createContextRing, createIntake, createTaskList, fitBar, followUpMode, followUpRows, modeRow, nextMode, ownPlanPicked, permissionItems, chosenWord, sendsBy, wentBack,
 } from '../composer.js';
-import { chatViews, copySelection, createRail, createSteps, createTurns, pageView, placeIn, placeTop, sendsNow, transcriptAnchor } from '../conversation.js';
+import { chatViews, copySelection, createRail, createSteps, createTurns, pageView, placeIn, placeTop, sendsNow, stickToEnd, transcriptAnchor } from '../conversation.js';
 import { subagentName } from '../final-frame/agents.js';
 import { confirmFull, createPicker, optionName } from '../model-picker.js';
 
@@ -331,7 +331,8 @@ function sessionLog(view, { steps, cards = null, placeKey = null, waiting = () =
   function cancelRead() { generation++; seeking = false; loading.hidden = true; }
   let empty = null;
   // Track scroll position the same way the main chat does (`conversation.js` `placeNow`, `placeAsLeft`): the top visible
-  // message, its offset (or inner anchor via `placeIn`), or `'end'` when within 110 px of the bottom. Because hiding a
+  // message, its offset (or inner anchor via `placeIn`), or `'end'` for a reader following the end (`stickToEnd`, made
+  // before the scroll handler below so its every scroll is read first) within 110 px of the bottom. Because hiding a
   // background tab resets its scrollTop and re-opening starts at the top, persist the position under `placeKey()` (like
   // `scroll:<chat>`) and restore it whenever the tab becomes visible; new tabs or tabs left at the bottom open at the end.
   let place = (placeKey && view.poly.store.get(placeKey(), null)) || 'end';
@@ -339,8 +340,9 @@ function sessionLog(view, { steps, cards = null, placeKey = null, waiting = () =
   let putting = false;
   let saving = 0;
   const fromEnd = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+  const stick = stickToEnd(scroller);
   function placeNow(keepMessage = false) {
-    if (!keepMessage && !hasLater() && fromEnd() < 110) return 'end';
+    if (!keepMessage && !stick.released() && !hasLater() && fromEnd() < 110) return 'end';
     const held = transcriptAnchor(log, scroller);
     return held ? { ...placeIn(held.node, scroller.getBoundingClientRect().top), id: held.id, seq: Number(held.node.dataset.seq) || undefined } : 'end';
   }
@@ -423,7 +425,7 @@ function sessionLog(view, { steps, cards = null, placeKey = null, waiting = () =
     const rewrapped = Boolean(shown && height && width && scroller.clientWidth && scroller.clientWidth !== width);
     if (scroller.clientWidth) width = scroller.clientWidth;
     if (height && !shown) { if (log.childElementCount) putBack(); fill(); }
-    else if (height && place === 'end') scroller.scrollTop = scroller.scrollHeight;
+    else if (height && place === 'end' && !stick.released()) scroller.scrollTop = scroller.scrollHeight;
     else if (rewrapped && !settling) putBack();
     shown = log.childElementCount ? height : 0;
   }).observe(scroller);
@@ -432,7 +434,7 @@ function sessionLog(view, { steps, cards = null, placeKey = null, waiting = () =
   new ResizeObserver(() => { if (scroller.clientWidth) width = scroller.clientWidth; }).observe(scroller, { box: 'border-box' });
   new ResizeObserver(() => {
     if (!shown || settling) return;
-    if (place === 'end') scroller.scrollTop = scroller.scrollHeight;
+    if (place === 'end' && !stick.released()) scroller.scrollTop = scroller.scrollHeight;
     else if (holding) settle();
   }).observe(log);
   // Its tab moved to another pane (core.js `putScrollsBack`, once it is laid out there): given back at its top, and the
@@ -524,7 +526,7 @@ function sessionLog(view, { steps, cards = null, placeKey = null, waiting = () =
       cancelRead();
       if (!anchor(at)) await readPage(true, at);
       const target = anchor(at);
-      if (target) navigated();
+      if (target) { navigated(); stick.letGo(); }
       return target;
     },
   });
@@ -560,7 +562,7 @@ function sessionLog(view, { steps, cards = null, placeKey = null, waiting = () =
     if (live && !turns.ticking()) turns.tick();
     // The first drawing in sight puts the reader back where they were; after it, a reader at the end follows new text.
     if (scroller.clientHeight && !shown && kids.length) { shown = scroller.clientHeight; putBack(); }
-    else if (place === 'end') scroller.scrollTop = scroller.scrollHeight;
+    else if (place === 'end' && !stick.released()) scroller.scrollTop = scroller.scrollHeight;
     // Refresh previews on new messages and completed turns, never just because a history page moved.
     const key = latest.indexed && latest.more ? `${latest.id}:${chat?.status}:${latest.records.findLast(row => row.type === 'message' || row.type === 'turn-end')?.seq}`
       : `${log.querySelectorAll('.message-user[id]').length}:${records.at(-1)?.seq ?? 0}`;
@@ -569,6 +571,7 @@ function sessionLog(view, { steps, cards = null, placeKey = null, waiting = () =
   function toEnd() {
     cancelRead();
     navigated();
+    stick.take();
     place = 'end';
     if (history) { history = null; render(); }
     scroller.scrollTop = scroller.scrollHeight;
@@ -1194,7 +1197,7 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
     const items = attachments;
     pending = true;
     let end = null;
-    const now = flight = { requestId: crypto.randomUUID(), cancellable: false, posted: null, cancelling: false, gone: new Promise(resolve => { end = resolve; }), changed: () => { drawAction(); redraw(); } };
+    const now = flight = { requestId: randomId(), cancellable: false, posted: null, cancelling: false, gone: new Promise(resolve => { end = resolve; }), changed: () => { drawAction(); redraw(); } };
     now.end = () => end(GONE);
     // As the main box sends (`composer.js` `send`, `takeOff`): the words leave the box at once and stand at the
     // conversation's end as "Sending…", with Cancel, until the engine takes them (`showing`, drawn by `sessionLog`); refused
@@ -1374,7 +1377,7 @@ async function sendTo(view, id, words, items, upload, queue, flight = null, extr
   const body = { text, ...(images.length ? { images, imageNames: pictures.map(item => item.name) } : {}) };
   if (queue) { await view.poly.post(view.chatPath(id, 'follow-ups'), body); return null; }
   if (sends) flight.posted = id;
-  const answer = await or(view.poly.post(view.chatPath(id, 'send'), { ...body, ...(extra || {}), requestId: flight?.requestId || crypto.randomUUID() }));
+  const answer = await or(view.poly.post(view.chatPath(id, 'send'), { ...body, ...(extra || {}), requestId: flight?.requestId || randomId() }));
   if (answer === GONE) throw cancelled();
   // Taken: its "Sending…" is drawn on as the message the engine now holds, by its id where given to the running turn,
   // until that message is drawn as waiting or written (`sessionLog`); one that starts no turn and joins none is let go.

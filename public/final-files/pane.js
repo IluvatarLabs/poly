@@ -24,8 +24,6 @@ const JSON_MAX_BYTES = 2 * 1024 * 1024;
 const DOC_ZOOM_MIN = 50;
 const DOC_ZOOM_MAX = 300;
 const DOC_ZOOM_STEP = 10;
-// The zoom keys (⌃= ⌃⇧= ⌃- ⌃0, `workbench.js` `ZOOM_KEYS`) pressed inside a PDF's frame, which the page does not hear.
-const ZOOM_CODES = new Set(['Equal', 'NumpadAdd', 'Minus', 'NumpadSubtract', 'Digit0', 'Numpad0']);
 // When each document or Folder Browser tab was last focused, clicked (it or its tab) or opened by the person, counted
 // across every chat's Files, so that a zoom key from outside any of them reaches the one last used (`zoomTarget`).
 let touches = 0;
@@ -1815,7 +1813,7 @@ export function files(poly, kit, seen) {
       ];
       image.addEventListener('load', () => { doc.facts.textContent = `${image.naturalWidth} × ${image.naturalHeight}`; });
       // Fetch once and inspect status first: server refusals display verbatim (offering Open Anyway past the size limit),
-      // and undecodable images show an inline error. Rendered via `data:` URL permitted by CSP (`img-src 'self' data:`).
+      // and undecodable images show an inline error. Rendered via `data:` URL permitted by CSP (`img-src 'self' data: blob:`).
       image.addEventListener('error', () => {
         if (doc.leaving) return;
         doc.zoomControl?.dispose?.();
@@ -1860,17 +1858,20 @@ export function files(poly, kit, seen) {
         try { answer = JSON.parse(page.body?.textContent || ''); } catch { answer = null; }
         if (answer?.error) failed(doc, Object.assign(new Error(answer.error), { status: answer.status }));
       });
-      // The zoom keys pressed inside the PDF go to the page as if pressed on its frame (`workbench.js`
-      // `bindDocZoomKeys`) where the frame's document hears them (WebKit's PDF view); the PDF keeps every other key.
+      // The zoom keys pressed inside the PDF, ⌃'s and ⌘'s, go to the page as if pressed on its frame (`workbench.js`
+      // `bindDocZoomKeys`, `zoomTab`) where the frame's document hears them (WebKit's PDF view); the PDF keeps every
+      // other key.
       // Chromium's viewer runs in a process of its own and keeps them all: there the foot's control zooms. Heard from the
       // frame's first window on and again on each load (one listener a window).
       const hearZoomKeys = () => {
         try { frame.contentWindow?.addEventListener('keydown', passZoomKey, true); } catch { /* not of the page's origin */ }
       };
       const passZoomKey = event => {
-        if (!event.ctrlKey || event.metaKey || event.altKey || !ZOOM_CODES.has(event.code)) return;
-        const { key, code, ctrlKey, shiftKey, repeat } = event;
-        const passed = new KeyboardEvent('keydown', { key, code, ctrlKey, shiftKey, repeat, bubbles: true, cancelable: true });
+        // The zoom keys (⌃ for the document, `workbench.js` `ZOOM_KEYS`; ⌘ for the tab, `zoomTab`), by the character
+        // typed (`shell.zoomStep`), which the page does not hear from inside the frame.
+        if (event.ctrlKey === event.metaKey || event.altKey || shell.zoomStep(event) === null) return;
+        const { key, code, ctrlKey, metaKey, shiftKey, repeat } = event;
+        const passed = new KeyboardEvent('keydown', { key, code, ctrlKey, metaKey, shiftKey, repeat, bubbles: true, cancelable: true });
         frame.dispatchEvent(passed);
         if (passed.defaultPrevented) { event.preventDefault(); event.stopPropagation(); }
       };

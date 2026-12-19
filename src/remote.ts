@@ -6,22 +6,24 @@
 // forwards no port regardless of the user's own configuration for that host; `scp` sets that option itself
 // (`man ssh_config`), so it takes the seven. Then `--`, then the host: no `-L`, `-R`, `-D`, `-A` or `-X`;
 // `/tmp/poly-ssh-<uid>/` is mode 700 (`CONTROL_BASE`).
-// On the machine Poly runs its own engine, `server/stdio.ts --remote <connection id>`, from `~/.poly/engine/<version>/`
+// On the machine Poly runs its own engine, `server/remote-holder.ts --remote <connection id>`, reached through a thin
+// `server/remote-bridge.ts` on `ssh`'s input and output, both from `~/.poly/engine/<version>/`
 // (the version is the first 12 hex of the SHA-256 of `package.json`, `package-lock.json`, `src/` and `server/`;
 // installed by `scp` and `npm ci --omit=dev --omit=optional --no-audit --no-fund` through the login shell), with Poly's
 // own Node.js, `~/.poly/node/node-v26.7.0-<build>/` (downloaded there from nodejs.org with `curl` or `wget`, checked
 // against its pinned SHA-256, unpacked with `tar`; the machine's own Node.js, if any, is never used), started as
-// `ssh … -- {host} 'exec "$SHELL" -lc "exec ~/.poly/node/<node>/bin/node ~/.poly/engine/<version>/server/stdio.ts
-// --remote <id>"'`. Poly's Node.js is named by its path and put on no `PATH` the engine hands on: the login shell's
-// environment reaches the user's CLIs as in a terminal. Only the install's `npm ci` runs with it first on `PATH`, so
-// that `node-pty` is built for the Node.js that loads it, against its own headers (`npm_config_nodedir`, which node-gyp
-// reads, `lib/node-gyp.js:124-157`, `lib/configure.js:56-59`), with npm's cache in the engine's folder: nothing is
-// written outside `~/.poly/` there. Its wire protocol matches the app's stdio pipe: a request goes as one line and its
-// answer comes back as one; its events come as `{"event", "data"}` lines; a line that is not JSON goes to the log; its
-// stderr goes to this engine's log with "[{name}]" before each line. This engine writes `{}` to it every 5 s, and it
-// ends 60 s after the last line it received.
+// `ssh … -- {host} 'exec "$SHELL" -lc "exec ~/.poly/node/<node>/bin/node
+// ~/.poly/engine/<version>/server/remote-bridge.ts --remote <id> --version <version>"'`. Poly's Node.js is named by its
+// path and put on no `PATH` the engine hands on: the login shell's environment reaches the user's CLIs as in a terminal.
+// Only the install's `npm ci` runs with it first on `PATH`, so that `node-pty` is built for the Node.js that loads it,
+// against its own headers (`npm_config_nodedir`, which node-gyp reads, `lib/node-gyp.js:124-157`,
+// `lib/configure.js:56-59`), with npm's cache in the engine's folder: nothing is written outside `~/.poly/` there.
+// Its wire protocol matches the app's stdio pipe: a request goes as one line and its answer comes back as one; its
+// events come as `{"event", "data"}` lines; a line that is not JSON goes to the log; its stderr goes to this engine's
+// log with "[{name}]" before each line. This engine writes `{}` to it every 5 s, and the bridge ends 60 s after the
+// last line it received; the holder and its turns and terminals stay (`server/remote-holder.ts`).
 // Merging answers across machines is `server/routes.ts`'s job; carrying them over SSH is this file's, paired with
-// `server/stdio.ts`.
+// `server/remote-bridge.ts`.
 //
 // Design inspirations: the options, the private ControlPath, `scp` with the same, and the sign-in made once in a
 // terminal over that ControlPath follow Herdr (`src/remote/attach.rs:1403-1462`, `:793-815`; `connecting-machines.mdx:14-16`).
@@ -109,13 +111,16 @@ const SETTINGS_SYNC_TIMEOUT_MS = 15_000;
 const UNCACHEABLE_POST = /^\/api\/terminals\/[^/]+\/(?:write|resize)$/;
 const REUSE_REQUEST_ID = /^\/api\/chats\/[^/]+\/(?:send|edit|answer)$/;
 /**
- * Ending a machine: its engine there is given `END_TIME` to end once its input is closed, its `ssh` then `KILL_TIME`
+ * Ending a machine (`end`): a detach (Quit, Disconnect) closes the bridge's input and gives it `DETACH_TIME`; a stop
+ * (Remove) sends `{"control":"shutdown"}` and gives the holder `END_TIME` to stop its work; then its `ssh` `KILL_TIME`
  * after SIGTERM, and `ssh -O exit` `CONTROL_TIME`: 9 s at worst, all machines at once and beside this engine's own
- * end, inside the 15 s after which the app kills this engine (`macos/Poly/Engine.swift:197-202`). The engine there
- * needs none of it to end: once its input closes, or the master's going ends its session, it stops its turns and their
- * agents itself (`server/stdio.ts`, `shutdown`), and with a link already dead it ends 60 s after the last line. The
- * wait is for an engine there that ends in the usual second, so that one turned off and on again is not refused by its
- * own lock ("In use").
+ * end, inside the 15 s after which the app kills this engine (`macos/Poly/Engine.swift`, `stop`). The bridge there
+ * needs none of it to end: once its input closes, or the master's going ends its session, it exits, and with a link
+ * already dead it ends 60 s after the last line. The holder keeps the turns and terminals running until
+ * `{"control":"shutdown"}`, 10 min after it is left detached and idle (`server/remote-holder.ts`), or its host stops it
+ * (SIGTERM, e.g. a user manager that stops at logout without lingering, `server/remote-linger.ts`). The wait is for a
+ * holder told to stop, which ends in the usual second, so that one turned off and on again is not refused by its own
+ * lock ("In use").
  */
 const END_TIME = 5_000;
 const KILL_TIME = 1_000;

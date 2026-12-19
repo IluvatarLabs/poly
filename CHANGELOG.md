@@ -5,6 +5,53 @@ Poly follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.10] - 2026-12-19
+
+- **Trace View** (`⌥⌘T` or **View › Toggle Trace View**) shows tool calls, errors, agent switches, messages sent while the agent works and any reasoning it shares; click its counts to filter.
+- Trace View is fully optional: with it off, chats look and work as before.
+- In Trace View, hover over a file or agent switch to highlight related turns on the message rail.
+- In Trace View, right-click selected text to pin it to the switch brief.
+- With Trace View on, open linked steps in SITREP from the **Agents** panel.
+- Changed Codex plugin hooks can be approved from the chat or Customize → Hooks.
+- Hook approvals take effect in open chats.
+- Pair a phone or browser with your Mac in **Settings › Remote Access**.
+- Get optional phone notifications when a turn finishes or needs attention.
+- Unread chats stay in sync across paired devices.
+- Check agent usage on an SSH host before adding a project.
+- Chats and terminals on a Debian or Ubuntu SSH host keep running after you quit Poly, without `loginctl enable-linger`.
+- A remote chat on a Linux host that is still running from the previous version keeps the old behavior until it is idle and Poly replaces its helper.
+- Scrolling up in a chat while a reply is being written no longer jumps back to the bottom.
+- Scrolling up through a long chat keeps the text still while earlier messages load.
+- The Command Menu lists each command with a shortcut once.
+- Codex hooks no longer fill a chat with "Completed" lines. A hook that blocks, fails or has a message shows where it ran.
+- A command such as `/context` typed while Claude works now waits, then shows after Claude's reply.
+- A reply you could see when you sent a message mid-turn stays in view.
+- When Claude's auto mode can't check an action, Claude asks you instead of refusing it.
+- A Claude turn ends when Claude's reply does, even while a background agent it started keeps working.
+- **Stop** no longer ends Claude's background agents. Stop them from the **Agents** panel.
+- When a Claude background agent finishes or is stopped, the chat says so above Claude's reply, as the terminal does.
+- A sub-agent that keeps working after its turn shows above that turn's last reply, in Claude and Codex chats.
+- A Claude agent moved to the background by **Send now** shows as working until it finishes, then shows its result.
+- Claude chats show forms and sign-in links from MCP servers.
+- Forms from MCP servers show the server's own message, in Claude and Codex chats.
+- A form an MCP server asks for between Claude turns shows in the chat and no longer ends in a failed turn.
+- A web search moved to the background by **Send now** says so instead of showing as finished.
+- Rewind counts every message that will leave the conversation, including ones sent while the agent worked.
+- Start **Compare agents** from the model menu or **File › Compare Agents…** (`⌥⌘C`).
+- Compare from a new chat no longer offers to fork the previous chat.
+- **Compare agents** from a new chat (`⌥⌘C`, the header button or `/compare`) starts with the agent picked in its box.
+- Switching back to a chat shows it at once, on your Mac or another machine.
+- Clicking a chat on an SSH host stays quick while images or files are loading.
+- Reopening a large chat on an SSH host is faster.
+- Leaving a chat before its images load stops downloading them.
+- ⌘+, ⌘− and ⌘0 zoom only the tab you're in, and each tab remembers its zoom.
+- ⌃+ and ⌃− zoom a chat when no document is on screen.
+- Zoom the whole window with ⌥⌘=, ⌥⌘− and ⌥⌘0 (**View › Zoom Window In / Out**).
+- The status bar shows a tab's or the window's zoom when it isn't 100%; click it to reset.
+- Poly uses much less CPU while idle.
+- Closing terminals and Settings no longer leaves memory behind.
+- Message other chats runs in Poly's own helper, using about 11 MB per agent instead of about 80 MB. Switch older setups in **Settings › General › Computer & Browser Use**.
+
 ## [0.3.9] - 2026-12-15
 
 - Long chats open faster and use less memory.

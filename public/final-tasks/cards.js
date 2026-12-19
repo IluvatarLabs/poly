@@ -2,67 +2,53 @@
 const RECOMMENDED = /\s*\(recommended\)\s*$/i;
 const CHANGES_FILES = ['Edit', 'MultiEdit', 'Write', 'NotebookEdit'];
 
-export function cardBuilders(view, { planActions, hooksRead, dismissOffer, markResolved = () => {}, unmarkResolved = () => {} }) {
+export function cardBuilders(view, { planActions, dismissOffer, markResolved = () => {}, unmarkResolved = () => {} }) {
   const { poly, make, button } = view;
-  function hooksCard(request) {
+  function hooksCard(request, expanded = false) {
     const card = make('article', 'card');
     const details = make('details');
-    // Its heading is the Codex app's ("Review hooks · {count} need approval", `composer.hooks.review.tooltip`).
-    const needs = count => `Review hooks · ${count} ${count === 1 ? 'needs' : 'need'} approval`;
-    const summary = make('summary', '', needs(request.count));
-    details.append(summary);
-    const body = make('div');
-    const state = make('p');
-    state.setAttribute('role', 'status');
-    details.append(state, body);
+    const { pending, warnings, error } = request;
+    const count = pending.length;
+    const summary = count ? `Review hooks · ${count} ${count === 1 ? 'needs' : 'need'} approval` : 'Review hooks';
+    details.append(make('summary', '', summary));
+    details.open = expanded || Boolean(error || warnings.length);
     card.append(details);
-    let loaded = false;
-    let busy = false;
-    async function read(selected) {
-      if (busy) return;
-      busy = true;
-      state.textContent = selected ? 'Saving hook approvals…' : 'Reading hooks…';
-      try {
-        const path = view.chatPath(request.chatId, 'hooks');
-        const result = selected ? await poly.post(`${path}/approve`, { selected }) : await poly.get(path);
-        loaded = true;
-        summary.textContent = needs(hooksRead(request.chatId, result));
-        const pending = [];
-        const checked = [];
-        body.replaceChildren();
-        for (const entry of result.data) {
-          for (const warning of entry.warnings || []) body.append(make('p', '', warning));
-          for (const error of entry.errors || []) body.append(make('p', 'setting-error', `${error.path}: ${error.message}`));
-          for (const hook of entry.hooks) {
-            const row = make('details');
-            // A hook to review is New or Modified, as the Codex app's review names them (`composer.hooks.review.new`,
-            // `.changed`), its box on its own line where it can be ticked without opening the row.
-            const heading = make('summary', '', `${hook.eventName} · ${{ untrusted: 'New', modified: 'Modified' }[hook.trustStatus] || hook.trustStatus}`);
-            if (['untrusted', 'modified'].includes(hook.trustStatus)) {
-              const input = make('input'); input.type = 'checkbox';
-              input.setAttribute('aria-label', `Allow ${hook.eventName}: ${hook.command || hook.tool || hook.key}`);
-              heading.prepend(input);
-              pending.push({ key: hook.key, currentHash: hook.currentHash });
-              checked.push({ input, hook });
-            }
-            row.prepend(heading);
-            row.append(make('pre', '', JSON.stringify(hook, null, 2)));
-            body.append(row);
-          }
+    const status = make('p', 'card-description');
+    status.setAttribute('role', 'status');
+    details.append(status);
+    if (error) details.append(make('p', 'setting-error', error));
+    for (const warning of warnings) details.append(make('p', 'setting-error', warning));
+    const checked = [];
+    for (const entry of request.entries) {
+      for (const hook of entry.hooks) {
+        const row = make('details', 'card-full');
+        const trust = hook.isManaged ? 'Managed' : !hook.enabled ? 'Disabled'
+          : { untrusted: 'New', modified: 'Modified', trusted: 'Trusted' }[hook.trustStatus] || hook.trustStatus;
+        const label = [hook.eventName, hook.pluginId, trust].filter(Boolean).join(' · ');
+        const heading = make('summary', '', label);
+        if (pending.includes(hook)) {
+          const input = make('input'); input.type = 'checkbox';
+          input.setAttribute('aria-label', `Allow ${label}: ${hook.command || hook.tool || hook.key}`);
+          heading.prepend(input);
+          checked.push({ input, hook });
         }
-        // The Codex app's two choices (`composer.hooks.review.allow`, `.allowAll`), in the cards' row of actions.
-        const actions = make('div', 'card-actions');
-        if (pending.length) body.append(actions), actions.append(button('btn', 'Allow selected', () => {
-          const selected = checked.filter(row => row.input.checked).map(({ hook }) => ({ key: hook.key, currentHash: hook.currentHash }));
-          if (selected.length) void read(selected); else state.textContent = 'Select hooks to allow';
-        }), button('btn', 'Allow all', () => read(pending)));
-        state.textContent = result.write?.status === 'okOverridden'
-          ? `Another config layer overrides these hook settings: ${JSON.stringify(result.write.overriddenMetadata)}`
-          : result.write ? 'Hook approvals saved' : '';
-      } catch (error) { state.textContent = error.message; }
-      finally { busy = false; }
+        row.append(heading, make('pre', '', JSON.stringify(hook, null, 2)));
+        details.append(row);
+      }
     }
-    details.addEventListener('toggle', () => { if (details.open && !loaded) void read(); });
+    const actions = make('div', 'card-actions');
+    function read(hooks) {
+      if (hooks && !hooks.length) { status.textContent = 'Select hooks to allow'; return; }
+      status.textContent = hooks ? 'Saving hook approvals…' : 'Reading hooks…';
+      for (const control of details.querySelectorAll('button, input')) control.disabled = true;
+      request.read(hooks?.map(({ key, currentHash }) => ({ key, currentHash })));
+    }
+    if (count) actions.append(
+      button('btn', 'Allow selected', () => read(checked.filter(row => row.input.checked).map(row => row.hook))),
+      button('btn', 'Allow all', () => read(pending)),
+    );
+    if (error || warnings.length) actions.append(button('btn', 'Retry', () => read()));
+    details.append(actions);
     return { node: card };
   }
   async function answer(requestId, body, controls) {
@@ -724,11 +710,15 @@ export function cardBuilders(view, { planActions, hooksRead, dismissOffer, markR
     return { node: card, skip: () => { if (!reply && !skip.disabled) skip.click(); return !reply; }, focus: () => fields[current]?.focus() };
   }
 
+  // An MCP server's form, led as both terminals lead it: the server that asks, then its own words, then the fields (Claude
+  // Code's "MCP Server “<name>” requests your input" over the message; Codex's "Server: <name>" over it).
   function formCard(request, questions) {
     const card = make('form', 'card question-card');
-    card.append(head(request, make('h3', 'card-title', `${view.agentName(request.agent)} requests input`)));
+    const intro = questions[0]?.intro || {};
+    card.append(head(request, make('h3', 'card-title', `${intro.server || view.agentName(request.agent)} requests input`)));
     const who = asker(request);
     if (who) card.append(who);
+    if (intro.message) card.append(make('p', 'question-text', intro.message));
     const readers = questions.map(question => {
       const { schema, required } = question.field;
       const box = make('fieldset', 'question');

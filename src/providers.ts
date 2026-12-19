@@ -492,7 +492,8 @@ export function diagnose(message: string, details: string | null = null): Diagno
  * no project's own, so that what it shows does not change with the project that asked; every hook off, no MCP server, and
  * no prompt (`silentPrompt`).
  */
-const PROBE: Partial<Options> = { settingSources: ['user'], settings: { disableAllHooks: true }, mcpServers: {}, strictMcpConfig: true, disallowedTools: ['mcp__*'] };
+// `settingsDelivery: 'argv'`, the `--settings` flag any Claude Code takes; `'initialize'` needs 2.1.327 or newer (`sdk.d.ts`).
+const PROBE: Partial<Options> = { settingSources: ['user'], settings: { disableAllHooks: true }, settingsDelivery: 'argv', mcpServers: {}, strictMcpConfig: true, disallowedTools: ['mcp__*'] };
 
 /** A plan-usage window in the contract's one shape for the page (`PlanUsage`): `used` a percentage from 0 to 100. */
 type UsageWindow = PlanUsage['windows'][number];
@@ -966,7 +967,7 @@ export function claudeCommandsIn(workspace: string, bin: string | null = resolve
     const controller = new AbortController();
     let timedOut = false;
     const stream = query({ prompt: silentPrompt(controller), options: {
-      cwd: workspace, pathToClaudeCodeExecutable: bin, settingSources: ['user', 'project', 'local'], settings: { disableAllHooks: true },
+      cwd: workspace, pathToClaudeCodeExecutable: bin, settingSources: ['user', 'project', 'local'], settings: { disableAllHooks: true }, settingsDelivery: 'argv',
       mcpServers: {}, strictMcpConfig: true, env: cleanClaudeEnv(), abortController: controller,
     } });
     const timeout = setTimeout(() => { timedOut = true; controller.abort(); }, 6000);

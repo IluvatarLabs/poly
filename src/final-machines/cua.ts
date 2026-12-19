@@ -43,12 +43,13 @@ import { parse as parseToml } from 'smol-toml';
 
 const execFileAsync = promisify(execFile);
 /**
- * The CUA MCP server's script, as a CLI's MCP settings are given it. The Mac app runs the engine from a snapshot of its
- * checkout, which a later launch replaces and removes (`macos/Poly/EngineSnapshot.swift`); its `current` link always names
- * the one in use, so the path is given through it, and a CLI's settings stay good after the snapshot goes.
+ * The script of one of Poly's Node MCP servers beside this file (`cua-mcp.ts`, `chats-mcp.ts`), as a CLI's MCP settings
+ * are given it. The Mac app runs the engine from a snapshot of its checkout, which a later launch replaces and removes
+ * (`macos/Poly/EngineSnapshot.swift`); its `current` link always names the one in use, so the path is given through it,
+ * and a CLI's settings stay good after the snapshot goes.
  */
-const CUA_MCP_SCRIPT = (() => {
-  const own = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'cua-mcp.ts');
+function mcpScript(name: string): string {
+  const own = path.resolve(path.dirname(fileURLToPath(import.meta.url)), name);
   const root = path.resolve(path.dirname(own), '..', '..');
   const current = path.join(path.dirname(root), 'current');
   try {
@@ -56,13 +57,16 @@ const CUA_MCP_SCRIPT = (() => {
   } catch {
     return own;
   }
-})();
+}
+const CUA_MCP_SCRIPT = mcpScript('cua-mcp.ts');
+const CHATS_MCP_SCRIPT = mcpScript('chats-mcp.ts');
 /**
- * The Node a CLI starts Poly's own MCP servers with (`poly-cua`, `poly-chats`): `node` on the CLI's PATH; or, where the
- * engine runs from inside the Mac app's release build (`Contents/Resources/engine`, `macos/Poly/Launch.swift`
- * `bundled`), the app's own Node that runs this engine, since a Mac with only Poly has no other.
+ * The Node a CLI starts Poly's own MCP servers with (`poly-cua`, `poly-chats`) where PolyCUA's binary is not there to
+ * serve them (`POLY_CUA_BINARY`): `node` on the CLI's PATH; or, where the engine runs from inside the Mac app's release
+ * build (`Contents/Resources/engine`, `macos/Poly/Launch.swift` `bundled`), the app's own Node that runs this engine,
+ * since a Mac with only Poly has no other.
  */
-export const MCP_NODE = /\.app\/Contents\/Resources\/engine$/.test(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..'))
+const MCP_NODE = /\.app\/Contents\/Resources\/engine$/.test(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..'))
   ? process.execPath
   : 'node';
 const object = (value: unknown): Record<string, unknown> =>
@@ -358,16 +362,32 @@ export async function cuaHostControl(action: CuaControlAction, opts: CuaControlO
 }
 
 /**
- * What a CLI starts for the `poly-cua` preset. In the Mac app, PolyCUA's own binary (`--mcp`, `macos/PolyCUA/CuaMcp.swift`):
- * a few MiB for each agent, where Node held 17-82 (15 idle measured at 523 MiB); elsewhere (the browser
- * backup) the Node bridge, `cua-mcp.ts`, with the same tools. Codex passes few variables to a server, so it is told the
- * three that name the data folder's socket (`cuaSocketPaths`); without them a test copy's agents would reach the Mac's
- * own helper.
+ * PolyCUA's own binary, in the Mac app alone (`POLY_CUA_APP`), which serves both of Poly's own MCP servers to the agents:
+ * computer use's (`--mcp`, `macos/PolyCUA/CuaMcp.swift`) and Message other chats' (`--chats-mcp`, `ChatsMcp.swift`).
+ * About 11 MiB resident for each agent (3 MB its own footprint), where Node held 17-89 (15 idle computer-use bridges
+ * measured at 523 MiB; an idle chats server at 79). Null in the browser backup and on other machines, which run the Node
+ * servers, `cua-mcp.ts` and `chats-mcp.ts`, with the same tools and words.
+ */
+const POLY_CUA_BINARY = CUA_HELPER_APP ? path.join(CUA_HELPER_APP, 'Contents', 'MacOS', 'PolyCUA') : null;
+/**
+ * What a CLI starts for the `poly-cua` preset. Codex passes few variables to a server, so it is told the three that name
+ * the data folder's socket (`cuaSocketPaths`); without them a test copy's agents would reach the Mac's own helper.
  */
 const CUA_ENV = ['POLY_DATA', 'POLY_CUA_SOCK', 'POLY_CUA_TOKEN_FILE'];
-const POLY_CUA_MCP = CUA_HELPER_APP
-  ? { command: path.join(CUA_HELPER_APP, 'Contents', 'MacOS', 'PolyCUA'), args: ['--mcp'], env_vars: CUA_ENV }
+const POLY_CUA_MCP = POLY_CUA_BINARY
+  ? { command: POLY_CUA_BINARY, args: ['--mcp'], env_vars: CUA_ENV }
   : { command: MCP_NODE, args: [CUA_MCP_SCRIPT], env_vars: CUA_ENV };
+/**
+ * Message other chats' server (`chats.ts`), `poly-chats`, as a CLI's MCP settings name it. Codex passes a server few of
+ * its own variables unless its entry names them; Claude Code and Antigravity pass all.
+ */
+const CHATS_ENV = ['POLY_CHAT', 'POLY_MAILBOX'];
+export const POLY_CHATS = {
+  serverName: 'poly-chats',
+  mcpConfig: POLY_CUA_BINARY
+    ? { command: POLY_CUA_BINARY, args: ['--chats-mcp'], env_vars: CHATS_ENV }
+    : { command: MCP_NODE, args: [CHATS_MCP_SCRIPT], env_vars: CHATS_ENV },
+};
 /** `poly-cua` as an ACP session is given it (`mcpServers`), with the variables naming the data folder's socket that are set. */
 export function cuaServer(): AcpMcpServer {
   return { name: MCP_PRESETS['poly-cua'].serverName, command: POLY_CUA_MCP.command, args: [...POLY_CUA_MCP.args],
@@ -484,13 +504,24 @@ async function detectPrerequisites(): Promise<CuaPrerequisites> {
   };
 }
 
-/** True when a `poly-cua` MCP entry still launches the legacy Node bridge (`cua-mcp.ts`) instead of `PolyCUA --mcp`. */
-function usesLegacyCuaBridge(cfg: Record<string, unknown>): boolean {
-  const isLegacy = (value: unknown): boolean => typeof value === 'string' && /(?:^|[/\\])cua-mcp\.ts$/i.test(value.trim());
-  if (isLegacy(cfg.command)) return true;
-  if (Array.isArray(cfg.args) && cfg.args.some(isLegacy)) return true;
-  return false;
+/** Poly's own MCP servers that PolyCUA's binary serves, and the Node script an entry of each names while it still runs Node. */
+type OwnServer = 'poly-cua' | 'poly-chats';
+const NODE_SCRIPTS: Record<OwnServer, RegExp> = {
+  'poly-cua': /(?:^|[/\\])cua-mcp\.ts$/i,
+  'poly-chats': /(?:^|[/\\])chats-mcp\.ts$/i,
+};
+const OWN_SERVERS = Object.keys(NODE_SCRIPTS) as OwnServer[];
+/** True when the server's MCP entry still launches its Node script (`cua-mcp.ts`, `chats-mcp.ts`) instead of PolyCUA's binary. */
+function launchesNode(name: OwnServer, cfg: Record<string, unknown>): boolean {
+  const isScript = (value: unknown): boolean => typeof value === 'string' && NODE_SCRIPTS[name].test(value.trim());
+  return isScript(cfg.command) || (Array.isArray(cfg.args) && cfg.args.some(isScript));
 }
+/** A server of a CLI's list that is the named one, on, and still run by Node. */
+const onThroughNode = (name: OwnServer, server: { name: string; enabled?: boolean | null; config: Record<string, unknown> }): boolean =>
+  server.name === name && server.enabled !== false && launchesNode(name, server.config);
+/** The same for Codex's effective `mcp_servers` table. */
+const codexOnThroughNode = (name: OwnServer, servers: Record<string, unknown> | null): boolean =>
+  Boolean(servers && Object.hasOwn(servers, name) && object(servers[name]).enabled !== false && launchesNode(name, object(servers[name])));
 
 async function runWithCodex<T>(
   bin: string | null,
@@ -596,28 +627,19 @@ async function listCua(
   const playwrightAgents = mcpAgents(MCP_PRESETS['playwright-mcp'].serverName);
   const peekabooAgents = mcpAgents(MCP_PRESETS.peekaboo.serverName);
 
+  // In the Mac app, each CLI whose settings still run computer use's or Message other chats' server through Node, and
+  // which of the two, for Settings' one switch to PolyCUA's binary (`upgrade-poly-cua`).
   const legacyAgents: ('claude' | 'codex' | 'antigravity')[] = [];
+  const legacyServers = new Set<OwnServer>();
+  // Each of those CLIs' own, for the switch where each CLI's Message other chats is turned on (Settings › Agents).
+  const legacyByAgent: Partial<Record<'claude' | 'codex' | 'antigravity', OwnServer[]>> = {};
   if (CUA_HELPER_APP) {
-    if (
-      polyCuaAgents.claude === true &&
-      claudeServers?.some(server => server.name === polyServer && server.enabled !== false && usesLegacyCuaBridge(server.config))
-    ) {
-      legacyAgents.push('claude');
-    }
-    if (
-      polyCuaAgents.codex === true &&
-      codexServers !== null &&
-      Object.hasOwn(codexServers, polyServer) &&
-      object(codexServers[polyServer]).enabled !== false &&
-      usesLegacyCuaBridge(object(codexServers[polyServer]))
-    ) {
-      legacyAgents.push('codex');
-    }
-    if (
-      polyCuaAgents.antigravity === true &&
-      antigravityServers?.some(server => server.name === polyServer && server.enabled !== false && usesLegacyCuaBridge(server.config))
-    ) {
-      legacyAgents.push('antigravity');
+    for (const agent of ['claude', 'codex', 'antigravity'] as const) {
+      const through = OWN_SERVERS.filter(name => agent === 'codex'
+        ? codexOnThroughNode(name, codexServers)
+        : (agent === 'claude' ? claudeServers : antigravityServers)?.some(server => onThroughNode(name, server)));
+      if (through.length) { legacyAgents.push(agent); legacyByAgent[agent] = through; }
+      for (const name of through) legacyServers.add(name);
     }
   }
 
@@ -637,7 +659,7 @@ async function listCua(
       serverName: polyServer,
       agents: polyCuaAgents,
       allRead,
-      ...(legacyAgents.length ? { legacyAgents } : {}),
+      ...(legacyAgents.length ? { legacyAgents, legacyServers: OWN_SERVERS.filter(name => legacyServers.has(name)), legacyByAgent } : {}),
     },
     {
       id: 'lightpanda',
@@ -908,88 +930,44 @@ export async function cuaAction(
     if (requested !== undefined && requested !== 'all' && !['claude', 'codex', 'antigravity'].includes(requested)) {
       throw new PolyError('invalid', 'Choose Claude Code, Codex, Antigravity, or All.');
     }
-    const spec = MCP_PRESETS['poly-cua'];
-    const polyServer = spec.serverName;
     const single = requested && requested !== 'all' ? (requested as 'claude' | 'codex' | 'antigravity') : null;
-    const upgradeClaude = async (scopes: string[]): Promise<void> => {
-      if (!programs.claude) throw new PolyError('not-installed', 'Claude Code is not installed.');
-      for (const scope of scopes) {
-        if (scope === 'user') {
-          await applyPresetToHarness('claude', spec, true, safeCwd, programs, withCodex);
-        } else {
-          await claudeMcp(programs.claude, safeCwd, {
-            kind: 'mcp',
-            agent: 'claude',
-            action: 'save',
-            name: spec.serverName,
-            scope,
-            value: spec.mcpConfig,
-          });
-        }
+    // Every entry of computer use's or Message other chats' server that still runs Node, rewritten to PolyCUA's binary by
+    // the CLI's own means, each in the place it was found: Claude Code's in its own scope.
+    const specs: Record<OwnServer, Pick<McpPresetSpec, 'serverName' | 'mcpConfig'>> = { 'poly-cua': MCP_PRESETS['poly-cua'], 'poly-chats': POLY_CHATS };
+    const upgrades = async (harness: 'claude' | 'codex' | 'antigravity'): Promise<(() => Promise<void>)[]> => {
+      if (harness === 'claude') {
+        const claude = programs.claude;
+        if (!claude) return [];
+        const servers = readClaudeMcpServers(safeCwd).servers;
+        return OWN_SERVERS.flatMap(name => [...new Set(servers.filter(server => onThroughNode(name, server)).map(server => server.scope || 'user'))]
+          .map(scope => () => (scope === 'user'
+            ? applyPresetToHarness('claude', specs[name], true, safeCwd, programs, withCodex)
+            : claudeMcp(claude, safeCwd, { kind: 'mcp', agent: 'claude', action: 'save', name, scope, value: specs[name].mcpConfig }).then(() => undefined))));
       }
+      if (harness === 'codex') {
+        if (!programs.codex) return [];
+        const codexState = await readCodexState(programs.codex, safeCwd, withCodex);
+        const servers = codexState.config ? object(codexState.config.config.mcp_servers) : null;
+        return OWN_SERVERS.filter(name => codexOnThroughNode(name, servers))
+          .map(name => () => applyPresetToHarness('codex', specs[name], true, safeCwd, programs, withCodex));
+      }
+      if (!programs.antigravity) return [];
+      const servers = readAntigravityMcpServers().servers;
+      return OWN_SERVERS.filter(name => servers.some(server => onThroughNode(name, server)))
+        .map(name => () => applyPresetToHarness('antigravity', specs[name], true, safeCwd, programs, withCodex));
     };
-    const claudeLegacyScopes = (): string[] =>
-      programs.claude
-        ? [
-            ...new Set(
-              readClaudeMcpServers(safeCwd).servers
-                .filter(server => server.name === polyServer && server.enabled !== false && usesLegacyCuaBridge(server.config))
-                .map(server => server.scope || 'user'),
-            ),
-          ]
-        : [];
-    const codexHasLegacy = async (): Promise<boolean> => {
-      if (!programs.codex) return false;
-      const codexState = await readCodexState(programs.codex, safeCwd, withCodex);
-      const codexServers = codexState.config ? object(codexState.config.config.mcp_servers) : null;
-      return Boolean(
-        codexServers &&
-          Object.hasOwn(codexServers, polyServer) &&
-          object(codexServers[polyServer]).enabled !== false &&
-          usesLegacyCuaBridge(object(codexServers[polyServer])),
-      );
-    };
-    const antigravityHasLegacy = (): boolean =>
-      Boolean(
-        programs.antigravity &&
-          readAntigravityMcpServers().servers.some(
-            server => server.name === polyServer && server.enabled !== false && usesLegacyCuaBridge(server.config),
-          ),
-      );
     if (single) {
-      if (single === 'claude') {
-        const scopes = claudeLegacyScopes();
-        if (scopes.length) await upgradeClaude(scopes);
-      } else if (single === 'codex') {
-        if (await codexHasLegacy()) await applyPresetToHarness('codex', spec, true, safeCwd, programs, withCodex);
-      } else if (antigravityHasLegacy()) {
-        await applyPresetToHarness('antigravity', spec, true, safeCwd, programs, withCodex);
-      }
+      for (const upgrade of await upgrades(single)) await upgrade();
       return listCua(safeCwd, programs, withCodex);
     }
-    const legacyClaudeScopes = claudeLegacyScopes();
-    const legacyCodex = await codexHasLegacy();
-    const legacyAntigravity = antigravityHasLegacy();
     const errors: string[] = [];
-    if (legacyClaudeScopes.length) {
-      try {
-        await upgradeClaude(legacyClaudeScopes);
-      } catch (error) {
-        errors.push(`claude: ${(error as Error).message}`);
-      }
-    }
-    if (legacyCodex) {
-      try {
-        await applyPresetToHarness('codex', spec, true, safeCwd, programs, withCodex);
-      } catch (error) {
-        errors.push(`codex: ${(error as Error).message}`);
-      }
-    }
-    if (legacyAntigravity) {
-      try {
-        await applyPresetToHarness('antigravity', spec, true, safeCwd, programs, withCodex);
-      } catch (error) {
-        errors.push(`antigravity: ${(error as Error).message}`);
+    for (const harness of ['claude', 'codex', 'antigravity'] as const) {
+      for (const upgrade of await upgrades(harness)) {
+        try {
+          await upgrade();
+        } catch (error) {
+          errors.push(`${harness}: ${(error as Error).message}`);
+        }
       }
     }
     if (errors.length) throw new PolyError('unavailable', errors.join(' · '));

@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { toGiveBack } from '../codex.ts';
 import {
-  AGENTS, type Agent, type AgentState, type BriefKind, type ChatSummary, type FollowUp, type FollowUpFrom, type LogRecord,
+  AGENTS, type Agent, type AgentState, type BriefKind, type BriefPin, type ChatSummary, type FollowUp, type FollowUpFrom, type LogRecord,
   type OwnSettings, type PlanStep, type Selection, type SessionMode,
 } from '../contract.ts';
 import { claudeProvider, claudeProviderKey, claudeTurnProvider, isEffort } from '../final-machines/permissions.ts';
@@ -212,6 +212,7 @@ export interface Derived {
   withdrawn: Set<string>;
   rewind: Partial<Record<Agent, { keep: string; drop: string }>>;
   notes: string;
+  pins: BriefPin[];
   edits: Partial<Record<Agent, string>>;
   restore: Of<'restore'> | null;
   /** Sessions only the process that opened them can go on in: an ACP agent's with no `session/load` or `session/resume`. */
@@ -234,8 +235,39 @@ export function withdrawnOf(records: LogRecord[], also: string | null = null): S
 export const hidden = (record: LogRecord, withdrawn: Set<string>): boolean =>
   withdrawn.size > 0 && record.type !== 'rewind' && record.type !== 'restore' && 'turn' in record && typeof record.turn === 'string' && withdrawn.has(record.turn);
 
-export const shown = (records: LogRecord[], withdrawn: Set<string>): LogRecord[] =>
-  (withdrawn.size ? records.filter(record => !hidden(record, withdrawn)) : records);
+/** Pins have no turn of their own. Hide both events when their source is withdrawn. On the compact
+ * index a command or reasoning step may have no fact, so its pin already names the source turn. */
+function withdrawnPins(records: LogRecord[], withdrawn: Set<string>): Set<string> {
+  const dropped = new Set<string>();
+  if (!withdrawn.size || !records.some(r => r.type === 'brief-pin')) return dropped;
+  const targets = new Set<number>();
+  for (const r of records) {
+    if (hidden(r, withdrawn)) targets.add(r.seq);
+    if (r.type === 'brief-pin' && (targets.has(r.recordSeq) || (r.sourceTurn && withdrawn.has(r.sourceTurn)))) dropped.add(r.id);
+  }
+  return dropped;
+}
+
+export function pinsOf(records: LogRecord[], withdrawn: Set<string>): BriefPin[] {
+  const active = new Map<string, BriefPin>();
+  const dropped = withdrawnPins(records, withdrawn);
+  for (const r of records) {
+    if (r.type === 'brief-pin' && !dropped.has(r.id)) {
+      const { id, recordSeq, quote, role, at } = r;
+      active.set(id, { id, recordSeq, quote, role, at });
+    } else if (r.type === 'brief-unpin') active.delete(r.id);
+  }
+  return [...active.values()];
+}
+
+function visibleRecord(records: LogRecord[], withdrawn: Set<string>) {
+  const dropped = withdrawnPins(records, withdrawn);
+  return (r: LogRecord) => !hidden(r, withdrawn) && !((r.type === 'brief-pin' || r.type === 'brief-unpin') && dropped.has(r.id));
+}
+
+export function shown(records: LogRecord[], withdrawn: Set<string>): LogRecord[] {
+  return withdrawn.size ? records.filter(visibleRecord(records, withdrawn)) : records;
+}
 
 /**
  * The standing conversation for a switch or Fresh context. Leave out the queue, withdrawn turns, and
@@ -245,8 +277,9 @@ export function agentRecordFilter(entry: ChatEntry, records: LogRecord[], withdr
   const from = (entry.meta.sideParent && !ofSession(entry)) || entry.meta.promotedFrom ? records.findIndex(record => record.type === 'selection') : 0;
   const first = records.find((record, index): record is Of<'message'> => index >= from && from >= 0 && record.type === 'message' && record.role === 'user' && !hidden(record, withdrawn));
   const activeFirst = first ? titleOf(first.from?.text ?? first.text) : null;
+  const visible = visibleRecord(records, withdrawn);
   return (record: LogRecord): LogRecord | null => {
-    if (hidden(record, withdrawn)) return null;
+    if (!visible(record)) return null;
     if ((record.type === 'rewind' || record.type === 'restore') && withdrawn.has(record.turn)) return null;
     if (record.type !== 'meta') return record;
     const dropPatch = record.turnPatch !== undefined && withdrawn.has(record.turnPatch.turn);
@@ -309,7 +342,7 @@ export const followUpsOf = (value: unknown): FollowUp[] => (Array.isArray(value)
 export function derive(records: LogRecord[], withdraw: string | null = null): Derived {
   const d: Derived = {
     selection: null, agents: {}, options: {}, lastTurn: {}, held: {}, own: {}, plan: null, turns: [], used: new Set(),
-    withdrawn: withdrawnOf(records, withdraw), rewind: {}, notes: '', edits: {}, restore: null, unresumable: new Set(),
+    withdrawn: withdrawnOf(records, withdraw), rewind: {}, notes: '', pins: [], edits: {}, restore: null, unresumable: new Set(),
   };
   const decided = new Map<Agent, string>();
   for (const agent of AGENTS) stateOf(d, agent);
@@ -488,6 +521,7 @@ export function derive(records: LogRecord[], withdraw: string | null = null): De
     }
   }
   if (withdraw !== null) withdrawTurn(withdraw);
+  d.pins = pinsOf(records, d.withdrawn);
   return d;
 }
 

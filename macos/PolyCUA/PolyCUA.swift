@@ -13,11 +13,15 @@ import os
 @MainActor
 enum PolyCUA {
     static func main() {
-        // An agent's MCP server (`CuaMcp`), run by its CLI: no app, window or permission of its own.
+        // An agent's MCP server, run by its CLI: computer use's (`CuaMcp`) or Message other chats' (`ChatsMcp`). No app,
+        // window or permission of its own.
         if CommandLine.arguments.dropFirst().first == "--mcp" { CuaMcp.run() }
+        if CommandLine.arguments.dropFirst().first == "--chats-mcp" { ChatsMcp.run() }
         guard let options = HelperOptions(Array(CommandLine.arguments.dropFirst())) else {
             FileHandle.standardError.write(
-                Data("usage: PolyCUA --socket <path> --token <path> --engine <pid> [--ask] | PolyCUA --mcp\n".utf8))
+                Data(
+                    "usage: PolyCUA --socket <path> --token <path> --engine <pid> [--ask] | PolyCUA --mcp | PolyCUA --chats-mcp\n"
+                        .utf8))
             exit(64)
         }
         let app = NSApplication.shared

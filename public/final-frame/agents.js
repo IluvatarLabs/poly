@@ -217,16 +217,45 @@ export function agents(poly, host) {
         agent.url ? el('button', { type: 'button', class: 'icon-btn', title: 'Open in SITREP', 'aria-label': `Open ${names.get(agent.id)} in SITREP`, onclick: () => external(agent.url) }, icon('external')) : null));
     }
     const rows = (trace.rows || []).slice(-60);
+    const linked = Boolean(poly.trace?.isOn?.(poly.state.chatId));
     if (rows.length) {
       const list = el('ol', { class: 'wb-trace-rows' });
       for (const row of rows) {
         const what = row.tool || (/model/i.test(row.kind) ? row.model || 'Model request' : row.kind) || 'Step';
         const how = row.t1 === null || row.t1 === undefined ? 'running' : span(row.t1 - row.t0);
         const end = row.outcome || (Number.isFinite(row.exit) ? `exit ${row.exit}` : '');
-        list.append(el('li', { class: `wb-trace-row${/fail|error/i.test(end) || (Number.isFinite(row.exit) && row.exit !== 0) ? ' is-failed' : ''}` },
+        // Trace View on for the chat: a turn's, tool call's or failure's row opens that step in SITREP, and a denied or
+        // interrupted step reads as failed. Otherwise the rows are as before Trace View.
+        if (!linked) {
+          list.append(el('li', { class: `wb-trace-row${/fail|error/i.test(end) || (Number.isFinite(row.exit) && row.exit !== 0) ? ' is-failed' : ''}` },
+            el('span', { class: 'wb-trace-what' }, what),
+            row.agentId && names.has(row.agentId) ? el('span', { class: 'wb-trace-who' }, names.get(row.agentId)) : null,
+            el('span', { class: 'wb-trace-how' }, [end, how].filter(Boolean).join(' · '))));
+          continue;
+        }
+        const failed = /fail|error|denied|interrupted/i.test(end) || (Number.isFinite(row.exit) && row.exit !== 0);
+        const notable = failed || Boolean(row.tool) || /turn/i.test(String(row.kind || ''));
+        const hashAt = page ? page.indexOf('#') : -1;
+        const stepSep = page && (hashAt >= 0 ? page.slice(hashAt + 1) : page).includes('?') ? '&' : '?';
+        const stepUrl = page && row.id && notable ? `${page}${stepSep}step=${enc(row.id)}` : null;
+        const cells = [
           el('span', { class: 'wb-trace-what' }, what),
           row.agentId && names.has(row.agentId) ? el('span', { class: 'wb-trace-who' }, names.get(row.agentId)) : null,
-          el('span', { class: 'wb-trace-how' }, [end, how].filter(Boolean).join(' · '))));
+          el('span', { class: 'wb-trace-how' }, [end, how].filter(Boolean).join(' · ')),
+          stepUrl ? el('span', { class: 'wb-trace-jump', 'aria-hidden': 'true' }, icon('external')) : null,
+        ];
+        if (stepUrl) {
+          const trigger = el('button', {
+            type: 'button',
+            class: 'wb-trace-link',
+            title: `Open ${what} in SITREP`,
+            'aria-label': `Open ${what}${end ? ` (${end})` : ''} in SITREP`,
+            onclick: () => external(stepUrl),
+          }, ...cells);
+          list.append(el('li', { class: `wb-trace-row is-linked${failed ? ' is-failed' : ''}` }, trigger));
+        } else {
+          list.append(el('li', { class: `wb-trace-row${failed ? ' is-failed' : ''}` }, ...cells));
+        }
       }
       box.append(list);
     }
@@ -256,6 +285,8 @@ export function agents(poly, host) {
         el('span', { class: 'wb-agent-name' }, `${agentName(session.agent)} · ${String(session.id).slice(0, 8)}`),
         facts.length ? el('span', { class: 'wb-agent-facts' }, facts.join(' · ')) : null),
       trace ? el('span', { class: 'wb-agent-state' }, trace.status || '') : null,
+      // The end slot a task row's mark has: its ⋯, shown on hover and focus, covers this and never the status.
+      el('span', { class: 'wb-agent-mark', 'aria-hidden': 'true' }),
     ];
     const title = `${agentName(session.agent)} session ${session.id}\n${session.folder || ''}`;
     const row = trace
@@ -332,7 +363,8 @@ export function agents(poly, host) {
     // A turn that ended may have begun a session.
     const status = poly.state.chat?.status || null;
     if (shown && sessions.chatId === poly.state.chatId && sessions.status !== status) { sessions.status = status; if (status !== 'running') readSessions(); }
-  }), poly.on('route', () => { stopped.clear(); draw(); if (shown) readSessions(); }), poly.on('tabs', () => { if (shown) draw(); })];
+  }), poly.on('route', () => { stopped.clear(); draw(); if (shown) readSessions(); }), poly.on('tabs', () => { if (shown) draw(); }),
+    poly.on('trace-mode', () => { if (shown) draw(); })];
   document.addEventListener('visibilitychange', tick);
   draw();
   return () => {

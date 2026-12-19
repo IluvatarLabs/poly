@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Poly" />
+    <meta name="theme-color" content="#18181b" />
+    <title>Pair with Poly</title>
+    <link rel="icon" href="icon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="icon-180.png" />
+    <link rel="manifest" href="manifest.json" />
+    <script src="theme.js"></script>
+    <link rel="stylesheet" href="styles.css" />
+    <link rel="stylesheet" href="themes.css" />
+    <script type="module" src="pair.js"></script>
+  </head>
+  <body class="pair-body">
+    <main class="pair-wrap">
+      <section class="card pair-card" aria-labelledby="pair-heading">
+        <div class="pair-brand">
+          <img class="pair-logo" src="icon.svg" alt="" width="28" height="28" />
+          <h1 id="pair-heading" class="pair-title">Pair with Poly</h1>
+        </div>
+        <p class="pair-subtitle">Connect this browser to Poly running on your Mac.</p>
+
+        <div id="pair-status" class="pair-status" role="status" hidden>
+          <span class="spinner" aria-hidden="true"></span>
+          <span id="pair-status-text">Pairing this device…</span>
+        </div>
+
+        <div id="pair-error" class="pair-error" role="alert" hidden></div>
+
+        <form id="pair-form" class="pair-form" novalidate>
+          <label class="field" for="pair-code">
+            <span>Pairing code</span>
+            <input
+              id="pair-code"
+              name="code"
+              type="text"
+              class="input pair-code-input"
+              placeholder="ABCD-EFGH"
+              maxlength="9"
+              autocomplete="one-time-code"
+              autocapitalize="characters"
+              spellcheck="false"
+              inputmode="text"
+              required
+            />
+          </label>
+
+          <label class="field" for="pair-name">
+            <span>Device name</span>
+            <input
+              id="pair-name"
+              name="name"
+              type="text"
+              class="input"
+              placeholder="iPhone Safari"
+              maxlength="64"
+              autocomplete="off"
+            />
+          </label>
+
+          <button id="pair-submit" type="submit" class="btn btn-primary pair-submit">Pair device</button>
+        </form>
+
+        <p class="pair-hint">Open Settings › Remote Access on your Mac to show a QR code or pairing code.</p>
+      </section>
+    </main>
+  </body>
+</html>

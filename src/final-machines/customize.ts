@@ -6,7 +6,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { CodexClient } from '../codex.ts';
+import { reviewCodexHooks, type CodexClient } from '../codex.ts';
 import type { HookInventory } from '../contract.ts';
 import { PolyError } from '../contract.ts';
 import { revealInFileManager } from '../platform/index.ts';
@@ -22,7 +22,8 @@ export interface CustomItem {
   enabled: boolean | null;
   matcher?: string | null;
   /** A Codex hook's trust, as its `/hooks` page shows it; with its key and hash, which Trust writes. */
-  trusted?: boolean | null; key?: string; hash?: string;
+  trusted?: boolean | null; key?: string; hash?: string; pluginId?: string | null;
+  trustStatus?: string; hookEnabled?: boolean; isManaged?: boolean;
 }
 export interface CustomizeInput { action?: string; item?: Partial<CustomItem>; enabled?: boolean; trusted?: boolean; text?: string; description?: string }
 
@@ -169,7 +170,7 @@ function claudeItems(project: string | null): CustomItem[] {
   return items;
 }
 
-async function codexItems(client: CodexClient, project: string | null, cwd: string): Promise<{ items: CustomItem[]; warnings: string[] }> {
+async function codexItems(client: CodexClient, project: string | null, cwd: string, approved?: HookInventory): Promise<{ items: CustomItem[]; warnings: string[] }> {
   const items: CustomItem[] = [];
   const warnings: string[] = [];
   const level = (scope: unknown): CustomLevel => (scope === 'repo' ? 'project' : scope === 'system' || scope === 'admin' ? 'managed' : scope === 'user' ? 'user' : 'plugin');
@@ -199,11 +200,14 @@ async function codexItems(client: CodexClient, project: string | null, cwd: stri
   } catch (error) { warnings.push((error as Error).message); }
   // Hooks by Codex's own `hooks/list`, with their trust, as its `/hooks` page lists them.
   try {
-    const inventory = await client.request<HookInventory>('hooks/list', { cwds: [cwd] });
+    const inventory = approved ?? await reviewCodexHooks(client, { cwds: [cwd] });
     for (const hook of inventory.data.flatMap(entry => entry.hooks)) {
-      items.push({ kind: 'hook', agent: 'codex', level: hook.isManaged ? 'managed' : hook.sourcePath.startsWith(home) ? 'user' : 'project', name: hook.eventName,
+      const level = hook.isManaged ? 'managed' : hook.pluginId ? 'plugin' : hook.sourcePath.startsWith(home) ? 'user' : 'project';
+      items.push({ kind: 'hook', agent: 'codex', level, name: hook.eventName, pluginId: hook.pluginId,
         description: hook.command ?? ([hook.server, hook.tool].filter(Boolean).join(' ') || hook.handlerType), path: hook.sourcePath, enabled: null,
-        matcher: typeof hook.matcher === 'string' ? hook.matcher : null, trusted: hook.trustStatus === 'trusted', key: hook.key, hash: hook.currentHash });
+        matcher: typeof hook.matcher === 'string' ? hook.matcher : null, key: hook.key, hash: hook.currentHash,
+        hookEnabled: hook.enabled, isManaged: hook.isManaged, trustStatus: hook.trustStatus,
+        trusted: hook.enabled && !hook.isManaged ? hook.trustStatus === 'trusted' : null });
     }
     warnings.push(...inventory.data.flatMap(entry => [...entry.warnings, ...entry.errors.map(error => `${error.path}: ${error.message}`)]));
   } catch (error) { warnings.push((error as Error).message); }
@@ -358,13 +362,13 @@ function ownAgentItems(agent: string, project: string | null): CustomItem[] {
 }
 
 /** The whole list for a folder (`cwd`, the project's primary, or the home folder where none: then there is no project level). */
-export async function customizations(cwd: string, client: CodexClient | null): Promise<{ items: CustomItem[]; warnings: string[] }> {
+export async function customizations(cwd: string, client: CodexClient | null, approved?: HookInventory): Promise<{ items: CustomItem[]; warnings: string[] }> {
   const project = path.resolve(cwd) === os.homedir() ? null : cwd;
   const claude = claudeItems(project);
   const antigravity = antigravityItems(project);
   const own = Object.keys(OWN_ROOTS).flatMap(agent => ownAgentItems(agent, project));
   if (!client) return { items: [...claude, ...antigravity, ...own], warnings: ['Codex is not installed, so its skills, sub-agents and hooks are not listed.'] };
-  const codex = await codexItems(client, project, cwd);
+  const codex = await codexItems(client, project, cwd, approved);
   return { items: [...claude, ...codex.items, ...antigravity, ...own], warnings: codex.warnings };
 }
 
@@ -438,6 +442,14 @@ export async function customize(cwd: string, client: CodexClient | null, input: 
   const action = input?.action ?? 'list';
   if (action === 'list') return customizations(cwd, client);
   const item = input.item ?? {};
+  if (action === 'trust') {
+    if (!client) throw new PolyError('not-installed', 'Codex is not installed.');
+    if (input.trusted !== true || item.kind !== 'hook' || item.agent !== 'codex' || !item.key || !item.hash) {
+      throw new PolyError('invalid', 'Select a Codex hook to trust.');
+    }
+    const approved = await reviewCodexHooks(client, { cwds: [cwd] }, [{ key: item.key, currentHash: item.hash }]);
+    return customizations(cwd, client, approved);
+  }
   const listed = (await customizations(cwd, client)).items;
   if (action === 'toggle') {
     if (typeof input.enabled !== 'boolean') throw new PolyError('invalid', 'Choose on or off.');
@@ -455,11 +467,6 @@ export async function customize(cwd: string, client: CodexClient | null, input: 
     } else {
       throw new PolyError('invalid', 'Antigravity skills are added or removed rather than toggled.');
     }
-  } else if (action === 'trust') {
-    const hook = listed.find(row => row.kind === 'hook' && row.agent === 'codex' && row.key === item.key);
-    if (!hook?.key || !hook.hash || !client) throw new PolyError('not-found', 'That hook is no longer listed. Refresh the list.');
-    if (input.trusted !== true) throw new PolyError('invalid', 'Codex trusts a hook; it has no way to take trust back but to change the hook.');
-    await client.request('config/batchWrite', { edits: [{ keyPath: 'hooks.state', value: { [hook.key]: { trusted_hash: hook.hash } }, mergeStrategy: 'upsert' }], filePath: null, expectedVersion: null, reloadUserConfig: true });
   } else if (action === 'create') {
     const { file, text } = placeFor(item, project);
     if (fs.existsSync(file)) throw new PolyError('invalid', `${file} is there already.`);

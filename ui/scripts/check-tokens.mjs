@@ -605,7 +605,6 @@ const CAPTION_CLASSES = {
   'tag-chip': 'a tag drawn as a chip, a badge',
   'tag-label': 'a tag drawn as a chip on a row, a badge',
   'chat-state': 'a chat\'s state as a pill, a badge',
-  'state-label': 'a chat\'s state as a pill, a badge',
   'wb-code': 'a file\'s Git status letter (M, A, D), a badge',
   'theme-glyph': 'the Aa specimen on a theme card, drawn to the card\'s scale',
   'question-recommended': 'the Recommended badge on a question\'s option',

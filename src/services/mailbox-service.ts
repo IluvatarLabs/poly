@@ -1,4 +1,5 @@
-// Chat-to-chat messages: the engine's side of the Poly chats MCP server (`src/final-machines/chats-mcp.ts`), which a CLI runs only where the user
+// Chat-to-chat messages: the engine's side of the Poly chats MCP server (`src/final-machines/chats-mcp.ts`; in the Mac app its
+// port, `macos/PolyCUA/ChatsMcp.swift`), which a CLI runs only where the user
 // switched it on for that CLI. The server writes each request as a file into `<data>/mailbox/in/`; the engine reads it,
 // deletes it, checks that it comes from a chat this engine is running with the switch on, by the token that chat's
 // process was given, does it, and answers into `<data>/mailbox/out/` under the same id. No port and no server: two

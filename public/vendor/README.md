@@ -15,6 +15,11 @@ used. Each is MIT-licensed; its licence is beside it.
 | `addon-search.mjs` | `@xterm/addon-search`, `lib/addon-search.mjs` | 0.16.0 | MIT, the xterm.js authors |
 | `addon-unicode11.mjs` | `@xterm/addon-unicode11`, `lib/addon-unicode11.mjs` | 0.9.0 | MIT, the xterm.js authors |
 
+One local change to `addon-webgl.mjs` 0.19.0, upstream's own fix (xterm.js `7a6e724b`, issue #5818, in no stable
+release yet): the renderer's cursor-blink manager is registered for disposal (`this._cursorBlinkStateManager=
+this._register(new be)`). Without it, a terminal closed or parked while focused kept its 600 ms blink interval and a
+frame request every tick for the page's life, and held the whole terminal and its WebGL renderer in memory.
+
 The fit addon sizes a terminal to its panel, the web-links addon makes addresses in a shell's output clickable, and the
 unicode11 addon provides Unicode 11 emoji and wide-character cell widths.
 

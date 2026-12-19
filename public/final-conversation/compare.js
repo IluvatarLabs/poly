@@ -179,11 +179,11 @@ function projectForChat(chatId) {
   return page.state.project || null;
 }
 
+// The chat in front: the page's state follows the chat pane that has the focus (`core.js` `focusScope`). A new chat has
+// no id and nothing to fork. Never a tab body's `data-chat-id`: Content width writes it (`shell.js` `chatWidthItem`) and
+// it stays on the middle's body after that body shows another chat.
 function activeChatId() {
-  if (page.state.chatId) return page.state.chatId;
-  const activeBody = document.querySelector('.tab-body.tab-chat:not(.chat-away):not(.behind)');
-  if (activeBody?.dataset.chatId) return activeBody.dataset.chatId;
-  return null;
+  return page.state.chatId || null;
 }
 
 function liveChatFor(chatId) {
@@ -506,7 +506,8 @@ async function resolveCompare(group, winnerId, { disposition = 'archive', connec
 
 // ---- Compare Setup Dialog -------------------------------------------------------------------------------------------
 
-function defaultTargetsFor(project, sourceChatId) {
+// The first slot is the chat's own pick; a new chat's (no id) is the pick in its box (`boxSelection`, the model menu's).
+function defaultTargetsFor(project, sourceChatId, boxSelection = null) {
   const host = settingsForHost(project?.connection || null);
   const order = host?.order || ['claude', 'codex'];
   const hidden = new Set(host?.hidden || []);
@@ -515,7 +516,7 @@ function defaultTargetsFor(project, sourceChatId) {
   const sorted = [...installed].sort((a, b) => rank(a.id) - rank(b.id));
   const fallback = sorted.length ? sorted.map(item => item.id) : ['claude', 'codex'];
 
-  const activeSel = liveChatFor(sourceChatId)?.selection || null;
+  const activeSel = liveChatFor(sourceChatId)?.selection || (sourceChatId ? null : boxSelection) || null;
   const firstAgent = activeSel?.agent || host?.start?.agent || fallback[0] || 'claude';
   const firstGeneric = isGenericAcp(firstAgent, project);
   // An ACP agent's picks come as its model and effort do: the chat's, else its Settings defaults.
@@ -545,7 +546,9 @@ function defaultTargetsFor(project, sourceChatId) {
 export async function openCompareDialog(options = {}) {
   if (openingDialog) return false;
   const opts = options && typeof options === 'object' ? options : {};
-  const sourceChatId = typeof opts.chatId === 'string' ? opts.chatId : activeChatId();
+  // A caller's own chat, or `chatId: null` for its new chat (the chat box's model menu, with the box's pick as
+  // `selection`); without one, the chat in front.
+  const sourceChatId = typeof opts.chatId === 'string' ? opts.chatId : Object.hasOwn(opts, 'chatId') ? null : activeChatId();
   const project = projectForChat(sourceChatId);
   if (!project) {
     page.ui.toast('Open a project to compare agents.');
@@ -589,7 +592,10 @@ export async function openCompareDialog(options = {}) {
     const latestPoint = hasHistory ? branchPoints[branchPoints.length - 1] : null;
     const pickedPoint = opts.turn && hasHistory ? branchPoints.find(p => p.turn === opts.turn) || latestPoint : latestPoint;
 
-    const { targets: initialTargets, orderedAgents, agentDefaults } = defaultTargetsFor(project, sourceChatId);
+    // A new chat's first agent is the one picked in its box: the caller's (`selection`), else the box in focus (⌥⌘C,
+    // the header button), as the model menu's Compare names it.
+    const boxSelection = sourceChatId ? null : opts.selection && typeof opts.selection === 'object' ? opts.selection : sourceComposer?.pick?.() || null;
+    const { targets: initialTargets, orderedAgents, agentDefaults } = defaultTargetsFor(project, sourceChatId, boxSelection);
     const slots = initialTargets.map(target => ({ value: { ...target }, control: null }));
 
     let contextMode = hasHistory ? 'fork' : 'fresh';
@@ -1188,14 +1194,16 @@ function installGlobalEntries() {
   // Subtle Compare button in the top-right grid header controls (`.bar-end`), hidden when no project is open.
   const barEnd = document.querySelector('.bar-end');
   if (barEnd && !barEnd.querySelector('.bar-compare')) {
-    const keyHint = page.commands.keyLabel('chat.compare');
     const compareBtn = el('button', {
       type: 'button',
       class: 'icon-btn bar-compare',
       'aria-label': 'Compare agents',
-      title: keyHint ? `Compare agents… (${keyHint})` : 'Compare agents…',
       onclick: () => openCompareDialog().catch(shell.fail),
     }, compareIcon());
+    // Its tooltip names the key in force, as the menus do, again when a shortcut changes.
+    const tip = () => { const key = page.commands.keyLabel('chat.compare'); compareBtn.title = key ? `Compare agents… (${key})` : 'Compare agents…'; };
+    tip();
+    page.on('keys', tip);
     // Shown or hidden only where that changes: the panes measure the window's controls at every such write
     // (`core.js` `watchBar`).
     const syncBarButton = () => { if (compareBtn.hidden !== !page.state.project) compareBtn.hidden = !page.state.project; };
@@ -1213,7 +1221,7 @@ function installGlobalEntries() {
     if (!summary || summary.sideParent || summary.archived) return base;
     return [
       ...base,
-      { label: 'Compare agents…', title: 'Run 2–3 agents side by side', run: () => openCompareDialog({ chatId }).catch(shell.fail) },
+      { label: 'Compare agents…', key: page.commands.keyLabel('chat.compare'), title: 'Run 2–3 agents side by side', run: () => openCompareDialog({ chatId }).catch(shell.fail) },
     ];
   };
 }

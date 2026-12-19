@@ -1,6 +1,6 @@
 // Notifications when a turn finishes or an approval/question begins waiting in a background chat. Heavy helpers live in
 // `final-tasks/notify.js`, loaded on first use.
-import { poly, shell } from './core.js';
+import { poly, readRemoteSession, shell } from './core.js';
 
 let later;
 const load = () => (later ||= import('./final-tasks/notify.js').catch(error => { later = null; throw error; }));
@@ -110,6 +110,14 @@ function withdrawVisible() {
   if (poly.state.chatId && onScreen(poly.state.chatId)) withdraw(poly.state.chatId);
 }
 
+// Paired devices use the push subscription alone. Never request browser permission
+// or put chat titles, terminal details or scheduled-run output on their lock screen.
+function onDesktop(run) {
+  if (poly.app.native || poly.state.remoteSession?.remote === false) run();
+  else if (!poly.state.remoteSession) readRemoteSession().then(session => {
+    if (!session.remote) run();
+  }).catch(shell.fail);
+}
 function onSummary(summary, previous) {
   if (!previous) return;
   if (summary.archived) {
@@ -148,7 +156,7 @@ let macLoad = null;
 const loadMac = () => (macLoad ||= import('./final-mac/mac.js').catch(error => { macLoad = null; throw error; }));
 
 export function mount() {
-  poly.on('summary', onSummary);
+  poly.on('summary', (summary, previous) => onDesktop(() => onSummary(summary, previous)));
   poly.on('route', withdrawVisible);
   window.addEventListener('focus', withdrawVisible);
   document.addEventListener('visibilitychange', () => {
@@ -160,10 +168,10 @@ export function mount() {
   }
   poly.on('index', () => { void refreshSchedules().catch(error => shell.emit('schedule-error', error)); });
   // An ended run not yet told brings the runs' notices (`scheduled`).
-  poly.on('scheduled', snapshot => {
+  poly.on('scheduled', snapshot => onDesktop(() => {
     const attempted = poly.store.get('schedule-notification-attempts', {});
     if (snapshot.runs.some(run => ['completed', 'failed', 'interrupted'].includes(run.status) && attempted[run.id] !== run.status)) {
       load().then(module => module.scheduled(snapshot)).catch(error => poly.ui.toast(String(error?.message || error)));
     }
-  });
+  }));
 }

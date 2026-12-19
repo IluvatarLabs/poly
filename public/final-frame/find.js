@@ -29,8 +29,9 @@ export function createFind(view) {
   bar.append(input, counter, previous, next, close);
 
   // The highlight's copy of a running step's words is not found twice, and the line over a reply that names who answered
-  // is not found, as a message's time is not.
-  const INTERFACE = ['message-actions', 'code-head', 'running-line', 'card-actions', 'key-hint', 'shine', 'reply-head'];
+  // is not found, as a message's time is not. Trace View's sticky header bar and live overlay are interface chrome too.
+  const INTERFACE = ['message-actions', 'code-head', 'running-line', 'card-actions', 'key-hint', 'shine', 'reply-head', 'trace-bar', 'trace-live-panel'];
+  const searchRoot = () => (typeof view.searchRoot === 'function' ? view.searchRoot() : view.log);
   const INLINE = new Set(['A', 'ABBR', 'B', 'CODE', 'DEL', 'EM', 'I', 'KBD', 'MARK', 'S', 'SMALL', 'SPAN', 'STRONG', 'SUB', 'SUP', 'U']);
   const canPaint = typeof Highlight === 'function' && typeof CSS !== 'undefined' && Boolean(CSS.highlights);
   const every = canPaint ? new Highlight() : null;
@@ -43,7 +44,7 @@ export function createFind(view) {
 
   const isInterface = node => node.tagName === 'BUTTON' || node.tagName === 'SUMMARY' || INTERFACE.some(name => node.classList.contains(name));
   // Runs of adjacent text nodes, each with its combined text and where every node starts in it.
-  function collectRuns(root = view.log) {
+  function collectRuns(root = searchRoot()) {
     const runs = [];
     let run = null;
     const walk = parent => {
@@ -61,7 +62,7 @@ export function createFind(view) {
         }
       }
     };
-    walk(root);
+    if (root) walk(root);
     return runs;
   }
   function locate(run, offset, isEnd) {
@@ -92,7 +93,13 @@ export function createFind(view) {
   function reveal(range) {
     // A jump to a match is the user's own move: the place a chat was opened at is no longer held (`findActive`).
     view.navigate?.();
-    for (let node = range.startContainer.parentNode; node && node !== view.log; node = node.parentNode) {
+    const root = searchRoot();
+    const trace = range.startContainer.parentElement?.closest('.trace-card');
+    if (trace) {
+      const block = range.startContainer.parentElement.closest('[data-seq]');
+      if (block?.matches('.trace-prompt:not(.is-expanded)') || block?.querySelector('.message-text.is-clamped')) block.querySelector('.link-btn')?.click();
+    }
+    for (let node = range.startContainer.parentNode; node && node !== root; node = node.parentNode) {
       if (node.tagName === 'DETAILS' && !node.open) node.open = true;
       if (node.hidden) node.hidden = false;
     }
@@ -107,9 +114,10 @@ export function createFind(view) {
         const box = range.getClientRects()[0] || range.getBoundingClientRect();
         const frame = node.getBoundingClientRect();
         if (canY) {
-          const top = frame.top + node.clientTop;
-          const bottom = top + node.clientHeight;
-          if (box.top < top || box.bottom > bottom) node.scrollTop += box.top - top - (node.clientHeight - box.height) / 2;
+          const chat = trace && node === view.scroller;
+          const top = frame.top + node.clientTop + (chat ? root.querySelector('.trace-bar')?.offsetHeight || 0 : 0);
+          const bottom = frame.top + node.clientTop + node.clientHeight - (chat ? root.querySelector('.trace-live-panel')?.offsetHeight || 0 : 0);
+          if (box.top < top || box.bottom > bottom) node.scrollTop += box.top - top - (bottom - top - box.height) / 2;
         }
         if (canX) {
           const left = frame.left + node.clientLeft;

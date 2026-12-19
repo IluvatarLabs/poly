@@ -46,8 +46,10 @@ async function confirm(view, chatId, point, choice) {
   const files = Array.isArray(preview?.files) ? preview.files : [];
   const body = [];
   if (choice.conversation) {
-    const turns = Number(preview?.turns) || 0;
-    body.push(make('p', 'dialog-body', `${plural(turns, 'message')} and ${turns === 1 ? 'its reply leave' : 'their replies leave'} the conversation, and “${point.text}” goes back in the message box.`));
+    // Every message sent from this one on, notes sent while the agent worked among them (`messagesIn`), and every reply.
+    const messages = Number(preview?.messages) || 0;
+    const leave = messages > 1 ? `This message, the ${plural(messages - 1, 'message')} sent after it, and every reply leave` : 'This message and every reply after it leave';
+    body.push(make('p', 'dialog-body', `${leave} the conversation, and “${point.text}” goes back in the message box.`));
   }
   if (choice.code) {
     // Claude Code's own refusal for a session's files, in its words; the rest goes back without them.

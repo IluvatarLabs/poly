@@ -1,16 +1,153 @@
 // One validation pass over a chat. Keep line addresses and facts for the live state and navigation, never the
 // transcript. Like Orca's transcript reader, a window stops at a complete record, even if that record alone is large.
 import fs from 'node:fs';
-import type { ConversationNavigation, FileChange, LogRecord, RecordPage, RecordRange } from '../contract.ts';
-import { numberedLine, readLogAt, scanLog } from '../log.ts';
+import type { Agent, ConversationNavigation, FileChange, LogRecord, RecordPage, RecordRange } from '../contract.ts';
+import { numberedLine, readLogAt, scanLog, scanLogFrom } from '../log.ts';
 import { invalid, isNative, ofSession, type ChatEntry, type Of } from './engine-types.ts';
-import { keptRecord, withdrawnOf } from './log-derive.ts';
+import { keptRecord, pinsOf, withdrawnOf } from './log-derive.ts';
 
 const WINDOW_BYTES = 1024 * 1024;
 export const logVersion = (file: string) => {
   const s = fs.statSync(file);
   return `${s.dev}:${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`;
 };
+
+const CALL_SIG_FIELDS: readonly (readonly [string, number])[] = [
+  ['command', 240],
+  ['cmd', 240],
+  ['file_path', 160],
+  ['notebook_path', 160],
+  ['path', 160],
+  ['pattern', 120],
+  ['query', 120],
+  ['url', 160],
+  ['glob', 120],
+  ['description', 120],
+  ['old_string', 80],
+  ['new_string', 80],
+];
+const CALL_SIG_SKIP_KEYS = new Set(['content', 'new_string', 'old_string']);
+
+/**
+ * Compact, O(1) bounded signature for same-turn retry detection: never calls `JSON.stringify` on full step inputs
+ * (which can hold megabytes of `Write`/`Edit` file contents).
+ */
+function stepCallSignature(record: Pick<Of<'step'>, 'kind' | 'title' | 'input' | 'files'>): string {
+  if (record.kind === 'reasoning' || record.kind === 'plan' || record.kind === 'agent') return '';
+  let inputPart = '';
+  const raw = record.input;
+  if (typeof raw === 'string') {
+    inputPart = raw.slice(0, 240);
+  } else if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    const picked: string[] = [];
+    for (const [key, max] of CALL_SIG_FIELDS) {
+      const val = obj[key];
+      if (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') {
+        picked.push(`${key}=${String(val).slice(0, max)}`);
+      }
+    }
+    if (picked.length) {
+      inputPart = picked.join('|');
+    } else {
+      const parts: string[] = [];
+      let left = 240;
+      let seen = 0;
+      for (const key in obj) {
+        if (!Object.hasOwn(obj, key)) continue;
+        if (seen >= 16 || left <= 0) break;
+        seen += 1;
+        if (CALL_SIG_SKIP_KEYS.has(key)) continue;
+        const val = obj[key];
+        if (typeof val !== 'string' && typeof val !== 'number' && typeof val !== 'boolean') continue;
+        const piece = `${key}=${String(val).slice(0, Math.min(80, left))}`.slice(0, left);
+        parts.push(piece);
+        left -= piece.length + 1;
+      }
+      inputPart = parts.join('|');
+    }
+  } else if (Array.isArray(raw)) {
+    const parts: string[] = [];
+    let left = 240;
+    for (let index = 0; index < raw.length && index < 8 && left > 0; index += 1) {
+      const val = raw[index];
+      if (typeof val !== 'string' && typeof val !== 'number' && typeof val !== 'boolean') continue;
+      const piece = String(val).slice(0, Math.min(80, left));
+      parts.push(piece);
+      left -= piece.length + 1;
+    }
+    inputPart = parts.join(',');
+  } else if (typeof raw === 'number' || typeof raw === 'boolean') {
+    inputPart = String(raw).slice(0, 240);
+  }
+  const filesPart = record.files?.length
+    ? record.files.slice(0, 8).map(file => file.to || file.path).filter(Boolean).join(',').slice(0, 240)
+    : '';
+  // Detach slices so even a running turn's signatures never retain a whole tool input.
+  return Buffer.from(`${record.kind}:${record.title}:${inputPart}${filesPart ? `|files=${filesPart}` : ''}`, 'utf16le').toString('utf16le');
+}
+
+/** Trace facts accumulated during the same scan as the rolling index. Each source points to its turn,
+ * even when the step itself is not kept. A finished turn needs counts, never call inputs or outputs. */
+interface TurnTrace {
+  turn: string;
+  agent?: Agent;
+  calls?: Set<string>;
+  retries?: number;
+  reads?: Set<string>;
+  errors?: Set<string>;
+  subagents?: Map<string, string>;
+  reasoningCount?: number;
+  failed?: boolean;
+  tokens?: number;
+  briefSources?: Set<number>;
+}
+
+function traceStep(trace: TurnTrace, step: Of<'step'>) {
+  if (step.sub && step.kind !== 'agent') return;
+  const input = step.input as Record<string, unknown> | null;
+  if (step.kind === 'reasoning') trace.reasoningCount = (trace.reasoningCount ?? 0) + 1;
+  else if (step.kind === 'agent') {
+    const name = String(step.title || input?.description || input?.type || 'Sub-agent').trim();
+    (trace.subagents ??= new Map()).set(step.id, name);
+  } else {
+    const sig = stepCallSignature(step);
+    if (sig) {
+      const calls = trace.calls ??= new Set();
+      if (calls.has(sig)) trace.retries = (trace.retries ?? 0) + 1;
+      else calls.add(sig);
+    }
+  }
+  if (step.status === 'failed') {
+    trace.failed = true;
+    const first = (text: string) => text.trimStart().slice(0, 80).split('\n')[0].trimEnd();
+    const cmd = typeof input?.command === 'string' ? first(input.command) : '';
+    const error = [step.title, cmd || first(step.output || ''), Number.isInteger(step.exitCode) ? `exit ${step.exitCode}` : ''].filter(Boolean).join(': ');
+    if (error) (trace.errors ??= new Set()).add(Buffer.from(error, 'utf16le').toString('utf16le'));
+  }
+  if (step.status !== 'ok') return;
+  for (const path of step.sourceReads ?? []) if (path) (trace.reads ??= new Set()).add(path);
+  if (step.kind === 'image' || /^(Read|NotebookRead|read_file)$/.test(step.title)) {
+    const path = input?.file_path ?? input?.notebook_path ?? input?.path;
+    if (typeof path === 'string' && path) (trace.reads ??= new Set()).add(path);
+  }
+}
+
+/** The records a switch note names, for Trace View's switch links. A note copied into a fork or Compare chat names the
+ * chat it was written in (its record file) and that chat's record numbers, so it links nothing in the copy. */
+function briefSourceSeqs(text: string, chatId: string): Iterable<number> {
+  const files = [...text.matchAll(/[\\/]records[\\/]([^\\/\s]+)\.jsonl\b/g)].map(match => match[1]);
+  if (files.length && !files.includes(chatId)) return [];
+  const refs = new Set<number>();
+  for (const match of text.matchAll(/<message\b[^>]*\brecord="(\d+)"[^>]*>/g)) {
+    if (!/\blog="parent"/.test(match[0])) refs.add(Number(match[1]));
+  }
+  const body = text.search(/\n<(?:conversation|work-done(?:\s[^>]*)?|unfinished-task|files-the-request-names|workspace-now|full-record)>\n/);
+  const header = body < 0 ? text : text.slice(0, body);
+  const pins = /^<pinned-context>\n([\s\S]*?)\n<\/pinned-context>$/m.exec(header);
+  if (pins) for (const match of pins[1].matchAll(/^- \[record (\d+), (?:user|assistant|step)\]:/gm)) refs.add(Number(match[1]));
+  return refs;
+}
 
 // Only the inputs read by derive, sources and sub-agents. A step's input, output and file diffs can each exceed
 // the whole page budget. In particular a shell command with no source activity needs no state at all.
@@ -59,7 +196,7 @@ function fact(record: LogRecord): Fact | null {
     case 'brief': case 'notes': return { ...record, text: '' };
     case 'turn': return record.words === undefined ? record : { ...record, words: preview(record.words) };
     case 'chat': case 'checkout': case 'turn-end': case 'selection': case 'session': case 'sessions-deleted':
-    case 'remote-fork': case 'rewind': case 'rewind-undo': case 'restore': return record;
+    case 'brief-unpin': case 'remote-fork': case 'rewind': case 'rewind-undo': case 'restore': return record;
     default: return null;
   }
 }
@@ -82,35 +219,98 @@ export function sideRecords(entry: ChatEntry, records: LogRecord[], own = record
     ? { ...record, totals: null, context: null, cache: null, spend: null } : record));
 }
 
+/** A chat index's heap, as measured on generated logs (`perf-20261218/remote/index-memory.mjs`): offsets and traces by
+ * record, the facts kept by fact, and what any index holds. Within about half of what V8 retains, either way. */
+const RECORD_BYTES = 64;
+const FACT_BYTES = 700;
+const INDEX_BYTES = 64 * 1024;
+
 export class ChatIndex {
   private readonly file: string;
   private readonly starts: number[] = [];
   private readonly ends: number[] = [];
-  private version: string;
+  private version!: string;
+  /** The log file read (device and inode), to tell its growth from its replacement. */
+  private dev = 0;
+  private ino = 0;
+  /** The last record's time, which with its number names the line read last (`extend`). */
+  private lastAt = '';
   private bytes: number;
   private selection?: number;
   private readonly worked = new Set<string>();
+  // Each turn's record, and the turn of each step, message and turn record (`sources`), which a pin names
+  // (`brief-pin` `sourceTurn`). Trace View's facts in them (`traceRecord`) are kept only once a request with Trace View on
+  // asked for them (`traced`, `navigation`): a chat never opened in Trace View is indexed as before Trace View.
+  private readonly traces = new Map<string, TurnTrace>();
+  private readonly sources: (TurnTrace | undefined)[] = [];
+  private traced: boolean;
   private changes?: { turn: string; seqs: number[] };
   private patchSeq = 0;
   readonly facts: Fact[] = [];
 
-  constructor(entry: ChatEntry) {
+  /** `trace`: keep Trace View's facts from the start, for a chat whose Trace View was asked for already. */
+  constructor(entry: ChatEntry, trace = false) {
     this.file = entry.file;
+    this.traced = trace;
     this.bytes = scanLog(this.file, 'all', (line, end) => {
       this.add(entry, numberedLine(this.file, line, this.ends.length + 1), end - line.length - 1, end);
       return true;
     });
     if (entry.lastSeq !== this.ends.length) throw new Error(`The chat log ${this.file} changed length while it was open.`);
-    this.version = logVersion(this.file);
+    this.stamp();
+  }
+
+  private stamp(): void {
+    const s = fs.statSync(this.file);
+    this.version = `${s.dev}:${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`;
+    this.dev = s.dev;
+    this.ino = s.ino;
   }
 
   current(entry: ChatEntry): boolean {
     return entry.lastSeq === this.ends.length && entry.file === this.file && this.version === logVersion(this.file);
   }
 
+  /** About how much of the heap this index holds, for the engine's budget of kept indexes (`engine.ts` `chatIndex`). */
+  get weight(): number {
+    return INDEX_BYTES + this.ends.length * RECORD_BYTES + this.facts.length * FACT_BYTES;
+  }
+
+  /**
+   * Reads on from where this index last read, where the log has only grown since: the same file, plain, its last line
+   * read still ending where it did (its number and time), and the lines after it numbered on to the chat's last
+   * (`entry.lastSeq`). Each new line goes through the same `add` as a whole read, so the index is the one a whole read
+   * makes. False, with nothing changed, where the log must be read whole: cut, replaced, rewritten, expanded from gzip,
+   * a line out of order, or not the length the chat says.
+   */
+  extend(entry: ChatEntry): boolean {
+    const last = this.ends.length;
+    if (entry.file !== this.file || entry.lastSeq < last) return false;
+    const ends = `"seq":${last},"at":${JSON.stringify(this.lastAt)}}`;
+    const lines: { record: LogRecord; start: number; end: number }[] = [];
+    let size: number | null;
+    try {
+      size = scanLogFrom(this.file, this.bytes, {
+        dev: this.dev, ino: this.ino,
+        last: tail => !last || tail.toString('latin1', 0, tail.length - 1).endsWith(ends),
+      }, (line, end) => {
+        lines.push({ record: numberedLine(this.file, line, last + lines.length + 1), start: end - line.length - 1, end });
+        return true;
+      });
+    } catch {
+      return false;
+    }
+    if (size === null || last + lines.length !== entry.lastSeq) return false;
+    for (const { record, start, end } of lines) this.add(entry, record, start, end);
+    this.bytes = size;
+    this.stamp();
+    return true;
+  }
+
   private add(entry: ChatEntry, record: LogRecord, start: number, end: number): void {
     this.starts.push(start);
     this.ends.push(end);
+    this.lastAt = record.at;
     if ((record.type === 'step' || (record.type === 'message' && record.role === 'assistant')) && record.turn) this.worked.add(record.turn);
     if (record.type === 'rewind' || record.type === 'rewind-undo' || (record.type === 'meta' && record.turnPatch)) this.patchSeq = record.seq;
     if (record.type === 'turn' && record.cause !== 'import') this.changes = { turn: record.turn, seqs: [record.seq] };
@@ -121,8 +321,49 @@ export class ChatIndex {
       const normalized = sideRecords(entry, this.facts, record.seq);
       if (normalized !== this.facts) normalized.forEach((r, i) => { this.facts[i] = r; });
     }
-    const kept = fact(record);
+    if ('turn' in record && record.turn) {
+      let trace = this.traces.get(record.turn);
+      if (!trace) this.traces.set(record.turn, trace = { turn: record.turn });
+      if (record.type === 'step' || record.type === 'message' || record.type === 'turn') this.sources[record.seq] = trace;
+      if (this.traced) this.traceRecord(entry, trace, record);
+    }
+    const kept = record.type === 'brief-pin' ? { ...record, sourceTurn: this.sources[record.recordSeq]?.turn } : fact(record);
     if (kept) this.facts.push(kept);
+  }
+
+  /** Trace View's facts of one record of `trace`'s turn, taken in log order. A switch note links only records before it. */
+  private traceRecord(entry: ChatEntry, trace: TurnTrace, record: LogRecord): void {
+    if (record.type === 'turn') trace.agent = record.agent;
+    if (record.type === 'step') traceStep(trace, record);
+    if (record.type === 'brief') {
+      const refs = trace.briefSources ??= new Set();
+      for (const seq of briefSourceSeqs(record.text, entry.id)) if (seq < record.seq && this.sources[seq] && this.sources[seq] !== trace) refs.add(seq);
+    }
+    if (record.type === 'turn-end') {
+      delete trace.calls;
+      if (record.status === 'failed') {
+        trace.failed = true;
+        if (record.error?.message) (trace.errors ??= new Set()).add(record.error.message.slice(0, 80).split('\n')[0]);
+      }
+      const usage = record.usage;
+      if (usage) {
+        const nums = [usage.input, usage.output, usage.cacheRead, usage.cacheWrite].filter((v): v is number => Number.isFinite(v));
+        if (nums.length) trace.tokens = nums.reduce((sum, n) => sum + n, 0);
+      }
+    }
+  }
+
+  /** The first request with Trace View on: Trace View's facts of every record so far, read once from the log; from then
+   * on each append adds its own (`add`). */
+  private traceAll(entry: ChatEntry): void {
+    if (this.traced) return;
+    this.read(get => {
+      for (let seq = 1; seq <= this.ends.length; seq++) {
+        const record = get(seq);
+        if ('turn' in record && record.turn) this.traceRecord(entry, this.traces.get(record.turn)!, record);
+      }
+    });
+    this.traced = true;
   }
 
   /** Only after the append succeeded. A gzip's first append expands to precisely the indexed bytes. */
@@ -132,7 +373,7 @@ export class ChatIndex {
       this.add(entry, record, this.bytes, end);
       this.bytes = end;
     }
-    this.version = logVersion(this.file);
+    this.stamp();
   }
 
   private read<T>(visit: (get: (seq: number) => LogRecord) => T): T {
@@ -237,17 +478,27 @@ export class ChatIndex {
 
   /** The old API returns whole prompt text, read only for the user rows it includes. The rolling rail needs
    * just its card previews, including each imported prompt where requested by an agent session. */
-  navigation(entry: ChatEntry, window: boolean, all: boolean): ConversationNavigation[] {
+  navigation(entry: ChatEntry, window: boolean, all: boolean, trace = false): ConversationNavigation[] {
     const withdrawn = window ? withdrawnOf(this.facts) : new Set(this.facts.filter(r => r.type === 'rewind').map(r => r.turn));
     const first = window ? this.first(entry, true) : 1;
     const rows: ConversationNavigation[] = [];
     const byTurn = new Map<string, ConversationNavigation>();
+    // Trace View's facts, only while it is on (`trace`): the rail's own read stays as it was before Trace View. Side
+    // chats request every imported prompt; their per-prompt cards need no turn-wide trace data.
+    const traced = trace && !all;
+    if (traced) this.traceAll(entry);
+    const switches = new Map<string, Agent>();
+    let previous: Agent | undefined;
     let keyed = false;
     for (const r of this.facts) {
       if (r.seq < first || ('turn' in r && r.turn && withdrawn.has(r.turn))) continue;
       const continued = window && all && !keyed && r.type === 'turn' && r.cause === 'continue' && typeof r.words === 'string';
       keyed = r.type === 'message' && !!r.continued;
       if (!('turn' in r) || !r.turn) continue;
+      if (traced && r.type === 'turn') {
+        if (previous && r.cause !== 'import' && (previous !== r.agent || r.why === 'provider')) switches.set(r.turn, previous);
+        previous = r.agent;
+      }
       if ((r.type === 'message' && r.role === 'user' && (!byTurn.has(r.turn) || (window && all))) || continued) {
         const message = r.type === 'message' ? r.id : `continue-${r.turn}`;
         const text = r.type === 'turn' ? r.words! : r.preview!;
@@ -262,6 +513,30 @@ export class ChatIndex {
       }
       if (r.type === 'message' && (r.role === 'assistant' || r.generated)) row.images.push(...(r.images || []));
       if (r.type === 'message' && r.role === 'assistant' && r.preview) row.reply = r.preview;
+    }
+    const pinned = traced ? new Set(pinsOf(this.facts, withdrawn).map(pin => this.sources[pin.recordSeq]?.turn)) : null;
+    if (pinned) for (const row of rows) {
+      const t = this.traces.get(row.turn);
+      if (!t) continue;
+      row.agent = t.agent;
+      row.switchedFrom = switches.get(row.turn);
+      row.switched = !!row.switchedFrom;
+      row.failed = !!t.failed;
+      row.retries = t.retries ?? 0;
+      row.reads = [...t.reads ?? []];
+      row.errors = [...t.errors ?? []];
+      row.subagents = Array.from(t.subagents ?? [], ([id, name]) => ({ id, name }));
+      row.reasoningCount = t.reasoningCount ?? 0;
+      row.tokens = t.tokens ?? null;
+      row.pinned = pinned.has(row.turn);
+      if (t.briefSources) {
+        const turns = new Set<string>();
+        for (const seq of t.briefSources) {
+          const source = this.sources[seq];
+          if (seq >= first && source && !withdrawn.has(source.turn)) turns.add(source.turn);
+        }
+        row.briefTurns = [...turns];
+      }
     }
     if (window || !rows.length) return rows;
     return this.read(get => rows.map(({ seq, ...row }) => {

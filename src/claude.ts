@@ -12,14 +12,14 @@ import type {
 import type { ApprovalChoice, PlanUsage, SubagentRecord } from './contract.ts';
 import { claudeRequestContext } from './context-state.ts';
 import { claudeWindow, cleanClaudeEnv, offered } from './providers.ts';
-import { claudeAnswers, claudeQuestions } from './questions.ts';
+import { cannotShow, claudeAnswers, claudeQuestions, elicitationQuestions, type ElicitationParams } from './questions.ts';
 import { isTimeoutError, withTccTimeoutHint } from './tcc-check.ts';
 import { claudeKind, cutOutput, resultText, toolInput } from './turn.ts';
 
 export { cleanClaudeEnv };
 import { claudeMode } from './permission-modes.ts';
 import { POLY_VERSION } from './version.ts';
-import type { AgentCommand, ClaudeBlock, ClaudeMessage, ProviderEvent, RemoteState, TaskInfo, TurnInput, WorkerCallbacks, WorkerConfig } from './worker-types.ts';
+import type { AgentCommand, ClaudeBlock, ClaudeMessage, ProviderEvent, Question, RemoteState, TaskInfo, TurnInput, WorkerCallbacks, WorkerConfig } from './worker-types.ts';
 
 // The tools that change what Claude has scheduled.
 const SCHEDULING = ['CronCreate', 'CronDelete', 'ScheduleWakeup'];
@@ -363,7 +363,7 @@ function planUsage(info: RateInfo): PlanUsage {
 
 import { imageSignature } from './final-files/images.ts';
 // One task as Claude Code reports it (`background_tasks_changed` and the task messages, `sdk.d.ts:3840-3870`, `:6401-6532`).
-interface SdkTask { task_id: string; task_type?: string; subagent_type?: string; description?: string; parent_task_id?: string; ambient?: boolean; prompt?: string }
+interface SdkTask { task_id: string; task_type?: string; subagent_type?: string; description?: string; parent_task_id?: string; ambient?: boolean; prompt?: string; is_backgrounded?: boolean }
 /**
  * A task as Claude Code's own panel under the prompt shows it: when it started, its prompt, and from its
  * `task_progress` (`sdk.d.ts`, `SDKTaskProgressMessage`) its tool uses, tokens and latest tool, as the CLI reports them.
@@ -371,6 +371,24 @@ interface SdkTask { task_id: string; task_type?: string; subagent_type?: string;
 interface LiveTask {
   id: string; type: string | null; agentType: string | null; description: string; parent: string | null; state: TaskInfo['state'];
   startedAt: string; prompt: string | null; tools: number | null; tokens: number | null; latest: string | null;
+  /**
+   * It runs in the background, once said, for good: started so (`task_started` `is_backgrounded`), moved there (Send now's
+   * `task_updated` `patch.is_backgrounded`), or listed in `background_tasks_changed`. Only such a sub-agent's end reaches
+   * the model as a `<task-notification>`, and so only its end is shown (`agentEnded`): a foreground one's `task_notification`
+   * comes too (2.1.353), with no line in the terminal.
+   */
+  background: boolean;
+}
+// A background sub-agent's end as Claude Code's terminal puts it in the conversation before the turn that answers it
+// (2.1.340 and 2.1.353, offline): `Agent "worker one" finished · 15s`, and, stopped from its list (x), `Agent "worker
+// one" was stopped by user`. A failed one's line is not seen offline: `failed`.
+function agentEnded(task: LiveTask, status: unknown, ms: unknown): string {
+  const name = `Agent "${task.description || task.agentType || 'sub-agent'}"`;
+  if (status === 'stopped') return `${name} was stopped by user`;
+  if (status !== 'completed') return `${name} failed`;
+  const secs = typeof ms === 'number' && ms > 0 ? Math.round(ms / 1000) : 0;
+  const time = [secs >= 3600 ? `${Math.floor(secs / 3600)}h` : '', secs >= 60 ? `${Math.floor((secs % 3600) / 60)}m` : '', secs ? `${secs % 60}s` : ''].filter(Boolean).join(' ');
+  return `${name} finished${time ? ` · ${time}` : ''}`;
 }
 // The tasks whose latest output `getTaskOutput` reads: shells and monitors (`sdk.d.ts:4393`), by Claude Code's own names.
 const WITH_OUTPUT = ['local_bash', 'monitor_mcp', 'monitor_ws'];
@@ -474,10 +492,19 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
   // a plain interrupt would let a queued note run after the stop. The declared `Query.interrupt()` takes no argument;
   // the SDK's bundle sends `cancel_queued` for `{ cancelQueued: true }`. An interrupt that is not honoured leaves the
   // turn running, and the chat offers Force quit agent 10 s after Stop (`engine.ts` `STUCK_MS`); nothing is killed.
-  // Once it is answered no queued note can run, so a turn whose Claude is idle already ends there (`review`), as no
-  // further message may come to end it.
+  // Background sub-agents are spared, as Esc spares them in Claude Code's terminal (`perTaskStopAffordance`, below).
+  // Once it is answered no queued note can run, so a turn with no request of the main thread under way (`busy`) ends
+  // there (`review`): no result is to come to end it. Unless the turn's own prompt is still on its way: an interrupt sent
+  // as it is given can be answered before Claude Code has queued it (`{ cancelled: [] }`, 2.1.353 offline), and then it
+  // runs; the turn stays open, and the interrupt at its first request stops it (the message loop).
   const interrupt = () => {
-    (stream as unknown as { interrupt(options: { cancelQueued: boolean }): Promise<unknown> } | undefined)?.interrupt({ cancelQueued: true }).then(() => review(), () => {});
+    (stream as unknown as { interrupt(options: { cancelQueued: boolean }): Promise<unknown> } | undefined)?.interrupt({ cancelQueued: true }).then(answer => {
+      // Only an answer that names what it cancelled can say the prompt was not among them.
+      const dropped = (answer as { cancelled?: unknown } | null | undefined)?.cancelled;
+      const coming = Array.isArray(dropped) && [...queued].some(([id, steer]) => !steer && !dropped.includes(id));
+      if (!busy && !coming) turnOver = true;
+      review();
+    }, () => {});
   };
   // A turn runs from its prompt, or from the CLI's own start, until Claude says it is over (`review`). Stop interrupts it
   // the moment it arrives, and again each time the CLI starts another request before the turn is over (the message
@@ -515,19 +542,38 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
     if (inTurn && !hold) interrupt();
     deliver(null);
   };
-  // A Claude that reports its session state says when it is idle, whether or not a background command still runs: the
-  // command's end starts a turn of the CLI's own. Otherwise turn results decide. Whether it reports state belongs to
-  // the process; the rest to each turn.
-  let reportsState = false;
+  // Where the main thread is. `turnOver`: at rest after its result, which Claude Code sends once for each turn as "the
+  // turn-complete signal" (`sdk.d.ts`, `SDKResultMessage`), or idle. A turn ends there, not at idle alone: Claude Code
+  // reports idle only once its background sub-agents have finished too ("'idle' fires after heldBackResult flushes and
+  // the bg-agent do-while exits", `SDKSessionStateChangedMessage`), while its terminal frees the prompt at the reply's
+  // end and they run on ("Waiting for 1 background agent to finish"). `busy`: a request of the main thread is under way,
+  // from its `init`, `requesting`, reply or a command Claude Code started, until its result or idle.
   let turnOver = false;
+  let busy = false;
+  // A turn Claude Code started by itself that has asked the model nothing and shown nothing yet: a result then ends no
+  // turn. Claude Code may start a run for one background sub-agent's end and fold that end into the run after it, ending
+  // the first with an empty result (`num_turns` 0; Stop all on two, 2.1.340 and 2.1.353); its terminal shows no such run,
+  // so the run after it goes on in the same turn. Idle or Stop ends one that nothing follows.
+  let quiet = false;
+  // The turn's own message that Claude Code said it will not run (`receipt`): the turn ends failed, saying so.
+  let unrun: string | null = null;
+  // MCP forms put to the person and not yet answered (`elicit`): the turn waits for them. A turn opened for one holds only
+  // forms (`formOnly`) until the model is asked: a hook its Notification runs is not a run of the model's.
+  let asking = 0;
+  let formOnly = false;
   // Notes given to the running turn and not yet taken, by the uuid each was given, in the order given, each with
-  // whether the engine gave it as a waiting message (`steer`): only such a one is taken back or sent now. A prompt the
-  // worker joined to a turn Claude Code started by itself (`joined`) is the turn's, its record written already: it is
-  // waited for as a note is, and never taken back.
+  // whether the engine gave it as a waiting message (`steer`): only such a one is taken back or sent now. The turn's own
+  // prompt (`begin`), and a prompt the worker joined to a turn Claude Code started by itself (`joined`), are the turn's,
+  // their records written already: each is waited for as a note is, so that a result before Claude Code took it (the
+  // switch's note's) does not end the turn, and never taken back.
   const queued = new Map<string, boolean>();
   // The uuid of every user message Poly gives the CLI, so that its replay (`--replay-user-messages`) is told apart
   // from a message the CLI took from another device by Remote Control.
   const own = new Set<string>();
+  // Background sub-agents' ends (`LiveTask.background`) Claude Code reported, each as its terminal's line for it ("Agent "…" finished · 15s",
+  // `agentEnded`), until Claude Code takes them to the model, where its terminal shows them (2.1.340 and 2.1.353): at the
+  // running turn's next request, or leading the turn it starts by itself for them (`agentEnd`). Idle lets them go.
+  const ends: string[] = [];
   // Send now: the waiting messages Claude Code was asked to send at once (`sendNow`), until each is taken or the turn ends.
   // Meanwhile the CLI's result for the cut it makes for them (`aborted_*`) is not treated as a stop from another device.
   const sending = new Map<string, 'asked' | 'stopped' | 'delivering'>();
@@ -566,11 +612,14 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
   const begin = (content?: SDKUserMessage['message']['content'], peer?: WorkerConfig['peer'], checkpoint?: string) => {
     inTurn = true;
     turnOver = false;
+    quiet = false;
+    formOnly = false;
     if (content === undefined) touched = true;
     steerable(steer);
     if (content === undefined) return;
     const uuid = checkpoint ?? randomUUID();
     own.add(uuid);
+    queued.set(uuid, false);
     deliver({ type: 'user', uuid: uuid as UUID, parent_tool_use_id: null, message: { role: 'user', content }, origin: originOf(peer) });
   };
   // What the CLI runs with: what it was started with, and for the model, where the start named none, what a resumed
@@ -650,7 +699,9 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
     hold = idleHold();
     // The last message given, the turn's place in the session (`anchor`), which a later withdrawal resumes at.
     let last: string | null = null;
-    // Each waits for Claude Code to replay it and then return to idle; one it never takes within 60 s ends the process.
+    // Each waits for Claude Code's own word that it is written: its result naming it, or its `command_lifecycle`
+    // `completed` (`settled`), not idle, which background sub-agents keep off; a CLI that sends neither (no
+    // `msg_lifecycle_v1`): its replay, then idle (`review`). One it never takes within 60 s ends the process.
     const apart = (content: string, composed = true) => new Promise<void>(resolve => {
       const uuid = randomUUID();
       own.add(uuid);
@@ -724,42 +775,100 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
     steerable(null);
     queued.clear();
     sending.clear();
+    // A turn of Claude Code's own that asked the model nothing (`quiet`), as one that held only forms it put to the
+    // person (`formOnly`), ran nothing that could fail: it ends as such, not as a turn cut short (`turn.ts`, `relay.no-request`).
+    if ((quiet || formOnly) && !unrun && !cancelled()) event({ type: 'relay.no-request' });
+    const failure = unrun && !cancelled() ? new Error(unrun) : null;
     inTurn = false;
+    quiet = false;
+    formOnly = false;
+    unrun = null;
     if (touched && !hookRan) scheduled(null);
     touched = false;
     hookRan = false;
     models.length = 0;
     readTitle();
-    void turnEnded(null).then(turn => (turn === null ? close() : go(turn)));
+    void turnEnded(failure).then(turn => (turn === null ? close() : go(turn)));
   };
-  // The turn ends once Claude is idle with no note waiting. A note still waiting goes out by itself, as Claude Code sends
-  // what is queued when a turn ends, in the order typed, without another key press (its docs, interactive mode, "When
-  // Claude Code sends what you queued"; its drain loop "starts the next queued turn immediately", `sdk.d.ts`,
-  // `SDKControlInterruptResponse.still_queued`), and the request that takes it goes on in this turn (`follow`,
-  // `requesting`); Poly withdraws none. After Stop none can: the interrupt cancelled what was queued (`interrupt`). A note
-  // taken back while Claude is idle leaves the turn to end here (`takeBack`).
+  // The turn ends once the main thread is at rest (`turnOver`) with nothing of the turn's waiting: its prompt taken and
+  // no note left. A note still waiting goes out by itself, as Claude Code sends what is queued when a turn ends, in the
+  // order typed, without another key press (its docs, interactive mode, "When Claude Code sends what you queued"; its
+  // drain loop "starts the next queued turn immediately", `sdk.d.ts`, `SDKControlInterruptResponse.still_queued`), and
+  // the request that takes it goes on in this turn (`follow`, `requesting`); Poly withdraws none. After Stop none can:
+  // the interrupt cancelled what was queued (`interrupt`). A note taken back while Claude is at rest leaves the turn to
+  // end here (`takeBack`). A `!` command's entry waits for its own word (`settled`) where the CLI gives one.
   const review = () => {
-    if (!open || !inTurn || !turnOver) return;
-    if (hold) return hold.ready();
+    if (!open || !inTurn || !turnOver || asking) return;
+    if (hold) {
+      if (!capabilities.includes('msg_lifecycle_v1')) hold.ready();
+      return;
+    }
     if (queued.size && !cancelled()) return;
     endTurn();
   };
   const follow = (message: SdkMessage) => {
-    if (message.type === 'result' && !reportsState) { turnOver = true; review(); }
-    if (message.type === 'assistant' && !reportsState) { turnOver = false; review(); }
-    if (message.type !== 'system') return;
-    if (message.subtype === 'session_state_changed') {
-      reportsState = true;
-      turnOver = message.state === 'idle';
+    const main = !message.parent_tool_use_id && !message.agent_id;
+    if (quiet && ((message.type === 'system' && ((message.subtype === 'status' && message.status === 'requesting') || String(message.subtype).startsWith('hook_')))
+      || ((message.type === 'assistant' || message.type === 'user') && main))) quiet = false;
+    // A command Claude Code starts, a request, or a reply of the main thread is work under way, even before its first
+    // message: a slow request can still ask for permission, so the turn does not end at a rest that came before it.
+    const lifecycle = message as { type: string; state?: unknown };
+    if ((lifecycle.type === 'command_lifecycle' && lifecycle.state === 'started') || (message.type === 'assistant' && main)
+      || (message.type === 'system' && message.subtype === 'init')) {
+      busy = true;
+      turnOver = false;
+      formOnly = false;
+    }
+    if (message.type === 'result' && main) {
+      busy = false;
+      if (!quiet) turnOver = true;
       review();
     }
-    // A model request has taken the pending note and is working, even before its first message: a slow request can
-    // still ask for permission, so the turn does not end at the idle state that came before it. Queued notes are
-    // considered taken here, since Claude Code folds them into the next request once running tool calls finish within
-    // the same turn (or as the next request at idle).
+    if (message.type !== 'system') return;
+    if (message.subtype === 'session_state_changed' && message.state === 'idle') {
+      busy = false;
+      turnOver = true;
+      review();
+    }
+    // A note is taken when Claude Code says it took it (`receipt`). Only a CLI that sends no receipt (no
+    // `msg_lifecycle_v1`) has its notes, and the turn's prompt, counted taken here, at the next request, as Claude Code
+    // folds a plain note into it; a command (`/context`, a skill) it holds to the turn's end would be early.
     if (message.subtype === 'status' && message.status === 'requesting') {
-      took(queued.keys());
+      if (!capabilities.includes('msg_lifecycle_v1')) took(queued.keys());
+      busy = true;
+      formOnly = false;
       turnOver = false;
+      review();
+    }
+  };
+  // Claude Code's own receipt for a note it took (each `uuid` Poly gave it): `command_lifecycle` `started` for it, which a
+  // plain note gets as it is folded into the next request and a command (`/context`, a skill) only as it runs, once the
+  // turn has ended (its docs, interactive mode: "Claude Code holds them until the turn ends"); the replay of its uuid
+  // (`--replay-user-messages`); or a reply or result naming it (`user_message_uuids`). Whichever comes first. Its final
+  // state can come with no `started` before it ("Not a strict pairing: a terminal state may arrive for a command_uuid that
+  // never emitted 'started'", the CLI's frame docs): `completed`, its turn ended cleanly, is a receipt too; `cancelled`,
+  // `refused` or `discarded`, for a note Poly is not taking back itself (`withdrawing`), says Claude Code will not run it,
+  // so the turn waits for it no more (`review`) and the engine gives it back to the box, given to no agent.
+  const withdrawing = new Set<string>();
+  // The turn's own message (its prompt, or one joined to a turn Claude Code started, `queued` false) is waited for as a
+  // note is. Claude Code's final state for one it says it will not run (2.1.340 and 2.1.353: `cancelled` by an interrupt
+  // with `cancel_queued`, which is Stop's, `refused` by its receive-side policy, `discarded` as its session ends) ends
+  // the turn with nothing more to come: failed, saying so, unless Stop did it. Any final state at rest, where nothing
+  // of the main thread is under way to end the turn by its result (`busy`), lets the turn end now: `completed` comes
+  // after the result of the turn that took it, or alone ("control-request ACKs, duplicate deliveries").
+  const receipt = (frame: { type?: string; state?: unknown; command_uuid?: unknown }) => {
+    if (frame.type !== 'command_lifecycle' || typeof frame.command_uuid !== 'string' || !queued.has(frame.command_uuid)) return;
+    const id = frame.command_uuid;
+    if (frame.state === 'started') took([id]);
+    else if (frame.state === 'completed') {
+      took([id]);
+      if (!busy) turnOver = true;
+      review();
+    } else if ((frame.state === 'cancelled' || frame.state === 'refused' || frame.state === 'discarded') && !withdrawing.has(id)) {
+      if (queued.get(id) === false && !cancelled()) unrun = `Claude Code did not run this message (${frame.state}).`;
+      queued.delete(id);
+      sending.delete(id);
+      if (!busy) turnOver = true;
       review();
     }
   };
@@ -779,13 +888,14 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
   const ending = new Set<string>();
   // Each sub-agent's name, for as long as the process lives: the request of one that asks carries it.
   const subagents = new Map<string, string>();
-  const keep = (task: SdkTask) => {
+  const keep = (task: SdkTask, listed = false) => {
     const known = running.get(task.task_id);
     const live: LiveTask = {
       id: task.task_id, type: task.task_type ?? known?.type ?? null, agentType: task.subagent_type ?? known?.agentType ?? null,
       description: task.description ?? known?.description ?? '', parent: task.parent_task_id ?? known?.parent ?? null, state: known?.state ?? 'running',
       startedAt: known?.startedAt ?? new Date().toISOString(), prompt: (typeof task.prompt === 'string' && task.prompt.trim() ? task.prompt : null) ?? known?.prompt ?? null,
       tools: known?.tools ?? null, tokens: known?.tokens ?? null, latest: known?.latest ?? null,
+      background: known?.background === true || task.is_backgrounded === true || listed,
     };
     running.set(live.id, live);
     if (live.type === 'local_agent') subagents.set(live.id, taskName(live));
@@ -798,7 +908,7 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
       const now = new Set<string>();
       for (const task of message.tasks) {
         if (task.ambient) running.delete(task.task_id);
-        else { now.add(task.task_id); keep(task); }
+        else { now.add(task.task_id); keep(task, true); }
       }
       for (const gone of background) if (!now.has(gone) && !ending.has(gone)) running.delete(gone);
       background = now;
@@ -818,6 +928,7 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
       }
       if (status) task.state = status === 'running' ? 'running' : 'waiting';
       if (message.patch?.description) task.description = message.patch.description;
+      if ((message.patch as { is_backgrounded?: unknown } | undefined)?.is_backgrounded === true) task.background = true;
       return true;
     }
     // Claude Code's own count of a task's tool uses, tokens and latest tool, as its panel under the prompt shows them.
@@ -869,6 +980,8 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
     // (`sdk.d.ts:262-290`). Every refusal takes the user's note, as the CLI's own "No, and tell Claude what to do
     // differently" does.
     const desc = request.description?.trim() || '';
+    // An ask auto mode could not check comes with Claude Code's own reason ("Auto mode can't check actions in this
+    // session, so this one needs your approval"), shown as any other.
     const reason = request.decisionReason?.trim() || '';
     const description = desc && reason && !desc.includes(reason) ? `${desc} (${reason})` : (desc || reason || null);
     const ask = {
@@ -909,8 +1022,9 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
     // Claude Code's "don't ask again" choice, in its words, returning the suggestions it covers unchanged when taken;
     // Claude Code writes each to the session or the settings file it names (`claudeLasting`). A request marked
     // `suppressAlwaysAllowRule` offers none, not even for the session, as Claude Code saves nothing from its answer
-    // (`sdk.d.ts:286-290`).
-    const lasting = request.suppressAlwaysAllowRule ? [] : claudeLasting(toolName, request.suggestions ?? [], config.workspace);
+    // (`sdk.d.ts:286-290`); nor one marked `autoModeUnchecked`, auto mode's safety check not having run, where "an allow
+    // covers this call only" (`sdk.d.ts`, `autoModeUnchecked`).
+    const lasting = request.suppressAlwaysAllowRule || request.autoModeUnchecked ? [] : claudeLasting(toolName, request.suggestions ?? [], config.workspace);
     const offered = new Map(lasting.map((choice, index) => [`lasting-${index}`, choice.updates]));
     const answer = await approval({
       ...ask, choices: [
@@ -963,8 +1077,9 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
   };
   const canUseTool: CanUseTool = async (toolName, input, request) => {
     const id = request.toolUseID || `${Date.now()}-${Math.random()}`;
-    // A request answered on another device (Remote Control) is cancelled by the CLI, which aborts this `signal`
-    // (`sdk.mjs`, `handleControlCancelRequest`): Poly's card closes, as answered elsewhere.
+    // A request the CLI withdraws, as when another device answered it (Remote Control) or its turn was stopped, aborts
+    // this `signal` (`sdk.mjs`, `handleControlCancelRequest`; the cancel says nothing of why): Poly's card closes, and the
+    // engine says why as far as it can tell (`engine.ts` `requestClosed`).
     const signal = (request as { signal?: AbortSignal }).signal;
     const elsewhere = new Promise<PermissionResult>(resolve => {
       if (!signal) return;
@@ -978,6 +1093,60 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
     const result = await Promise.race([decide(toolName, input, request, id), elsewhere]);
     if (result.behavior === 'deny' && request.toolUseID) declined.add(request.toolUseID);
     return result;
+  };
+  // An MCP server asking the person for something while its tool runs (`Options.onElicitation`, `sdk.d.ts`
+  // `ElicitationRequest`): a form, or a link to open (a sign-in), put to the person on the card Codex's own come on
+  // (`questions.ts` `elicitationQuestions`), and answered as they answer it: accept with what they filled in, decline, or
+  // cancel when they skip it. One the card cannot show is cancelled, and the chat says so. Claude Code withdrawing it
+  // (`signal`: its server took it back, its call ended or it timed out, or another device answered it) closes the card,
+  // the server named (`server`). One that comes while no turn runs (its tool call over, or a server asking by itself) is
+  // shown at once, as Claude Code's terminal shows its form whenever a server asks: in a turn of Claude Code's own
+  // (`turnStarted`) that holds only the form (`formOnly`, `quiet`) unless the model is asked meanwhile, ended once the last form is
+  // answered with nothing else under way (`asking`, `busy`), as a turn that asked the model nothing (`endTurn`). Only a
+  // process being ended declines it, as the SDK declines one with no handler.
+  const elicit: NonNullable<Options['onElicitation']> = async (asked, { signal, requestId }) => {
+    if (!open) return { action: 'decline' };
+    if (!inTurn) {
+      turnStarted();
+      begin();
+      // A form changes nothing scheduled; a run that follows in this turn and does is marked by its own tool calls.
+      touched = false;
+      quiet = true;
+      formOnly = true;
+    }
+    asking += 1;
+    try {
+      return await elicited(asked, signal, requestId);
+    } finally {
+      // The last form answered: a turn that was over meanwhile, or one that held only forms, ends now (`review`).
+      asking -= 1;
+      if (inTurn && !asking) {
+        if ((quiet || formOnly) && !busy) turnOver = true;
+        setImmediate(review);
+      }
+    }
+  };
+  const elicited = async (asked: Parameters<NonNullable<Options['onElicitation']>>[0], signal: AbortSignal, requestId: string): ReturnType<NonNullable<Options['onElicitation']>> => {
+    const id = `elicitation-${requestId}`;
+    const params: ElicitationParams = {
+      serverName: asked.serverName, message: asked.message, mode: asked.mode, url: asked.url,
+      requestedSchema: asked.requestedSchema as ElicitationParams['requestedSchema'],
+    };
+    const form = elicitationQuestions(params);
+    if (!form) {
+      event({ type: 'relay.notice', text: cannotShow(params, 'Claude Code') });
+      return { action: 'cancel' };
+    }
+    const withdrawn = new Promise<null>(resolve => {
+      const closed = () => { event({ type: 'relay.request-closed', id, server: asked.serverName }); resolve(null); };
+      if (signal.aborted) closed();
+      else signal.addEventListener('abort', closed, { once: true });
+    });
+    const answers = await Promise.race([question({ id, questions: form.questions as Question[], sub: null }), withdrawn]);
+    if (signal.aborted) return { action: 'cancel' };
+    // MCP's `ElicitResult`: an accepted form's values (each a string, number, boolean or list of strings, `readField`).
+    const { action, content } = form.respond(answers) as { action: 'accept' | 'decline' | 'cancel'; content: Record<string, string | number | boolean | string[]> | null };
+    return { action, ...(action === 'accept' && content && typeof content === 'object' ? { content } : {}) };
   };
 
   // Claude sums a turn up only in its result, and a turn whose process ends before it gets none, so per-message usage is
@@ -1092,6 +1261,17 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
       // `agentProgressSummaries` stays off: it forks a sub-agent's conversation about every 30 s, making extra model
       // requests that a terminal session would not make (`sdk.d.ts:2150-2165`).
       canUseTool,
+      // Where auto mode's safety check cannot run, Claude Code asks the person, as its terminal does, rather than refusing
+      // the call (`Options.askWhenAutoModeCannotCheck`); such an ask comes marked `autoModeUnchecked` (`decide`).
+      askWhenAutoModeCannotCheck: true,
+      // Poly stops each background task by Claude Code's own `stop_task` (its Stop on a task, and Stop all sub-agents,
+      // `controls`), so Stop ends the turn alone and spares running background sub-agents, as Esc does in Claude Code's
+      // terminal ("Interrupted", the agent runs on); without the declaration an interrupt kills them
+      // (`Options.perTaskStopAffordance`).
+      perTaskStopAffordance: true,
+      // An MCP server's form or sign-in link goes to the person, as Claude Code's terminal shows it (`elicit`); without a
+      // handler the SDK declines every one.
+      onElicitation: elicit,
     };
     const cliStartedAt = new Date().toISOString();
     const claude = query({ prompt: input(), options });
@@ -1167,17 +1347,24 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
       // throws Claude Code's own words.
       takeBack: async ids => {
         const asked = ids.filter(id => queued.get(id));
-        const dropped = await Promise.all(asked.map(cancelQueued));
-        const gone = asked.filter((_, index) => dropped[index]);
-        // One sent now and taken back is no longer being sent; but where Claude Code cut the turn for it, or may have, its
-        // result for the cut is still the cut's, not a stop from another device (the engine stops the turn).
-        for (const id of gone) {
-          queued.delete(id);
-          if (sending.get(id) === 'delivering') sending.delete(id);
+        // Claude Code's `cancelled` for each, which can come before its answer, is this act's (`receipt`), until each
+        // dropped one has left `queued` here.
+        for (const id of asked) withdrawing.add(id);
+        try {
+          const dropped = await Promise.all(asked.map(cancelQueued));
+          const gone = asked.filter((_, index) => dropped[index]);
+          // One sent now and taken back is no longer being sent; but where Claude Code cut the turn for it, or may have, its
+          // result for the cut is still the cut's, not a stop from another device (the engine stops the turn).
+          for (const id of gone) {
+            queued.delete(id);
+            if (sending.get(id) === 'delivering') sending.delete(id);
+          }
+          // Taken back while Claude is idle, nothing is left to start a request: the turn ends, once this answer has gone.
+          if (gone.length) setImmediate(review);
+          return gone;
+        } finally {
+          for (const id of asked) withdrawing.delete(id);
         }
-        // Taken back while Claude is idle, nothing is left to start a request: the turn ends, once this answer has gone.
-        if (gone.length) setImmediate(review);
-        return gone;
       },
       // Send now: Claude Code's interrupt with `send_now` and the waiting message's uuid, which cuts the running tool or
       // request and runs that message next in the same session, answering `stopped`, `delivering`, or `nothing_waiting`.
@@ -1271,6 +1458,8 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
       if (frame.type === 'user' && frame.isReplay) {
         const uuid = String(frame.uuid ?? '');
         const sentByPoly = own.delete(uuid);
+        // A note of Poly's that Claude Code wrote back has been taken (`receipt`).
+        if (sentByPoly && queued.has(uuid)) took([uuid]);
         const current = activeHold();
         if (sentByPoly && current?.uuid === uuid) {
           current.seen = true;
@@ -1326,14 +1515,23 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
         // After Stop, a request the interrupt did not cancel is interrupted too, as is the first request of a turn whose
         // Stop came before it began.
         if (requesting && cancelled() && !hold) interrupt();
-      } else if (open && (requesting || message.type === 'assistant' || message.type === 'result'
-        || (message.type === 'system' && message.subtype === 'session_state_changed' && message.state !== 'idle'))) {
-        // The CLI is working with no turn of Poly's: a background command it started has ended, a wake-up or loop came
-        // due, or a hook woke it. In its own terminal that work runs, so it is a turn from its first message on
-        // (`running`, before its `init`). The background notices just before it come while the CLI is idle: not work.
+      } else if (open && (requesting || (message.type === 'assistant' && !message.parent_tool_use_id && !message.agent_id))) {
+        // The main thread is working with no turn of Poly's: a background sub-agent or command it started has ended, a
+        // wake-up or loop came due, or a hook woke it. In its own terminal that work runs, so it is a turn from its
+        // first request on, opening with the sub-agents' ends that woke it, as the terminal shows them (`ends`). What
+        // a background sub-agent does meanwhile is its own (`sub`, its row and record), and opens no turn; nor do the
+        // background notices before such a turn, Claude Code's state, nor a result alone. One opened at `init` is `quiet`
+        // until the run asks or shows something.
         turnStarted();
         begin();
+        quiet = message.type === 'system' && message.subtype === 'init';
       }
+      if (inTurn && requesting) for (const text of ends.splice(0)) event({ type: 'relay.notice', text, displayOnly: true, agentEnd: true });
+      if (message.type === 'system' && message.subtype === 'task_notification' && message.task_id) {
+        const task = running.get(message.task_id);
+        if (task?.type === 'local_agent' && !task.parent && task.background) ends.push(agentEnded(task, message.status, (message.usage as { duration_ms?: unknown } | undefined)?.duration_ms));
+      }
+      if (message.type === 'system' && message.subtype === 'session_state_changed' && message.state === 'idle') ends.length = 0;
       if (message.type === 'system' && message.subtype === 'init' && message.session_id) session = message.session_id;
       // The folder the session works in, as Claude Code names it at each turn's start, and at once when the session's own
       // EnterWorktree or ExitWorktree moves it: the chat follows the session there (`engine.ts` `follow`).
@@ -1361,6 +1559,7 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
       if (queued.size && (message.type === 'result' || ((message.type === 'assistant' || message.type === 'stream_event') && !message.parent_tool_use_id && !message.agent_id))) {
         took(message.user_message_uuids ?? (message.user_message_uuid ? [message.user_message_uuid] : []));
       }
+      if (queued.size) receipt(frame as { type?: string; state?: unknown; command_uuid?: unknown });
       const listed = track(message);
       if (message.type === 'assistant' && message.message) {
         if (message.message.content?.some(block => block.type === 'tool_use' && SCHEDULING.includes(String(block.name)))) {
@@ -1440,20 +1639,23 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
       // the turn on this message (a result, or the idle state).
       // Claude Code omits `isReplay` for `<bash-stdout>` messages, but still names the message uuid on `init`, `result`,
       // and `command_lifecycle`; gate `hold` on seeing that uuid so an unrelated background-task idle cannot resolve early.
+      // The entry is written at its result naming it or its lifecycle `completed` (`settled`, `apart`).
       const held = activeHold();
+      let settled = false;
       if (held?.uuid) {
         const lifecycle = frame.type === 'command_lifecycle' ? (frame as { command_uuid?: unknown }).command_uuid : undefined;
-        const matched = lifecycle === held.uuid
-          || ((raw.type === 'result' || (raw.type === 'system' && raw.subtype === 'init'))
-            && (raw.user_message_uuid === held.uuid || (Array.isArray(raw.user_message_uuids) && raw.user_message_uuids.includes(held.uuid))));
-        if (matched) {
+        const named = (raw.type === 'result' || (raw.type === 'system' && raw.subtype === 'init'))
+          && (raw.user_message_uuid === held.uuid || (Array.isArray(raw.user_message_uuids) && raw.user_message_uuids.includes(held.uuid)));
+        if (lifecycle === held.uuid || named) {
           held.seen = true;
           turnOver = false;
         }
+        settled = (raw.type === 'result' && named) || (lifecycle === held.uuid && frame.state === 'completed');
       }
       event(withoutTodos(sub ? { ...message, sub } : message, todos, event) as unknown as ProviderEvent);
       if (listed) tasks([...running.values()].map(taskInfo));
       follow(message);
+      if (settled && held === activeHold()) held?.ready();
       }
     } catch (error) {
       throw !ready && isTimeoutError(error) ? await withTccTimeoutHint(error, config.workspace) : error;

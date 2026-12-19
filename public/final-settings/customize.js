@@ -2,6 +2,7 @@
 // mounts both inline inside Settings › Extensions › Customize (`mountCustomizePanel`) and as a quick page (`openCustomize`).
 import { poly, shell } from '../core.js';
 import { agentMark } from '../marks.js';
+import { hooksApproved } from '../cards.js';
 
 const { el, icon } = poly.ui;
 const TABS = [
@@ -33,6 +34,7 @@ export function buildCustomizePanel({ initialTab = 'skills', onClose = null } = 
   let data = null;
   let error = null;
   let reading = 0;
+  let saving = false;
 
   const local = poly.state.projects.filter(project => !project.connection);
   const scope = el('select', { 'aria-label': 'Project' }, el('option', { value: '' }, 'No project'),
@@ -72,6 +74,8 @@ export function buildCustomizePanel({ initialTab = 'skills', onClose = null } = 
 
   async function read() {
     const ticket = ++reading;
+    // The prior project's hooks cannot be approved against a newly selected project while its list loads.
+    data = null;
     error = null;
     draw();
     try {
@@ -85,34 +89,45 @@ export function buildCustomizePanel({ initialTab = 'skills', onClose = null } = 
   }
 
   async function act(payload, row) {
-    row?.querySelector('.setting-error')?.replaceChildren();
+    if (saving || !results.contains(row)) return;
+    const ticket = ++reading;
+    saving = true;
+    error = null;
+    draw();
     try {
-      data = await poly.post(address(), { kind: 'customize', ...payload }) || data;
-      draw();
+      const answer = await poly.post(address(), { kind: 'customize', ...payload });
+      if (payload.action === 'trust') hooksApproved(null, [payload.item]);
+      if (ticket === reading) data = answer || data;
     } catch (failure) {
-      const line = row?.querySelector('.setting-error');
-      if (line) { line.textContent = failure.message; line.hidden = false; } else poly.ui.toast(failure.message);
+      if (ticket === reading) error = failure.message;
+      else poly.ui.toast(failure.message);
+    } finally {
+      saving = false;
       draw();
     }
   }
 
   function itemRow(item) {
-    const errNode = el('span', { class: 'setting-error', role: 'alert', hidden: true });
     const where = item.path.replace(/^\/Users\/[^/]+/, '~');
     const agentLabel = AGENT_NAMES[item.agent] || item.agent;
+    const hook = item.kind === 'hook' && item.agent === 'codex';
+    const trust = hook && (item.isManaged ? 'Managed' : item.hookEnabled === false ? 'Disabled'
+      : { untrusted: 'New', modified: 'Modified', trusted: 'Trusted', managed: 'Managed' }[item.trustStatus]);
+    const review = (trust === 'New' || trust === 'Modified') && item.trusted === false && item.key && item.hash;
+    const source = item.pluginId || LEVELS[item.level] || item.level;
     const name = el('button', { type: 'button', class: 'settings-customize-name', title: item.path, onclick: () => openFile(item) },
       agentMark(item.agent, agentLabel), el('span', { class: 'setting-name' }, item.name));
-    const row = el('div', { class: 'setting', dataset: { keywords: `${item.name} ${item.description || ''} ${item.agent} ${agentLabel} ${item.level} ${where}` } },
+    const row = el('div', { class: 'setting', dataset: { keywords: `${item.name} ${item.description || ''} ${item.agent} ${agentLabel} ${item.level} ${source} ${trust || ''} ${where}` } },
       el('div', { class: 'setting-text' }, name,
-        el('span', { class: 'setting-hint settings-clamp', title: item.description || null }, [LEVELS[item.level] || item.level, item.matcher ? `matches ${item.matcher}` : '', item.description || ''].filter(Boolean).join(' · ')),
-        el('span', { class: 'setting-hint settings-path', title: item.path }, el('bdi', null, where)), errNode),
+        el('span', { class: 'setting-hint settings-clamp', title: item.description || null }, [review && trust, source, item.matcher ? `matches ${item.matcher}` : '', item.description || ''].filter(Boolean).join(' · ')),
+        el('span', { class: 'setting-hint settings-path', title: item.path }, el('bdi', null, where))),
       el('div', { class: 'setting-control' }));
     const controls = row.querySelector('.setting-control');
-    if (item.kind === 'hook' && item.agent === 'codex' && item.trusted !== null && item.trusted !== undefined) {
-      controls.append(item.trusted ? el('span', { class: 'setting-hint' }, 'Trusted') : button('Trust', () => act({ action: 'trust', item, trusted: true }, row)));
-    }
+    if (review) controls.append(button('Trust', () => act({ action: 'trust', item, trusted: true }, row), { disabled: saving }));
+    else if (trust) controls.append(el('span', { class: 'setting-hint' }, trust));
     if (item.enabled !== null && item.enabled !== undefined) {
       const node = el('input', { type: 'checkbox', class: 'toggle', role: 'switch', checked: Boolean(item.enabled), 'aria-label': `${item.name} on` });
+      node.disabled = saving;
       node.addEventListener('change', () => act({ action: 'toggle', item, enabled: node.checked }, row));
       controls.append(node);
     }
@@ -167,6 +182,7 @@ export function buildCustomizePanel({ initialTab = 'skills', onClose = null } = 
     const items = (data?.items || []).filter(item => item.kind === kind && (!selectedAgent || item.agent === selectedAgent));
     const rows = items.map(itemRow).filter(row => !words || row.dataset.keywords.toLowerCase().includes(words));
     const canCreate = kind !== 'hook';
+    scope.disabled = refreshBtn.disabled = newBtn.disabled = saving;
     refreshBtn.setAttribute('aria-busy', String(!data && !error));
     newBtn.hidden = !canCreate;
     results.replaceChildren(...[

@@ -8,9 +8,64 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import type { Engine, RemoteMailboxRequest } from '../src/index.ts';
-import type { InflightEntry, ProtocolWriter, SmallReplyFrame } from './protocol.ts';
+import type { InflightEntry, LineWriter as Writer, SmallReplyFrame } from './protocol.ts';
 
-// All diagnostics go to stderr (`holder.log`). Protocol traffic runs strictly over the Unix domain socket.
+/** `holder.log`'s cap, as the Mac's `engine.log` has (`macos/Poly/Engine.swift` `maxLogBytes`). */
+const LOG_CAP = 10 * 1024 * 1024;
+
+/**
+ * Caps `file`, the log the bridge opened as this process's stderr (`remote-linger.ts` `spawnDetachedHolder`, the
+ * bridge's path), as the Mac caps `engine.log`: a line that would take it to `LOG_CAP` first moves what it holds to the
+ * one backup beside it, `holder.1.log` (replacing the last), and it starts again empty, so the lines of the run going on
+ * are in the two. Its stderr stays the same open file, written to its end (opened to append), for every writer: these
+ * lines, Node's own last words on a crash; so it is copied and emptied, not renamed. Where stderr is not `file` (a holder
+ * started by hand), nothing is capped. A copy that fails empties nothing: the next try is `LOG_CAP` on.
+ */
+function capLog(file: string): void {
+  const same = (open: fs.Stats): boolean => {
+    try {
+      const named = fs.statSync(file);
+      return named.dev === open.dev && named.ino === open.ino;
+    } catch {
+      return false;
+    }
+  };
+  let size: number;
+  try {
+    const open = fs.fstatSync(2);
+    if (!same(open)) return;
+    size = open.size;
+  } catch {
+    return;
+  }
+  const backup = file.replace(/\.log$/, '.1.log');
+  const write = process.stderr.write.bind(process.stderr) as (...args: unknown[]) => boolean;
+  process.stderr.write = ((chunk: string | Uint8Array, ...rest: unknown[]) => {
+    const bytes = typeof chunk === 'string'
+      ? Buffer.byteLength(chunk, typeof rest[0] === 'string' ? rest[0] as BufferEncoding : 'utf8')
+      : chunk.byteLength;
+    if (size > 0 && size + bytes >= LOG_CAP) {
+      try {
+        // What others wrote to it counts too (Node's own words, another holder refused at its start).
+        const open = fs.fstatSync(2);
+        size = open.size;
+        if (size > 0 && size + bytes >= LOG_CAP) {
+          // Removed or replaced by hand, its lines can no longer be read by name: emptied without a copy.
+          if (same(open)) fs.copyFileSync(file, backup);
+          fs.ftruncateSync(2, 0);
+          size = 0;
+        }
+      } catch {
+        size = 0;
+      }
+    }
+    size += bytes;
+    return write(chunk, ...rest);
+  }) as typeof process.stderr.write;
+}
+
+// All diagnostics go to stderr (`holder.log`, capped). Protocol traffic runs strictly over the Unix domain socket.
+capLog(path.join(path.resolve(process.env.POLY_DATA || path.join(os.homedir(), '.poly')), 'holder.log'));
 process.stdout.write = process.stderr.write.bind(process.stderr);
 
 import { constants, enableCompileCache } from 'node:module';
@@ -20,7 +75,7 @@ if (cache.status === constants.compileCacheStatus.FAILED) console.error(`Poly: n
 const { openEngine } = await import('../src/index.ts');
 const { eachLine } = await import('../src/final-machines/lines.ts');
 const { FolderInUse, closing: closingHolder, endStaleHolder, heard: heardHolder, isLiveHolder } = await import('../src/lock.ts');
-const { answerRequest, errorFrame, removeOtherVersions, smallReplyFrame, writeReply } = await import('./protocol.ts');
+const { LineWriter, answerRequest, errorFrame, removeOtherVersions, smallReplyFrame, writeReply } = await import('./protocol.ts');
 const {
   HOLDER_IDLE_MS, IDEMPOTENCY_TTL_MS, MAX_IDEMPOTENCY, MAX_REPLAY_BYTES, MAX_REPLAY_EVENTS, PROTOCOL_VERSION,
   remoteSocketPaths,
@@ -50,7 +105,7 @@ interface BridgeClient {
   connectionId: string;
   lastHeardAt: number;
   inflight: Map<unknown, InflightEntry>;
-  writer: ProtocolWriter;
+  writer: Writer;
 }
 
 function argValue(flag: string): string | undefined {
@@ -493,21 +548,8 @@ async function main(): Promise<void> {
         if (activeBridge) detachBridge(activeBridge, true, { check: false });
 
         authed = true;
-        const writer: ProtocolWriter = {
-          write: text => (!socket.destroyed && socket.writable ? socket.write(text) : true),
-          waitDrain: () => new Promise(resolve => {
-            if (socket.destroyed) return resolve();
-            const done = () => {
-              socket.off('drain', done);
-              socket.off('close', done);
-              socket.off('error', done);
-              resolve();
-            };
-            socket.once('drain', done);
-            socket.once('close', done);
-            socket.once('error', done);
-          }),
-        };
+        // Answers' pieces take turns behind small lines and events (`protocol.ts` `LineWriter`).
+        const writer = new LineWriter({ write: text => (!socket.destroyed && socket.writable ? socket.write(text) : true), stream: socket });
         bridge = {
           socket,
           connectionId: connId,

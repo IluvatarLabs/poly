@@ -113,6 +113,15 @@ export interface ProviderEvent { tool_use_result?: unknown }
 /** Who sent a `relay.remote-message` that is not the user's (`LogRecord`'s `from`). */
 export interface ProviderEvent { from?: { name: string; text: string } }
 export interface ProviderEvent { displayOnly?: true; hook?: import('./contract.ts').ConversationHook; generated?: { id: string; path?: string; data?: string } }
+/** A `relay.notice` of a background sub-agent's end, as Claude Code's terminal shows it (`claude.ts`, `ends`). */
+export interface ProviderEvent { agentEnd?: true }
+/**
+ * `relay.request-closed`: Claude Code withdrew a request it had put to the person (its `control_cancel_request`, which
+ * says nothing of why); `server`, the MCP server whose form or link it was. `reason`, added by the engine
+ * (`engine.ts` `requestClosed`): `elsewhere` while Remote Control is on, where another device may have answered it,
+ * else `withdrawn`.
+ */
+export interface ProviderEvent { server?: string; reason?: 'elsewhere' | 'withdrawn' }
 /**
  * `relay.command`: a `!` command the Claude worker runs for the user (`claude.ts`, `shellTurn`), as the turn's command
  * step: `stage` `started` with `command`, `output` with `delta`, `completed` with `output`, `exitCode` and `outcome`;
@@ -225,6 +234,8 @@ export interface ContextObservation {
 
 /** What an adapter reports about the running turn besides events. */
 export interface Question { field?: { schema: import('./questions.ts').FieldSchema; required: boolean } }
+/** An MCP form's server and its own words (`questions.ts` `elicitationQuestions`), on its first field: the card's lead. */
+export interface Question { intro?: { server: string; message: string } }
 export interface ProviderEvent { autoReview?: import('./contract.ts').AutoReview }
 export interface AdapterControls { approveDenied?(event: Record<string, unknown>, threadId?: string): Promise<unknown> }
 /** A user's message to a sub-agent, by its CLI's own means: Codex's `turn/steer` or `turn/start` on its thread, its images
@@ -235,7 +246,10 @@ export interface AdapterControls { messageSubagent?(id: string, text: string, im
  * means (Claude: the Agent SDK's `setPermissionMode`; Codex: `thread/settings/update`). Each throws with the CLI's words.
  */
 export interface AdapterControls { setMode?(turn: Pick<TurnInput, 'mode' | 'approvalPolicy' | 'plan'>): Promise<unknown> }
-export interface AdapterControls { reviewHooks?(selected?: import('./contract.ts').HookTrust[]): Promise<import('./contract.ts').HookInventory> }
+export interface AdapterControls {
+  reviewHooks?(selected?: import('./contract.ts').HookTrust[]): Promise<import('./contract.ts').HookInventory>;
+  reloadHooks?(keys: string[]): Promise<void>;
+}
 export interface TaskInfo { canMessage?: boolean }
 export interface RunMetadata {
   effectiveModel?: string;
@@ -492,9 +506,10 @@ export type ParentMessage =
    * `mcp-status` answers `McpStatus[]`; `mcp-reconnect` takes the server's name as `arg`; `take-back` takes the
    * waiting messages' `steer` ids as `ids` and answers `string[]`, those the agent dropped; `send-now` takes one
    * such id as `ids` and answers `SendNowOutcome`. `rewind-files` takes the checkpoint as `arg` and `{ session, dryRun }`
-   * as `value`; `rename`, the session as `arg` and the name as `value`.
+   * as `value`; `rename`, the session as `arg` and the name as `value`. `reload-hooks` takes the hook keys approved
+   * in a different Codex process as `ids`.
    */
-  | { type: 'control'; id: string; op: 'stop-task' | 'stop-all' | 'task-output' | 'subagent' | 'set-option' | 'mcp-status' | 'mcp-reconnect' | 'take-back' | 'send-now' | 'approve-denied' | 'message-subagent' | 'review-hooks' | 'compose-goal' | 'remote-control' | 'set-mode' | 'set-selection' | 'memory-mode' | 'set-name' | 'rewind-files' | 'rename'; arg?: string; value?: string; sub?: string; agents?: boolean; ids?: string[]; images?: string[] }
+  | { type: 'control'; id: string; op: 'stop-task' | 'stop-all' | 'task-output' | 'subagent' | 'set-option' | 'mcp-status' | 'mcp-reconnect' | 'take-back' | 'send-now' | 'approve-denied' | 'message-subagent' | 'review-hooks' | 'reload-hooks' | 'compose-goal' | 'remote-control' | 'set-mode' | 'set-selection' | 'memory-mode' | 'set-name' | 'rewind-files' | 'rename'; arg?: string; value?: string; sub?: string; agents?: boolean; ids?: string[]; images?: string[] }
   | { type: 'cancel' }
   | { type: 'close' };
 

@@ -304,6 +304,23 @@ export class RewindService {
     return { claude, refused, groups: [...groups.values()], files: [...shown, ...byGit], touched };
   }
 
+  /**
+   * The messages a rewind takes out of the conversation, as it draws them: each user message of the withdrawn turns (a
+   * prompt, a note sent while the agent worked, one from another device or chat) and a same-agent Continue's words
+   * (`turn` `words`). A turn with none (one the agent started, a review) adds none.
+   */
+  private messagesIn(records: LogRecord[], later: Derived['turns']): number {
+    const turns = new Set(later.map(info => info.rec.turn));
+    const spoken = new Set<string>();
+    let count = 0;
+    for (const record of records) {
+      if (record.type !== 'message' || record.role !== 'user' || !record.turn || !turns.has(record.turn)) continue;
+      count += 1;
+      spoken.add(record.turn);
+    }
+    return count + later.filter(info => !spoken.has(info.rec.turn) && typeof info.rec.words === 'string').length;
+  }
+
   async rewind(chatId: string, input: { turn: string; code: boolean; conversation: boolean; preview?: boolean }): Promise<RewindPreview | RewindAnswer> {
     if (!input || typeof input.turn !== 'string' || typeof input.code !== 'boolean' || typeof input.conversation !== 'boolean') throw invalid('Name the turn, and whether its code and its conversation go back.');
     if (!input.code && !input.conversation) throw invalid('Choose the code, the conversation, or both.');
@@ -319,7 +336,7 @@ export class RewindService {
     const plan = input.code ? this.codePlan(records, later, cwd) : null;
     if (input.preview === true) {
       const changes = plan ? await this.codeChanges(entry, records, later, plan) : null;
-      return { files: changes?.files ?? [], turns: input.conversation ? later.length : 0, ...(changes?.refused.length ? { refused: changes.refused } : {}) };
+      return { files: changes?.files ?? [], messages: input.conversation ? this.messagesIn(records, later) : 0, ...(changes?.refused.length ? { refused: changes.refused } : {}) };
     }
     if (this.conversationWrites.has(cwd)) throw new PolyError('unavailable', 'Files are being restored in this checkout. Try again when that is done.');
     if (input.code && this.checkoutRunning(cwd)) {

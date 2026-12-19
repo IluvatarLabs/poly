@@ -25,6 +25,23 @@
 .message-rail-jump::before { content: ''; width: 6px; height: 2px; border-radius: 1px; background: currentColor; transition: width 120ms ease; }
 .message-rail-jump[aria-current="true"], .message-rail-jump:is(:hover, :focus-visible, .carded) { color: var(--fg-strong); }
 .message-rail-jump[aria-current="true"]::before, .message-rail-jump:is(:hover, :focus-visible, .carded)::before { width: 9px; }
+/* Upgraded rail causality ticks: inert when Trace View is off and nothing is focused; subtle semantic ticks when
+   Trace View is active or an entity is hovered/locked. */
+.message-rail.is-trace .message-rail-jump[data-switched="true"]::before { background: var(--accent); width: 8px; }
+.message-rail.is-trace .message-rail-jump[data-failed="true"]::before { background: var(--danger); width: 10px; height: 3px; }
+.message-rail.is-trace .message-rail-jump[data-pinned="true"]::after {
+  content: ''; position: absolute; left: 0; width: 3px; height: 3px; border-radius: 9999px; background: var(--accent);
+}
+.message-rail-jump[data-causal="dim"] { opacity: .28; }
+.message-rail-jump[data-causal="read"] { color: var(--step-read); }
+.message-rail-jump[data-causal="read"]::before { width: 10px; background: var(--step-read); }
+.message-rail-jump[data-causal="write"] { color: var(--accent); }
+.message-rail-jump[data-causal="write"]::before { width: 12px; height: 3px; background: var(--accent); }
+.message-rail-jump[data-causal="error"] { color: var(--danger); }
+.message-rail-jump[data-causal="error"]::before { width: 12px; height: 3px; background: var(--danger); }
+.message-rail-jump[data-causal="match"] { color: var(--accent); }
+.message-rail-jump[data-causal="match"]::before { width: 11px; height: 3px; background: var(--accent); }
+.rail-card-trace { margin: var(--space-1) 0 0; color: var(--fg-muted); font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
 /* Jump-rail hover preview card (`createRail`, `railHover`): 320 px raised surface matching menu border and shadow,
    13 px on 20 px lines throughout. Shows the user message in strong medium text (up to two lines), the reply underneath
    in secondary ink (up to three lines), and changed files on one trailing line (up to two names plus "+N"). Pointer
@@ -75,6 +92,10 @@
   & .chat-log { display: flex; flex-direction: column; gap: 16px; }
   /* Loading spinner. */
   & .chat-loading { width: 16px; height: 16px; margin: 0 auto; border: 1.5px solid var(--border-strong); border-top-color: var(--link); border-radius: 9999px; animation: chat-spin 2s linear infinite; }
+  /* While an earlier page is read: held at the top of the view in a box of no height, over the text, so the text in sight
+     stays where it is as it comes and goes (`conversation.js` `loadingTop`). */
+  & .chat-loading-top { position: sticky; top: 0; z-index: 3; height: 0; }
+  & .chat-loading-top > .chat-loading { position: absolute; inset-inline: 0; }
   /* Empty chat state: heading directly above the composer, vertically centered in the pane with equal space above the
      heading and below the composer (`.conversation.is-empty + .composer-place`); in short panes, top space yields first
      so the heading stays visible above the composer. */
@@ -85,7 +106,7 @@
   & .chat-empty-project { display: inline-flex; align-items: center; gap: 4px; padding: 0 4px; border: 0; border-radius: var(--radius-md); background: none; }
   & .chat-empty-project:hover { background: var(--hover); }
   & .chat-empty-project .icon { color: var(--fg-muted); }
-  &.is-empty .chat-column { display: none; }
+  &.is-empty :is(.chat-column, .chat-loading-top) { display: none; }
   /* Disconnected remote-machine state, positioned like the empty chat state: roughly a third down the viewport, yielding
      space in short panes. */
   & .chat-away { display: flex; flex-direction: column; align-items: center; gap: 8px; flex: 1; min-height: 0; max-width: var(--chat-width, 768px); margin: 0 auto; padding: 0 24px; text-align: center; }
@@ -767,6 +788,16 @@
   & .brief-heading { margin: 0; font-size: var(--text-md); font-weight: var(--weight-bold); color: var(--fg-strong); }
   & .brief-sentence { margin: 0; color: var(--fg-muted); }
   & .brief-meta { display: flex; align-items: center; justify-content: space-between; font-size: var(--text-sm); color: var(--fg-muted); }
+  & .brief-pins { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; border-top: 1px solid var(--border); }
+  & .brief-pins-count { font-size: var(--text-xs); color: var(--fg-muted); font-variant-numeric: tabular-nums; }
+  & .brief-pins-list { display: flex; flex-direction: column; gap: 6px; margin: 0; padding: 0; list-style: none; }
+  & .brief-pin-item { display: flex; align-items: flex-start; gap: 4px; padding: 6px 4px 6px 8px; border: 1px solid var(--border); border-left: 2px solid var(--accent); border-radius: var(--radius-md); background: var(--surface-raised); }
+  & .brief-pin-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; padding: 0; border: 0; background: none; color: var(--fg); text-align: left; cursor: pointer; }
+  & .brief-pin-body:hover .brief-pin-quote { color: var(--fg-strong); }
+  & .brief-pin-badge { font-size: var(--text-xs); color: var(--fg-muted); font-variant-numeric: tabular-nums; }
+  & .brief-pin-quote { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; font-size: var(--text-sm); line-height: 18px; color: var(--fg); overflow-wrap: anywhere; }
+  & .brief-pin-remove { flex: none; width: 24px; height: 24px; }
+  & .brief-pin-remove > .icon { width: 14px; height: 14px; }
   & :is(.brief-note, .item-output) { margin: 0; padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--code-bg); color: var(--fg); font-family: var(--mono); font-size: var(--code-size); line-height: 20px; white-space: pre-wrap; overflow-wrap: anywhere; }
   /* Keep the header sticky while output scrolls underneath, covering the tab's 20 px top padding. */
   & .item-head { position: sticky; top: -20px; z-index: 1; flex: none; display: flex; align-items: center; gap: 8px; min-height: 56px; margin: -20px -20px -8px; padding: 20px 20px 8px; background: var(--bg); }
@@ -825,6 +856,8 @@
 ::highlight(chat-find-current) { background-color: var(--search-match-current); color: var(--search-match-current-text); }
 /* K4: a message Search found, marked a moment as the find bar marks the match in hand (`conversation.js`, `revealMessage`). */
 ::highlight(chat-revealed) { background-color: var(--search-match-current); color: var(--search-match-current-text); }
+/* Switch Brief pinned excerpts: zero-DOM-mutation CSS highlight painted on pinned spans. */
+::highlight(poly-brief-pin) { background-color: color-mix(in srgb, var(--accent) 20%, var(--bg)); color: var(--fg-strong); text-decoration: underline solid var(--accent); text-underline-offset: 2px; }
 
 /* ---- Motion ---- */
 @keyframes chat-spin { to { rotate: 360deg; } }
@@ -920,3 +953,19 @@
 .attachment-preview { display: flex; flex-direction: column; align-items: center; gap: var(--space-2); min-height: 0; }
 .attachment-preview-img { display: block; max-width: 100%; max-height: min(60vh, 520px); object-fit: contain; border-radius: var(--radius-md); background: var(--code-bg); }
 .attachment-preview-meta { margin: 0; align-self: flex-start; color: var(--fg-muted); font-size: var(--text-sm); line-height: 20px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+
+/* Mobile & touch ergonomics: comfortable narrow padding, 44 px hit targets on approval/question/limit & send/stop
+   controls, and 16 px input floor on touch devices to prevent iOS Safari auto-zoom. */
+@media (max-width: 600px) {
+  .shell:not(.native) :where(.conversation) .chat-scroll { padding: 12px 12px 16px; }
+  .shell:not(.native) :where(.composer-place) .composer { padding: 0 12px 12px; }
+  .shell:not(.native) :where(.conversation, .composer-place) :is(.card-actions .btn, .approval-actions .btn, .limit-actions .btn, .card-choice, .question-option) { min-height: 44px; }
+  .shell:not(.native) :where(.composer-place) .round-btn { min-width: 44px; min-height: 44px; width: 44px; height: 44px; }
+}
+@media (pointer: coarse) {
+  .shell:not(.native) :where(.conversation, .composer-place) :is(.card-actions .btn, .approval-actions .btn, .limit-actions .btn, .card-choice, .question-option) { min-height: 44px; }
+  .shell:not(.native) :where(.composer-place) .round-btn { min-width: 44px; min-height: 44px; width: 44px; height: 44px; }
+}
+@media (max-width: 600px) and (pointer: coarse) {
+  .shell:not(.native) :where(.composer-place, .conversation) :is(.composer-input, .card-note, .question-own) { font-size: var(--text-lg); }
+}

@@ -1,42 +1,24 @@
-// Chat-to-chat messages, switched on or off per CLI (Settings, Agents): the Poly chats MCP server
-// (`chats-mcp.ts`) in the CLI's own MCP settings, written and removed by the CLI's own means as the computer-use presets
-// are (`cua.ts`, `applyPresetToHarness`: `claude mcp add-json` and `remove` at the user's level, Codex's
-// `config/batchWrite`, `agy mcp add` and `remove`); for any other agent, which speaks ACP, in its sessions' own
-// `mcpServers`, the switch kept in the data folder (`acp-mcp.ts`). Nothing of it reaches a CLI the person did not switch it
-// on for.
+// Chat-to-chat messages, switched on or off per CLI (Settings, Agents): the Poly chats MCP server (in the Mac app
+// PolyCUA's binary, `--chats-mcp`; elsewhere `chats-mcp.ts`; `cua.ts` `POLY_CHATS`) in the CLI's own MCP settings,
+// written and removed by the CLI's own means as the computer-use presets are (`cua.ts`, `applyPresetToHarness`:
+// `claude mcp add-json` and `remove` at the user's level, Codex's `config/batchWrite`, `agy mcp add` and `remove`); for
+// any other agent, which speaks ACP, in its sessions' own `mcpServers`, the switch kept in the data folder
+// (`acp-mcp.ts`). Nothing of it reaches a CLI the person did not switch it on for.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { codexHome } from '../../server/explorer.ts';
 import { PolyError } from '../contract.ts';
 import { harnessAcp } from '../providers.ts';
 import type { AcpMcpServer } from '../worker-types.ts';
 import { acpMcpAgents, acpMcpOn, setAcpMcp } from './acp-mcp.ts';
 import { parse as parseToml } from 'smol-toml';
-import { MCP_NODE, applyPresetToHarness, readCodexState } from './cua.ts';
+import { POLY_CHATS, applyPresetToHarness, readCodexState } from './cua.ts';
 import type { CodexRunner, IntegrationInput, IntegrationPrograms } from './integrations.ts';
 import { claudeJsonFile, readAntigravityMcpServers, readClaudeMcpServers } from './mcp.ts';
 
-export const CHATS_SERVER = 'poly-chats';
-
-/** The server's script, through the snapshot's `current` link where the engine runs from one, as `cua.ts` gives `poly-cua`. */
-const CHATS_MCP_SCRIPT = (() => {
-  const own = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'chats-mcp.ts');
-  const root = path.resolve(path.dirname(own), '..', '..');
-  const current = path.join(path.dirname(root), 'current');
-  try {
-    return fs.realpathSync(current) === fs.realpathSync(root) ? path.join(current, path.relative(root, own)) : own;
-  } catch {
-    return own;
-  }
-})();
-
-const SPEC = {
-  serverName: CHATS_SERVER,
-  // Codex passes a server few of its own variables unless its entry names them; Claude Code and Antigravity pass all.
-  mcpConfig: { command: MCP_NODE, args: [CHATS_MCP_SCRIPT], env_vars: ['POLY_CHAT', 'POLY_MAILBOX'] },
-};
+export const CHATS_SERVER = POLY_CHATS.serverName;
+const SPEC = POLY_CHATS;
 
 /**
  * For each CLI: whether the server is in its MCP settings and on; null where the CLI is not installed or could not be read.

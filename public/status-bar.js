@@ -137,6 +137,19 @@ export function mount(frame) {
     type: 'button', class: 'status-item status-usage', hidden: true,
     onclick: event => poly.commands.run('usage.open', event.currentTarget),
   });
+  // The zoom of the chat or terminal tab the zoom keys act on (`workbench.js` `tabZoom`), shown only while it is not 100 %,
+  // where VS Code shows its zoom; a click puts it back. A document shows its own in its foot, a browser tab in its row.
+  const zoom = el('button', {
+    type: 'button', class: 'status-item status-zoom', hidden: true,
+    onclick: () => { poly.tabZoom?.reset?.(); drawZoom(); },
+  });
+  // The whole window's zoom in the app (`Bridge.zoom`: View › Zoom Window In, and ⌘+ ⌘- ⌘0 where no tab takes them),
+  // shown beside the tab's only while it is not 100 %, so that a zoom kept from before tabs had their own is seen; a click
+  // puts it back. Its level comes from the app (`mac.zoom`, `drawWindowZoom`).
+  const windowZoom = el('button', {
+    type: 'button', class: 'status-item status-window-zoom', hidden: true,
+    onclick: () => window.webkit?.messageHandlers?.mac?.postMessage({ action: 'zoom', step: 0 }).then(applyWindowZoom, shell.fail),
+  });
   // Quiet "Restart to Update" button, shown ONLY when Sparkle has downloaded an update waiting for Quit.
   const updateBtn = el('button', {
     type: 'button', class: 'status-item status-update', hidden: true,
@@ -154,7 +167,7 @@ export function mount(frame) {
   drawSettingsTitle();
 
   left.append(machine, git, attention, ports, terminals, cua);
-  right.append(agents, model, context, usage, updateBtn, settingsBtn);
+  right.append(agents, model, context, usage, zoom, windowZoom, updateBtn, settingsBtn);
   bar.append(left, right);
   frame.append(bar);
 
@@ -745,6 +758,9 @@ export function mount(frame) {
         .then(() => poly.ui.toast('Copied redacted diagnostics to clipboard.'), shell.fail),
     });
     macHandler.postMessage({ action: 'pendingUpdate' }).then(applyPendingUpdate, () => {});
+    // The window's zoom: as it is now, and each time it changes (`Bridge.zoom`).
+    poly.commands.register('mac.zoom', { run: arg => { applyWindowZoom(arg); return true; } });
+    macHandler.postMessage({ action: 'zoom' }).then(applyWindowZoom, () => {});
   }
 
   // ---- Observe only the focused composer's indicator nodes (never the text input) ------------------------------------
@@ -823,6 +839,44 @@ export function mount(frame) {
   if (typeof ResizeObserver === 'function') new ResizeObserver(fitSoon).observe(bar);
   new MutationObserver(fitSoon).observe(bar, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['hidden'] });
 
+  // What the zoomed tab is, in the words of its kind (`workbench.js` `zoomTab`).
+  const ZOOMED = { chat: 'Chat', terminal: 'Terminal', agent: 'Conversation', diff: 'Diff', output: 'Output', cua: 'Computer use' };
+  function drawZoom() {
+    const now = bar.hidden ? null : poly.tabZoom?.level?.() || null;
+    zoom.hidden = !now || now.pct === 100;
+    if (zoom.hidden) return;
+    const what = ZOOMED[now.kind] || 'Tab';
+    const key = keyOf('tab.zoom-reset');
+    const words = `${now.pct}%`;
+    if (zoom.textContent !== words) zoom.replaceChildren(icon('search'), el('span', { class: 'status-words' }, words));
+    zoom.title = `${what} zoom ${words}. Click to reset${key ? ` (${key})` : ''}`;
+    zoom.setAttribute('aria-label', `${what} zoom ${words}, reset to 100%`);
+  }
+  let windowPct = 100;
+  function drawWindowZoom() {
+    windowZoom.hidden = bar.hidden || windowPct === 100;
+    if (windowZoom.hidden) return;
+    const words = `${windowPct}%`;
+    if (windowZoom.textContent !== `Window ${words}`) {
+      windowZoom.replaceChildren(icon('search'), el('span', { class: 'status-words' }, `Window ${words}`));
+    }
+    windowZoom.title = `Window zoom ${words}. Click to reset (⌥⌘0)`;
+    windowZoom.setAttribute('aria-label', `Window zoom ${words}, reset to 100%`);
+  }
+  function applyWindowZoom(value) {
+    const pct = Math.round(Number(value));
+    if (!Number.isFinite(pct) || pct <= 0) return;
+    windowPct = pct;
+    drawWindowZoom();
+  }
+  // The tab the keys zoom follows the focus between panes, which no event of the page's names.
+  let zoomFrame = 0;
+  const drawZoomSoon = () => { if (!zoomFrame) zoomFrame = requestAnimationFrame(() => { zoomFrame = 0; drawZoom(); }); };
+  document.addEventListener('focusin', drawZoomSoon);
+  document.addEventListener('pointerdown', drawZoomSoon, true);
+  poly.on('tab-zoom', drawZoom);
+  poly.on('layout', drawZoomSoon);
+
   function draw() {
     drawMachine();
     drawGit();
@@ -834,6 +888,8 @@ export function mount(frame) {
     drawModel();
     drawContext();
     drawUsage();
+    drawZoom();
+    drawWindowZoom();
   }
 
   // Event subscriptions — keep git refreshes bounded strictly to chat switch, turn end, and git/index events.
@@ -863,12 +919,31 @@ export function mount(frame) {
     draw();
     if (ended) ensureGit(true);
   });
+  // Changes' reading of Git (`final-review/pane.js` `keep`): of the status bar's own folder, it is what the status bar's
+  // read would bring (the same `/api/git`, for the same chat), so it is taken as that read; of another folder (a project's
+  // other repository chosen in Changes), or failed, the status bar reads its own.
+  const trimmed = path => String(path || '').replace(/\\/g, '/').replace(/\/+$/, '');
   poly.on('review', event => {
     if (event?.chat && event.chat !== poly.state.chatId) return;
     lastReviewAt = Date.now();
     if (bar.hidden) return;
-    drawGit();
     const scope = gitScope();
+    const repo = event?.repo;
+    if (scope && repo && event.folder && trimmed(event.folder) === trimmed(scope.cwd) && (scope.chatId || null) === (event.chat || null)) {
+      gitCache.set(scope.key, {
+        repo: Boolean(repo.available),
+        branch: repo.available ? (repo.branch || null) : null,
+        changed: repo.available ? (Number(repo.totalChanges) || 0) : 0,
+        added: repo.available && repo.lines ? (Number(repo.lines.added) || 0) : null,
+        removed: repo.available && repo.lines ? (Number(repo.lines.removed) || 0) : null,
+        pending: false,
+        fetchedAt: Date.now(),
+      });
+      if (gitCache.size > 40) gitCache.delete(gitCache.keys().next().value);
+      drawGit();
+      return;
+    }
+    drawGit();
     if (scope) fetchGit(scope, { force: true });
   });
   poly.on('index', () => {

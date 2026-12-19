@@ -68,8 +68,11 @@ const { make, button } = view;
 
 // Open a conversation image in its own tab, sharing the Files image stage (`workbench.js` `createImageStage`): native
 // scrollable zoom (25%–1600%), click-and-drag pan when overflowing, pinch/Ctrl+wheel zoom, double-click Fit ↔ 100%/200%,
-// arrow-key pan, ⌃=/⌃-/⌃0 keyboard zoom, dimensions in the footer, and Copy image.
-export function openConversationImage(view, address, title) {
+// arrow-key pan, ⌃=/⌃-/⌃0 keyboard zoom, dimensions in the footer, and Copy image. `shown`: the image's bytes the chat
+// already has (a `Blob`, `conversation.js` `fetchImage`), shown rather than read again, behind an object address of the
+// tab's own that goes when the tab does; the tab is still its `address`'s (dragged out, it carries that), and opened
+// again reads that.
+export function openConversationImage(view, address, title, shown = null) {
   const { poly, make, button, svg } = view;
   const id = `conversation-image:${address}`;
   const reopen = () => { openConversationImage(view, address, title); return id; };
@@ -148,9 +151,18 @@ export function openConversationImage(view, address, title) {
 
       stage = createImageStage(body, image, { onChange: syncControls });
       const unzoom = registerZoomTarget(poly, id, box, step => stage.step(step));
-      image.src = address;
+      const own = shown ? URL.createObjectURL(shown) : null;
+      if (own) {
+        image.addEventListener('dragstart', event => {
+          const original = new URL(address, document.baseURI).href;
+          event.dataTransfer?.setData('text/uri-list', original);
+          event.dataTransfer?.setData('text/plain', original);
+        });
+      }
+      image.src = own || address;
 
       return () => {
+        if (own) URL.revokeObjectURL(own);
         unzoom();
         stage?.dispose();
         stage = null;

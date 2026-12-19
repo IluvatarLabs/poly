@@ -347,6 +347,38 @@ export function scanLog(file: string, from: 'start' | 'end' | 'all', visit: Line
   }
 }
 
+/** How much of a log `scanLogFrom` shows of the line before where it reads on. */
+const TAIL = 256;
+
+/**
+ * A plain log read on from `from`, the end of the lines read before: the lines appended since, as `scanLog` reads them
+ * (each a line once its torn last line is repaired). Null, having read nothing, where the log did not just grow: it is
+ * another file (`same` device and inode), compressed, shorter than `from`, or the line that ended at `from` is no longer
+ * the one read there (`last`, given the bytes before `from`, at most `TAIL`). Returns the log's size.
+ */
+export function scanLogFrom(file: string, from: number, same: { dev: number; ino: number; last: (tail: Buffer) => boolean }, visit: LineVisitor): number | null {
+  flushLog(file);
+  repair(file);
+  const fd = fs.openSync(file, 'r');
+  try {
+    const stat = fs.fstatSync(fd);
+    if (stat.dev !== same.dev || stat.ino !== same.ino || stat.size < from) return null;
+    if (stat.size >= 2 && gzipped(readAt(fd, 0, 2))) return null;
+    if (from > 0) {
+      const tail = readAt(fd, from - Math.min(TAIL, from), Math.min(TAIL, from));
+      if (tail.at(-1) !== 10 || !same.last(tail)) return null;
+    }
+    const feed = forwardLines(visit);
+    for (let offset = from; offset < stat.size; offset += CHUNK) {
+      const chunk = readAt(fd, offset, Math.min(CHUNK, stat.size - offset));
+      if (!feed(chunk, offset, offset + chunk.length === stat.size)) break;
+    }
+    return stat.size;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 /**
  * Appends one record: its bytes written synchronously as it comes, its fsync batched in a group (see Group commit),
  * so a power loss can lose the last records while a process crash loses none. A failed write truncates any partial

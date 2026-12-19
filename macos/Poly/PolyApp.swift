@@ -25,9 +25,9 @@ struct PolyApp: App {
 
 /// The menu bar. An item of the page's only sends the page its command (`window.polyCommand`), which does what the
 /// same key does there; the page hears the key first, and the menu acts when the page lets the key pass. Those items
-/// show and answer the keys the page gives them (`MenuKeys`). The app keeps zoom, full screen, Close's window, Reload
-/// Window, Show Logs, About Poly and Quit for itself, and Close and Find keep their keys, which never change. Hide, Hide
-/// Others, Show All, Quit, the rest of Edit and the Window menu are the system's.
+/// show and answer the keys the page gives them (`MenuKeys`). The app keeps the window's zoom, full screen, Close's
+/// window, Reload Window, Show Logs, About Poly and Quit for itself, and Close and Find keep their keys, which never
+/// change. Hide, Hide Others, Show All, Quit, the rest of Edit and the Window menu are the system's.
 private struct PolyCommands: Commands {
     let delegate: AppDelegate
     private var bridge: Bridge { delegate.commandBridge }
@@ -42,6 +42,8 @@ private struct PolyCommands: Commands {
         CommandGroup(replacing: .newItem) {
             item("New Chat", "chat.new")
             item("New General Chat", "chat.standalone")
+            // Two or three agents on one prompt, side by side: its dialog starts their new chats, as New Chat starts one.
+            item("Compare Agents…", "chat.compare")
             item("Open Folder…", "project.add")
             item("New Project…", "project.new-folder")
             item("Import Projects…", "project.import")
@@ -83,6 +85,8 @@ private struct PolyCommands: Commands {
             item("Changes", "view.review")
             item("Files", "view.files")
             item("Checks", "view.checks")
+            // The chat's opt-in Trace View, as its bar button and ⌥⌘T toggle it.
+            item("Toggle Trace View", "chat.trace")
             Divider()
             item("Previous Tab", "tab.prev")
             item("Next Tab", "tab.next")
@@ -98,9 +102,18 @@ private struct PolyCommands: Commands {
             // Codex's View menus keep Reload; the app's own, so that it reloads a page that has stopped answering.
             ReloadItem(delegate: delegate)
             Divider()
-            Button("Zoom In") { bridge.zoom(1) }.keyboardShortcut("+")
-            Button("Zoom Out") { bridge.zoom(-1) }.keyboardShortcut("-")
-            Button("Actual Size") { bridge.zoom(0) }.keyboardShortcut("0")
+            // The tab in focus: a chat's text, a terminal's font, a document's or a browser tab's zoom (`workbench.js`);
+            // with no tab to take it (Settings or a dialog open, no page), the whole window, as before tabs had a zoom.
+            // Zoom In's ⌘+ answers + typed on any layout, and ⌘= by the ⌘+ AppKit sends when no item takes ⌘= (WebKit
+            // `WebViewImpl::performKeyEquivalent`), as `main`'s Zoom In did.
+            item("Zoom In", "tab.zoom-in") { bridge.zoom(1) }
+            item("Zoom Out", "tab.zoom-out") { bridge.zoom(-1) }
+            item("Actual Size", "tab.zoom-reset") { bridge.zoom(0) }
+            Divider()
+            // The whole window, the app's own, kept across launches (`Bridge.zoom`).
+            Button("Zoom Window In") { bridge.zoom(1) }.keyboardShortcut("=", modifiers: [.command, .option])
+            Button("Zoom Window Out") { bridge.zoom(-1) }.keyboardShortcut("-", modifiers: [.command, .option])
+            Button("Actual Size Window") { bridge.zoom(0) }.keyboardShortcut("0", modifiers: [.command, .option])
             Divider()
             item("Zoom Document In", "doc.zoom-in")
             item("Zoom Document Out", "doc.zoom-out")
@@ -115,22 +128,33 @@ private struct PolyCommands: Commands {
         }
     }
 
-    private func item(_ title: String, _ command: String) -> PageItem {
-        PageItem(title: title, command: command, delegate: delegate)
+    private func item(_ title: String, _ command: String, otherwise: (@MainActor () -> Void)? = nil) -> PageItem {
+        PageItem(title: title, command: command, delegate: delegate, otherwise: otherwise)
     }
 }
 
 /// One item of the menu bar whose command the page runs: it sends the command, and shows and answers the key the page
-/// gives it. A view, so that the item follows `MenuKeys` as it changes.
+/// gives it. A view, so that the item follows `MenuKeys` as it changes. `otherwise`: what the item does where the page
+/// does not take the command (it answers false, or no page answers).
 private struct PageItem: View {
     let title: String
     let command: String
     let delegate: AppDelegate
+    var otherwise: (@MainActor () -> Void)?
     private var bridge: Bridge { delegate.commandBridge }
 
     var body: some View {
-        Button(title) { delegate.commandBridge.command(command) }.keyboardShortcut(bridge.menuKeys[command])
-            .disabled(bridge.menuKeys.off.contains(command))
+        Button(title) {
+            guard let otherwise else {
+                bridge.command(command)
+                return
+            }
+            bridge.command(command) { took in
+                if took != true { otherwise() }
+            }
+        }
+        .keyboardShortcut(bridge.menuKeys[command])
+        .disabled(bridge.menuKeys.off.contains(command))
     }
 }
 
@@ -155,6 +179,7 @@ final class MenuKeys {
         "settings.open": KeyboardShortcut(","),
         "chat.new": KeyboardShortcut("n"),
         "chat.standalone": KeyboardShortcut("o", modifiers: [.command, .option]),
+        "chat.compare": KeyboardShortcut("c", modifiers: [.command, .option]),
         "project.add": KeyboardShortcut("o"),
         "project.new-folder": nil,
         "project.import": nil,
@@ -173,6 +198,7 @@ final class MenuKeys {
         "view.review": KeyboardShortcut("g", modifiers: [.control, .shift]),
         "view.files": KeyboardShortcut("e", modifiers: [.command, .shift]),
         "view.checks": nil,
+        "chat.trace": KeyboardShortcut("t", modifiers: [.command, .option]),
         "tab.prev": KeyboardShortcut("[", modifiers: [.command, .shift]),
         "tab.next": KeyboardShortcut("]", modifiers: [.command, .shift]),
         "nav.back": KeyboardShortcut("["),
@@ -181,6 +207,9 @@ final class MenuKeys {
         "chat.next": KeyboardShortcut("]", modifiers: [.command, .option]),
         "palette.open": KeyboardShortcut("k"),
         "shortcuts.open": KeyboardShortcut("/"),
+        "tab.zoom-in": KeyboardShortcut("+"),
+        "tab.zoom-out": KeyboardShortcut("-"),
+        "tab.zoom-reset": KeyboardShortcut("0"),
         "doc.zoom-in": KeyboardShortcut("=", modifiers: .control),
         "doc.zoom-out": KeyboardShortcut("-", modifiers: .control),
         "doc.zoom-reset": KeyboardShortcut("0", modifiers: .control),
@@ -233,7 +262,8 @@ final class MenuKeys {
         }
     }
 
-    /// A key by the page's name for it: a lowercase letter, a digit, one of `` ` [ ] ; ' , . / \ - = ``, or a named key.
+    /// A key by the page's name for it: a lowercase letter, a digit, one of `` ` [ ] ; ' , . / \ - = + ``, or a named key
+    /// (`+`: Zoom In's own, `keys.js` `menuKey`).
     private static func key(_ name: String) -> KeyEquivalent? {
         switch name {
         case "return": return .return
@@ -248,7 +278,7 @@ final class MenuKeys {
         default: break
         }
         if name.count == 1, let character = name.first,
-            ("a"..."z").contains(character) || ("0"..."9").contains(character) || "`[];',./\\-=".contains(character)
+            ("a"..."z").contains(character) || ("0"..."9").contains(character) || "`[];',./\\-=+".contains(character)
         {
             return KeyEquivalent(character)
         }

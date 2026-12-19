@@ -379,3 +379,22 @@
 .settings-model-row .pick-text { flex: 1; min-width: 0; }
 .settings-model-row .pick-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @media (prefers-reduced-motion: reduce) { .settings-models-maker .icon { transition: none; } }
+
+/* Remote Access settings: status badges, port input, QR pairing panel, selectable mono code & URLs, paired devices. */
+.settings-page .ra-row-title { display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); }
+.settings-page .ra-badge-rec { background: var(--success-bg); color: var(--success); font-weight: var(--weight-medium); }
+.settings-page .ra-port-input { width: 92px; font-variant-numeric: tabular-nums; }
+.settings-page .ra-url-mono { font-family: var(--mono); font-size: var(--text-sm); color: var(--fg); user-select: text; -webkit-user-select: text; word-break: break-all; }
+.settings-page .ra-url-list { display: inline; }
+.settings-page .ra-pair-box { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-5); padding: var(--space-4); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--bg); }
+.settings-page .ra-qr-frame { flex: none; width: 196px; height: 196px; padding: var(--space-2); border-radius: var(--radius-md); background: #ffffff; box-shadow: var(--shadow-sm); display: grid; place-items: center; }
+.settings-page .ra-qr-frame svg { display: block; width: 100%; height: 100%; }
+.settings-page .ra-pair-info { display: flex; flex-direction: column; gap: var(--space-2); flex: 1 1 220px; min-width: 0; }
+.settings-page .ra-pair-label { color: var(--fg-muted); font-size: var(--text-sm); }
+.settings-page .ra-code { display: inline-block; width: fit-content; padding: var(--space-2) var(--space-3); border: 1px solid var(--border-strong); border-radius: var(--radius-md); background: var(--code-bg); color: var(--fg-strong); font-family: var(--mono); font-size: 22px; font-weight: var(--weight-bold); letter-spacing: .12em; line-height: 1.2; font-variant-numeric: tabular-nums; user-select: all; -webkit-user-select: all; }
+.settings-page .ra-pair-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.settings-page .ra-expiry { color: var(--fg-muted); font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
+.settings-page .ra-pair-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-top: var(--space-1); }
+.settings-page .ra-device-name { display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); }
+.settings-page .ra-devices-bar { margin: var(--space-2) 0 0; }
+.settings-page .ra-empty { padding: var(--space-3) 0; }

@@ -34,30 +34,32 @@ function keepClaudePatch(turn: Turn, cwd: string, agent: Agent, event: ProviderE
     append({ type: 'message', id: randomUUID(), turn: turn.live.id, role: 'notice', agent, displayOnly: true, text: `Turn patch unavailable: ${(error as Error).message}` });
   }
 }
-// A turn's hook runs, held until its end and written there as one record (event, name, source, status, and output,
-// deduplicated with counts), avoiding log bloat when user hooks fire frequently on every turn.
+// A turn's hook runs, shown as Codex shows them (`tui/src/history_cell/hook_cell.rs`, `chatwidget/hook_lifecycle.rs`):
+// - a run at work is on `turn.live.hooks` until it completes, for the turn's progress line (`public/conversation.js`
+//   `phaseIn`), and is never a line of the turn;
+// - a run that completed and said nothing is only counted: held until the turn's end and written there as one record
+//   (event, name, source, status and output, identical runs once with their number), avoiding log bloat when user hooks
+//   fire on every tool call;
+// - a Codex run that blocked, failed or stopped, or said something to the person, is its own record, written where it
+//   ran, as Codex keeps it in its history, and counted from there. Claude's runs are only counted, as before.
 type ConversationHookRun = import('./contract.ts').ConversationHookRun;
 const conversationHooks = new WeakMap<Turn, { agent: Agent; runs: ConversationHookRun[] }>();
-// `_written`: completed hook runs are persisted at turn end (`finishConversationPatch`), while running hooks live on
-// `turn.live.hooks` and update in place on completion without duplicating persisted entries.
-function keepConversationHook(turn: Turn, agent: Agent, event: ProviderEvent, _written?: (body: RecordBody) => void): boolean {
+function keepConversationHook(turn: Turn, agent: Agent, event: ProviderEvent, write: (body: RecordBody) => void): boolean {
   if (event.type !== 'conversation.hook' || !event.hook) return false;
   const hook = event.hook;
   const current = turn.live.hooks ?? [];
-  const at = current.findIndex(item => item.id === hook.id);
+  const others = current.filter(item => item.id !== hook.id);
   if (hook.status === 'running') {
-    const next = [...current];
-    if (at >= 0) next[at] = { ...hook };
-    else next.push({ ...hook });
-    turn.live.hooks = next;
+    turn.live.hooks = [...others, { ...hook, at: new Date().toISOString() }];
     return true;
   }
-  if (at >= 0) {
-    const next = [...current];
-    next[at] = { ...hook };
-    turn.live.hooks = next;
-  }
+  if (others.length !== current.length) turn.live.hooks = others.length ? others : undefined;
   const { event: name, name: handler, status, source, output } = hook;
+  if (agent === 'codex' && (status !== 'completed' || output)) {
+    write({ type: 'message', id: randomUUID(), turn: turn.live.id, agent, role: 'notice', text: '', displayOnly: true,
+      hook: { id: hook.id, event: name, name: handler, status, ...(source ? { source } : {}), output } });
+    return true;
+  }
   const run: ConversationHookRun = { event: name, name: handler, status, ...(source ? { source } : {}), ...(output ? { output } : {}) };
   const held = conversationHooks.get(turn) ?? { agent, runs: [] };
   const same = held.runs.find(item => item.event === run.event && item.name === run.name && item.status === run.status && item.source === run.source && item.output === run.output);
@@ -697,7 +699,7 @@ export class Turn {
     this.o.moved();
   }
 
-  private message(role: 'assistant' | 'error' | 'notice', text: string, extra: { id?: string; partial?: true; questions?: ReplyQuestion[]; plan?: true; findings?: ReviewFinding[]; displayOnly?: true } = {}): void {
+  private message(role: 'assistant' | 'error' | 'notice', text: string, extra: { id?: string; partial?: true; questions?: ReplyQuestion[]; plan?: true; findings?: ReviewFinding[]; displayOnly?: true; agentEnd?: true } = {}): void {
     const { id = randomUUID(), ...rest } = extra;
     this.o.append({ type: 'message', id, turn: this.o.id, role, agent: this.o.agent, text, ...rest });
     if (role === 'assistant') this.replied = true;
@@ -761,7 +763,7 @@ export class Turn {
 
   // A sub-agent's step belongs to the turn that started the sub-agent, which may already have ended. Steps with
   // `since` record elapsed milliseconds to `at` (Codex's `completedAtMs`) or now.
-  private finish(id: string, outcome: { output: string | null; status: 'ok' | 'failed' | 'declined' | 'interrupted'; exitCode?: number | null; files?: FileChange[]; at?: number }, fallback?: Omit<OpenStep, 'output'>): void {
+  private finish(id: string, outcome: { output: string | null; status: 'ok' | 'failed' | 'declined' | 'interrupted' | 'background'; exitCode?: number | null; files?: FileChange[]; at?: number }, fallback?: Omit<OpenStep, 'output'>): void {
     const shared = this.o.subSteps.get(id);
     const step = this.open.get(id) ?? shared ?? (fallback ? { ...fallback, output: '' } : undefined);
     if (!step) return;
@@ -910,8 +912,13 @@ export class Turn {
         this.plan(event.steps);
         this.moved();
         return;
+      // A turn Claude Code started that asked the model nothing (only a form it put to the person, `claude.ts` `endTurn`):
+      // it ran to its end, with no result to say so.
+      case 'relay.no-request':
+        if (!this.failure && !this.agentError) this.terminal = true;
+        return;
       case 'relay.notice':
-        this.message('notice', cutOutput(String(event.text ?? '')), event.displayOnly ? { displayOnly: true } : {});
+        this.message('notice', cutOutput(String(event.text ?? '')), { ...(event.displayOnly ? { displayOnly: true as const } : {}), ...(event.agentEnd ? { agentEnd: true as const } : {}) });
         this.moved();
         return;
       // A message sent from another device via Remote Control, or injected into the session by a plugin, channel, or another chat.
@@ -919,12 +926,18 @@ export class Turn {
         this.o.append({ type: 'message', id: String(event.id || randomUUID()), turn: this.o.id, role: 'user', agent: this.o.agent, text: String(event.text ?? ''), ...(event.from ? { from: event.from } : { origin: 'remote' as const }) });
         this.moved();
         return;
-      // A request answered on another device: close its card and record the answer.
+      // A request the CLI withdrew: its card closes, and the chat records why, as far as can be told (`reason`, the
+      // engine's `requestClosed`): answered on another device only where Remote Control is on; else the MCP server's form
+      // or link withdrawn by its server, or timed out (`server`), or any other request withdrawn by the CLI.
       case 'relay.request-closed': {
         const at = this.live.requests.findIndex(request => request.id === String(event.id ?? ''));
         if (at >= 0) {
           const [request] = this.live.requests.splice(at, 1);
-          this.o.append({ type: 'answer', turn: this.o.id, agent: request.agent, kind: request.kind, asked: String(request.title ?? request.ask.kind ?? 'A request'), answered: 'Answered on another device' });
+          const questions = request.kind === 'question' && Array.isArray(request.ask.questions) ? request.ask.questions as { question?: unknown }[] : [];
+          const asked = questions.map(question => String(question?.question ?? '')).filter(Boolean).join(' / ') || String(request.title ?? request.ask.kind ?? 'A request');
+          const answered = event.reason === 'elsewhere' ? 'Answered on another device'
+            : event.server ? `Withdrawn by ${event.server}, or timed out` : `Withdrawn by ${this.o.name}`;
+          this.o.append({ type: 'answer', turn: this.o.id, agent: request.agent, kind: request.kind, asked, answered });
         }
         this.moved();
         return;
@@ -1122,9 +1135,24 @@ export class Turn {
 
   // Claude Code sub-agent task lifecycle messages: links the spawned task id and tracks background execution.
   private claudeTask(event: ProviderEvent): void {
-    const task = event as unknown as { subtype?: string; task_id?: unknown; tool_use_id?: unknown; task_type?: unknown; is_backgrounded?: unknown; status?: unknown; summary?: unknown; usage?: { total_tokens?: unknown; tool_uses?: unknown; duration_ms?: unknown } };
+    const task = event as unknown as { subtype?: string; task_id?: unknown; tool_use_id?: unknown; task_type?: unknown; is_backgrounded?: unknown; status?: unknown; summary?: unknown; usage?: { total_tokens?: unknown; tool_uses?: unknown; duration_ms?: unknown }; patch?: { is_backgrounded?: unknown }; tasks?: { task_id?: unknown }[] };
+    // A sub-agent in the foreground that Claude Code moves to the background (Send now: `background_tasks_changed` lists
+    // it, then `task_updated` `patch.is_backgrounded`, both before its tool's placeholder result) runs on past that
+    // result, and ends with its task, as one started in the background does.
+    if (task.subtype === 'background_tasks_changed') {
+      for (const listed of Array.isArray(task.tasks) ? task.tasks : []) {
+        const sub = typeof listed?.task_id === 'string' ? this.o.subs.get(listed.task_id) : undefined;
+        if (sub) sub.background = true;
+      }
+      return;
+    }
     const id = typeof task.task_id === 'string' ? task.task_id : '';
     if (!id) return;
+    if (task.subtype === 'task_updated') {
+      const sub = this.o.subs.get(id);
+      if (sub && task.patch?.is_backgrounded === true) sub.background = true;
+      return;
+    }
     if (task.subtype === 'task_started' && task.task_type === 'local_agent' && typeof task.tool_use_id === 'string') {
       const sub = this.o.subs.get(task.tool_use_id);
       if (!sub || sub.tool !== task.tool_use_id) return;
@@ -1180,7 +1208,7 @@ export class Turn {
       return;
     }
     if (event.type === 'system' && event.subtype === 'permission_denied' && event.tool_use_id) this.declined.add(event.tool_use_id);
-    if (event.type === 'system' && (event.subtype === 'task_started' || event.subtype === 'task_notification')) {
+    if (event.type === 'system' && (event.subtype === 'task_started' || event.subtype === 'task_notification' || event.subtype === 'task_updated' || event.subtype === 'background_tasks_changed')) {
       this.claudeTask(event);
       return;
     }
@@ -1287,9 +1315,18 @@ export class Turn {
       return;
     }
     if (event.type === 'user' && main) {
-      for (const block of blocks.filter(item => item.type === 'tool_result' && item.tool_use_id)) {
+      const results = blocks.filter(item => item.type === 'tool_result' && item.tool_use_id);
+      // A web fetch or search Claude Code moved to the background to give the model a message sent now: its result says
+      // so (`tool_use_result: { detachedToolCall: true }`), the call runs on, and no second result for it follows
+      // (`sdk.d.ts`, `SDKUserMessage.tool_use_result`), so its step reads as moved to the background, not finished.
+      const detached = results.length === 1 && (event.tool_use_result as { detachedToolCall?: unknown } | undefined)?.detachedToolCall === true;
+      for (const block of results) {
         const id = String(block.tool_use_id);
         const output = resultText(block.content);
+        if (detached && this.open.has(id)) {
+          this.finish(id, { output, status: 'background' });
+          continue;
+        }
         // A sub-agent in the foreground ends with its tool's result; one in the background runs on, and ends with its task.
         const sub = [...this.o.subs.values()].find(item => item.tool === id);
         if (sub) {
@@ -1630,10 +1667,10 @@ export class Turn {
     // An ACP thought still being written ends with the turn, whole.
     this.endThought();
     // A Stop that arrives after the CLI reported success does not undo it, unless it cut a sub-agent this turn started
-    // that still worked: Claude Code keeps the turn open while one runs in the background, and its reply only said the
-    // sub-agent was launched. Cut, as by Quit, the turn ends stopped and can be resumed. A sub-agent of this turn's still
-    // open here was cut without its end being told (its CLI killed).
-    const held = stopped && (this.heldCut || [...this.o.subs.values()].some(sub => sub.turn === this.o.id));
+    // that still worked, its reply having only said the sub-agent was launched: one Claude Code reported stopped then
+    // (`heldCut`), or one still open here, cut without its end being told (its CLI killed). Cut, as by Quit, the turn
+    // ends stopped and can be resumed. Claude Code's in the background run on past Stop (`claude.ts`, `perTaskStopAffordance`).
+    const held = stopped && (this.heldCut || [...this.o.subs.values()].some(sub => sub.turn === this.o.id && !(this.o.agent === 'claude' && sub.background)));
     const succeeded = this.terminal && !this.failure && !held;
     // The CLI interrupted the turn on its own (for example, Codex after a refusal that ends the turn).
     const cut = !succeeded && !stopped && !this.agentError && this.failure?.category === 'interrupted';

@@ -34,9 +34,30 @@ const unfolded = new Set(poly.store.get('unfolded', []) || []);
 const foldsKept = poly.store.get('unfolded', null) !== null;
 const unread = new class extends Set {
   add(id) { tally = null; return super.add(id); }
-  delete(id) { tally = null; return super.delete(id); }
+  delete(id) { tally = null; finishImport(id); return super.delete(id); }
   clear() { tally = null; super.clear(); }
 }(poly.store.get('unread', []) || []);
+// Transfer pre-sync unread marks once. Keep only unfinished IDs across reloads so a later
+// engine-side clear is never undone by this client's cached copy.
+const pendingUnread = new Set(poly.store.get('unread-to-sync', [...unread]));
+keep('unread-to-sync', pendingUnread);
+function finishImport(id) {
+  if (pendingUnread.delete(id)) keep('unread-to-sync', pendingUnread);
+}
+let importingUnread = false;
+async function importUnread() {
+  if (importingUnread || !pendingUnread.size) return;
+  importingUnread = true;
+  try {
+    for (const chatId of pendingUnread) {
+      if (unread.has(chatId)) await poly.post('/api/unread/mark', { chatId, unread: true });
+      finishImport(chatId);
+    }
+  } catch (error) {
+    poly.ui.toast(error.message, { error: true, action: 'Retry', run: importUnread });
+  }
+  finally { importingUnread = false; }
+}
 const manual = poly.store.get('chat-order', {}) || {};
 const expanded = new Set();
 const ROW_WORKTREE_MODES = [['worktrees', 'Worktrees only'], ['always', 'Always'], ['off', 'Off']];
@@ -241,7 +262,7 @@ function terminalWaitWords(wait) {
 export const waitWords = chat => (chat.waitingFor ? WAIT_WORDS[chat.waitingFor] || 'Needs input'
   : chat.terminalWaiting ? terminalWaitWords(chat.terminalWaiting) : '');
 const isOpen = project => unfolded.has(project.id);
-const onScreen = id => poly.onScreen(id) && document.visibilityState === 'visible';
+const onScreen = id => poly.onScreen(id) && !shell.chatsCovered() && document.visibilityState === 'visible';
 // Hide empty chats with no messages unless currently open or holding open terminals.
 const listed = chat => !chat.empty || chat.id === poly.state.chatId || (chat.terminals || 0) > 0;
 // Active non-archived side chats of a main chat, used to roll up live waiting/running status onto parent rows, folded
@@ -313,17 +334,22 @@ const oldestWaiting = (a, b) => (oldestWaitingMs(a) - oldestWaitingMs(b)) || Str
 export const anyUnread = () => poly.state.projects.some(project => (project.chats || []).some(chat => listed(chat) && unread.has(chat.id)));
 // Clear all unread badges across all projects.
 export function markAllRead() {
+  pendingUnread.clear();
+  keep('unread-to-sync', pendingUnread);
   unread.clear();
   keep('unread', unread);
   markedOpen = null;
+  poly.post('/api/unread/clear', {}).catch(shell.fail);
   render();
 }
 function markProjectRead(projectId) {
+  const cleared = [];
   for (const chat of shell.projectById(projectId)?.chats || []) {
-    unread.delete(chat.id);
+    if (unread.delete(chat.id)) cleared.push(chat.id);
     if (markedOpen === chat.id) markedOpen = null;
   }
   keep('unread', unread);
+  for (const chatId of cleared) poly.post('/api/unread/read', { chatId }).catch(shell.fail);
   render();
 }
 // ⇧Esc (Clear all unreads), lazily loaded from `final-sidebar/sidebar.js`. Returns false when nothing is unread so
@@ -708,7 +734,8 @@ let ticking = null;
 function tick() {
   const nodes = document.querySelectorAll('.state-time[data-since]');
   if (!nodes.length) { clearInterval(ticking); ticking = null; return; }
-  for (const node of nodes) node.textContent = elapsed(node.dataset.since);
+  // Unchanged text is not written again: past a minute it changes once in 60 ticks, and each write lays out and draws.
+  for (const node of nodes) { const text = elapsed(node.dataset.since); if (node.textContent !== text) node.textContent = text; }
 }
 const startTicking = () => { if (!ticking && document.querySelector('.state-time[data-since]')) ticking = setInterval(tick, 1000); };
 // Trailing status/age slot on a chat row: waiting state, running spinner + elapsed time, failed turn, background count,
@@ -1768,12 +1795,11 @@ const stale = key => { const entry = drawn.get(key); return Boolean(entry) && (!
 // Incremental update on chat summary change: patch just the row (or folded project row), redrawing the group only if
 // visibility or order changed, or the whole list while filters are active.
 function onSummary(summary, previous) {
-  // A side chat's summary (above, "Side chats as rows"): its pin kept in Pinned's order; unread where its turn ended while
-  // its tab was out of sight; its rows (or parent row / folded badge rollup when Working side chats is off) redrawn.
+  // The engine alone decides whether a completed chat is unread across all viewing devices.
+  // A side chat's pin stays in Pinned's order. Redraw its rows or the parent and folded badges.
   if (summary.sideParent) {
     if (String(summary.sideParent).startsWith('session:')) return;
     takePin(summary, previous);
-    if (previous && runs(previous) && !runs(summary) && !sideShown(summary)) { unread.add(summary.id); keep('unread', unread); }
     if (summary.archived && unread.delete(summary.id)) keep('unread', unread);
     const prevFolder = bare(previous?.checkout?.folder);
     const nextFolder = bare(summary?.checkout?.folder);
@@ -1824,7 +1850,6 @@ function onSummary(summary, previous) {
     return;
   }
   takePin(summary, previous);
-  if (previous && previous.status === 'running' && summary.status !== 'running' && !onScreen(summary.id)) { unread.add(summary.id); keep('unread', unread); }
   if (summary.archived && unread.delete(summary.id)) keep('unread', unread);
   // Side chat just promoted to a main chat: full redraw clears the former parent's rolled-up status immediately.
   if (previous?.sideParent) { render(); return; }
@@ -1878,6 +1903,7 @@ function setUnread(chatId, on) {
   keep('unread', unread);
   if (on && (chatId === poly.state.chatId || (sideOf(chatId) && sideShown(sideOf(chatId))))) markedOpen = chatId;
   else if (markedOpen === chatId) markedOpen = null;
+  poly.post('/api/unread/mark', { chatId, unread: Boolean(on) }).catch(shell.fail);
   render();
 }
 // The chat named, or the one on screen; false where there is none the sidebar lists.
@@ -1891,8 +1917,11 @@ let routedOnce = false;
 let lastRouted = null;
 function onRoute({ projectId, chatId, reveal = false } = {}) {
   markedOpen = null;
-  const clearedUnread = Boolean(chatId && unread.delete(chatId));
-  if (clearedUnread) keep('unread', unread);
+  const clearedUnread = Boolean(chatId && onScreen(chatId) && unread.delete(chatId));
+  if (clearedUnread) {
+    keep('unread', unread);
+    poly.post('/api/unread/read', { chatId }).catch(shell.fail);
+  }
   const left = lastRouted && lastRouted !== chatId ? shell.chatSummary(lastRouted) : null;
   lastRouted = chatId;
   // On a brand-new store with no saved folds yet, unfold the initial project once on startup without scrolling.
@@ -3453,14 +3482,33 @@ export function mount() {
   lower = mountLower(lowerHost, { showWorktree: () => rowWorktree !== 'off' });
   poly.on('summary', onSummary);
   poly.on('route', onRoute);
+  poly.on('unread', data => {
+    if (!Array.isArray(data?.ids)) return;
+    const next = new Set(data.ids.filter(id => typeof id === 'string' && id));
+    if (pendingUnread.size) {
+      for (const id of pendingUnread) {
+        if (next.has(id) || !unread.has(id)) finishImport(id);
+        else next.add(id);
+      }
+      void importUnread();
+    }
+    if (markedOpen && !next.has(markedOpen)) markedOpen = null;
+    const changed = next.size !== unread.size || [...next].some(id => !unread.has(id));
+    if (!changed) return;
+    unread.clear();
+    for (const id of next) unread.add(id);
+    keep('unread', unread);
+    render();
+  });
   poly.on('sidebar-view', shown => { if (!shown) closeFilter(false); });
   // A chat on screen (`poly.onScreen`: its tab in front of a shown pane) is read as the window comes back, every one of
   // them, and as its tab comes back to the front (core.js `on-screen`), but for one marked unread while open (`markedOpen`).
   const readShown = ids => {
-    if (document.visibilityState !== 'visible') return;
+    if (document.visibilityState !== 'visible' || shell.chatsCovered()) return;
     const read = ids.filter(id => id !== markedOpen && unread.delete(id));
     if (!read.length) return;
     keep('unread', unread);
+    for (const chatId of read) poly.post('/api/unread/read', { chatId }).catch(shell.fail);
     render();
   };
   document.addEventListener('visibilitychange', () => readShown([...unread].filter(id => poly.onScreen(id) || (sideOf(id) && sideShown(sideOf(id))))));

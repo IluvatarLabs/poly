@@ -7,7 +7,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import os from 'node:os';
 import { resolveBinary, withBinaryPath } from './binaries.ts';
-import type { OwnSettings, PlanUsage, SubagentRecord } from './contract.ts';
+import type { HookInventory, HookMetadata, HookTrust, OwnSettings, PlanUsage, SubagentRecord } from './contract.ts';
 import {
   cannotShow, codexAnswers, codexQuestions, commandOffers, elicitationCancelled, elicitationQuestions, fileChangeOffers, isToolApproval,
   isToolApprovalQuestion, permissionsOffers, permissionsRequest, toolApprovalOffers, toolApprovalRequest, toolCallOutcome, toolQuestionOffers,
@@ -459,24 +459,50 @@ function taskEvent(method: string, p: CodexParams): import('./worker-types.ts').
   if (method === 'error' && code === 'tooManyDenials') return { type: 'relay.notice', text: `Turn ended by Auto-review. ${p.error?.message || ''}`, displayOnly: true };
   return null;
 }
-async function reviewCodexHooks(client: CodexClient, target: { threadId: string } | { cwds: string[] }, selected?: import('./contract.ts').HookTrust[]): Promise<import('./contract.ts').HookInventory> {
-  const inventory = await client.request<import('./contract.ts').HookInventory>('hooks/list', target);
-  if (!Array.isArray(inventory.data)) throw new Error('Codex returned no hook inventory.');
-  if (selected === undefined) return inventory;
+type HookTarget = { threadId: string } | { cwds: [string] };
+const folderHook = (hook: HookMetadata) => hook.source === 'user' || hook.source === 'project' || hook.source === 'plugin' || Boolean(hook.pluginId);
+async function listHooks(client: CodexClient, target: HookTarget) {
+  const { data } = await client.request<HookInventory>('hooks/list', target);
+  if (data?.length !== 1 || !data[0]?.cwd || !Array.isArray(data[0].hooks)) throw new Error('Codex returned no hook inventory.');
+  return data[0];
+}
+
+// Only the folder lookup reads current declarations and plugin contents (0.177.4 hooks/src/engine/discovery.rs).
+// Use it for display and verification alike, retaining the thread's environment and session hooks.
+async function hookList(client: CodexClient, target: HookTarget) {
+  const entry = await listHooks(client, target);
+  if (!('threadId' in target) || !entry.hooks.some(folderHook)) return entry;
+  const folder = await listHooks(client, { cwds: [entry.cwd] });
+  const warnings = new Set([...entry.warnings, ...folder.warnings]);
+  const hooks = [...entry.hooks.filter(hook => !folderHook(hook)), ...folder.hooks.filter(folderHook)];
+  return { ...entry, hooks, warnings: [...warnings], errors: [...entry.errors, ...folder.errors] };
+}
+
+export async function reviewCodexHooks(client: CodexClient, target: HookTarget, selected?: HookTrust[]): Promise<HookInventory> {
+  const entry = await hookList(client, target);
+  if (selected === undefined) return { data: [entry] };
   if (!Array.isArray(selected) || !selected.length) throw new Error('Select hooks to allow.');
-  const hooks = inventory.data.flatMap(entry => entry.hooks);
   const value = Object.fromEntries(selected.map(picked => {
-    const hook = hooks.find(hook => hook.key === picked.key && hook.currentHash === picked.currentHash);
+    const hook = entry.hooks.find(hook => hook.key === picked?.key && hook.currentHash === picked.currentHash);
     if (!hook) throw new Error('A hook changed since you reviewed it. Refresh and inspect it again.');
+    if (!hook.key || !hook.currentHash || !hook.enabled || hook.isManaged || !['untrusted', 'modified'].includes(hook.trustStatus)) {
+      throw new Error('This hook is no longer available for approval. Refresh the list.');
+    }
     return [hook.key, { trusted_hash: hook.currentHash }];
   }));
-  const write = await client.request<NonNullable<import('./contract.ts').HookInventory['write']>>('config/batchWrite', {
+  // Codex persists both parts of a plugin approval from this opaque value (tui/src/hooks_rpc.rs).
+  const write = await client.request<NonNullable<HookInventory['write']>>('config/batchWrite', {
     edits: [{ keyPath: 'hooks.state', value, mergeStrategy: 'upsert' }], filePath: null, expectedVersion: null, reloadUserConfig: true,
   });
-  const after = await client.request<import('./contract.ts').HookInventory>('hooks/list', target);
-  return { ...after, write };
+  const after = await hookList(client, target);
+  if (!selected.every(picked => after.hooks.some(hook => hook.key === picked.key && hook.currentHash === picked.currentHash
+      && hook.enabled && !hook.isManaged && hook.trustStatus === 'trusted'))) {
+    throw new Error(write.status === 'okOverridden' ? 'Another Codex config layer overrides this approval.'
+      : 'Codex did not confirm trust for the reviewed hook. Refresh and inspect it again.');
+  }
+  return { data: [after], write };
 }
-export async function codexHookInventory(cwd: string, selected?: import('./contract.ts').HookTrust[]): Promise<import('./contract.ts').HookInventory> {
+export async function codexHookInventory(cwd: string, selected?: HookTrust[]): Promise<HookInventory> {
   const bin = resolveBinary('codex');
   if (!bin) throw new Error('Codex is not installed.');
   const client = new CodexClient({ bin, cwd, isolated: false });
@@ -765,6 +791,10 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
   const servers = new Map<string, string>();
   metadata({ cliStartedAt: new Date().toISOString() });
   let threadId: string | undefined;
+  // Codex checks plugin contents against its in-memory approval at execution. Another process may have
+  // saved a newer approval. Refresh the user layer once before the next turn, without editing trust.
+  let staleHooks = false;
+  const reloadHooks = () => client.request('config/batchWrite', { edits: [], reloadUserConfig: true }, 15_000);
   const composeGoal = goalControl(client, () => threadId, callbacks);
   const goalTurns = composeGoalTurns(callbacks, {
     start: id => { turnId = id; stopping = false; stopSent = false; metadata({ ...running }); },
@@ -1324,6 +1354,11 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
         return;
       }
       // An item of an earlier turn, such as a command that ran on after its turn ended, belongs to no turn running now.
+      if (method === 'hook/completed') {
+        const run = p.run as { source?: string; status?: string; entries?: { kind: string; text: string }[] } | undefined;
+        if (run?.source === 'plugin' && run.status === 'failed' && run.entries?.some(entry =>
+          entry.kind === 'error' && entry.text === 'plugin contents changed; hook approval required')) staleHooks = true;
+      }
       goalTurns.before(method, p, endTurn !== null);
       const now = !p.turnId || p.turnId === turnId;
       if (now) emitConversationEvent(method, p, event);
@@ -1551,7 +1586,19 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
     // command by itself. A sub-agent is stopped by interrupting its running turn, as its CLI's agents view does
     // (`tui/src/app/agents_overview.rs:1109-1162`), and all of them via Stop all sub-agents.
     controls({
-      reviewHooks: selected => reviewCodexHooks(client, { threadId: thread }, selected),
+      reviewHooks: async selected => {
+        const result = await reviewCodexHooks(client, { threadId: thread }, selected);
+        if (result.write) staleHooks = false;
+        return result;
+      },
+      // A write in another app-server does not refresh this thread. An empty batch reloads the existing
+      // user layer without re-writing any approvals (0.177.4 config_processor.rs, config_manager_service.rs).
+      reloadHooks: async keys => {
+        const entry = await listHooks(client, { threadId: thread });
+        if (!entry.hooks.some(hook => keys.includes(hook.key))) return;
+        await reloadHooks();
+        staleHooks = false;
+      },
       messageSubagent: (id, text, images) => messageCodexSubagent(client, subs.get(id), text, images),
       approveDenied: (event, target) => approveThreadReview(client, thread, subs, event, target),
       // Codex's `/goal` while this process holds the thread (`src/engine.ts`, `codexGoal`).
@@ -1710,6 +1757,11 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
       const compacting: boolean = !reviewing && shell === null && isCompact(next);
       const firstPrompt = preparedPrompt;
       preparedPrompt = null;
+      if (staleHooks) {
+        staleHooks = false;
+        try { await reloadHooks(); }
+        catch (error) { event({ type: 'relay.notice', text: `Codex could not reload hook approvals. ${(error as Error).message}`, displayOnly: true }); }
+      }
       const mode = await applySelection(next, Boolean(next.nativeGoal));
       if (mode instanceof Error) {
         next = await Promise.race([turnEnded(mode), dead]);

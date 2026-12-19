@@ -312,8 +312,8 @@ export function rereadAnswered(agent, connection, answer, refreshed = false) {
 
 // `composer` provides `selection()`, `selectModel`, `setEffort`, `setOption`, `locked()`, `off()` (e.g. disconnected
 // host), `focus()`, `node`, and optionally `setSpeed`. `heading` titles both popovers; `project: false` is used outside
-// a project (Settings); `only` restricts the picker to a single agent.
-export function createPicker(view, composer, { heading = null, project: inProject = true, only = null, projectId: fixedProjectId = null } = {}) {
+// a project (Settings); `only` restricts the picker to a single agent; `compare`, the chat box's alone, opens Compare.
+export function createPicker(view, composer, { heading = null, project: inProject = true, only = null, projectId: fixedProjectId = null, compare = null } = {}) {
   const { poly, make, button, svg, enc } = view;
   // The page's lists (`lists`): what this picker reads and draws, by `keyOf`.
   const catalog = lists;
@@ -427,8 +427,12 @@ export function createPicker(view, composer, { heading = null, project: inProjec
       .catch(error => (view.fail || shell.fail)(error.message));
   });
   manageRow.hidden = true;
+  // Compare agents… in the model menu, where Cursor's "Use Multiple Models" and T3 Code's several-model pick sit: the
+  // chat box's menu only (`compare`), in a project, as `/compare` is offered.
+  const compareRow = button('picker-row picker-foot picker-foot-next', 'Compare agents…', () => { close(); compare(); });
+  compareRow.hidden = true;
   const body = make('div', 'picker-body');
-  body.append(title, head, status, list, customToggle, custom, providerRow, manageRow);
+  body.append(title, head, status, list, customToggle, custom, providerRow, manageRow, compareRow);
   popup.append(rail, body);
   // The agent whose models the menu lists while no search is typed.
   let railAgent = null;
@@ -1156,6 +1160,9 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     // An agent's own enabled models and providers (OpenCode, Kilo, Pi): Claude's, Codex's and Antigravity's menus as they were.
     // Only where the sheet opens (`pages.js` `manageModels`): the agent's list names a model, or it is OpenCode's own switch.
     manageRow.hidden = !inProject || !poly.state.project || !isGeneric(listedAgent()) || (!OWN_SWITCH.has(listedAgent()) && !listsModels(listedAgent()));
+    compareRow.hidden = !compare || !poly.state.project || Boolean(view.chat()?.archived) || Boolean(composer.off?.());
+    const compareKey = poly.commands.keyLabel('chat.compare');
+    compareRow.title = compareKey ? `Run 2–3 agents side by side (${compareKey})` : 'Run 2–3 agents side by side';
     // The one refresh turning while any list is read again.
     const busy = listsBusy();
     refreshButton.setAttribute('aria-busy', String(busy));

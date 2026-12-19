@@ -50,6 +50,7 @@ Open **Settings › Appearance & Keys › Keyboard shortcuts** to customize bind
 | Attach Files and Folders | `⌘U` |
 | Stop Running Turn | `⌘.` |
 | Open Side Chat | `⌥⌘S` |
+| Toggle Trace View | `⌥⌘T` |
 | Rename Chat | `⌥⌘R` |
 | Pin / Unpin Chat | `⌥⌘P` |
 | Archive Chat | `⇧⌘A` |

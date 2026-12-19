@@ -4,6 +4,8 @@
 // the engine snapshot on initial mount or after a flood reset. Each shell is its own tab; splitting opens a new shell
 // tab in an adjacent pane (`split`). Tab placement and active tab state are managed by the frame.
 
+import { shell as page } from './core.js';
+
 // Shared divider and window-resize tracker across all terminal instances so PTY resize RPCs are held while a drag is
 // active and coalesced into one resize once the drag settles.
 const resizeWaiters = new Set();
@@ -176,6 +178,9 @@ export function terminals(poly, kit) {
     prefs.osc52 = poly.store.get('terminal-osc52-clipboard', true) !== false;
   }
   readPrefs();
+  // A terminal tab's font: Settings › Terminal's size times the tab's own zoom (⌘= / ⌘- / ⌘0, `zoom`, below), in whole
+  // pixels, as Terminal.app and iTerm2 step a window's or a session's font by a point.
+  const sizeOf = view => Math.max(1, Math.round(prefs.size * kit.tabZoom.of(`terminal:${view.id}`) / 100));
   const PREFS = new Set(['code-font', 'terminal-font-size', 'terminal-option-meta', 'terminal-copy-on-select', 'terminal-osc52-clipboard',
     'terminal-font-family', 'terminal-line-height', 'terminal-cursor-style', 'terminal-cursor-blink', 'terminal-scrollback']);
   poly.on('prefs', event => {
@@ -189,7 +194,7 @@ export function terminals(poly, kit) {
         const term = view.term;
         if (!term) continue;
         if (term.options.fontFamily !== family) term.options.fontFamily = family;
-        if (term.options.fontSize !== prefs.size) term.options.fontSize = prefs.size;
+        if (term.options.fontSize !== sizeOf(view)) term.options.fontSize = sizeOf(view);
         if (term.options.macOptionIsMeta !== prefs.meta) term.options.macOptionIsMeta = prefs.meta;
         if (term.options.lineHeight !== prefs.lineHeight) term.options.lineHeight = prefs.lineHeight;
         if (term.options.cursorStyle !== prefs.cursorStyle) term.options.cursorStyle = prefs.cursorStyle;
@@ -264,7 +269,12 @@ export function terminals(poly, kit) {
         view.webgl = null;
         clearTimeout(view.webglHealthyTimer);
         view.webglHealthyTimer = null;
+        // The keys let go of before the renderer goes, as parking and closing do (`letGoOfKeys`), so that its cursor's
+        // blink stops with it; a terminal that had them takes them back once the renderer has gone.
+        const had = Boolean(view.term?.textarea) && document.activeElement === view.term.textarea;
+        letGoOfKeys(view);
         try { webgl.dispose(); } catch { /* already disposed */ }
+        if (had && !view.gone && !view.parked) view.term.focus();
         retry();
       });
       view.term.loadAddon(webgl);
@@ -280,7 +290,9 @@ export function terminals(poly, kit) {
       if (recovering) retry();
     }
   }
+  const isMobileTerminalViewport = () => !poly.app.native && window.matchMedia('(max-width: 768px), (pointer: coarse) and (orientation: landscape) and (max-height: 768px)').matches;
   function sendResize(view, cols, rows) {
+    if (isMobileTerminalViewport()) return;
     if (view.gone || exited(view.id)) return;
     if (view.lastSentSize && view.lastSentSize.cols === cols && view.lastSentSize.rows === rows) return;
     view.lastSentSize = { cols, rows };
@@ -507,7 +519,7 @@ export function terminals(poly, kit) {
     if (view.gone) return;
     lib = xterm;
     const term = new xterm.Terminal({
-      fontFamily: font(), fontSize: prefs.size, lineHeight: prefs.lineHeight, cursorStyle: prefs.cursorStyle, cursorBlink: prefs.cursorBlink, scrollback: prefs.scrollback,
+      fontFamily: font(), fontSize: sizeOf(view), lineHeight: prefs.lineHeight, cursorStyle: prefs.cursorStyle, cursorBlink: prefs.cursorBlink, scrollback: prefs.scrollback,
       macOptionIsMeta: prefs.meta, macOptionClickForcesSelection: true, theme: theme(), minimumContrastRatio: minimumContrast(),
       // Search match highlights and Unicode 11 cell widths require xterm.js 6's proposed API.
       allowProposedApi: true,
@@ -538,6 +550,9 @@ export function terminals(poly, kit) {
     term.parser.registerOscHandler(7501, data => programStatus(view, data));
     term.onKey(() => seen(view));
     term.open(view.host);
+    // Whether xterm holds the keys, as its field's focus and blur told it (`letGoOfKeys`).
+    term.textarea?.addEventListener('focus', () => { view.hasKeys = true; });
+    term.textarea?.addEventListener('blur', () => { view.hasKeys = false; });
     view.term = term;
     view.drawing = false;
     // WebGL renders onto a canvas; the default DOM renderer writes inline styles for 24-bit colours, which CSP blocks.
@@ -901,6 +916,17 @@ export function terminals(poly, kit) {
       }
     } catch (error) { poly.ui.toast(error.message); }
   }
+  // Before a view's WebGL renderer goes (parked, closed): xterm, if it still thinks it has the keys, is told it has lost
+  // them. It hears of that only by its field's blur, which WebKit never sends for a field taken out of the page (as the
+  // view's is when its chat is left), and the closing view's renderer goes before its field; and xterm's WebGL renderer,
+  // disposed while its cursor blinks, leaves the blink's timer running for good (its `_cursorBlinkStateManager` is not
+  // disposed with it): a timer firing 100 times a minute, asking a frame each time.
+  function letGoOfKeys(view) {
+    const field = view.term?.textarea;
+    if (!field || !view.hasKeys) return;
+    if (document.activeElement === field) field.blur();
+    else field.dispatchEvent(new FocusEvent('blur'));
+  }
   function disposeView(view) {
     if (!view) return;
     if (wanted === view) wanted = null;
@@ -911,6 +937,7 @@ export function terminals(poly, kit) {
     clearTimeout(view.fitTimer);
     clearTimeout(view.webglRetryTimer);
     clearTimeout(view.webglHealthyTimer);
+    letGoOfKeys(view);
     if (view.webgl) {
       const webgl = view.webgl;
       view.webgl = null;
@@ -942,6 +969,7 @@ export function terminals(poly, kit) {
     clearTimeout(view.webglHealthyTimer);
     view.webglHealthyTimer = null;
     hideLinkTip(view);
+    letGoOfKeys(view);
     // Detach DOM before disposing WebGL so the fallback DOM renderer never flashes on screen.
     view.pane.remove();
     if (view.webgl) {
@@ -1444,7 +1472,30 @@ export function terminals(poly, kit) {
     for (const id of [...views.keys()]) parkView(id);
     infos.clear();
     chatId = id;
-    list();
+    if (!id || !shellless(id)) { quiet = null; list(); return; }
+    // None to read: drawn as the empty list a reading would bring (its parked views of shells gone, dropped).
+    quiet = id;
+    reconcile([]);
+  });
+  // A chat the list says has no shell (its summary's `terminals`, the engine's count of its shells and of the tabs it keeps
+  // from before a restart, `engine.ts` `shellsOf`), on a machine reached and with no pair kept to bring over (`list`), is
+  // not read on its way to the screen: its reading is an empty list. A chat not in the list (a side chat) is read. A shell
+  // opened there since by another window comes with its `terminals` event (above), or, where that came before the chat
+  // did, with the summary counting it (`quiet`, the chat not read).
+  let quiet = null;
+  function shellless(id) {
+    const summary = page.chatSummary(id);
+    if (!summary || summary.terminals > 0 || !poly.state.connected) return false;
+    if (poly.store.get(`terminals.splits.${id}`, null)) return false;
+    // One with a shell this page keeps parked or is opening is read, whatever a summary not yet come says.
+    if ((opening.get(id) || 0) > 0 || [...parked.values()].some(view => view.chatId === id)) return false;
+    const machine = page.projectById(summary.project)?.connection;
+    return !machine || poly.state.connections.find(item => item.id === machine)?.state === 'connected';
+  }
+  poly.on('summary', summary => {
+    if (!quiet || summary?.id !== quiet || quiet !== chatId || !(summary.terminals > 0)) return;
+    quiet = null;
+    if (!infos.size && !listing && !(opening.get(chatId) > 0)) list();
   });
   // Update visible and parked terminals and any open find decorations immediately on theme or mode changes.
   poly.on('theme', () => {
@@ -1514,7 +1565,7 @@ export function terminals(poly, kit) {
     }
     if (!id) { release(holder); return; }
     try {
-      const like = [...views.values()].find(view => view.term);
+      const like = isMobileTerminalViewport() ? null : [...views.values()].find(view => view.term);
       const size = like ? { cols: like.term.cols, rows: like.term.rows } : { cols: 100, rows: 24 };
       let info;
       opening.set(id, (opening.get(id) || 0) + 1);
@@ -1571,5 +1622,21 @@ export function terminals(poly, kit) {
     if (tab?.shell) focusView(viewFor(tab.shell));
   }
 
-  return { create, split, toggle };
+  // ⌘= / ⌘- / ⌘0 on this chat's terminal tab `id` (`workbench.js` `zoomTab`): its font a step larger, smaller, or back to
+  // Settings › Terminal's size, its columns and rows fitted again as a pane's resize fits them; false for another's tab.
+  function zoom(id, step) {
+    const tab = tabs.find(item => item.id === id);
+    if (!tab?.shell) return false;
+    // Kept with its chat, which takes it when deleted (`workbench.js` `tabZoom.forget`); its tab's close takes it too.
+    kit.tabZoom.set(id, kit.tabZoom.next(kit.tabZoom.of(id), step), chatId);
+    const view = views.get(tab.shell) || parked.get(tab.shell);
+    if (view?.term) {
+      const size = sizeOf(view);
+      if (view.term.options.fontSize !== size) view.term.options.fontSize = size;
+      if (!view.parked) fit(view);
+    }
+    return true;
+  }
+
+  return { create, split, toggle, zoom };
 }

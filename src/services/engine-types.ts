@@ -57,11 +57,11 @@ export type EngineWorkerConfig = WorkerConfig & { claudeChrome?: boolean; ranOn?
 export type DeferredNote = { brief: string; notices: string[]; taken: { prompt: string; note?: string; since: string } | null };
 /**
  * The switch's note given to a process started for Remote Control as it started (`startBare`), until a turn of that process
- * records it: with the last record of the chat's log it was written from (`upTo`), and the turns withdrawn and the person's
- * edit of the next note then, by which what its session lacks later is read (`engine.ts` `lackedSince`).
+ * records it: with the last record of the chat's log it was written from (`upTo`), and the turns withdrawn, active pinned
+ * excerpt ids, and the person's edit of the next note then, by which what its session lacks later is read (`engine.ts` `lackedSince`).
  */
 export type HeldNote = {
-  text: string; session: 'new' | 'resume'; why: string; brief: 'full' | 'delta'; upTo: number; withdrawn: string[]; edit: string | null;
+  text: string; session: 'new' | 'resume'; why: string; brief: 'full' | 'delta'; upTo: number; withdrawn: string[]; edit: string | null; pins: string[];
 };
 
 export type Meta = {
@@ -266,6 +266,14 @@ export const isNative = (agent: Agent): boolean => (AGENTS as readonly string[])
 export const running = (task: TaskInfo): boolean => task.state === 'running' || task.state === 'waiting';
 export const holdsWork = (proc: { tasks: TaskInfo[]; scheduled: number | null }): boolean =>
   proc.tasks.some(running) || proc.scheduled !== 0;
+/**
+ * A sub-agent at work after its turn (Claude's in the background, or Codex's), in its chat's folder now: with a turn,
+ * what Keep awake and the Git guards count (`engine.ts` `atWork`), as they did while a Claude turn waited for its
+ * background sub-agents. Not a background command, which never held a turn (a dev server would keep the Mac awake and
+ * Git refused for as long as it runs), nor a scheduled wake-up; and not shown as the chat running.
+ */
+export const leftRunning = (proc: { tasks: TaskInfo[]; exiting: boolean }): boolean =>
+  !proc.exiting && proc.tasks.some(task => task.kind === 'agent' && running(task));
 
 export const sessionSide = (agent: Agent, id: string): string => `session:${agent}:${id}`;
 export const ofSession = (entry: { meta: { sideParent?: string | null } }): boolean => Boolean(entry.meta.sideParent?.startsWith('session:'));

@@ -809,15 +809,20 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
 
     /// ⌘R, ⌘. , ⌘[ and ⌘] act on the page in the view that holds the focus, before the menu bar's own items (Back and
     /// Forward there go through the chats); ⌘L, ⌘F, ⌘T and ⌘W go to the page's tab (its address, its find, a new tab
-    /// beside it, its close), with the focus given back to Poly's page; ⌃=, ⌃+, ⌃- and ⌃0 zoom the focused browser tab
-    /// alone without moving focus. A local monitor sees the key before any view or menu does, and only while a browser
-    /// view is the window's first responder.
+    /// beside it, its close), with the focus given back to Poly's page; ⌘+ (⌘=), ⌘- and ⌘0, as on any tab in focus
+    /// (`tab.zoom-*`), and ⌃=, ⌃+, ⌃- and ⌃0 zoom the focused browser tab alone without moving focus, each known by the
+    /// character typed (`charactersIgnoringModifiers`, which keeps ⇧'s), not the key's place. A local monitor sees the key
+    /// before any view or menu does, and only while a browser view is the window's first responder.
     private func watchKeys() {
         guard keyMonitor == nil else { return }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
                 .subtracting([.numericPad, .function])
-            guard let key = event.charactersIgnoringModifiers?.lowercased() else { return event }
+            guard let chars = event.charactersIgnoringModifiers?.lowercased() else { return event }
+            // The key of 0 on every layout (the US 0 or the keypad's), unshifted: ⌘0 where 0 is typed with ⇧ (French),
+            // as the page's own zoom keys take it (`core.js` `zoomStep`).
+            let zero = (event.keyCode == 29 || event.keyCode == 82) && !flags.contains(.shift)
+            let key = zero && !["=", "+", "-"].contains(chars) ? "0" : chars
             let number = event.windowNumber
             let took = MainActor.assumeIsolated { self?.key(key, modifiers: flags, window: number) ?? false }
             return took ? nil : event
@@ -836,12 +841,19 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
             emit?(["kind": "key", "id": view.tab, "key": "toggle-preview"])
             return true
         }
+        if modifiers == [.command, .shift], key == "=" || key == "+" {
+            emit?(["kind": "key", "id": view.tab, "key": "zoom-in"])
+            return true
+        }
         if modifiers == .command {
             switch key {
             case "r": view.reload()
             case ".": stop(tab)
             case "[": view.goBack()
             case "]": view.goForward()
+            case "=", "+": emit?(["kind": "key", "id": view.tab, "key": "zoom-in"])
+            case "-": emit?(["kind": "key", "id": view.tab, "key": "zoom-out"])
+            case "0": emit?(["kind": "key", "id": view.tab, "key": "zoom-reset"])
             case "l", "f", "t", "w":
                 if let parent { window.makeFirstResponder(parent) }
                 emit?(["kind": "key", "id": view.tab, "key": key])

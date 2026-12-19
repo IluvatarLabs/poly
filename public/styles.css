@@ -51,13 +51,11 @@
   /* The conversation's reading text (`chat.css`): the messages, the notes among them and what is being typed, set from
      Appearance › Chat font size in half-pixel steps (`theme.js`); until one is set it is the body's size, so that UI font
      size scales it as it always did. Its table text and the headings in replies keep the scale's steps below and above
-     the body; `--reading-line` is its 22 px line at 14 px, `--reading-line-close` the 20 px one. */
+     the body; `--reading-line` is its 22 px line at 14 px, `--reading-line-close` the 20 px one (made below, beside a
+     zoomed chat tab's). `--page-reading` and `--page-code` are the page's, which a zoomed chat tab multiplies. */
   --text-reading: var(--text-base);
-  --text-reading-sm: max(12px, calc(var(--text-reading) - 1px));
-  --text-reading-lg: calc(var(--text-reading) + 2px);
-  --text-reading-heading: calc(var(--text-reading) + 4px);
-  --reading-line: calc(var(--text-reading) * 11 / 7);
-  --reading-line-close: calc(var(--text-reading) * 10 / 7);
+  --page-reading: var(--text-reading);
+  --page-code: var(--code-size);
   --text-h1: 28px;
   --text-h2: 21px;
   --text-h3: 17.5px;
@@ -82,6 +80,22 @@
      traffic lights, so nothing is reserved there. */
   --lights: 77px;
 }
+/* The sizes made from the reading text, the page's and a zoomed chat tab's alike. A chat tab zoomed by ⌘= / ⌘- / ⌘0
+   (`workbench.js`, `--tab-zoom` on the tab's body) has its reading text (its messages, notes, questions and the
+   composer's text: Appearance › Chat font size) and the code in its messages at its level; its other rows and the
+   window's chrome keep their sizes. */
+:root, .tab-zoomed {
+  --text-reading-sm: max(12px, calc(var(--text-reading) - 1px));
+  --text-reading-lg: calc(var(--text-reading) + 2px);
+  --text-reading-heading: calc(var(--text-reading) + 4px);
+  --reading-line: calc(var(--text-reading) * 11 / 7);
+  --reading-line-close: calc(var(--text-reading) * 10 / 7);
+}
+.tab-zoomed { --text-reading: calc(var(--page-reading) * var(--tab-zoom)); }
+.tab-zoomed .message { --code-size: calc(var(--page-code) * var(--tab-zoom)); }
+/* A diff's, an output's or the computer-use viewer's tab zoomed by the same keys (`workbench.js` `BODY_ZOOM`): all of its
+   content at its level, as the window's zoom drew it, its rows, gutters and line heights being set in pixels. */
+.tab-body.tab-scaled > * { zoom: var(--tab-zoom); }
 
 /*
  * Semantic token aliases mapping component roles to the active palette tokens below.
@@ -356,7 +370,7 @@
 /* A control that can do nothing now is dimmed, as AppKit dims a disabled toolbar item (Back with nowhere to go). */
 .icon-btn:disabled { opacity: .4; }
 /* Refresh buttons spin their icon while `aria-busy="true"` (Agents, Changes, Files, Checks). */
-.icon-btn[aria-busy="true"] .icon { animation: spin 2s steps(60, end) infinite; }
+.icon-btn[aria-busy="true"] .icon { animation: spin 2s linear infinite; }
 .input {
   height: var(--control); min-width: 0; padding: 0 var(--space-2); border: 1px solid var(--input-border); border-radius: var(--radius);
   background: var(--input-bg); color: var(--fg); font-size: var(--text-sm);
@@ -430,8 +444,8 @@
 .usage-bar > i { display: block; height: 100%; background: var(--bar); }
 .usage-bar > .usage-pace { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: var(--fg-strong); opacity: .65; box-shadow: 0 0 0 1px var(--bg); pointer-events: none; }
 
-/* A spinner turns once in 2 s in steps; it remains active under Reduce motion. */
-.spinner { display: inline-block; flex: none; width: 12px; height: 12px; border: 1.5px solid currentColor; border-right-color: transparent; border-radius: 9999px; animation: spin 2s steps(60, end) infinite; }
+/* A spinner turns once in 2 s, also under Reduce motion; linear, as WebKit leaves a stepped one on the page's main thread. */
+.spinner { display: inline-block; flex: none; width: 12px; height: 12px; border: 1.5px solid currentColor; border-right-color: transparent; border-radius: 9999px; animation: spin 2s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @keyframes pulse { 50% { opacity: .35; } }
 
@@ -508,6 +522,7 @@
 .status-usage { flex-shrink: 0; }
 .status-usage[data-level="low"] .status-words { color: var(--warn); font-weight: var(--weight-medium); }
 .status-usage[data-level="critical"] .status-words { color: var(--danger); font-weight: var(--weight-medium); }
+.status-zoom, .status-window-zoom { flex-shrink: 0; font-variant-numeric: tabular-nums; }
 .status-update { flex-shrink: 0; color: var(--link); font-weight: var(--weight-medium); }
 .status-update > .icon, .status-update:hover, .status-update:hover > .icon { color: var(--link); }
 .status-settings { flex: none; padding: 0 10px; border-left: 1px solid var(--border); }
@@ -558,7 +573,18 @@
 .shell.sidebar-drawer > .sidebar { position: fixed; top: 0; bottom: 0; left: 0; z-index: 70; width: min(320px, calc(100vw - 12px)); border-right: 1px solid var(--border-strong); box-shadow: var(--shadow-lg); }
 .sidebar-scrim { position: fixed; inset: 0; z-index: 69; background: var(--backdrop); }
 .sidebar-scrim[hidden] { display: none; }
+.panel-scrim { position: fixed; inset: 0; z-index: 67; background: var(--backdrop); }
+.panel-scrim[hidden] { display: none; }
+/* Narrow mobile browsers (`shell.js` `panelSheet`): right panel slides over as a fixed sheet instead of crushing chat. */
+.shell.panel-sheet #panel-right { position: fixed; top: 0; right: 0; bottom: 0; z-index: 68; width: min(100vw, 420px); background: var(--bg); box-shadow: var(--shadow-lg); }
+.shell.panel-sheet .bar-corner { z-index: 69; }
+.shell.panel-sheet .bar-end { right: var(--bar-corner, 0px); padding-right: 0; }
+.shell.panel-sheet .pane-row.pane-row-last { padding-right: calc(var(--bar-end, 0px) + var(--bar-corner, 0px)); }
 .shell.sidebar-hidden > .sidebar { visibility: hidden; }
+/* A hidden sidebar is only invisible: its spinners and pulses stop with it. */
+.shell:is(.sidebar-hidden, .workspace-full) > .sidebar *,
+.shell:is(.sidebar-hidden, .workspace-full) > .sidebar *::before,
+.shell:is(.sidebar-hidden, .workspace-full) > .sidebar *::after { animation-play-state: paused !important; }
 .frame-pinned-content { max-height: 25%; overflow-y: auto; }
 .shell.workspace-full { grid-template-columns: 0 minmax(0, 1fr); }
 .shell.workspace-full > .sidebar { visibility: hidden; }
@@ -691,8 +717,6 @@
 .unread-dot { width: 8px; height: 8px; border-radius: 9999px; background: var(--link); }
 .chat-title { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-row .chat-title { flex-shrink: 1; }
-.state-label { display: inline-flex; align-items: center; gap: var(--space-1); flex: none; height: 20px; padding: 0 var(--space-2); border-radius: 9999px; background: var(--warn-bg); color: var(--warn); font-size: var(--text-xs); line-height: 16px; font-weight: var(--weight-medium); white-space: nowrap; }
-.state-label::before { content: ""; width: 6px; height: 6px; border-radius: 9999px; background: currentColor; animation: pulse 1.25s ease-in-out infinite; }
 .age { flex: none; color: var(--fg-muted); font-size: var(--text-xs); line-height: 16px; font-variant-numeric: tabular-nums; }
 /* A chat's age on its row in the sidebar: 13 px, as the Codex app's row time (`TaskRowLayout`'s meta, `text-sm leading-4`:
    13 px on a 16 px line), its line kept at 16 px so that no row grows. Ages elsewhere keep 12 px. */
@@ -864,7 +888,7 @@
 .palette-empty { margin: 0; padding: var(--space-4); color: var(--fg-muted); font-size: var(--text-sm); text-align: center; }
 
 /* ---- Settings, a page of the window ---------------------------------------------------------------------------- */
-.settings-page { position: fixed; inset: 0; z-index: 40; display: grid; grid-template-columns: var(--sidebar-w) minmax(0, 1fr); background: var(--bg); }
+.settings-page { position: fixed; inset: 0; z-index: 75; display: grid; grid-template-columns: var(--sidebar-w) minmax(0, 1fr); background: var(--bg); }
 .settings-nav { display: flex; flex-direction: column; min-height: 0; padding: 0 var(--space-2) var(--space-2); border-right: 1px solid var(--border); background: var(--bg-sunken); }
 .settings-nav .sidebar-top { margin: 0 calc(-1 * var(--space-2)); }
 .settings-top { justify-content: flex-start; }
@@ -923,10 +947,74 @@
 .order-item.excluded .spacer { color: var(--fg-muted); }
 .settings-empty { margin: 0; color: var(--fg-muted); font-size: var(--text-sm); }
 
-/* ---- Narrow windows -------------------------------------------------------------------------------------------- */
+/* ---- Narrow windows & mobile PWA ------------------------------------------------------------------------------- */
 @media (max-width: 560px) {
-  .settings-page { grid-template-columns: 240px minmax(0, 1fr); }
+  .settings-page.native { grid-template-columns: 240px minmax(0, 1fr); }
 }
+@media (max-width: 600px) {
+  .shell, .main { overflow-x: clip; }
+  .shell:not(.native) .header { padding-top: env(safe-area-inset-top, 0px); height: calc(var(--top) + env(safe-area-inset-top, 0px)); }
+  .shell:not(.native) .sidebar-top,
+  .shell:not(.native) .pane-row-top,
+  .shell:not(.native) .panel-right .panel-head { padding-top: env(safe-area-inset-top, 0px); height: calc(var(--top) + env(safe-area-inset-top, 0px)); }
+  .shell:not(.native) :is(.bar-lead, .bar-end, .bar-corner) { top: env(safe-area-inset-top, 0px); }
+  .shell:not(.native) .composer-place { padding-bottom: calc(env(safe-area-inset-bottom, 0px) + var(--vv-keyboard, 0px)); }
+  .shell:not(.native) .status-bar { padding-bottom: env(safe-area-inset-bottom, 0px); height: calc(26px + env(safe-area-inset-bottom, 0px)); }
+  /* Stacked mobile Settings navigation so 390 px viewports give full width to rows and controls. */
+  .settings-page:not(.native) { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .settings-page:not(.native) .settings-nav { border-right: 0; border-bottom: 1px solid var(--border); padding: env(safe-area-inset-top, 0px) var(--space-3) var(--space-2); }
+  .settings-page:not(.native) .settings-nav .sidebar-top { margin: 0; height: var(--top); padding: 0; }
+  .settings-page:not(.native) .settings-navigation { overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
+  .settings-page:not(.native) .settings-navigation::-webkit-scrollbar { display: none; }
+  .settings-page:not(.native) .settings-page-list { display: flex; align-items: center; gap: var(--space-1); }
+  .settings-page:not(.native) .settings-page-list > section { display: contents; }
+  .settings-page:not(.native) .settings-nav-heading { display: none; }
+  .settings-page:not(.native) .settings-page-list .side-row { width: auto; flex: none; min-height: 36px; padding: 0 var(--space-3); }
+  .settings-page:not(.native) .settings-main-top { display: none; }
+  .settings-page:not(.native) .settings-content { padding: var(--space-4) var(--space-3) calc(var(--space-6) + env(safe-area-inset-bottom, 0px)); }
+  .settings-page:not(.native) .setting { flex-wrap: wrap; gap: var(--space-3); padding: var(--space-3); }
+  .settings-page:not(.native) .setting-control { max-width: 100%; justify-content: flex-start; }
+  /* Touch-friendly 44 px header controls in narrow browser viewports, with secondary top-bar actions hidden so
+     only Sidebar, New chat, Terminal, and Right panel remain, leaving >= 180–200 px for `.pane-tabs` at 390 px. */
+  .shell:not(.native) .bar-lead .nav-history,
+  .shell:not(.native) .bar-end > :not(.bar-terminal),
+  .shell:not(.native) .bar-end::before { display: none; }
+  .shell:not(.native) .bar-lead { padding-left: var(--space-1); }
+  .shell:not(.native) .bar-end { padding-left: 0; }
+  .shell:not(.native) .bar-corner { padding-right: var(--space-1); }
+  .shell:not(.native) :is(.bar-lead, .bar-end, .bar-corner) { gap: 0; }
+  .shell:not(.native) :is(.header, .bar-lead, .bar-end, .bar-corner) .icon-btn { min-width: 44px; min-height: 44px; }
+  .shell:not(.native) .pane-tab { min-width: min(80px, calc(100% - var(--held, 0px))); max-width: min(240px, calc(100% - var(--held, 0px))); }
+}
+@media (pointer: coarse) {
+  .shell:not(.native) :is(.header, .bar-lead, .bar-end, .bar-corner) .icon-btn { min-width: 44px; min-height: 44px; }
+}
+@media (max-width: 600px) and (pointer: coarse) {
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]),
+  textarea,
+  select { font-size: var(--text-lg); }
+}
+
+/* ---- Remote device pairing page (`pair.html`) ------------------------------------------------------------------ */
+.pair-body {
+  height: auto; min-height: 100dvh; overflow-y: auto;
+  display: flex; align-items: center; justify-content: center;
+  padding: calc(var(--space-5) + env(safe-area-inset-top, 0px)) var(--space-4) calc(var(--space-5) + env(safe-area-inset-bottom, 0px));
+  background: var(--bg); color: var(--fg);
+}
+.pair-wrap { width: 100%; max-width: 400px; }
+.pair-card { display: flex; flex-direction: column; gap: var(--space-4); padding: var(--space-6); }
+.pair-brand { display: flex; align-items: center; gap: var(--space-3); }
+.pair-logo { display: block; flex: none; width: 28px; height: 28px; }
+.pair-title { margin: 0; color: var(--fg-strong); font-size: var(--text-heading); font-weight: var(--weight-bold); line-height: 24px; }
+.pair-subtitle { margin: calc(-1 * var(--space-2)) 0 0; color: var(--fg-muted); font-size: var(--text-sm); line-height: 20px; }
+.pair-status { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-3); border-radius: var(--radius-md); background: var(--chip-bg); color: var(--fg-strong); font-size: var(--text-sm); }
+.pair-error { padding: var(--space-3); border: 1px solid var(--danger-border); border-radius: var(--radius-md); background: var(--danger-bg); color: var(--danger); font-size: var(--text-sm); line-height: 20px; }
+.pair-form { display: flex; flex-direction: column; gap: var(--space-4); }
+.pair-form .input { width: 100%; height: 40px; padding: 0 var(--space-3); font-size: var(--text-base); }
+.pair-code-input { font-family: var(--mono); font-size: var(--text-lg); font-weight: var(--weight-bold); letter-spacing: .12em; text-transform: uppercase; font-variant-numeric: tabular-nums; }
+.pair-submit { width: 100%; min-height: 44px; font-size: var(--text-base); }
+.pair-hint { margin: 0; color: var(--fg-muted); font-size: var(--text-sm); line-height: 20px; }
 
 /* A question card's free-text input (`final-tasks/cards.js`): multiline field growing with its content from one line. */
 .question-card textarea.question-own { height: auto; min-height: 28px; max-height: 240px; padding: 4px 8px; font: inherit; font-size: var(--text-sm); line-height: 18px; resize: none; overflow-y: auto; }
@@ -944,5 +1032,5 @@
 /* ---- Reduced motion: nothing fades, rises, shimmers, pulses or scrolls smoothly; spinners stay ----------------- */
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
-  .spinner { animation: spin 2s steps(60, end) infinite !important; }
+  .spinner { animation: spin 2s linear infinite !important; }
 }

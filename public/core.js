@@ -53,10 +53,14 @@ function emit(type, ...args) {
 // `records` is the chat's bounded live tail; `more` says whether older records remain. `usage` is each agent's last
 // plan-usage reading, kept across restarts. `connected`: whether the engine's event stream is open.
 // `failedChat`: the id of the chat whose read failed, until a chat is opened (`openChat`); `failedReason`: that failure's
-// words, where the screen had moved to the chat, which the conversation then shows in its own place.
+// words, where the screen had moved to the chat, which the conversation then shows in its own place. `unconfirmed`: the id
+// of a chat drawn from what was kept of it (`keptChats`) until a read of it lands, or fails and leaves nothing of it on
+// screen; nothing acts on that chat's requests, offers or running turn till then (`heldForRead`; what it shows meanwhile,
+// `conversation.js` `view.unconfirmed`).
 const state = {
   projects: [], settings: null, agents: [], project: null, chatId: null, chat: null, records: [],
   usage: store.get('usage', {}) || {}, more: false, connected: false, failedChat: null, failedReason: null,
+  remoteSession: null, unconfirmed: null,
 };
 // Each project and each chat of the list by its id, kept with `state.projects` (`takeProjects`, `applySummary`), so that a
 // lookup is one step however many chats there are. A side chat is in neither: it is its project's `sides`.
@@ -138,6 +142,17 @@ function combineSignals(first, second) {
     cleanup() { second.removeEventListener('abort', forward); },
   };
 }
+let redirectingToPair = false;
+function redirectToPair() {
+  if (redirectingToPair || app.native || location.pathname === '/pair') return;
+  redirectingToPair = true;
+  if (eventSource) {
+    try { eventSource.close(); } catch { /* ignore close errors */ }
+    eventSource = null;
+  }
+  const target = state.chatId ? `/pair?chat=${enc(state.chatId)}` : '/pair';
+  location.replace(target);
+}
 async function call(path, init = {}) {
   const headers = {};
   if (init.body !== undefined) headers['Content-Type'] = 'application/json';
@@ -155,6 +170,10 @@ async function call(path, init = {}) {
     combined.cleanup();
   }
   if (response.ok) return response;
+  if (!app.native && response.status === 401 && location.pathname !== '/pair') {
+    redirectToPair();
+    return new Promise(() => {});
+  }
   let detail = {};
   try { detail = await response.json(); } catch { detail = {}; }
   const { error: words, ...rest } = detail && typeof detail === 'object' ? detail : {};
@@ -174,8 +193,9 @@ async function get(path) {
   const answer = await call(path).then(parsed);
   const usage = USAGE_ROUTE.exec(path);
   if (usage && answer?.reading) {
-    const projectId = new URLSearchParams(usage[2] || '').get('projectId');
-    keepUsage(decodeURIComponent(usage[1]), answer.reading, (projectId && projectById(projectId)?.connection) || null);
+    const params = new URLSearchParams(usage[2] || '');
+    const conn = params.get('connection') || (params.get('projectId') && projectById(params.get('projectId'))?.connection) || null;
+    keepUsage(decodeURIComponent(usage[1]), answer.reading, conn);
   }
   return answer;
 }
@@ -204,7 +224,66 @@ let toldCount = 0;
 const toldAt = new Map();
 const toldSince = (id, since) => (toldAt.get(id) ?? 0) > since;
 const CONNECTION_WRITE = /^\/api\/connections(?:\/[^/?]+\/(update|remove|connect))?(?:\?|$)/;
+// A chat drawn from what was kept of it is acted on by nothing till its read comes (`unconfirmed`, `openChat`): whatever
+// asks to change it meanwhile (`POST /api/chats/:id/…`, by any control, key, card, menu or path) waits here for that
+// read, then goes only where what it acts on reads as the chat was drawn, else not at all, the person told why
+// (`DROPPED`) to look and act again. What each acts on: Stop, the running turn and a Continue set for the limit's
+// reset, which Stop ends too (`engine.ts` `stop`), as Send now on a queued message stops that turn to send it
+// (`followup-service.ts` `sendFollowUpNow`); an answer, its request, still waiting; anything else, the chat's log, its
+// running and last turn, and what waits for an answer. What goes at once (`GOES_AT_ONCE`): what acts on nothing the chat
+// holds (its name, pin, tags, archiving, deleting or moving it, whatever runs ending with it; choices, notes, pins,
+// files, images and terminals given it); a chat made from it (a side chat, a fork at a reply read from `branch-points`,
+// Continue in new chat); what names its own target (a queued message of the live list, `ChatSummary.followUps`; one
+// waiting in the running turn, `queued`, sent now or, with the rest, taken back into the box; a sub-agent; a background
+// task, or all of them stopped); the cancel of a send this page made (named by its request); and a rewind's preview. A
+// message typed in the box, and its `/init`, wait for the read in the box (`composer.js` `held`, `ownSelection`) and go
+// by the chat as read, a message as a follow-up where it runs.
+const CHAT_REQUEST = /^\/api\/chats\/([^/?#]+)\/([^?#]+)/;
+const GOES_AT_ONCE = new Set(['select', 'images', 'trust', 'notes', 'brief', 'brief-pins', 'brief-unpin', 'remote-control', 'terminals',
+  'mcp/reconnect', 'resume-command', 'memories', 'branch-points', 'update', 'delete', 'folder', 'restore', 'move-project',
+  'side-conversation', 'fork', 'continue-chat', 'follow-ups', 'follow-ups/resume', 'send-now', 'take-back', 'tasks/stop-all']);
+const GOES_NAMED = /^(?:follow-ups\/[^/]+\/(?:update|delete|send)|subagents\/[^/]+\/(?:message|session)|tasks\/[^/]+\/stop)$/;
+const BY_TURN = /^(?:stop|follow-ups\/[^/]+\/send-now)$/;
+// Why nothing was done: the read came and what it acts on is not as drawn; no read came (failed, or none in 30 s); the
+// chat left the screen first.
+const DROPPED = {
+  changed: 'This chat changed while it was loading, so nothing was done. Check it and try again.',
+  unread: "This chat couldn't be loaded, so nothing was done. Try again once it loads.",
+  left: 'You switched away before this chat loaded, so nothing was done. Open it and try again.',
+};
+const requestIds = list => (Array.isArray(list) ? list.map(item => item?.id).join(',') : '');
+const turnMark = chat => JSON.stringify([chat?.status ?? null, chat?.turn?.id ?? null, chat?.resumeAt ?? null]);
+const chatMark = chat => JSON.stringify([turnMark(chat), chat?.lastSeq ?? null, chat?.last?.turn ?? null, chat?.last?.status ?? null,
+  requestIds(chat?.turn?.requests), requestIds(chat?.pending)]);
+// The chats on screen: the one in focus (`state`) and those in tabs beside it (`scopes`).
+const chatsShown = () => [state, ...scopes.filter(scope => scope.enabled && activeScope && scope !== activeScope).map(scope => scope.own)];
+const awaitingRead = id => chatsShown().some(own => own.chatId === id && own.unconfirmed === id);
+const chatShown = id => chatsShown().find(own => own.chatId === id && own.chat?.id === id)?.chat || null;
+// `signal`: the caller's, which ends the wait as it ends the request (`call`).
+async function heldForRead(path, body, signal) {
+  const asked = CHAT_REQUEST.exec(path);
+  if (!asked) return;
+  let id;
+  try { id = decodeURIComponent(asked[1]); } catch { return; }
+  if (!awaitingRead(id)) return;
+  const act = asked[2];
+  if (GOES_AT_ONCE.has(act) || GOES_NAMED.test(act) || (act === 'stop' && body?.requestId !== undefined) || (act === 'rewind' && body?.preview === true)) return;
+  const drawn = chatShown(id);
+  // The read comes, fails (nothing of the chat left on screen) or the chat leaves the screen first; at most 30 s.
+  const until = Date.now() + 30_000;
+  while (awaitingRead(id) && Date.now() < until && !signal?.aborted) await new Promise(resolve => setTimeout(resolve, 25));
+  if (signal?.aborted) throw Object.assign(new Error('Cancelled.'), { name: 'AbortError', aborted: true, status: 0 });
+  const unread = awaitingRead(id);
+  const read = unread ? null : chatShown(id);
+  const goes = Boolean(read && drawn) && (act === 'answer'
+    ? [...(read.turn?.requests || []), ...(read.pending || [])].some(request => request.id === body?.requestId)
+    : BY_TURN.test(act) ? turnMark(read) === turnMark(drawn) : chatMark(read) === chatMark(drawn));
+  if (goes) return;
+  const why = read && drawn ? 'changed' : unread || chatsShown().some(own => own.chatId === id) ? 'unread' : 'left';
+  throw Object.assign(new Error(DROPPED[why]), { code: 'changed', status: 0 });
+}
 async function post(path, body = {}, init = {}) {
+  await heldForRead(path, body, init.signal);
   const since = toldCount;
   const answer = await call(path, { ...init, method: 'POST', body: JSON.stringify(body ?? {}) }).then(parsed);
   const write = CONNECTION_WRITE.exec(path);
@@ -301,6 +380,8 @@ const ICONS = {
   question: 'M20.5 12a8.5 8.5 0 0 1-12.3 7.6L3.5 21l1.4-4.7A8.5 8.5 0 1 1 20.5 12zM9.7 9.5a2.4 2.4 0 1 1 3.4 2.2c-.7.4-1.1 1-1.1 1.8M12 16.6h.01',
   bell: 'M6 10a6 6 0 0 1 12 0c0 4.5 1.4 6 2 6.5H4c.6-.5 2-2 2-6.5zM10 19.5a2 2 0 0 0 4 0',
   activity: 'M3 12h4l3-8 4 16 3-8h4',
+  // Trace View (the chat bar's toggle and its own heading): steps down a timeline, apart from Activity's pulse.
+  trace: 'M8 5a2 2 0 1 1-4 0 2 2 0 0 1 4 0zM8 12a2 2 0 1 1-4 0 2 2 0 0 1 4 0zM8 19a2 2 0 1 1-4 0 2 2 0 0 1 4 0zM6 7v3M6 14v3M11 5h9M11 12h9M11 19h6',
   refresh: 'M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7',
   revert: 'M3 12a9 9 0 1 0 3-6.7M3 4v5h5',
   external: 'M14 4h6v6M20 4l-9 9M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4',
@@ -673,6 +754,17 @@ function matchesKey(parsedKey, event) {
   if (!parsedKey) return false;
   if (event.metaKey !== parsedKey.meta || event.ctrlKey !== parsedKey.ctrl || event.altKey !== parsedKey.alt || event.shiftKey !== parsedKey.shift) return false;
   return parsedKey.code ? event.code === parsedKey.code : event.key === parsedKey.key;
+}
+// The zoom keys are known by the character typed, as the menu bar knows its items' keys and as browsers zoom, not by the
+// key's place: + is where US has - on Swedish, Norwegian, Danish and Finnish layouts and where US has ] on German; = is
+// ⇧0 on those, and where US has / on French; - is where US has / on all of them. 0 is a digit on every layout, unshifted
+// or (French) shifted, so its key answers by its place too, as ⌘1 to ⌘9 do (`keys.js` `bind`). Shift is part of typing
+// the character. Answers 1 (in: = or +), -1 (out: -), 0 (actual size) or null; the modifiers are the caller's.
+function zoomStep(event) {
+  if (event.key === '=' || event.key === '+') return 1;
+  if (event.key === '-') return -1;
+  if (event.key === '0' || (!event.shiftKey && (event.code === 'Digit0' || event.code === 'Numpad0'))) return 0;
+  return null;
 }
 // Plain arrow keys navigate a tab strip; modified arrows (e.g. ⌥⌘←, ⌥⌘→) belong to app shortcuts.
 const unmodified = event => !event.metaKey && !event.altKey && !event.ctrlKey && !event.shiftKey;
@@ -1116,7 +1208,7 @@ function ask(name, body = {}) {
   try { return Promise.resolve(handlers[name].postMessage(body)); } catch (error) { return Promise.reject(error); }
 }
 function browserNotify({ title, body, chat }) {
-  if (!('Notification' in window)) return;
+  if (state.remoteSession?.remote !== false || !('Notification' in window)) return;
   const show = () => {
     const note = new Notification(title, { body, tag: chat || undefined });
     note.onclick = () => { window.focus(); note.close(); if (chat) commands.run('chat.open', chat); };
@@ -1289,31 +1381,64 @@ async function openChat(id, { reveal = false, focus = false } = {}) {
   }
   const version = ++route;
   const summary = chatSummary(id);
-  Object.assign(state, { chatId: id, chat: null, records: [], more: false, failedChat: null, failedReason: null });
+  // The chat leaving the screen is kept, and the one coming is drawn from what was kept of it, if anything (`keptChats`).
+  keepChat(state);
+  const kept = takeKept(id, summary);
+  const keptProject = kept && (summary ? null : projectById(kept.chat.project));
+  const drawKept = Boolean(kept) && (Boolean(summary) || Boolean(keptProject));
+  // A refresh asked for by the chat leaving (`scheduleRefresh`) is not this chat's read: this one's is below.
+  clearTimeout(refreshTimer);
+  refreshTimer = 0;
+  Object.assign(state, { chatId: id, chat: null, records: [], more: false, failedChat: null, failedReason: null, unconfirmed: null });
   // Re-check worktree recovery status whenever opening a chat whose summary marks its worktree as removed.
   removed = null;
+  // The chat's read goes out first, before the requests the parts of the page make as the screen moves (Git, branches,
+  // terminals, ports), so on another machine's link it is not queued behind them. A chat kept is read from after its
+  // last record, as `refresh` reads the chat on screen; one that is not, or is more than a page behind, whole.
+  const after = drawKept ? kept.records.at(-1)?.seq ?? 0 : null;
+  const reading = get(`/api/chats/${enc(id)}?window=1${drawKept ? `&after=${after}` : ''}`);
   // Refresh project folder status only if our cached list is older than the engine's latest `index` event, avoiding a
   // redundant full-list fetch on startup.
   if (listSeq < indexSeq) readProjects().catch(fail);
-  // A chat the sidebar lists moves the screen at once; one it does not (archived, found by search) once it is read.
-  if (summary) { state.project = projectById(summary.project) || state.project; askRemoved(); announceRoute({ reveal }); emit('chat', { replace: true }); if (focus) focusOpened(); }
+  // A chat the sidebar lists moves the screen at once; one it does not (archived, found by search) once it is read, or at
+  // once where it was kept. Every part is told of the new route with no chat in hand, as before it is read, and then
+  // given the chat kept, in the same task: the screen is drawn once, never emptied first. Drawn, not confirmed: what it
+  // asks or offers and its running turn wait for the read (`unconfirmed`), as they wait for it on a chat opened anew.
+  const take = () => { if (drawKept) Object.assign(state, { chat: kept.chat, records: kept.records, more: kept.more, unconfirmed: id }); };
+  if (summary) { state.project = projectById(summary.project) || state.project; askRemoved(); announceRoute({ reveal }); take(); emit('chat', { replace: true }); if (focus) focusOpened(); }
+  else if (drawKept) { state.project = keptProject; announceRoute({ reveal }); take(); emit('chat', { replace: true }); if (focus) focusOpened(); }
+  if (drawKept) speak(`Opened ${kept.chat.title || 'New chat'}.`);
   loading = true;
   try {
-    const view = await get(`/api/chats/${enc(id)}?window=1`);
+    let view = await reading;
     if (version !== route) return;
-    takeTail(state, view, true);
+    // More than a page came after it, or the log is shorter than what was kept (`ChatState.lastSeq`, a log cut back): the
+    // whole window is read again and replaces it.
+    const whole = !drawKept || Boolean(view.more) || !(view.chat?.lastSeq >= after);
+    if (drawKept && whole) {
+      view = await get(`/api/chats/${enc(id)}?window=1`);
+      if (version !== route) return;
+    }
+    // Nothing came while it was away and the chat reads as it did: what is on screen is the chat as it is, not drawn again
+    // (`same`: the parts that waited for the read are told it came).
+    const same = drawKept && !whole && !view.records?.length && JSON.stringify(view.chat) === JSON.stringify(state.chat);
+    state.unconfirmed = null;
+    if (!same) takeTail(state, view, whole);
     const project = projectById(view.chat?.project);
-    if (!summary || (project && project !== state.project)) { state.project = project || state.project; askRemoved(); announceRoute({ reveal }); }
+    if ((!summary && !drawKept) || (project && project !== state.project)) { state.project = project || state.project; askRemoved(); announceRoute({ reveal }); }
     else if (view.chat?.folderMissing) askRemoved();
-    emit('chat', { replace: true });
-    if (focus && !summary) focusOpened();
-    speak(`Opened ${view.chat?.title || 'New chat'}.`);
+    // `kept`: what was drawn is brought up to date, not a chat newly come; the conversation says nothing of a turn that
+    // ended while the chat was away, as it says nothing of one that ended before it was opened.
+    emit('chat', same ? { kept: true, same: true } : { replace: whole, kept: drawKept });
+    if (focus && !summary && !drawKept) focusOpened();
+    if (!drawKept) speak(`Opened ${view.chat?.title || 'New chat'}.`);
   } catch (error) {
     // If the screen is on this chat, notify views that the read failed so the conversation renders the offline state or
-    // error with Retry inline; otherwise surface a toast notice.
+    // error with Retry inline; otherwise surface a toast notice. A chat drawn from what was kept is put back to what
+    // a failed read shows, nothing of it left on screen unconfirmed.
     if (version === route) {
-      state.failedChat = id;
-      if (summary) { state.failedReason = error.message; emit('chat', {}); }
+      Object.assign(state, { chat: null, records: [], more: false, failedChat: id, unconfirmed: null });
+      if (summary || drawKept) { state.failedReason = error.message; emit('chat', {}); }
       else toast(error.message, { action: 'Retry', run: () => openChat(id, { reveal, focus }) });
     }
   } finally {
@@ -1344,7 +1469,10 @@ async function newChat(projectId, { reveal = false, focus = false } = {}) {
   reopenChat(`new:${project.id}`);
   ++route;
   loading = false;
-  Object.assign(state, { project, chatId: null, chat: null, records: [], more: false });
+  clearTimeout(refreshTimer);
+  refreshTimer = 0;
+  keepChat(state);
+  Object.assign(state, { project, chatId: null, chat: null, records: [], more: false, unconfirmed: null });
   removed = null;
   askStart();
   announceRoute({ reveal });
@@ -1657,10 +1785,46 @@ export function trimChatRecords(records, direction = 'newer', live = false) {
 export function takeTail(target, view, replace) {
   target.chat = view.chat;
   if (view.importedTurn && target.chat) target.chat.importedTurn = view.importedTurn;
-  if (!replace && !view.records?.length) return;
-  const rows = replace ? view.records || [] : target.records.concat(view.records);
+  // A log only grows, a record's `seq` with it: a read that overlapped another (a chat brought up to date as it opened
+  // while `refresh` read it too) adds only what the tail does not hold yet.
+  const last = target.records.at(-1)?.seq ?? 0;
+  const added = replace ? null : (view.records || []).filter(record => !(record.seq <= last));
+  if (!replace && !added.length) return;
+  const rows = replace ? view.records || [] : target.records.concat(added);
   target.records = trimChatRecords(rows, 'newer', true);
   target.more = target.records !== rows || Boolean(replace ? view.more : target.more);
+}
+// ---- Chats kept for a quick return -------------------------------------------------------------------------------------
+// The chats the middle showed last, each as it was when it left the screen (`chat`, `records`, `more`; side-by-side tabs'
+// too, `disableChatTab`): opened again (`openChat`, `enableChatTab`), one is drawn at once from here, then brought up to
+// date by a read of what came after its last record, as `refresh` reads the chat on screen, so the screen is never
+// emptied to wait on the engine, or on another machine's link. Slack and Discord keep recent channels this way.
+// Bounded by count and by size (records' encoded bytes, `sizeOfRecord`, already counted by `trimChatRecords`): a chat's
+// window is read in at most 1 MiB (`chat-index.ts` `WINDOW_BYTES`) and grows to at most 9 MiB while on screen, so 16
+// MiB holds a dozen ordinary chats and never more than a couple of the largest; least recently left goes first.
+const KEPT_CHATS = 12;
+const KEPT_BYTES = 16 * 1024 * 1024;
+const keptChats = new Map();
+function keepChat(own) {
+  const id = own.chatId;
+  if (!id || !own.chat || own.chat.id !== id || own.failedChat === id) return;
+  keptChats.delete(id);
+  keptChats.set(id, { chat: own.chat, records: own.records, more: own.more, bytes: own.records.reduce((sum, record) => sum + sizeOfRecord(record), 0) });
+  let count = 0;
+  let bytes = 0;
+  for (const [key, entry] of [...keptChats].reverse()) {
+    count += 1;
+    bytes += entry.bytes;
+    if (count > KEPT_CHATS || (count > 1 && bytes > KEPT_BYTES)) keptChats.delete(key);
+  }
+}
+// What was kept of a chat, taken out (it becomes the screen's own until it leaves again): none where the chat is listed in
+// another project now (moved), whose log may not be the one kept.
+function takeKept(id, summary = chatSummary(id)) {
+  const entry = keptChats.get(id);
+  if (!entry) return null;
+  keptChats.delete(id);
+  return summary && summary.project !== entry.chat.project ? null : entry;
 }
 
 // ---- Live updates -----------------------------------------------------------------------------------------------------
@@ -1674,8 +1838,10 @@ let refreshAgain = false;
 function scheduleRefresh() {
   if (loading) { pendingRefresh = true; return; }
   if (refreshTimer) return;
-  refreshTimer = setTimeout(() => { refreshTimer = 0; refresh(); }, 120);
+  // Asked again as it fires: a chat opened meanwhile is being read (`loading`), and its read is the one that brings it.
+  refreshTimer = setTimeout(() => { refreshTimer = 0; scheduleRefresh.due(); }, 120);
 }
+scheduleRefresh.due = () => { if (loading) pendingRefresh = true; else refresh(); };
 function refresh() {
   const id = state.chatId;
   if (!id || !state.chat) return Promise.resolve();
@@ -1683,17 +1849,32 @@ function refresh() {
   const version = route;
   refreshing = (async () => {
     try {
-      let view = await get(`/api/chats/${enc(id)}?window=1&after=${state.records.at(-1)?.seq ?? 0}`);
-      const replace = Boolean(view.more);
+      const after = state.records.at(-1)?.seq ?? 0;
+      let view = await get(`/api/chats/${enc(id)}?window=1&after=${after}`);
+      // A chat drawn from what was kept of it and not read since (its tab given the focus before its own read came,
+      // `refreshOther`): this read is its first, its log checked and what it brings told as `openChat` does.
+      const replace = Boolean(view.more) || (state.unconfirmed === id && !(view.chat?.lastSeq >= after));
       if (replace) view = await get(`/api/chats/${enc(id)}?window=1`);
-      if (version !== route) return;
+      // A chat no longer drawn (its first read failed meanwhile) takes no tail: Retry or its next opening reads it whole.
+      if (version !== route || !state.chat) return;
+      const first = state.unconfirmed === id;
       takeTail(state, view, replace);
-      emit('chat', { replace });
+      if (first) state.unconfirmed = null;
+      emit('chat', first ? { replace, kept: true } : { replace });
     } catch (error) {
       // Disconnected remote chats already show an inline status screen; skip duplicating it as a toast.
       const machine = state.project?.connection;
       const off = Boolean(machine) && state.connections.find(item => item.id === machine)?.state !== 'connected';
-      if (version === route && !off) toast(error.message, { action: 'Retry', run: refresh });
+      if (version !== route) return;
+      // The first read of a chat drawn from what was kept of it: nothing of what was kept stays on screen, as `openChat`
+      // leaves a failed read, the middle's own showing the failure with its Retry (`failedChat`, `openChat` again), a
+      // chat beside it telling it.
+      if (state.chatId === id && state.unconfirmed === id) {
+        const middle = !activeScope || activeScope === scopes[0];
+        Object.assign(state, { chat: null, records: [], more: false, unconfirmed: null }, middle ? { failedChat: id, failedReason: error.message } : {});
+        emit('chat', middle ? {} : { replace: true });
+        if (!middle && !off) toast(error.message);
+      } else if (!off) toast(error.message, { action: 'Retry', run: refresh });
     } finally {
       refreshing = null;
       if (refreshAgain) { refreshAgain = false; scheduleRefresh(); }
@@ -1845,18 +2026,21 @@ let markReady;
 const ready = new Promise(resolve => { markReady = resolve; });
 let firstRead = true;
 async function readAll() {
-  // The other machines are read beside the lists, and a failure to read them is shown without holding the window back.
+  // The other machines, engine unread state, and remote-session identity are read beside the lists without holding the window back.
   readConnections().catch(fail);
+  readUnread();
+  readRemoteSession().catch(fail);
   try {
     await Promise.all([readProjects(), readSettings(), readAgents()]);
   } catch (error) {
     toast(error.message, { action: 'Retry', run: readAll });
     return;
   }
-  if (firstRead) { firstRead = false; await firstRoute(); keptColumns(); markReady(); }
+  if (firstRead) { firstRead = false; await firstRoute(); keptColumns(); markReady(); sendPresence(); }
   else {
     if (state.chat) scheduleRefresh();
     for (const scope of scopes) if (scope.enabled && scope !== activeScope) refreshOther(scope);
+    sendPresence();
   }
 }
 
@@ -1910,11 +2094,48 @@ function renderOffline() {
 import { connectionLabel } from './final-sidebar/shared.js';
 on('route', renderOffline);
 on('index', renderOffline);
+function findSideChat(id) {
+  for (const project of state.projects) {
+    const side = (project.sides || []).find(item => item.id === id);
+    if (side) return side;
+  }
+  return null;
+}
+async function openDeepLinkChat(chatId, { reveal = true, focus = false } = {}) {
+  if (!chatId) return undefined;
+  let summary = chatSummary(chatId);
+  let side = summary ? null : findSideChat(chatId);
+  if (!summary && !side) {
+    try { await readProjects(); } catch { /* fall through and try opening directly */ }
+    summary = chatSummary(chatId);
+    side = summary ? null : findSideChat(chatId);
+  }
+  // A notification names a conversation, even when its saved workspace left a file or terminal in front.
+  const owner = side?.sideParent || chatId;
+  await openChat(owner, { reveal, focus: side ? false : focus });
+  if (state.chatId !== owner) return;
+  shell.closeOverlays();
+  if (side?.sideParent) {
+    poly.background.open({ kind: 'side', id: side.id, agent: side.agent || null, title: side.title || null });
+  } else {
+    bringFront(ownChatTab());
+  }
+}
 // At startup restore the last open chat or project, otherwise the first project; its box takes the keys, as a launched
 // Codex, Claude or T3 Code window's does, so the first letters typed are not lost (unless the person is already in a field).
 async function firstRoute() {
   const last = store.get('route', null) || {};
   const focus = !document.activeElement || document.activeElement === document.body;
+  const params = new URLSearchParams(location.search);
+  const requestedChat = params.get('chat');
+  if (requestedChat) {
+    params.delete('chat');
+    const nextSearch = params.toString();
+    try {
+      history.replaceState(null, document.title, `${location.pathname}${nextSearch ? `?${nextSearch}` : ''}${location.hash}`);
+    } catch { /* ignore history restrictions */ }
+    return openDeepLinkChat(requestedChat, { reveal: true, focus });
+  }
   if (last.chatId && chatSummary(last.chatId)) return openChat(last.chatId, { reveal: false, focus });
   if (last.projectId && projectById(last.projectId)) return openProject(last.projectId, { reveal: false, focus });
   const first = ordered(state.projects)[0];
@@ -1931,37 +2152,248 @@ function setConnected(value) {
   if (changed) emit('chat', {});
 }
 const parse = event => { try { return JSON.parse(event.data); } catch { return null; } };
+// Per-tab client presence and engine-backed unread sync (`GET /api/unread`, `POST /api/presence`).
+// LAN HTTP has Web Crypto's random bytes but no secure-context-only randomUUID.
+export function randomId() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 15) | 64;
+  bytes[8] = (bytes[8] & 63) | 128;
+  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+const clientId = randomId();
+function sideChatIdOf(record) {
+  if (!record || record.kind !== 'agent' || record.agentKind !== 'side') return null;
+  const prefix = record.chat ? `side:${record.chat}:` : 'side:';
+  if (record.id.startsWith(prefix)) return record.id.slice(prefix.length) || null;
+  const parts = record.id.split(':');
+  return parts.length >= 3 ? parts.slice(2).join(':') : null;
+}
+function visibleChatIds() {
+  if (shell.chatsCovered()) return [];
+  const ids = chatsOnScreen();
+  for (const record of tabRecords.values()) {
+    const sideId = sideChatIdOf(record);
+    if (sideId && tabOnScreen(record.id)) ids.add(sideId);
+  }
+  return [...ids];
+}
+// A chat can own the focused terminal or file without its conversation being visible.
+// Coalesce tab + layout notifications in the same task, without delaying the next visibility change.
+let presenceQueued = false;
+let lastPresence = '';
+function sendPresence(force = true) {
+  if (!state.connected) return;
+  const presence = { clientId, chatIds: visibleChatIds(), visible: !document.hidden };
+  const key = JSON.stringify(presence);
+  if (!force && lastPresence === key) return;
+  lastPresence = key;
+  post('/api/presence', presence).catch(() => { lastPresence = ''; });
+}
+function schedulePresence() {
+  if (presenceQueued) return;
+  presenceQueued = true;
+  queueMicrotask(() => { presenceQueued = false; sendPresence(false); });
+}
+let unreadRequest = 0;
+function readUnread() {
+  const request = ++unreadRequest;
+  get('/api/unread').then(answer => {
+    if (request === unreadRequest && Array.isArray(answer?.ids)) emit('unread', { type: 'unread', ids: answer.ids });
+  }, fail);
+}
+let checkingSession = null;
+export function readRemoteSession() {
+  return checkingSession ??= get('/api/remote-access/session').then(answer => {
+    if (typeof answer?.remote !== 'boolean') throw new Error('Unable to identify this device.');
+    state.remoteSession = answer;
+    return answer;
+  }).finally(() => { checkingSession = null; });
+}
+// Screen Wake Lock in mobile browsers while the active chat is running a turn.
+let wakeLockSentinel = null;
+let wakeLockPending = false;
+function activeChatIsRunning() {
+  if (state.chat?.status === 'running' || state.chat?.turn) return true;
+  return Boolean(state.chatId && chatSummary(state.chatId)?.status === 'running');
+}
+function syncWakeLock() {
+  if (app.native || !navigator.wakeLock?.request) return;
+  const want = !document.hidden && activeChatIsRunning();
+  if (want && !wakeLockSentinel && !wakeLockPending) {
+    wakeLockPending = true;
+    navigator.wakeLock.request('screen').then(sentinel => {
+      wakeLockPending = false;
+      if (document.hidden || !activeChatIsRunning()) {
+        sentinel.release().catch(() => {});
+        return;
+      }
+      wakeLockSentinel = sentinel;
+      sentinel.addEventListener('release', () => {
+        if (wakeLockSentinel === sentinel) wakeLockSentinel = null;
+      });
+    }, () => { wakeLockPending = false; });
+  } else if (!want && wakeLockSentinel) {
+    const sentinel = wakeLockSentinel;
+    wakeLockSentinel = null;
+    sentinel.release().catch(() => {});
+  }
+}
 // One event stream from the engine: `ready` each time it opens (the server and the app's bridge both send it), then each
 // `EngineEvent` by its type. EventSource opens it again by itself after it drops (sleep, an engine restarted), and each
-// `ready` reads the lists again (`readAll`), so what changed while it was down is not missed.
+// `ready` reads the lists again (`readAll`), so what changed while it was down is not missed. A `ping` watchdog and
+// foreground/online checks catch silently wedged mobile sockets.
+let eventSource = null;
+let lastEventAt = Date.now();
+let sseWatchdog = 0;
+let presenceTimer = 0;
+let lastAuthProbeAt = 0;
+function probeRemoteAuth() {
+  if (app.native || token || redirectingToPair || location.pathname === '/pair') return;
+  const now = Date.now();
+  if (now - lastAuthProbeAt < 5_000) return;
+  lastAuthProbeAt = now;
+  call('/api/remote-access/session').catch(() => {});
+}
+function reconnect() {
+  if (eventSource) {
+    try { eventSource.close(); } catch { /* ignore close errors */ }
+    eventSource = null;
+  }
+  lastEventAt = Date.now();
+  connect();
+}
 function connect() {
   const events = new EventSource(url('/api/events'));
+  eventSource = events;
+  lastEventAt = Date.now();
   let opened = false;
   let explained = false;
-  events.addEventListener('ready', () => { opened = true; setConnected(true); readAll(); });
+  const live = () => eventSource === events;
+  const touch = () => { lastEventAt = Date.now(); };
+  events.addEventListener('ready', () => { if (!live()) return; touch(); opened = true; setConnected(true); readAll(); });
+  events.addEventListener('ping', () => { if (!live()) return; touch(); });
   events.addEventListener('error', () => {
+    if (!live()) return;
     setConnected(false);
+    // On paired remote browsers (cookie auth, no `?token=`), an SSE error/close may mean the device was revoked;
+    // probe `/api/remote-access/session` (throttled) so a 401 redirects to `/pair` immediately instead of looping.
+    if (!app.native && !token && (opened || events.readyState === EventSource.CLOSED)) {
+      probeRemoteAuth();
+    }
     // A stream refused before it ever opened says nothing of why; reading the lists once shows the engine's own words.
     if (!opened && !explained) { explained = true; readAll(); }
   });
-  events.addEventListener('chat', event => { const data = parse(event); emit('chat-changed', data); if (data?.chat === state.chatId) scheduleRefresh(); });
-  events.addEventListener('index', () => { indexSeq += 1; readProjects().catch(fail); });
-  events.addEventListener('summary', event => applySummary(parse(event)?.summary));
-  for (const type of ['terminal', 'terminals', 'terminal-reset', 'cua', 'agent-lists']) events.addEventListener(type, event => { const data = parse(event); if (data) emit(type, data); });
+  events.addEventListener('chat', event => { if (!live()) return; touch(); const data = parse(event); emit('chat-changed', data); if (data?.chat === state.chatId) scheduleRefresh(); });
+  events.addEventListener('index', () => { if (!live()) return; touch(); indexSeq += 1; readProjects().catch(fail); });
+  events.addEventListener('summary', event => { if (!live()) return; touch(); applySummary(parse(event)?.summary); });
+  for (const type of ['terminal', 'terminals', 'terminal-reset', 'cua', 'agent-lists', 'unread', 'remote-access']) {
+    events.addEventListener(type, event => {
+      if (!live()) return;
+      touch();
+      const data = parse(event);
+      if (data && type === 'unread') unreadRequest += 1; // A newer event supersedes an in-flight snapshot.
+      if (data || type === 'remote-access') emit(type, data || { type });
+    });
+  }
   events.addEventListener('usage', event => {
+    if (!live()) return;
+    touch();
     const data = parse(event);
     if (data?.agent && data.reading) keepUsage(data.agent, data.reading, typeof data.connection === 'string' ? data.connection : null, false);
   });
   // Keep each connection's live state in `state.connections` and emit the page's `connection` event.
   events.addEventListener('connection', event => {
+    if (!live()) return;
+    touch();
     const status = parse(event)?.status;
     if (status?.id) toldAt.set(status.id, ++toldCount);
     takeConnection(status);
   });
 }
+function checkStreamHealth(staleMs = 35_000) {
+  if (document.hidden) return;
+  const stale = !state.connected || (!app.native && Date.now() - lastEventAt > staleMs) || !eventSource || eventSource.readyState === EventSource.CLOSED;
+  if (stale) {
+    reconnect();
+    return;
+  }
+  if (!firstRead) {
+    if (state.chat) scheduleRefresh();
+    readUnread();
+  }
+}
 function start() {
   connect();
   window.addEventListener('focus', () => { if (!firstRead) readProjects().catch(fail); });
+  on('route', syncWakeLock);
+  on('layout', schedulePresence); // changed() emits layout after a route or tab change.
+  on('sidebar-view', schedulePresence);
+  on('settings-view', schedulePresence);
+  on('chat', syncWakeLock);
+  on('summary', syncWakeLock);
+
+  document.addEventListener('visibilitychange', () => {
+    sendPresence();
+    syncWakeLock();
+    if (!document.hidden) checkStreamHealth(35_000);
+  });
+  window.addEventListener('online', () => {
+    checkStreamHealth(35_000);
+    sendPresence();
+  });
+
+  if (!presenceTimer) {
+    presenceTimer = setInterval(() => {
+      if (document.visibilityState === 'visible') sendPresence();
+    }, 45_000);
+  }
+
+  if (!app.native) {
+    if (!sseWatchdog) {
+      sseWatchdog = setInterval(() => {
+        if (document.hidden) return;
+        if (!state.connected || Date.now() - lastEventAt > 40_000 || !eventSource || eventSource.readyState === EventSource.CLOSED) {
+          reconnect();
+        }
+      }, 15_000);
+    }
+
+    // Register service worker for Web Push notifications and deep-link clicks.
+    if (window.isSecureContext && 'serviceWorker' in navigator) {
+      navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {});
+      navigator.serviceWorker.addEventListener('message', event => {
+        const msg = event.data;
+        if (msg?.type === 'poly:open-chat' && typeof msg.chatId === 'string' && msg.chatId) {
+          ready.then(() => openDeepLinkChat(msg.chatId, { reveal: true, focus: false })).catch(fail);
+        }
+      });
+    }
+
+    // Ask for persistent storage when installed as a standalone PWA.
+    if (window.matchMedia?.('(display-mode: standalone)').matches || navigator.standalone === true) {
+      navigator.storage?.persist?.().catch(() => {});
+    }
+
+    // Track mobile virtual keyboard height via `visualViewport` for composer inset.
+    if (window.visualViewport) {
+      const syncKeyboard = () => {
+        const narrow = window.matchMedia('(max-width: 600px)').matches;
+        if (!narrow) {
+          document.documentElement.style.setProperty('--vv-keyboard', '0px');
+          return;
+        }
+        const vv = window.visualViewport;
+        const inset = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
+        document.documentElement.style.setProperty('--vv-keyboard', `${inset}px`);
+      };
+      window.visualViewport.addEventListener('resize', syncKeyboard);
+      window.visualViewport.addEventListener('scroll', syncKeyboard);
+      window.addEventListener('resize', syncKeyboard);
+      syncKeyboard();
+    }
+  }
 }
 // ---- Panes and tabs ---------------------------------------------------------------------------------------------------
 // The middle of the window is a binary tree of panes, each holding a row of tabs (including the chat's own "Chat" tab):
@@ -2650,6 +3082,8 @@ async function closeTab(id, { forget = false } = {}) {
     if (!leaf.tabs.length) removeLeaf(layout, leaf);
   }
   changed();
+  // Closed for good, not put away with its chat: what is kept for the tab alone goes with it (its zoom, `workbench.js`).
+  if (forget) emit('tab-closed', { id, kind: record.kind });
   return true;
 }
 // User closes a tab (×, middle-click, ⌘W, Close menu): consults `closing` first (`false` vetoes), forgets its slot, and
@@ -2944,14 +3378,24 @@ function hostOfPanes() {
 }
 // Keep pane control tooltips synced with active keyboard shortcuts whenever keybindings change; `hint`, a line's end after
 // them (Split's "Right-click for more", as the sidebar's Add tag says its right-click).
-const titled = [];
-const drawTitle = item => { const key = commands.keyLabel(item.command); item.node.title = `${key ? `${item.label} (${key})` : item.label}${item.hint ? ` · ${item.hint}` : ''}`; };
+// Each button is held weakly: a pane closed lets go of its buttons, and with them of the pane and its observers, while one
+// still held (on screen, or kept off it) is drawn again as before. Gone ones leave the list as it is read or grows.
+let titled = [];
+let titledSweep = 64;
+const drawTitle = (item, node) => { const key = commands.keyLabel(item.command); node.title = `${key ? `${item.label} (${key})` : item.label}${item.hint ? ` · ${item.hint}` : ''}`; };
 function titleOf(node, label, command, hint = '') {
-  const item = { node, label, command, hint };
+  const item = { ref: new WeakRef(node), label, command, hint };
+  if (titled.length >= titledSweep) { titled = titled.filter(each => each.ref.deref()); titledSweep = Math.max(64, titled.length * 2); }
   titled.push(item);
-  drawTitle(item);
+  drawTitle(item, node);
 }
-on('keys', () => { for (const item of titled) drawTitle(item); });
+on('keys', () => {
+  titled = titled.filter(item => {
+    const node = item.ref.deref();
+    if (node) drawTitle(item, node);
+    return Boolean(node);
+  });
+});
 function partsOf(leaf) {
   let parts = paneParts.get(leaf);
   if (parts) return parts;
@@ -4158,6 +4602,8 @@ poly.tabs = {
   },
   // Whether a tab of that id is open.
   has(id) { return tabRecords.has(ownId(id)); },
+  // The body an open tab's `mount` was given, or null: where the zoom keys set a tab's level (`workbench.js` `zoomTab`).
+  body(id) { return tabRecords.get(ownId(id))?.body || null; },
   // Whether the open tab is pinned in its pane's row (the tab menu's Pin), in whichever chat's panes it is.
   isPinned(id) { return tabRecords.get(ownId(id))?.pinned === true; },
   // Whether the tab's body is on screen now: open, in front of its pane, its pane shown.
@@ -4489,7 +4935,7 @@ poly.nav = {
 // focus so the sidebar, "This chat", right panel and shortcuts target it; background chat scopes keep their own state
 // (`own`, refreshed via `refreshOther`) and isolated navigation counters. While only one chat is open, `activeScope` is
 // null and the main scope uses the page `api` directly.
-const CHAT_FIELDS = ['project', 'chatId', 'chat', 'records', 'more', 'failedChat', 'failedReason'];
+const CHAT_FIELDS = ['project', 'chatId', 'chat', 'records', 'more', 'failedChat', 'failedReason', 'unconfirmed'];
 const SCOPE_EVENTS = new Set(['route', 'chat', 'worktree', 'take-back']);
 const SCOPE_PARTS = ['background', 'review', 'usage', 'models', 'worktree', 'brief'];
 const scopes = [];
@@ -4511,7 +4957,7 @@ function scopeEmit(scope, type, ...args) {
     try { fn(...args); } catch (error) { console.error(`A "${type}" listener failed:`, error); }
   }
 }
-const emptyChat = () => ({ project: null, chatId: null, chat: null, records: [], more: false, failedChat: null, failedReason: null });
+const emptyChat = () => ({ project: null, chatId: null, chat: null, records: [], more: false, failedChat: null, failedReason: null, unconfirmed: null });
 function createScope({ panel = null } = {}) {
   const first = !scopes.length;
   const scope = {
@@ -4545,8 +4991,8 @@ function createScope({ panel = null } = {}) {
     column: scope.record.body,
     isFocused: mine,
     get: path => get(near(path)),
-    post: (path, body) => post(near(path), body),
-    raw: path => raw(near(path)),
+    post: (path, body, init) => post(near(path), body, init),
+    raw: (path, init) => raw(near(path), init),
     on(type, fn) {
       if (!SCOPE_EVENTS.has(type)) return on(type, fn);
       if (!scope.listeners.has(type)) scope.listeners.set(type, new Set());
@@ -4632,36 +5078,52 @@ function scopeNeedsLive(scope) {
 }
 
 // ---- The chats on screen without the focus, read again as they change (`refresh` reads the one in focus) ---------------
-// What came after its last record, or the whole chat where it has not been read (a read the focus left behind).
+// What came after its last record, or the whole chat where it has not been read (a read the focus left behind). One out of
+// sight waits to be read till it comes on screen (`stale`), unless drawn from what was kept of it and not read since: that
+// one is read at once, as what is asked of it waits for the read (`heldForRead`).
 function refreshOther(scope) {
   clearTimeout(scope.timer);
   scope.timer = 0;
   if (!scope.enabled || scope === activeScope || !scope.own.chatId) return;
-  if (scope.own.chat && !scopeNeedsLive(scope)) { scope.stale = true; return; }
+  if (scope.own.chat && scope.own.unconfirmed !== scope.own.chatId && !scopeNeedsLive(scope)) { scope.stale = true; return; }
   if (scope.refreshing) { scope.again = true; return; }
   scope.stale = false;
   const id = scope.own.chatId;
+  // The first read of a chat drawn from what was kept of it (`enableChatTab`, or the focus leaving before `openChat`'s
+  // read came): what it brings is told as `openChat` tells it, and where it fails, nothing of what was kept stays on screen.
+  const first = scope.own.unconfirmed === id;
   scope.refreshing = (async () => {
     try {
       const whole = !scope.own.chat;
-      let view = await get(`/api/chats/${enc(id)}?window=1${whole ? '' : `&after=${scope.own.records.at(-1)?.seq ?? 0}`}`);
-      const replace = whole || Boolean(view.more);
+      const after = scope.own.records.at(-1)?.seq ?? 0;
+      let view = await get(`/api/chats/${enc(id)}?window=1${whole ? '' : `&after=${after}`}`);
+      // More than a page behind, or a log shorter than what is held (`ChatState.lastSeq`, a log cut back): read whole.
+      const replace = whole || Boolean(view.more) || !(view.chat?.lastSeq >= after);
       if (replace && !whole) view = await get(`/api/chats/${enc(id)}?window=1`);
       if (scope.own.chatId !== id) return;
       if (scope === activeScope) {
         // The focus came to it before its first read landed (opened to the side and given the focus): that read is the
-        // page's; any later one is `refresh`'s.
-        if (whole && !state.chat && state.chatId === id) {
-          takeTail(state, view, true);
-          emit('chat', { replace: true });
+        // page's, as `openChat` tells it where it was drawn from what was kept (unless `refresh` read it first, or its
+        // read failed); any later one is `refresh`'s.
+        if (state.chatId === id && (whole ? !state.chat : state.unconfirmed === id)) {
+          takeTail(state, view, replace);
+          state.unconfirmed = null;
+          emit('chat', { replace, kept: first });
         }
         return;
       }
+      // What came after a chat no longer drawn (its first read, `refresh`'s while it had the focus, failed): read whole.
+      if (!whole && !scope.own.chat) { scope.again = true; return; }
       takeTail(scope.own, view, replace);
-      scopeEmit(scope, 'chat', { replace });
+      scope.own.unconfirmed = null;
+      scopeEmit(scope, 'chat', { replace, kept: first });
     } catch (error) {
       const machine = scope.own.project?.connection;
       const off = Boolean(machine) && state.connections.find(item => item.id === machine)?.state !== 'connected';
+      if (scope !== activeScope && scope.own.chatId === id && scope.own.unconfirmed === id) {
+        Object.assign(scope.own, { chat: null, records: [], more: false, unconfirmed: null });
+        scopeEmit(scope, 'chat', { replace: true });
+      }
       if (scope !== activeScope && scope.own.chatId === id && !off) toast(error.message, { action: 'Retry', run: () => refreshOther(scope) });
     } finally {
       scope.refreshing = null;
@@ -4733,6 +5195,9 @@ function enableChatTab(id, chatId) {
   scope.place = null;
   scope.nav.route += 1;
   scopeEmit(scope, 'route', { projectId: scope.own.project?.id ?? null, chatId });
+  // What was kept of the chat is drawn at once, as `openChat` draws it, and brought up to date by `refreshOther`.
+  const kept = takeKept(chatId);
+  if (kept) Object.assign(scope.own, { chat: kept.chat, records: kept.records, more: kept.more, unconfirmed: chatId });
   scopeEmit(scope, 'chat', { replace: true });
   refreshOther(scope);
   return scope;
@@ -4749,6 +5214,7 @@ function disableChatTab(scope) {
   scope.timer = 0;
   scope.stale = false;
   scope.again = false;
+  keepChat(scope.own);
   Object.assign(scope.own, emptyChat());
   scope.nav.route += 1;
   scopeEmit(scope, 'route', { projectId: null, chatId: null });
@@ -5016,7 +5482,7 @@ export const shell = {
   chatTabs,
   // The chat menu's first items for a chat, `items(chatId)`, given by shell.js, read by `projects.js` `chatMenu`.
   columns: {},
-  emit, dialog, askToSave, fail, ordered, applySummary, readProjects, readSettings, readAgents, keyLabel, parseKey, matchesKey, isMac, rightClickSelection, addUnloadVeto,
+  emit, dialog, askToSave, fail, ordered, applySummary, readProjects, readSettings, readAgents, keyLabel, parseKey, matchesKey, zoomStep, isMac, rightClickSelection, addUnloadVeto,
   focusBefore, returnFocus,
   chatSummary, projectById, ready, moveChatFolder,
   panel(name, host) { panelParts[name] = makePanel(name, host); return panelParts[name]; },

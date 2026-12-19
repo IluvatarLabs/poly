@@ -1,5 +1,5 @@
 // Dialogs and the Projects page are loaded only at their first use.
-import { poly, shell } from '../core.js';
+import { poly, randomId, shell } from '../core.js';
 import { connectionLabel } from '../final-sidebar/shared.js';
 import { addFolders, addOne, addProjectMenu, afterAdding, age, agentName, baseName, cliName, folderWords, machineName, nextTagColor, notConnected, pinProject, plural, projectMark, projectMenu, putProject, removeProject, sameFolder, setChatTitle, summaryOf, TAG_COLORS, tagDot, titleOf } from '../projects.js';
 const { el, icon, menu, toast } = poly.ui;
@@ -918,7 +918,7 @@ export async function editActions(projectId) {
     onSubmit: async () => {
       const actions = [...rows.children].map(row => {
         const [name, command] = row.querySelectorAll('input');
-        return { id: row.dataset.id || crypto.randomUUID(), name: name.value.trim(), command: command.value.trim() };
+        return { id: row.dataset.id || randomId(), name: name.value.trim(), command: command.value.trim() };
       }).filter(action => action.name || action.command);
       const incomplete = actions.find(action => !action.name || !action.command);
       if (incomplete) throw new Error('Each action needs a name and a command.');

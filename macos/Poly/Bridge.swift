@@ -235,14 +235,14 @@ final class Bridge: NSObject, WKURLSchemeHandler {
             answered?(nil)
             return
         }
-        // Document zoom menu commands while a browser tab's view holds focus zoom that exact browser tab directly
-        // without stealing focus from the web page.
+        // The tab's and the document's zoom commands while a browser tab's view holds focus zoom that exact browser tab
+        // directly without stealing focus from the web page.
         if let window = view.window, let browserView = window.firstResponder as? BrowserPageView {
             let zoomKey: String? =
                 switch id {
-                case "doc.zoom-in": "zoom-in"
-                case "doc.zoom-out": "zoom-out"
-                case "doc.zoom-reset": "zoom-reset"
+                case "tab.zoom-in", "doc.zoom-in": "zoom-in"
+                case "tab.zoom-out", "doc.zoom-out": "zoom-out"
+                case "tab.zoom-reset", "doc.zoom-reset": "zoom-reset"
                 default: nil
                 }
             if let zoomKey {
@@ -258,7 +258,7 @@ final class Bridge: NSObject, WKURLSchemeHandler {
             {
                 isBackgroundDeny = payload["action"] as? String == "deny"
             }
-            if !isBackgroundDeny && !["browser.event", "mac.update", "mac.whatsNew"].contains(id) {
+            if !isBackgroundDeny && !["browser.event", "mac.update", "mac.whatsNew", "mac.zoom"].contains(id) {
                 window.makeFirstResponder(view)
             }
         }
@@ -410,12 +410,18 @@ final class Bridge: NSObject, WKURLSchemeHandler {
     func reload() { view?.reload() }
 
     /// One step of zoom in (1) or out (-1), 10 % each, or back to actual size (0), for the web view's own page zoom,
-    /// kept between launches.
+    /// kept between launches: View › Zoom Window In, Zoom Window Out and Actual Size Window (⌥⌘=, ⌥⌘-, ⌥⌘0), and ⌘+ (⌘=),
+    /// ⌘- and ⌘0 where no tab takes them (`tab.zoom-*`, `workbench.js` `zoomWindow`). The page is told the level, which
+    /// its status bar shows while it is not 100 % (`mac.zoom`, `status-bar.js` `drawWindowZoom`).
     func zoom(_ step: Int) {
         zoomPercent = step == 0 ? 100 : Self.zooms.clamped(zoomPercent + 10 * step.signum())
         UserDefaults.standard.set(zoomPercent, forKey: Self.zoomKey)
         view?.pageZoom = CGFloat(zoomPercent) / 100
+        command("mac.zoom", String(zoomPercent))
     }
+
+    /// The window's zoom, in percent (`macAction` `zoom`).
+    var zoomLevel: Int { zoomPercent }
 }
 
 extension ClosedRange<Int> {

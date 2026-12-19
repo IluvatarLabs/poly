@@ -7,10 +7,11 @@ const extra = [];
 // A key with no command of its own (⌘1 to ⌘9). `run` returns false when it did not apply.
 export function bind(spec, run) { for (const parsed of shell.parseKey(spec)) extra.push({ parsed, run }); }
 
-// In the app, the keys it keeps for itself are left to it: zoom and full screen. ⌘W is the page's where it closes a
-// tab, as every other key of the menu bar is, so that the menu does not run `tab.close` again (one ⌘W left to the
-// menu would close two tabs); where it closes none, the key goes on to the menu, which closes the window.
-const APP_KEYS = shell.parseKey('⌘=, ⇧⌘=, ⌘-, ⌘0, ⌃⌘F');
+// In the app, the keys it keeps for itself are left to it: the window's zoom (⌥⌘= ⌥⌘- ⌥⌘0; ⌘+ ⌘= ⌘- ⌘0 zoom the tab
+// in focus, `workbench.js` `zoomTab`, else the window) and full screen. ⌘W is the page's where it closes a tab, as every other key of the
+// menu bar is, so that the menu does not run `tab.close` again (one ⌘W left to the menu would close two tabs); where it
+// closes none, the key goes on to the menu, which closes the window.
+const APP_KEYS = shell.parseKey('⌥⌘=, ⌥⌘-, ⌥⌘0, ⌃⌘F');
 const EDITABLE = 'input, textarea, select, [contenteditable=""], [contenteditable="true"]';
 // A text field, a terminal or an editor keeps its own undo and redo: there ⌘Z and ⇧⌘Z belong to the field, never the
 // app's last action.
@@ -23,11 +24,31 @@ const WORKBENCH = /^(?:file|terminal|browser)\.|^view\.(?:files|review)$/;
 const TOOL_PLACE = '#panel-right, .tab-body:not([data-kind="chat"])';
 // A user-customized shortcut takes precedence over a default shortcut bound to the same key.
 const ownerFirst = command => Number(command.key === command.defaultKey);
+// The zoom commands on their own keys answer the character typed (`shell.zoomStep`: ⌘+ or ⌘= in, ⌘- out, ⌘0 actual size;
+// ⌃ for a document's), whichever key of the layout types it, as the menu bar's Zoom In answers ⌘+; a key a person gave
+// one of them in Settings › Shortcuts is matched as every other key is.
+const TYPED_ZOOM = { 'tab.zoom-in': 1, 'tab.zoom-out': -1, 'tab.zoom-reset': 0, 'doc.zoom-in': 1, 'doc.zoom-out': -1, 'doc.zoom-reset': 0 };
+const typedZoom = command => Object.hasOwn(TYPED_ZOOM, command.id) && command.key === command.defaultKey;
+function matches(command, event) {
+  if (typedZoom(command)) {
+    const [own] = shell.parseKey(command.key);
+    return Boolean(own) && event.metaKey === own.meta && event.ctrlKey === own.ctrl && event.altKey === own.alt && shell.zoomStep(event) === TYPED_ZOOM[command.id];
+  }
+  return shell.parseKey(command.key).some(parsed => shell.matchesKey(parsed, event));
+}
+// A zoom key, matched by the character typed, goes before a default command matched by its physical key alone: where the
+// layout types the zoom's character on that key (⌘- on the key US types / on, in Swedish, German or Danish; ⌘+ on US ]
+// in German), the person typed the zoom's.
+// One that zooms nothing (no tab to zoom, and in a browser no window of the page's) leaves the key to the browser, never
+// to a command after it that shares only the key's place (⌘/ on Swedish or German, where - is typed there).
+const typedFirst = command => Number(!typedZoom(command));
 function candidates(event) {
   const inPanel = Boolean(document.activeElement?.closest?.(TOOL_PLACE));
-  const matching = poly.commands.list().filter(command => shell.parseKey(command.key).some(parsed => shell.matchesKey(parsed, event)));
-  matching.sort((a, b) => (ownerFirst(a) - ownerFirst(b)) || (Number(WORKBENCH.test(a.id) !== inPanel) - Number(WORKBENCH.test(b.id) !== inPanel)));
-  return [...matching.map(command => () => poly.commands.run(command.id)), ...extra.filter(item => shell.matchesKey(item.parsed, event)).map(item => item.run)];
+  const matching = poly.commands.list().filter(command => matches(command, event));
+  matching.sort((a, b) => (ownerFirst(a) - ownerFirst(b)) || (typedFirst(a) - typedFirst(b))
+    || (Number(WORKBENCH.test(a.id) !== inPanel) - Number(WORKBENCH.test(b.id) !== inPanel)));
+  return [...matching.map(command => ({ run: () => poly.commands.run(command.id), last: typedZoom(command) })),
+    ...extra.filter(item => shell.matchesKey(item.parsed, event)).map(item => ({ run: item.run, last: false }))];
 }
 // Every modal dialog mounts directly on `document.body` (`hand.js`, `palette.js`, `history.js`, `final-files/pane.js`),
 // so scanning body children avoids walking the full conversation DOM on every keystroke.
@@ -45,10 +66,11 @@ function onKey(event) {
   if (plain && !(event.shiftKey && event.key === 'Escape') && event.target?.closest?.(EDITABLE)) return;
   if (event.target?.closest?.(EDITABLE) && FIELD_KEYS.some(parsed => shell.matchesKey(parsed, event))) return;
   if (poly.app.native && APP_KEYS.some(parsed => shell.matchesKey(parsed, event))) return;
-  for (const run of candidates(event)) {
+  for (const { run, last } of candidates(event)) {
     let result;
     try { result = run(); } catch (error) { shell.fail(error); result = true; }
     if (result !== false) { event.preventDefault(); return; }
+    if (last) return;
   }
 }
 
@@ -59,10 +81,10 @@ const showKeys = () => import('./final-frame/hand.js').then(module => module.sho
 // the app's own). Each is `{ key, modifiers }` in the app's format, or null when unbound or unrepresentable;
 // unregistered commands are omitted and keep the app's default. All menu commands, including sidebar navigation and
 // New General Chat, are sent in one message.
-const MENU_COMMANDS = ['settings.open', 'chat.new', 'chat.standalone', 'project.add', 'project.new-folder', 'project.import', 'terminal.new', 'terminal.split', 'view.sidebar',
-  'view.right', 'view.bottom', 'view.status-bar', 'terminal.toggle', 'view.activity', 'view.history', 'view.review', 'view.files', 'view.checks',
+const MENU_COMMANDS = ['settings.open', 'chat.new', 'chat.standalone', 'chat.compare', 'project.add', 'project.new-folder', 'project.import', 'terminal.new', 'terminal.split', 'view.sidebar',
+  'view.right', 'view.bottom', 'view.status-bar', 'terminal.toggle', 'view.activity', 'view.history', 'view.review', 'view.files', 'view.checks', 'chat.trace',
   'tab.prev', 'tab.next', 'palette.open', 'shortcuts.open', 'nav.back', 'nav.forward', 'chat.prev', 'chat.next', 'tab.new', 'tab.reopen', 'tab.close-others',
-  'doc.zoom-in', 'doc.zoom-out', 'doc.zoom-reset', 'window.reload'];
+  'tab.zoom-in', 'tab.zoom-out', 'tab.zoom-reset', 'doc.zoom-in', 'doc.zoom-out', 'doc.zoom-reset', 'window.reload'];
 const CODE_KEYS = { Backquote: '`', BracketLeft: '[', BracketRight: ']', Semicolon: ';', Quote: "'", Comma: ',', Period: '.', Slash: '/', Backslash: '\\', Minus: '-', Equal: '=' };
 const NAMED_KEYS = { Enter: 'return', Tab: 'tab', ' ': 'space', Escape: 'escape', Backspace: 'delete', ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right' };
 function menuKey(spec) {
@@ -73,6 +95,9 @@ function menuKey(spec) {
   else if (parsed.code?.startsWith('Digit')) key = parsed.code.slice(5);
   else if (parsed.code) key = CODE_KEYS[parsed.code] || null;
   else if (NAMED_KEYS[parsed.key]) key = NAMED_KEYS[parsed.key];
+  // Zoom In's ⌘+, the item's key as on `main` and in Safari's menu: AppKit answers it for + typed on any layout, and for
+  // ⌘= by the ⌘+ it sends when nothing takes ⌘= (WebKit `WebViewImpl::performKeyEquivalent`).
+  else if (parsed.key === '+') key = '+';
   else if (/^F(?:[1-9]|1[0-2])$/i.test(parsed.key || '')) key = parsed.key.toLowerCase();
   if (!key) return null;
   const modifiers = [parsed.meta && 'command', parsed.shift && 'shift', parsed.alt && 'option', parsed.ctrl && 'control'].filter(Boolean);

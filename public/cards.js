@@ -6,6 +6,15 @@ import { subagentName } from './final-frame/agents.js';
 import { taskNative } from './notify.js';
 const RECOMMENDED = /\s*\(recommended\)\s*$/i;
 
+// A user-level approval can resolve the same hook in another open chat. Notify only mounted cards on that host.
+export function hooksApproved(connection, selected, sender = null) {
+  for (const target of document.querySelectorAll('.cards')) {
+    if (target !== sender) target.dispatchEvent(new CustomEvent('hooks-approved', { detail: { connection, selected } }));
+  }
+}
+const needsApproval = hook => hook.enabled && !hook.isManaged && ['untrusted', 'modified'].includes(hook.trustStatus);
+const approvalFailed = run => /^(failed|error|blocked)$/.test(run?.status) && /hook approval required/i.test(run.output || '');
+
 export function createCards(view) {
   const { poly, make, button } = view;
   const node = make('div', 'cards');
@@ -96,18 +105,50 @@ export function createCards(view) {
     if (latest) update(latest);
     view.composer?.focus?.();
   }
-  const load = () => (loading ||= import('./final-tasks/cards.js').then(module => { builders = module.cardBuilders(view, { planActions, hooksRead, dismissOffer, markResolved, unmarkResolved }); })
+  const load = () => (loading ||= import('./final-tasks/cards.js').then(module => { builders = module.cardBuilders(view, { planActions, dismissOffer, markResolved, unmarkResolved }); })
     .catch(error => { loading = null; throw error; }));
-  // Review hooks card is drawn only when the chat's Codex reports hooks needing approval (enabled, unmanaged, untrusted,
-  // or modified). Queried once via `hooks/list` through the running session (`reviewHooks`) the first time a Codex turn
-  // becomes steerable (`turn.steerable`), so merely opening a chat neither queries nor spawns a process.
-  const hookCounts = new Map();
-  function hooksRead(chatId, inventory) {
-    const count = (inventory?.data || []).flatMap(entry => entry.hooks || [])
-      .filter(hook => hook.enabled && !hook.isManaged && ['untrusted', 'modified'].includes(hook.trustStatus)).length;
-    hookCounts.set(chatId, count);
-    if (latest?.id === chatId) update(latest);
-    return count;
+  // Check once on the first steerable turn, then on an actual trust failure: a Codex run that failed or blocked is saved
+  // as its own record as it happens (`src/turn.ts` `keepConversationHook`), so a running turn's failure is read there;
+  // an older chat has it only in its turn's summary.
+  let review = null;
+  function hookRequest(chat) {
+    if ((chat?.turn?.agent || chat?.selection?.agent || chat?.last?.agent) !== 'codex') { review = null; return null; }
+    const live = chat.turn;
+    const failed = poly.state.records?.findLast(row => row.agent === 'codex' && (row.hooks?.some(approvalFailed) || approvalFailed(row.hook)))?.turn;
+    if (review?.id !== chat.id || review.cwd !== chat.cwd) {
+      review = { id: chat.id, cwd: chat.cwd, connection: view.connection?.() || null, revision: 0 };
+    }
+    if ((failed && review.failed !== failed) || (!review.revision && live?.steerable)) {
+      review.failed = failed;
+      void readHooks(review);
+    }
+    return review.card;
+  }
+  node.addEventListener('hooks-approved', ({ detail }) => {
+    if (review?.connection !== detail.connection) return;
+    if (review.reading || review.card?.pending.some(hook => detail.selected.some(item => hook.key === item.key))) void readHooks(review);
+  });
+  async function readHooks(owner, selected) {
+    if (owner !== review || owner.saving) return;
+    const revision = ++owner.revision;
+    owner.reading = true;
+    owner.saving = Boolean(selected);
+    const path = view.chatPath(owner.id, 'hooks');
+    let result, error;
+    try {
+      result = selected ? await poly.post(`${path}/approve`, { selected }) : await poly.get(path);
+      if (selected) hooksApproved(owner.connection, selected, node);
+    } catch (failure) { error = failure.message; }
+    if (review !== owner || revision !== owner.revision) return;
+    owner.saving = owner.reading = false;
+    const entries = result?.data || [];
+    const pending = entries.flatMap(entry => entry.hooks).filter(needsApproval);
+    const warnings = entries.flatMap(entry => [...(entry.warnings || []), ...(entry.errors || []).map(item => `${item.path}: ${item.message}`)]);
+    if (result?.write?.status === 'okOverridden') warnings.push(`Another config layer overrides these hook settings: ${JSON.stringify(result.write.overriddenMetadata)}`);
+    const request = { id: `hooks-${owner.id}`, kind: 'hooks', chatId: owner.id, entries, pending, warnings, error,
+      read: picked => { if (owner.card === request) return readHooks(owner, picked); } };
+    owner.card = pending.length || warnings.length || error ? request : null;
+    if (latest?.id === owner.id && poly.state.chatId === owner.id) update(latest);
   }
   // Plan summary actions (open in side panel, download) shown at the head of a plan in the conversation (`conversation.js`
   // `planCard`). The plan tab is scoped to its own chat (`core.js` `makePanel`).
@@ -235,12 +276,7 @@ export function createCards(view) {
     const reply = messages?.reply ? replyRequest(messages.reply) : null;
     const offer = messages?.plan ? planOffer(messages.plan) : null;
     const reviews = autoReviewOffer();
-    if (chat?.turn?.agent === 'codex' && chat.turn.steerable && !hookCounts.has(chat.id)) {
-      hookCounts.set(chat.id, 0);
-      poly.get(view.chatPath(chat.id, 'hooks')).then(inventory => hooksRead(chat.id, inventory), () => {});
-    }
-    const hookCount = chat?.selection?.agent === 'codex' ? hookCounts.get(chat.id) : 0;
-    const hooks = hookCount ? { id: `hooks-${chat.id}`, kind: 'hooks', chatId: chat.id, count: hookCount } : null;
+    const hooks = hookRequest(chat);
     // What waits for nothing (a reply's questions, an auto-review, hooks) takes no focus. Codex's "Implement this plan?"
     // takes it as Codex's own prompt takes its keys, so that its digits, ⏎ and Esc answer it.
     const idle = request => request === reply || ['auto-review', 'hooks'].includes(request.kind);
@@ -265,6 +301,10 @@ export function createCards(view) {
     let fresh = null;
     for (const request of wanted) {
       let card = built.get(request.id);
+      if (request === hooks && card && card.request !== request) {
+        card = hooksCard(request, card.node.querySelector('details')?.open);
+        card.request = request;
+      }
       if (!card) {
         if (request === offer) card = implementCard(request);
         else if (request === reviews) card = autoReviewCard(request);

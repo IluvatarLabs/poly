@@ -26,7 +26,14 @@ export class RemoteService {
       host.emit(event);
       if (event.type === 'summary' || event.type === 'connection') host.onAwake();
     });
-    this.remotes.update(host.settings.current.connections.map(item => ({ ...item })));
+  }
+
+  /**
+   * Lists the saved connections and connects those switched on. Not in the constructor: listing one tells of it at once
+   * (`connection`), and its host answers that through `remotes` (`onAwake`), which it holds only once this is made.
+   */
+  start(): void {
+    this.remotes.update(this.host.settings.current.connections.map(item => ({ ...item })));
   }
 
   private connection(id: string): Connection {

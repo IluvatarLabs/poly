@@ -186,6 +186,9 @@ const note = async (text: string, id: string, joined = false, images: string[] =
 const control = (handlers: AdapterControls, message: Extract<ParentMessage, { type: 'control' }>): Promise<unknown> => {
   switch (message.op) {
     case 'review-hooks': return reviewHooks(handlers, message.value);
+    case 'reload-hooks':
+      if (!handlers.reloadHooks) throw new Error('This agent cannot reload hook approvals.');
+      return handlers.reloadHooks(message.ids ?? []);
     case 'message-subagent': return messageSubagent(handlers, message.arg || '', message.value || '', message.images);
     case 'remote-control':
       if (!handlers.remoteControl) throw new Error('Remote Control is Claude Code\'s.');

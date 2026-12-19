@@ -12,9 +12,10 @@ import { mountSchedules } from '../schedules.js';
 import { agentMakers, gatewayGroup, keyGroup, keysField, makerFields, makerLabel, makersOf, makerWords, menuSelect, namedWords, planName, providerSaved, readCatalogue, readKeys, groupName, terminalDialog, terminalHere } from './provider-catalogue.js';
 import { readItems as readStatusBarItems } from '../status-bar.js';
 import { GATEWAY_ROWS, byMaker, byProviderRank, modelMaker, optionName, providerRank, rereadAfterConnect } from '../model-picker.js';
+import { createRemoteAccess } from './remote-access.js';
 
 const { el, icon } = poly.ui;
-// 7 settings pages grouped by area, with ALIASES preserving retired/merged page IDs.
+// 9 settings pages grouped by area, with ALIASES preserving retired/merged page IDs.
 const PAGES = [
   ['agents', 'Agents', 'AI Capabilities'],
   ['providers', 'Providers', 'AI Capabilities'],
@@ -24,6 +25,7 @@ const PAGES = [
   ['git', 'Git & Worktrees', 'Workflows'],
   ['terminal', 'Terminal', 'Workflows'],
   ['connections', 'SSH hosts', 'Remote Hosts'],
+  ['remote-access', 'Remote Access', 'Remote Hosts'],
 ];
 const ALIASES = {
   worktrees: 'git',
@@ -42,6 +44,9 @@ const ALIASES = {
   scheduled: 'general',
   'file-viewers': 'general',
   configuration: 'agents',
+  mobile: 'remote-access',
+  'remote-access': 'remote-access',
+  remote: 'remote-access',
 };
 const EXTENSION_TABS = [
   ['mcp', 'MCP servers', 'mcp servers integrations tools claude codex antigravity stdio http'],
@@ -61,8 +66,10 @@ const GROUPS = {
 const FIXED_COMMANDS = new Set(['tab.close', 'chat.find', 'chat.find-next', 'chat.find-prev', 'terminal.find', 'terminal.find-next', 'terminal.find-prev']);
 const groupOf = id => Object.keys(GROUPS).find(group => GROUPS[group].includes(id)) || 'App';
 // Reserved shortcuts that cannot be bound to user commands: system/app defaults plus ⌘1 through ⌘9 (`keys.js` `bind`).
-const TAKEN = [['⌘W', 'Close'], ['⌘F', 'Find'], ['⌘G', 'Find Next'], ['⇧⌘G', 'Find Previous'], ['⌘=', 'Zoom In'], ['⇧⌘=', 'Zoom In'],
-  ['⌘-', 'Zoom Out'], ['⌘0', 'Actual Size'], ['⌃⌘F', 'Full Screen'], ['⌘Q', 'Quit'], ['⌘H', 'Hide'],
+// ⌘= ⌘- ⌘0 are the commands Zoom In, Zoom Out and Actual Size (`workbench.js`); the window's zoom keeps the app's keys.
+const TAKEN = [['⌘W', 'Close'], ['⌘F', 'Find'], ['⌘G', 'Find Next'], ['⇧⌘G', 'Find Previous'],
+  ...(poly.app.native ? [['⌥⌘=', 'Zoom Window In'], ['⌥⌘-', 'Zoom Window Out'], ['⌥⌘0', 'Actual Size Window']] : []),
+  ['⌃⌘F', 'Full Screen'], ['⌘Q', 'Quit'], ['⌘H', 'Hide'],
   ...[1, 2, 3, 4, 5, 6, 7, 8, 9].map(n => [`⌘${n}`, 'Chats 1 to 9'])];
 const MOD = shell.isMac ? '⌘' : 'Ctrl';
 const names = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity' };
@@ -70,6 +77,9 @@ const agentName = id => hostAgentsList().find(agent => agent.id === id)?.name ||
 const enc = encodeURIComponent;
 
 let page = null;
+let pageOpen = false;
+let viewingRemote = false;
+let remoteSearchTimer = 0;
 let pageName = 'general';
 let focusBack = null;
 let content;
@@ -250,9 +260,12 @@ function notificationPermissionRow() {
       } catch (error) { state.textContent = error.message || String(error); action.hidden = true; }
     };
     void read();
-    // Read again when the window comes back, from System Settings or the browser's own, while the row is drawn.
-    const again = () => { if (state.isConnected) void read(); else removeEventListener('focus', again); };
-    addEventListener('focus', again);
+    // Read again when the window comes back, from System Settings or the browser's own, while the row is drawn: its
+    // page drawn again, or Settings closing, ends the listening (`disposers`), which would otherwise hold the whole of
+    // the Settings drawn until the window's next focus.
+    const listening = new AbortController();
+    addEventListener('focus', () => { if (state.isConnected) void read(); else listening.abort(); }, { signal: listening.signal });
+    disposers.get('appearance')?.push(() => listening.abort());
     return [state, action];
   } };
 }
@@ -849,10 +862,13 @@ function chatsRow(agent) {
   if (!CHATS_OWN.includes(agent.id) && !read.includes(agent.id)) return null;
   const rowId = `chats:${agent.id}`;
   const on = chatsState?.[agent.id];
+  // Turned on through the legacy Node bridge: the switch to PolyCUA's binary, here as on computer use's row.
+  const legacy = on !== false && legacyOf(agent.id).includes('poly-chats') ? legacyOf(agent.id) : null;
   return {
     id: rowId, title: 'Message other chats',
     hint: chatsState?.error || (chatsState && on == null ? `${agent.name}’s MCP settings could not be read` : ''),
     keywords: `${chatsWords} ${agent.name}`,
+    ...(legacy ? { body: () => legacyBanner(rowId, legacy, '', agent.id) } : {}),
     controls: () => {
       const node = toggle(on === true, `${agent.name} can message other chats`, checked => {
         node.disabled = true;
@@ -2944,7 +2960,8 @@ function capture(command, keyButton) {
 function fixedKeys() {
   const send = { enter: '⏎ · ⇧⏎', 'cmd-multiline': '⏎ or ⌘⏎ · ⇧⏎', cmd: '⌘⏎ · ⏎' }[poly.store.get('send-shortcut', 'enter')] || '⏎ · ⇧⏎';
   return [['Send · new line', send], ['The last sent message', '↑'], ['Close a menu, deny, or stop', 'Esc'],
-    ['Find · Find Next · Find Previous', '⌘F · ⌘G · ⇧⌘G'], ['Close', '⌘W'], ['Zoom in · out · actual size', '⌘+ · ⌘− · ⌘0'],
+    ['Find · Find Next · Find Previous', '⌘F · ⌘G · ⇧⌘G'], ['Close', '⌘W'],
+    ...(poly.app.native ? [['Zoom window in · out · actual size', '⌥⌘= · ⌥⌘− · ⌥⌘0']] : []),
     ['Full screen', '⌃⌘F'], ['Quit · hide', '⌘Q · ⌘H'], ['Allow once · deny', '⏎ · Esc'], ['A question\'s options · answer', '1 … 9 · ⏎']];
 }
 function keys() {
@@ -4278,7 +4295,7 @@ function hostPicker() {
   return scopeWrap;
 }
 function updateScopeChrome() {
-  const visible = hasRemoteMachines();
+  const visible = pageName !== 'remote-access' && hasRemoteMachines();
   const remotes = connectedHosts();
   const host = settingsHost ? connections().find(item => item.id === settingsHost) || null : null;
   if (scopeWrap) scopeWrap.hidden = !visible;
@@ -4587,15 +4604,19 @@ function hostRow(status) {
   const { tone, problem, busy } = machineState(status);
   const address = [status.host, status.port ? `:${status.port}` : '', status.identityFile ? ` · ${status.identityFile.split('/').pop()}` : ''].join('');
   const lingerOff = status.state === 'connected' && status.linger?.keepsRunning === false;
+  // Where logind ends the login session's processes at logout and Poly's work runs there, lingering is no help: only an
+  // administrator's change to logind's settings is (`server/remote-linger.ts` `checkLinger`, `reason`).
+  const sessionKilled = lingerOff && status.linger?.reason === 'kill-user-processes';
   const lingerUser = status.linger?.user
     ? (/^[A-Za-z0-9_.-]+$/.test(status.linger.user) ? status.linger.user : `'${status.linger.user.replace(/'/g, `'\\''`)}'`)
     : '$USER';
-  const lingerCmd = lingerOff ? `sudo loginctl enable-linger -- ${lingerUser}` : null;
+  const lingerCmd = lingerOff && !sessionKilled ? `sudo loginctl enable-linger -- ${lingerUser}` : null;
   return {
     id: `connection:${status.id}`, label: status.name,
     title: el('span', { class: 'settings-host-name' }, connectionColorControl(status), status.name, el('span', { class: 'settings-host' }, address)),
     warning: status.state === 'connected' && status.line || null,
     hint: problem ? lines.filter(Boolean).join(' ') || null
+      : sessionKilled ? 'Background sessions stop when you log out of SSH. An administrator must change KillUserProcesses in /etc/systemd/logind.conf.'
       : lingerOff ? `Background sessions may stop after SSH logout. Run: ${lingerCmd}` : null,
     keywords: `connection ssh remote machine host server ${status.name} ${status.host} ${word}${lingerOff ? ' linger background' : ''}`,
     body: (problem || status.line) && status.details ? () => el('details', { class: 'settings-details' }, el('summary', null, 'Details'), el('pre', null, status.details)) : null,
@@ -4692,6 +4713,8 @@ const cuaAddress = ({ fresh = false } = {}) => {
 };
 function readCua({ fresh = false, recheck = null } = {}) {
   if (settingsHost) return;
+  const chatsLegacy = () => JSON.stringify(['claude', 'codex', 'antigravity'].map(legacyOf));
+  const before = chatsLegacy();
   const ticket = ++cuaTicket;
   cuaLoading = true;
   cuaError = null;
@@ -4715,7 +4738,7 @@ function readCua({ fresh = false, recheck = null } = {}) {
     if (statusRes.status === 'fulfilled' && statusRes.value) {
       cuaLiveStatus = statusRes.value;
     }
-  }).finally(() => { if (ticket === cuaTicket) { cuaLoading = false; draw('general'); } });
+  }).finally(() => { if (ticket === cuaTicket) { cuaLoading = false; draw('general'); if (chatsLegacy() !== before) draw('agents'); } });
 }
 // Computer use's helper, PolyCUA, holds both, so they are known only while it runs, as computer use is on.
 function cuaPermissions() {
@@ -4748,6 +4771,40 @@ function presetAgentState(preset, agentId) {
   if (preset?.enabled && typeof preset.enabled === 'object') return Boolean(preset.enabled[agentId]);
   return false;
 }
+// The legacy Node bridge's banner and its switch to PolyCUA's binary (`cua.ts` `upgrade-poly-cua`): for every CLI on
+// computer use's row (`who` names them), or for one CLI (`agent`) on its Message other chats row (Settings › Agents),
+// where the switch moves that CLI's servers alone.
+function legacyBanner(rowId, servers, who = '', agent = null) {
+  const what = servers.length > 1 ? 'Computer use and Message other chats run'
+    : servers[0] === 'poly-chats' ? 'Message other chats runs' : 'Computer use runs';
+  const upgradeBtn = button('Switch to native', async () => {
+    rowOf(rowId)?.showError('');
+    upgradeBtn.disabled = true;
+    try {
+      const answer = await poly.post(cuaAddress(), { kind: 'cua', action: 'upgrade-poly-cua', ...(agent ? { agent } : {}) });
+      if (answer?.prerequisites) { cuaState = answer; draw('general'); draw('agents'); }
+      else readCua({ fresh: true });
+    } catch (error) {
+      const msg = error?.message || String(error);
+      try {
+        const next = await poly.get(cuaAddress({ fresh: true }));
+        if (next?.prerequisites) cuaState = next;
+      } catch { /* keep current state */ }
+      draw('general');
+      draw('agents');
+      rowOf(rowId)?.showError(msg);
+    }
+  });
+  return el('div', { class: 'cua-legacy-banner' },
+    el('span', { class: 'cua-legacy-text' },
+      who ? `${what} on the legacy Node bridge for ${who} (~60 MB/agent)` : `${what} on the legacy Node bridge (~60 MB)`),
+    upgradeBtn);
+}
+// What each CLI's settings still run through Node (`cua.ts` `legacyByAgent`), as computer use's list last read it.
+const legacyOf = agentId => {
+  const own = cuaState?.presets?.find(preset => preset.id === 'poly-cua')?.legacyByAgent?.[agentId];
+  return Array.isArray(own) ? own : [];
+};
 function cuaPresetList() {
   const byId = new Map(CUA_DEFAULTS.map(item => [item.id, item]));
   const backend = Array.isArray(cuaState?.presets) ? cuaState.presets : [];
@@ -4936,30 +4993,9 @@ function cuaRows() {
         return installControl(preset);
       },
       ...(legacyAgents.length ? {
-        body: () => {
-          const legacyNames = legacyAgents.map(id => names[id] || agentName(id)).join(', ');
-          const upgradeBtn = button('Switch to native PolyCUA', async () => {
-            rowOf(rowId)?.showError('');
-            upgradeBtn.disabled = true;
-            try {
-              const answer = await poly.post(cuaAddress(), { kind: 'cua', action: 'upgrade-poly-cua' });
-              if (answer?.prerequisites) { cuaState = answer; draw('general'); }
-              else readCua({ fresh: true });
-            } catch (error) {
-              const msg = error?.message || String(error);
-              try {
-                const next = await poly.get(cuaAddress({ fresh: true }));
-                if (next?.prerequisites) cuaState = next;
-              } catch { /* keep current state */ }
-              draw('general');
-              rowOf(rowId)?.showError(msg);
-            }
-          });
-          return el('div', { class: 'cua-legacy-banner' },
-            el('span', { class: 'cua-legacy-text' },
-              `Using legacy Node bridge for ${legacyNames} (~60 MB/agent)`),
-            upgradeBtn);
-        },
+        // Which of Poly's own servers still start Node (`cua.ts` `legacyServers`): one switch moves them all.
+        body: () => legacyBanner(rowId, Array.isArray(preset.legacyServers) && preset.legacyServers.length ? preset.legacyServers : ['poly-cua'],
+          legacyAgents.map(id => names[id] || agentName(id)).join(', ')),
       } : {}),
     };
   });
@@ -5035,11 +5071,32 @@ async function editPrompt(id) {
     } });
 }
 
-// ---- The 8 Pages ----------------------------------------------------------------------------------------
-const DRAW = { general, agents, providers: providersPage, appearance, git: gitPage, terminal, extensions: extensionsPage, connections: connectionsPage };
+// ---- Remote Access ---------------------------------------------------------------------------------------------------
+const remoteAccess = createRemoteAccess({
+  draw: () => draw('remote-access'),
+  tell,
+  rowOf,
+  toggle,
+  select,
+  addDisposer: fn => { disposers.get('remote-access')?.push(fn); },
+  isVisible: () => viewingRemote,
+});
+
+// ---- The 9 Pages ----------------------------------------------------------------------------------------
+const DRAW = {
+  general,
+  agents,
+  providers: providersPage,
+  appearance,
+  git: gitPage,
+  terminal,
+  extensions: extensionsPage,
+  connections: connectionsPage,
+  'remote-access': () => remoteAccess.page(),
+};
 const ON_SHOW = {
   general: () => { readEditors(); readSitrep(); readCua(); },
-  agents: () => { readStarts(); readSubagentDefaults(); readAgentConfigs(); for (const agent of hostAgentsList().filter(item => KEY_AGENTS.has(item.id) && item.installed)) { readAgentKeys(agent, settingsHost, true); readOwnOff(agent); } if (settingsHost) readModels(true); else shell.readAgents().then(() => readModels(true), shell.fail); },
+  agents: () => { readStarts(); readSubagentDefaults(); readAgentConfigs(); if (poly.app.native && !cuaState && !cuaLoading) readCua(); for (const agent of hostAgentsList().filter(item => KEY_AGENTS.has(item.id) && item.installed)) { readAgentKeys(agent, settingsHost, true); readOwnOff(agent); } if (settingsHost) readModels(true); else shell.readAgents().then(() => readModels(true), shell.fail); },
   git: readReviewWorktrees,
   extensions: loadExtensionsTab,
   // Poly's kept keys, and each key-carrying agent's own list, read again whenever the page shows.
@@ -5134,9 +5191,18 @@ function filter() {
     found += pageMatch ? 1 : matches;
   }
   empty.hidden = !words.length || found > 0;
+  // Search reveals rows without navigating. Only probe the host on entry, never from redraws.
+  const shown = pageOpen && !settingsHost && sections.get('remote-access')?.hidden === false;
+  if (shown !== viewingRemote) {
+    viewingRemote = shown;
+    clearTimeout(remoteSearchTimer);
+    if (shown && words.length) remoteSearchTimer = setTimeout(() => remoteAccess.read(), 180);
+    else if (shown) void remoteAccess.read();
+  }
 }
 function unmark() { for (const node of page?.querySelectorAll('.setting.marked') || []) node.classList.remove('marked'); }
 function show(rawName, row = null) {
+  const prev = pageName;
   const requested = typeof rawName === 'string' ? rawName : '';
   if (['mcp', 'plugins', 'customize', 'prompts'].includes(requested)) {
     extensionsTab = requested;
@@ -5153,7 +5219,14 @@ function show(rawName, row = null) {
   if (holder && holder !== name && name !== 'connections') name = holder;
   pageName = PAGES.some(([key]) => key === name) && (!settingsHost || HOST_PAGES.has(name)) ? name : (name ? 'general' : PAGES[0][0]);
   updateScopeChrome();
+  pageOpen = true;
+  if (prev === 'remote-access' && pageName !== 'remote-access') {
+    for (const dispose of disposers.get('remote-access') || []) dispose();
+    disposers.set('remote-access', []);
+    remoteAccess.onLeave();
+  }
   if (pageName === 'extensions') draw('extensions');
+  else if (pageName === 'remote-access') draw('remote-access');
   search.value = '';
   unmark();
   ON_SHOW[pageName]?.();
@@ -5204,15 +5277,28 @@ function onEscape(event) {
 function close() {
   if (!page || pending > 0) return;
   closeFontPicker(false);
+  pageOpen = false;
+  viewingRemote = false;
+  clearTimeout(remoteSearchTimer);
   document.removeEventListener('keydown', onEscape, true);
   for (const list of disposers.values()) for (const dispose of list) dispose();
   disposers.clear();
+  remoteAccess.onLeave(true);
   page.remove();
+  // Nothing of the Settings closed stays held: each open draws them all anew.
   page = null;
   notice = null;
+  content = null;
+  title = null;
+  search = null;
+  empty = null;
+  navButtons = [];
   scopeWrap = null;
   scopeTrigger = null;
   scopeBanner = null;
+  clearHost = null;
+  customizeHost = null;
+  integrationHosts.clear();
   capturing = null;
   sections.clear();
   runsOnNodes.clear();
@@ -5224,6 +5310,7 @@ function close() {
   }
   const app = document.getElementById('shell');
   if (app) app.inert = false;
+  shell.emit('settings-view', false);
   shell.returnFocus(focusBack);
   focusBack = null;
 }
@@ -5231,13 +5318,14 @@ function close() {
 // `open`), before its pages had loaded.
 function open(name = '', row = null, back = undefined) {
   const target = typeof name === 'string' ? name : '';
-  if (page) { focusIn(show(target, row)); return true; }
+  if (page) { shell.closeOverlays?.(); focusIn(show(target, row)); return true; }
   // Ensure reopening Settings never lands on a disconnected remote host (or keeps a stale remote when none exist).
   if (!hasRemoteMachines() || (settingsHost && !connectedHosts().some(item => item.id === settingsHost))) {
     settingsScope = 'all';
     settingsHost = '';
   }
   focusBack = back === undefined ? shell.focusBefore() : back;
+  shell.closeOverlays?.();
   search = el('input', { class: 'input settings-search', type: 'search', placeholder: 'Search settings', autocomplete: 'off', 'aria-label': 'Search settings' });
   navButtons = PAGES.map(([key, label]) => el('button', { type: 'button', class: 'side-row', dataset: { page: key }, onclick: () => show(key) }, el('span', { class: 'side-label' }, label)));
   title = el('h1', { class: 'settings-title' });
@@ -5283,6 +5371,7 @@ function open(name = '', row = null, back = undefined) {
   // The app behind is out of reach until Settings closes: no key or click reaches its box or its rows.
   const app = document.getElementById('shell');
   if (app) app.inert = true;
+  shell.emit('settings-view', true);
   const readingHost = settingsHost ? readHostSettings(settingsHost) : null;
   for (const [key] of PAGES) draw(key);
   if (readingHost) void readingHost.then(() => { if (page) { for (const [key] of PAGES) draw(key); readModels(); } }).catch(() => { if (page) for (const [key] of PAGES) draw(key); });
@@ -5301,7 +5390,7 @@ function rows() {
   }
   // Include Keyboard shortcuts (rendered inside Appearance & Keys) and Extensions sub-tabs for ⌘K search.
   for (const part of keys()) {
-    for (const spec of part.rows) out.push({ page: 'appearance', pageTitle: 'Appearance & Keys', row: spec.id, title: spec.label || spec.title, keywords: spec.keywords || '' });
+    for (const spec of part.rows) out.push({ page: 'appearance', pageTitle: 'Appearance & Keys', row: spec.id, title: spec.label || spec.title, keywords: spec.keywords || '', shortcut: true });
   }
   for (const [tabId, tabTitle, kw] of [
     ['mcp', 'MCP servers', 'mcp servers integrations tools claude codex antigravity'],
@@ -5408,12 +5497,14 @@ poly.on('prefs', ({ key } = {}) => {
   if (!syncingSidebarPref && SIDEBAR_PREF_KEYS.has(key)) draw('appearance');
 });
 poly.on('connection', data => { draw('connections'); afterConnect(data?.status); });
+poly.on('remote-access', () => { if (viewingRemote) void remoteAccess.read(); });
 window.addEventListener('focus', () => {
   if (page && pageName === 'general' && !settingsHost) {
     readCua({ fresh: false });
     const updateRow = rowOf('mac-auto-update');
     if (updateRow && updateRow.dataset.unavailable !== '1' && !updateRow.hidden) refreshUpdateStatus();
   }
+  if (viewingRemote) void remoteAccess.read();
 });
 poly.on('route', close);
 export { open, rows, draw, tell };

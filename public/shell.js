@@ -91,7 +91,7 @@ function divider(host, name, sign, label, measure, collapse) {
   return handle;
 }
 const sidebarDivider = divider(main, 'sidebar', 1, 'Resize the sidebar', sidebarWidth, () => setSidebar(true));
-divider(right.host, 'right', -1, 'Resize the panel', () => right.host.getBoundingClientRect().width, () => { if (shell.panelParts.right.api.isOpen()) shell.panelParts.right.api.toggle(); });
+const rightDivider = divider(right.host, 'right', -1, 'Resize the panel', () => right.host.getBoundingClientRect().width, () => { if (shell.panelParts.right.api.isOpen()) shell.panelParts.right.api.toggle(); });
 
 // The right panel sits beside the middle panes (never overlaying chat, composer, or splits), while the middle preserves
 // the minimum width needed by its panes (`shell.tabs.least`: 320 px for a single chat plus top-bar chrome). As the
@@ -104,17 +104,26 @@ let sidebarHidden = false;
 let sidebarGave = false;
 // Responsive browser drawer: in the browser backup (not the native Mac app), when the viewport cannot fit both a 240 px
 // sidebar and the middle's minimum width, the sidebar becomes an overlay drawer (closed by default, not persisted,
-// dismissed by Esc, backdrop click, or selecting a chat).
+// dismissed by Esc, backdrop click, or selecting a chat). Below 600 px in a browser, the right panel also opens as a
+// fixed slide-over sheet so the center chat column is never crushed.
 let drawer = false;
 let drawerOpen = false;
+let panelSheet = false;
 const scrim = el('div', { class: 'sidebar-scrim', hidden: true, onclick: () => setDrawer(false) });
-frame.append(scrim);
+const panelScrim = el('div', { class: 'panel-scrim', hidden: true, onclick: () => { if (shell.panelParts.right.api.isOpen()) shell.panelParts.right.api.toggle(); } });
+frame.append(scrim, panelScrim);
+shell.chatsCovered = () => frame.inert || !scrim.hidden || !panelScrim.hidden;
 function setDrawer(open) {
   if (drawerOpen === open) return;
+  if (open && panelSheet && shell.panelParts.right.api.isOpen()) shell.panelParts.right.api.toggle();
   drawerOpen = open;
   showSidebar();
   if (open) sidebar.querySelector('.side-row.selected, .side-row')?.focus({ preventScroll: true });
 }
+shell.closeOverlays = () => {
+  if (drawer && drawerOpen) setDrawer(false);
+  if (panelSheet && shell.panelParts.right?.api.isOpen()) shell.panelParts.right.api.toggle();
+};
 // The sidebar's width while shown, as styles.css `--sidebar-w` gives it; worked out, not measured, since the sidebar
 // has none while hidden and only part of it while it slides in.
 const sidebarFull = () => Math.max(LEAST.sidebar, Math.min(sizes.sidebar ?? START.sidebar, 520, innerWidth - 320));
@@ -133,8 +142,13 @@ function fit() {
   const least = shell.tabs.least({ lead: false, unfolded: true });
   const leastGiven = shell.tabs.least({ lead: true, unfolded: true });
   drawer = !poly.app.native && innerWidth < 240 + least;
+  panelSheet = !poly.app.native && innerWidth <= 600;
   frame.classList.toggle('sidebar-drawer', drawer);
+  frame.classList.toggle('panel-sheet', panelSheet);
+  rightDivider.hidden = panelSheet;
   if (!drawer) drawerOpen = false;
+  if (panelSheet && open && drawer && drawerOpen) setDrawer(false);
+  panelScrim.hidden = !(panelSheet && open);
   // The middle's least with the sidebar given way, hidden or a drawer: the left group then stands over the top-left pane.
   const middleLeast = gave => (gave || sidebarHidden || drawer ? leastGiven : least);
   const side = sidebarHidden || full || drawer ? 0 : sidebarFull();
@@ -148,6 +162,11 @@ function fit() {
   const panes = shell.tabs.least({ unfolded: true, controls: false });
   const grew = !full && chat === leastBefore.chat && panes > leastBefore.least;
   if (!full) leastBefore = { chat, least: panes };
+  if (panelSheet) {
+    sidebarGave = false;
+    showSidebar();
+    return;
+  }
   // The panel's least: `PANEL_LEAST`, or the person's own narrower width.
   const want = sizes.right ?? START.right;
   const keep = Math.min(want, PANEL_LEAST);
@@ -240,6 +259,8 @@ function makeHeader(node) {
   // row holds them (`sidebar.js` `mount`).
   const back = iconButton('arrow-left', 'Go back', 'nav.back', () => poly.commands.run('nav.back'));
   const forward = iconButton('arrow-right', 'Go forward', 'nav.forward', () => poly.commands.run('nav.forward'));
+  back.classList.add('nav-history');
+  forward.classList.add('nav-history');
   back.disabled = true;
   forward.disabled = true;
   poly.on('nav', where => { back.disabled = !where?.back; forward.disabled = !where?.forward; });
@@ -263,8 +284,9 @@ function makeHeader(node) {
   rightToggle.append(rightBadge);
   // ⌘J terminal toggle beside the chat.
   const terminalToggle = iconButton('terminal', 'Toggle terminal', 'view.bottom', () => poly.commands.run('view.bottom'));
+  terminalToggle.classList.add('bar-terminal');
   // Project Run button (first saved action) plus an Actions ⌄ menu when a project defines multiple actions.
-  const actionButton = el('button', { type: 'button', class: 'icon-btn', hidden: true }, icon('run'));
+  const actionButton = el('button', { type: 'button', class: 'icon-btn bar-action', hidden: true }, icon('run'));
   // Show each action's shell command in its tooltip rather than a second line.
   // Its click and its right-click alike.
   const actionsMenu = anchor => poly.ui.menu(anchor, (shown().project?.actions || []).map(action => ({ label: action.name, title: action.command, run: () => runAction(action) })));
@@ -288,15 +310,30 @@ function makeHeader(node) {
     button.setAttribute('aria-label', label);
     button.title = why || titleOf(label, poly.commands.keyLabel('chat.open-terminal'));
   };
+  const traceButtons = new Set();
+  const drawTrace = ({ button, chatOf }) => {
+    const id = chatOf();
+    const shown = Boolean(id);
+    const active = shown && Boolean(poly.trace?.isOn?.(id));
+    button.hidden = !shown;
+    button.setAttribute('aria-pressed', String(active));
+    button.title = titleOf(active ? 'Exit Trace View' : 'Trace View', poly.commands.keyLabel('chat.trace'));
+  };
   shell.tabs.setChatTools((host, chatOf) => {
+    const traceBtn = el('button', { type: 'button', class: 'icon-btn bar-trace', hidden: true, 'aria-label': 'Trace View', 'aria-pressed': 'false',
+      onclick: () => { const id = chatOf(); if (id) poly.trace?.toggle?.(id); } }, icon('trace'));
     const button = el('button', { type: 'button', class: 'icon-btn bar-cli', hidden: true, 'aria-label': 'Resume session in terminal',
       onclick: () => { const id = chatOf(); if (id) openChatInTerminal(id).catch(shell.fail); } }, icon('external'));
+    const traceItem = { button: traceBtn, chatOf };
     const item = { button, chatOf };
+    traceButtons.add(traceItem);
     cliButtons.add(item);
-    host.append(button);
+    host.append(traceBtn, button);
+    drawTrace(traceItem);
     drawCli(item);
-    return () => { cliButtons.delete(item); button.remove(); };
+    return () => { traceButtons.delete(traceItem); cliButtons.delete(item); traceBtn.remove(); button.remove(); };
   });
+  poly.on('trace-mode', () => { for (const item of traceButtons) drawTrace(item); });
   // Fixed window-level control groups (`placeBar` reserves room so controls never jump when panes split, close, or drag):
   // left group at top left, action/terminal buttons at the grid's top right, and the right-panel toggle at top-right corner.
   const end = el('div', { class: 'bar-end', 'data-drag': '' }, actionButton, actionList, terminalToggle);
@@ -330,6 +367,7 @@ function makeHeader(node) {
     rightToggle.title = badged ? tipWords : titleOf(tipWords, poly.commands.keyLabel('view.right'));
     hide(terminalToggle, !own.project);
     terminalToggle.setAttribute('aria-pressed', String(poly.tabs.kindInView('terminal')));
+    for (const item of traceButtons) drawTrace(item);
     for (const item of cliButtons) drawCli(item);
     const project = own.project;
     const title = chatTitle();
@@ -726,11 +764,18 @@ setSidebar(Boolean(poly.store.get('sidebar-hidden', false)));
 applyChatWidths();
 applyJumpRail();
 registerCommands();
-// Esc closes the narrow window's drawer (`setDrawer`), where no menu or dialog holds it.
+// Esc closes the narrow window's drawer (`setDrawer`) or right-panel overlay sheet, where no menu or dialog holds it.
 document.addEventListener('keydown', event => {
-  if (event.key !== 'Escape' || !drawer || !drawerOpen || event.defaultPrevented || document.querySelector('dialog[open], [popover]:popover-open:not(#toasts)')) return;
-  event.preventDefault();
-  setDrawer(false);
+  if (event.key !== 'Escape' || event.defaultPrevented || document.querySelector('dialog[open], [popover]:popover-open:not(#toasts)')) return;
+  if (drawer && drawerOpen) {
+    event.preventDefault();
+    setDrawer(false);
+    return;
+  }
+  if (panelSheet && shell.panelParts.right.api.isOpen()) {
+    event.preventDefault();
+    shell.panelParts.right.api.toggle();
+  }
 });
 // Before the chat's Esc handler: menus/dialogs keep Esc, otherwise leave full view without stopping a turn.
 document.addEventListener('keydown', event => {
