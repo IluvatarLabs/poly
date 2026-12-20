@@ -4,11 +4,12 @@ Press `⌘/` (**Help › Keyboard Shortcuts**) inside Poly at any time to see ev
 
 ## Customize shortcuts
 
-Open **Settings › Appearance & Keys › Keyboard shortcuts** to customize bindings:
+Open **Settings › Keyboard Shortcuts** to customize bindings:
 
+- Shortcuts are grouped by category (**Chats**, **Composer & Dictation**, **Tabs & Panes**, **Navigation & Panels**, **Files & Editor**, **Terminal**, **Projects**, and **App & Workspace**).
 - Search by command name or click **Search by keys** to press a key combination and find what holds it.
-- Click any shortcut pill to record a new shortcut (must use `⌘`, `⌃`, `⌥`, or a function key). If another editable command already uses that key, Poly lets you **Reassign** or **Cancel**.
-- Click **Restore defaults** on any changed row or **Reset all to defaults** at the top of the list.
+- Click any shortcut to open the live **Shortcut Recorder**, switch between **Press** and **Long press** (0.35 s hold, including standalone modifier keys like Right ⌥), see keys register in real time, **Clear** to unbind, or **Save & Reassign** on conflicts.
+- Click **Reset** on any changed row or **Reset all to defaults** at the top of the list.
 - Under **Number shortcuts**, choose whether `⌘1`–`⌘9` jump to **Chats** or **Tabs**.
 - To summon Poly's Command Menu from any macOS app, turn on **Settings › General › Search from anywhere with ⌥K**.
 

@@ -1,5 +1,6 @@
 // Shared JSON-line request dispatch, >1 MiB streaming, cancellation, and version cleanup used by both
 // `server/stdio.ts` (local Mac app pipe) and `server/remote-holder.ts` (persistent remote Unix socket host).
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -263,16 +264,24 @@ export async function writeReply(
   }
 }
 
+const PARTIAL_GRACE_MS = 10 * 60_000;
+
 /**
- * Removes the folders under `~/.poly/engine/` except the one this engine runs from, and under `~/.poly/node/` except the
- * one of the Node.js it runs on (`<node>/bin/node`), once this engine holds the machine's lock, so nothing runs from them.
- * Each only where this host runs from such a folder: never beside a checkout, nor on a Node.js of the machine's own.
+ * Removes old folders under `~/.poly/engine/`, `~/.poly/node/`, and `~/.poly/deps/` except the ones this engine runs
+ * from (`<engine>`, `<node>/bin/node`, and `<deps>/node_modules` when symlinked into `~/.poly/deps/`), once this engine
+ * holds the machine's lock. Each runs only where this host lives under that folder (never beside a checkout or on a
+ * system Node.js), and spares fresh `.partial*` directories from an in-flight concurrent install.
  */
 export function removeOtherVersions(): void {
-  const engine = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  let engine = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  try { engine = fs.realpathSync(engine); } catch {}
   let node: string;
   try { node = path.dirname(path.dirname(fs.realpathSync(process.execPath))); } catch { node = ''; }
-  for (const [folder, own] of [['engine', engine], ['node', node]]) {
+  let deps: string;
+  try { deps = path.dirname(fs.realpathSync(path.join(engine, 'node_modules'))); } catch { deps = ''; }
+  const now = Date.now();
+  for (const [folder, own] of [['engine', engine], ['node', node], ['deps', deps]]) {
+    if (!own) continue;
     let parent: string;
     let names: string[];
     try {
@@ -284,8 +293,30 @@ export function removeOtherVersions(): void {
     if (path.dirname(own) !== parent) continue;
     for (const name of names) {
       if (name === path.basename(own)) continue;
-      fs.promises.rm(path.join(parent, name), { recursive: true, force: true })
-        .catch(error => console.error(`An old version at ${path.join(parent, name)} could not be removed:`, (error as Error).message));
+      const target = path.join(parent, name);
+      if (name.includes('.partial')) {
+        if (!name.includes('.partial-rm-')) {
+          try {
+            if (now - fs.lstatSync(target).mtimeMs < PARTIAL_GRACE_MS) continue;
+          } catch { continue; }
+        }
+        fs.promises.rm(target, { recursive: true, force: true })
+          .catch(error => console.error(`An old version at ${target} could not be removed:`, (error as Error).message));
+        continue;
+      }
+      // Move out of the live path atomically before background removal so an interrupted holder exit can never
+      // leave a half-deleted `deps/`, `engine/`, or `node/` folder that a later probe mistakes for a valid install.
+      const doomed = path.join(parent, `${name}.partial-rm-${randomUUID().slice(0, 8)}`);
+      try {
+        fs.renameSync(target, doomed);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+          console.error(`An old version at ${target} could not be moved aside:`, (error as Error).message);
+        }
+        continue;
+      }
+      fs.promises.rm(doomed, { recursive: true, force: true })
+        .catch(error => console.error(`An old version at ${doomed} could not be removed:`, (error as Error).message));
     }
   }
 }

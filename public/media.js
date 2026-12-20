@@ -256,13 +256,13 @@ async function run(action) {
   return true;
 }
 
-export function perform(action, image) {
+export function perform(action, trigger) {
   switch (action) {
-    // The shortcut's press and release; the composer's Dictate button is a click, and starts or finishes ('toggle').
-    case 'dictation': return holding() ? press() : toggleDictation();
+    // The shortcut's press and release; a long-press binding already waited 350 ms so skip the extra TAP_MS discard window.
+    case 'dictation': return trigger === 'long-press' ? toggleDictation() : holding() ? press() : toggleDictation();
     case 'toggle': return toggleDictation();
     case 'finish':
-      if (holding()) return release();
+      if (trigger !== 'long-press' && holding()) return release();
       if (dictationStarting) finishWhenReady = true; return finishDictation?.() ?? false;
     default: throw new Error('Unknown media action.');
   }
@@ -277,6 +277,6 @@ export function mount() {
     // composer's own Esc can stop a turn.
     if (event.key === 'Escape' && !event.isComposing && finishDictation) { event.preventDefault(); event.stopImmediatePropagation(); finishDictation(); return; }
     const command = poly.commands.list().find(item => item.id === 'media.dictation');
-    if (shell.parseKey(command?.key).some(key => shell.matchesKey(key, event))) { event.preventDefault(); event.stopImmediatePropagation(); perform('dictation'); }
+    if (shell.parseKey(command?.key).some(key => !key.hold && shell.matchesKey(key, event))) { event.preventDefault(); event.stopImmediatePropagation(); perform('dictation'); }
   }, true);
 }

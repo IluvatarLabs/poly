@@ -50,7 +50,8 @@ function registerDictation() {
     poly.commands.register('media.dictation', { run: () => toast('On-device dictation is not available in this build or language.', { error: true }) });
     return;
   }
-  poly.commands.register('media.dictation', { title: 'Dictation', key: null, run: () => execute('dictation') });
+  poly.commands.register('media.dictation', { title: 'Dictation', key: null, run: trigger => execute('dictation', trigger) });
+  poly.commands.register('media.dictation.finish', { run: () => execute('finish', 'long-press') });
 }
 
 // Icon-only dictation button left of Send (microphone icon, switching to a filled square while recording), with its
@@ -177,11 +178,11 @@ export function mount() {
   }
   ready.catch(() => {});
   // The page's own shortcut, held: its release is heard here, so that it follows the press however soon the dictation
-  // module has loaded (both go through `execute`, in order).
+  // module has loaded (both go through `execute`, in order). Long-press (`hold:`) shortcuts release through `keys.js`.
   document.addEventListener('keyup', event => {
     if (!capabilities.dictation || poly.store.get('media-dictation-mode', 'toggle') !== 'hold') return;
     const command = poly.commands.list().find(item => item.id === 'media.dictation');
-    if (shell.parseKey(command?.key).some(key => key.code ? key.code === event.code : key.key === event.key)) execute('finish');
+    if (shell.parseKey(command?.key).some(key => !key.hold && (key.code ? key.code === event.code : key.key === event.key))) execute('finish');
   });
   poly.on('prefs', ({ key } = {}) => { if (key === 'media-microphone') refreshMicName(); });
   for (const event of ['route', 'chat', 'tabs', 'connection']) poly.on(event, () => queueMicrotask(sync));

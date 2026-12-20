@@ -720,12 +720,28 @@ function time(iso) {
 // the keyboard (`event.code`), so ⌥ and ⇧ do not change them. A command may name several keys, separated by `, `.
 const MOD_WORDS = { cmd: 'meta', command: 'meta', meta: 'meta', super: 'meta', ctrl: 'ctrl', control: 'ctrl', alt: 'alt', option: 'alt', opt: 'alt', shift: 'shift', mod: isMac ? 'meta' : 'ctrl' };
 const MOD_SYMBOLS = { '⌘': 'meta', '⌃': 'ctrl', '⌥': 'alt', '⇧': 'shift' };
+const MODIFIER_CODES = {
+  AltLeft: isMac ? 'Left ⌥' : 'Left Alt',
+  AltRight: isMac ? 'Right ⌥' : 'Right Alt',
+  MetaLeft: isMac ? 'Left ⌘' : 'Left Meta',
+  MetaRight: isMac ? 'Right ⌘' : 'Right Meta',
+  ControlLeft: isMac ? 'Left ⌃' : 'Left Ctrl',
+  ControlRight: isMac ? 'Right ⌃' : 'Right Ctrl',
+  ShiftLeft: isMac ? 'Left ⇧' : 'Left Shift',
+  ShiftRight: isMac ? 'Right ⇧' : 'Right Shift',
+};
 const CODES = { '`': 'Backquote', '[': 'BracketLeft', ']': 'BracketRight', '.': 'Period', ',': 'Comma', '/': 'Slash', '\\': 'Backslash', ';': 'Semicolon', "'": 'Quote', '-': 'Minus', '=': 'Equal' };
 const NAMED = { tab: 'Tab', enter: 'Enter', return: 'Enter', '↩': 'Enter', '⏎': 'Enter', esc: 'Escape', escape: 'Escape', '⎋': 'Escape', space: ' ', up: 'ArrowUp', down: 'ArrowDown', left: 'ArrowLeft', right: 'ArrowRight', '↑': 'ArrowUp', '↓': 'ArrowDown', '←': 'ArrowLeft', '→': 'ArrowRight', arrowup: 'ArrowUp', arrowdown: 'ArrowDown', arrowleft: 'ArrowLeft', arrowright: 'ArrowRight', backspace: 'Backspace', delete: 'Backspace', '⌫': 'Backspace' };
 const NAMED_LABEL = { Tab: 'Tab', Enter: '⏎', Escape: 'Esc', ' ': 'Space', ArrowUp: '↑', ArrowDown: '↓', ArrowLeft: '←', ArrowRight: '→', Backspace: '⌫' };
 function parseOne(spec) {
   const mods = { meta: false, ctrl: false, alt: false, shift: false };
   let rest = spec.trim();
+  let hold = false;
+  if (/^hold:/i.test(rest)) { hold = true; rest = rest.slice(5).trim(); }
+  if (!rest) return null;
+  if (hold && Object.hasOwn(MODIFIER_CODES, rest)) {
+    return { ...mods, hold: true, modifierOnly: true, code: rest, label: MODIFIER_CODES[rest] };
+  }
   while (rest.length > 1 && MOD_SYMBOLS[rest[0]]) { mods[MOD_SYMBOLS[rest[0]]] = true; rest = rest.slice(1); }
   const parts = rest === '+' ? ['+'] : rest.split('+').filter(Boolean);
   if (rest.length > 1 && rest.endsWith('++')) parts.push('+');
@@ -738,12 +754,12 @@ function parseOne(spec) {
   // Off a Mac, ⌘ is Ctrl, as today's page reads it (`public/app.js:17` on `main`).
   if (!isMac && mods.meta) { mods.meta = false; mods.ctrl = true; }
   const lower = last.toLowerCase();
-  if (/^[a-z]$/.test(lower)) return { ...mods, code: `Key${lower.toUpperCase()}`, label: last.toUpperCase() };
-  if (/^[0-9]$/.test(last)) return { ...mods, code: `Digit${last}`, label: last };
-  if (CODES[last]) return { ...mods, code: CODES[last], label: last };
+  if (/^[a-z]$/.test(lower)) return { ...mods, hold, code: `Key${lower.toUpperCase()}`, label: last.toUpperCase() };
+  if (/^[0-9]$/.test(last)) return { ...mods, hold, code: `Digit${last}`, label: last };
+  if (CODES[last]) return { ...mods, hold, code: CODES[last], label: last };
   const named = NAMED[lower] || NAMED[last];
-  if (named) return { ...mods, key: named, label: NAMED_LABEL[named] };
-  return last ? { ...mods, key: last, label: last } : null;
+  if (named) return { ...mods, hold, key: named, label: NAMED_LABEL[named] };
+  return last ? { ...mods, hold, key: last, label: last } : null;
 }
 // Every key a spec names: `⌘K, ⇧⌘P` is two.
 function parseKey(spec) {
@@ -752,6 +768,14 @@ function parseKey(spec) {
 }
 function matchesKey(parsedKey, event) {
   if (!parsedKey) return false;
+  if (parsedKey.modifierOnly) {
+    if (event.code !== parsedKey.code) return false;
+    const isMeta = parsedKey.code.startsWith('Meta');
+    const isCtrl = parsedKey.code.startsWith('Control');
+    const isAlt = parsedKey.code.startsWith('Alt');
+    const isShift = parsedKey.code.startsWith('Shift');
+    return (isMeta || !event.metaKey) && (isCtrl || !event.ctrlKey) && (isAlt || !event.altKey) && (isShift || !event.shiftKey);
+  }
   if (event.metaKey !== parsedKey.meta || event.ctrlKey !== parsedKey.ctrl || event.altKey !== parsedKey.alt || event.shiftKey !== parsedKey.shift) return false;
   return parsedKey.code ? event.code === parsedKey.code : event.key === parsedKey.key;
 }
@@ -772,8 +796,10 @@ const unmodified = event => !event.metaKey && !event.altKey && !event.ctrlKey &&
 function keyLabel(spec) {
   const [first] = parseKey(spec);
   if (!first) return '';
-  if (!isMac) return [first.ctrl && 'Ctrl', first.alt && 'Alt', first.shift && 'Shift', first.label].filter(Boolean).join('+');
-  return `${first.ctrl ? '⌃' : ''}${first.alt ? '⌥' : ''}${first.shift ? '⇧' : ''}${first.meta ? '⌘' : ''}${first.label}`;
+  const prefix = first.hold ? 'Hold ' : '';
+  if (first.modifierOnly) return `${prefix}${first.label}`;
+  if (!isMac) return `${prefix}${[first.ctrl && 'Ctrl', first.alt && 'Alt', first.shift && 'Shift', first.label].filter(Boolean).join('+')}`;
+  return `${prefix}${first.ctrl ? '⌃' : ''}${first.alt ? '⌥' : ''}${first.shift ? '⇧' : ''}${first.meta ? '⌘' : ''}${first.label}`;
 }
 
 // ---- Commands ---------------------------------------------------------------------------------------------------------
@@ -4725,9 +4751,11 @@ Object.assign(commands, {
     return Object.entries(keyOverrides).some(([id, spec]) => registry.has(id) && parseKey(spec).some(key => matchesKey(key, event)));
   },
   // The id of the command that holds the key `spec` now, or null ("Already used by {command}").
+  // A press binding and a long-press binding on the same non-modifier key chord still collide on keydown.
   holder(spec) {
     const wanted = parseKey(spec);
-    const same = (p, q) => p.meta === q.meta && p.ctrl === q.ctrl && p.alt === q.alt && p.shift === q.shift
+    const same = (p, q) => Boolean(p.modifierOnly) === Boolean(q.modifierOnly)
+      && p.meta === q.meta && p.ctrl === q.ctrl && p.alt === q.alt && p.shift === q.shift
       && (p.code || q.code ? p.code === q.code : p.key === q.key);
     for (const command of registry.values()) {
       if (parseKey(keyOf(command)).some(held => wanted.some(key => same(held, key)))) return command.id;

@@ -593,6 +593,8 @@ export function showKeys() {
   const rows = poly.commands.list().filter(command => command.title && command.key)
     .sort((a, b) => a.title.localeCompare(b.title)).map(command => [command.title, labels(command.key)]);
   const list = el('dl', { class: 'keys-list' }, ...[...rows, ...FIXED].flatMap(([name, key]) => [el('dt', null, name), el('dd', null, key)]));
-  return shell.dialog({ title: 'Keyboard shortcuts', className: 'dialog-wide', body: el('div', { class: 'dialog-scroll' }, list), submit: 'Done', cancel: null });
+  let finish = null;
+  const customize = el('button', { type: 'button', class: 'btn', onclick: () => { finish?.(); poly.settings.open('keys'); } }, 'Customize…');
+  return shell.dialog({ title: 'Keyboard shortcuts', className: 'dialog-wide', body: el('div', { class: 'dialog-scroll' }, list), extra: customize, submit: 'Done', cancel: null, onOpen: (_node, close) => { finish = close; } });
 }
 

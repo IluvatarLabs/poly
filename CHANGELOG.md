@@ -5,8 +5,14 @@ Poly follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-## [0.3.11] - 2026-12-20
+## [0.3.12] - 2026-12-20
 
+- **Keyboard Shortcuts** is now its own Settings tab, separate from **Appearance**.
+- Shortcuts are grouped into categories (Chats, Composer & Dictation, Tabs & Panes, Navigation & Panels, Files & Editor, Terminal, Projects, and App & Workspace).
+- Clicking a shortcut opens a live **Shortcut Recorder** dialog that highlights keys as you press them, lets you clear or reassign conflicts, and suspends Mac menu shortcuts during recording.
+- Bind **Long press** shortcuts (0.35 s hold), including standalone modifier keys like Right ⌥.
+
+## [0.3.11] - 2026-12-20
 - Remote Access now binds to this Mac and Tailscale only; plain-HTTP Wi-Fi access is removed.
 - Turning Remote Access off is instant, and quitting Poly removes its Tailscale route.
 - Revoking a paired device immediately stops its active transfers, and stalled remote connections are dropped before they use up memory.

@@ -10,7 +10,8 @@ Open Settings anytime with `⌘,` (**Poly › Settings…**). Use the search fie
 | **AI Capabilities** | **Providers** | Unified overview of connected providers across Claude Code, Codex, OpenCode, Kilo, and Pi, with saved key management and one-click setup |
 | **Set Up** | **General** | Send shortcut, follow-up behavior, side chat placement, **Split opens**, plain text composer, file openers & auto save, storage inspection, dictation, scheduled tasks, Computer & Browser Use, optional local session-trace viewer (SITREP), Mac app preferences & updates |
 | **Set Up** | **Extensions** | **MCP servers**, **Plugins**, **Customize** (skills, commands, sub-agents, hooks, instructions), and **Prompts** |
-| **Interface** | **Appearance & Keys** | 88 light/dark themes, contrast & custom colors, **Mark agents by** (*Logo* or *Color*), chat width, Sidebar (Pinned style/grouping/order, tags, worktree line), status bar items, fonts, notifications, and keyboard shortcuts |
+| **Interface** | **Appearance** | 88 light/dark themes, contrast & custom colors, **Mark agents by** (*Logo* or *Color*), chat style & width, Sidebar (Pinned style/grouping/order, tags, worktree line), status bar items, fonts, CSS snippets, and notifications |
+| **Interface** | **Keyboard Shortcuts** | Categorized shortcut list, search by name or keys, live Shortcut Recorder with **Press** and **Long press** (hold) triggers, conflict reassignment, and per-command or global reset |
 | **Workflows** | **Git & Worktrees** | `/review` delivery, PR draft/merge defaults, diff settings, branch prefix, worktree root, auto-cleanup, and managed worktrees |
 | **Workflows** | **Terminal** | Default shell, terminal placement, font, cursor, scrollback, Option as Meta, Copy on select, and OSC 52 clipboard |
 | **Remote Hosts** | **SSH hosts** | Add, import, connect, disconnect, color-tag, and troubleshoot remote SSH machines |

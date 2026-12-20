@@ -61,13 +61,41 @@
 /* The menu of a mode's themes, longer than the window, scrolls within it, as the Codex app's theme list does. */
 .menu:has(.theme-glyph) { max-height: calc(100vh - 16px); overflow-y: auto; }
 
-/* Keyboard shortcuts: page search, Reset all, each command's key, and the key currently being recorded. */
+/* Keyboard shortcuts: dedicated tab, category lists, keycap pills, and live Shortcut Recorder modal. */
 .settings-page .settings-keys-bar { display: flex; align-items: center; gap: var(--space-2); margin-bottom: var(--space-4); }
 .settings-page .settings-keys-bar .input { flex: 1; min-width: 0; }
 .settings-page .filtered { display: none !important; }
-.settings-page .settings-key { min-width: 64px; height: var(--control); padding: 0 var(--space-2); border: 1px solid var(--border-strong); border-radius: var(--radius); background: var(--input-bg); color: var(--fg); font-size: var(--text-sm); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.settings-page .settings-key.capturing { border-color: var(--focus); color: var(--fg-muted); }
-.settings-page .settings-key.fixed { display: inline-flex; align-items: center; border-color: transparent; background: transparent; color: var(--fg-muted); font-family: var(--font); }
+.settings-page .settings-key { display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-width: 64px; height: var(--control); padding: 0 var(--space-1); border: 1px solid transparent; border-radius: var(--radius); background: transparent; color: var(--fg); font-size: var(--text-sm); font-variant-numeric: tabular-nums; white-space: nowrap; cursor: pointer; }
+.settings-page .settings-key:hover, .settings-page .settings-key:focus-visible { border-color: var(--border-strong); background: var(--hover); }
+.settings-page .settings-key.is-empty { padding: 0 var(--space-2); border: 1px dashed var(--border-strong); background: var(--input-bg); color: var(--fg-muted); }
+.settings-page .settings-key.is-empty:hover { border-color: var(--focus); background: var(--hover); color: var(--fg); }
+.settings-page .settings-key.fixed { display: inline-flex; align-items: center; border-color: transparent; background: transparent; color: var(--fg-muted); font-family: var(--font); cursor: default; }
+.settings-page .settings-key.fixed:hover { border-color: transparent; background: transparent; }
+
+.shortcut-caps { display: inline-flex; align-items: center; flex-wrap: wrap; justify-content: center; gap: 4px; }
+.shortcut-cap { display: inline-flex; align-items: center; justify-content: center; min-width: 24px; height: 24px; padding: 0 7px; border: 1px solid var(--border-strong); border-radius: 5px; background: var(--surface-raised); color: var(--fg-strong); font-family: var(--font); font-size: var(--text-xs); font-weight: var(--weight-medium); line-height: 1; }
+.shortcut-cap.live { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, var(--surface-raised)); color: var(--fg-strong); }
+.shortcut-hold-badge { display: inline-flex; align-items: center; height: 24px; padding: 0 7px; border-radius: 5px; background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); font-size: var(--text-xs); font-weight: var(--weight-bold); line-height: 1; }
+.shortcut-hold-badge.live { background: color-mix(in srgb, var(--accent) 24%, transparent); }
+.shortcut-sep, .shortcut-plus { color: var(--fg-muted); font-size: var(--text-sm); }
+.shortcut-none { color: var(--fg-muted); font-size: var(--text-sm); }
+
+.shortcut-recorder-dialog .shortcut-mode { display: grid; grid-template-columns: 1fr 1fr; width: 100%; margin-bottom: var(--space-3); }
+.shortcut-recorder-dialog .shortcut-mode button { justify-content: center; }
+.shortcut-stage { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--space-2); min-height: 108px; padding: var(--space-4); border: 1.5px dashed var(--border-strong); border-radius: var(--radius-card); background: var(--surface-raised); text-align: center; outline: none; transition: border-color 120ms ease, background-color 120ms ease; }
+.shortcut-stage:focus, .shortcut-stage.has-live { border-style: solid; border-color: var(--focus); background: color-mix(in srgb, var(--focus) 5%, var(--surface-raised)); }
+.shortcut-stage.has-draft { border-style: solid; border-color: var(--accent); }
+.shortcut-stage-caps { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 6px; min-height: 34px; }
+.shortcut-stage .shortcut-cap { min-width: 30px; height: 30px; padding: 0 10px; border-radius: 6px; font-size: var(--text-base); }
+.shortcut-stage .shortcut-hold-badge { height: 30px; padding: 0 10px; border-radius: 6px; font-size: var(--text-sm); }
+.shortcut-placeholder { color: var(--fg-muted); font-size: var(--text-base); }
+.shortcut-stage-hint { margin: 0; font-size: var(--text-sm); }
+.shortcut-stage-status { min-height: 20px; margin: var(--space-2) 0 0; font-size: var(--text-sm); color: var(--fg-muted); }
+.shortcut-stage-status.ok { color: var(--success); }
+.shortcut-stage-status.warn { color: var(--warning, var(--accent)); }
+.shortcut-stage-status.error { color: var(--danger); }
+.shortcut-current { display: flex; align-items: center; gap: var(--space-2); margin: var(--space-2) 0 0; }
+.shortcut-recorder-actions { display: inline-flex; align-items: center; gap: var(--space-2); }
 
 /* Connections: the host after the name, and Details in mono, selectable. */
 .settings-page .settings-host { margin-left: var(--space-2); color: var(--fg-muted); font-weight: var(--weight); }

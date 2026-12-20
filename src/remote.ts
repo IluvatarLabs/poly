@@ -9,15 +9,17 @@
 // On the machine Poly runs its own engine, `server/remote-holder.ts --remote <connection id>`, reached through a thin
 // `server/remote-bridge.ts` on `ssh`'s input and output, both from `~/.poly/engine/<version>/`
 // (the version is the first 12 hex of the SHA-256 of `package.json`, `package-lock.json`, `src/` and `server/`;
-// installed by `scp` and `npm ci --omit=dev --omit=optional --no-audit --no-fund` through the login shell), with Poly's
-// own Node.js, `~/.poly/node/node-v26.7.0-<build>/` (downloaded there from nodejs.org with `curl` or `wget`, checked
-// against its pinned SHA-256, unpacked with `tar`; the machine's own Node.js, if any, is never used), started as
+// installed by `scp`, with `node_modules` symlinked to `~/.poly/deps/<node>-<depsHash>/node_modules` cached by Node
+// build + `package.json`/`package-lock.json` hash so code-only updates skip `npm ci`), with Poly's own Node.js,
+// `~/.poly/node/node-v26.7.0-<build>/` (downloaded there from nodejs.org with `curl` or `wget`, checked against its
+// pinned SHA-256, unpacked with `tar`; the machine's own Node.js, if any, is never used), started as
 // `ssh … -- {host} 'exec "$SHELL" -lc "exec ~/.poly/node/<node>/bin/node
 // ~/.poly/engine/<version>/server/remote-bridge.ts --remote <id> --version <version>"'`. Poly's Node.js is named by its
 // path and put on no `PATH` the engine hands on: the login shell's environment reaches the user's CLIs as in a terminal.
-// Only the install's `npm ci` runs with it first on `PATH`, so that `node-pty` is built for the Node.js that loads it,
-// against its own headers (`npm_config_nodedir`, which node-gyp reads, `lib/node-gyp.js:124-157`,
-// `lib/configure.js:56-59`), with npm's cache in the engine's folder: nothing is written outside `~/.poly/` there.
+// Only a cold dependency install runs `npm ci` with it first on `PATH`, so that `node-pty` is built for the Node.js
+// that loads it, against its own headers (`npm_config_nodedir`, which node-gyp reads, `lib/node-gyp.js:124-157`,
+// `lib/configure.js:56-59`), with npm's temporary cache inside the partial deps folder and removed once installed:
+// nothing is written outside `~/.poly/` there.
 // Its wire protocol matches the app's stdio pipe: a request goes as one line and its answer comes back as one; its
 // events come as `{"event", "data"}` lines; a line that is not JSON goes to the log; its stderr goes to this engine's
 // log with "[{name}]" before each line. This engine writes `{}` to it every 5 s, and the bridge ends 60 s after the
@@ -94,6 +96,8 @@ const NODE_SHA256: Record<string, string> = {
 };
 /** The folder of a build's Node.js under `~/.poly/node/`: the archive's own top folder, its version and build. */
 const nodeName = (build: string) => `node-v${NODE_VERSION}-${build}`;
+/** The folder of cached `node_modules` under `~/.poly/deps/`: Node build (ABI/arch for `node-pty`) + lockfile hash. */
+const depsName = (build: string, hash: string) => `${nodeName(build)}-${hash}`;
 /** The build for what `uname -sm` printed, read as Orca reads it (`ssh-remote-platform.ts:9-38`); null if none. */
 function nodeBuild(uname: string | null): string | null {
   const [system = '', processor = ''] = (uname ?? '').toLowerCase().split(/\s+/);
@@ -201,6 +205,28 @@ function engineVersion(): string {
     hash.update(data);
   }
   return hash.digest('hex').slice(0, 12);
+}
+
+/** The first 12 hex of the SHA-256 of the production dependency graph (`package.json` + `package-lock.json`, ignoring
+ *  Poly's own `"version"` bumps and `devDependencies`), keying `~/.poly/deps/` across code-only and release updates. */
+function depsVersion(): string {
+  const rawPkg = fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8');
+  const rawLock = fs.readFileSync(path.join(ROOT, 'package-lock.json'), 'utf8');
+  const pkg = JSON.parse(rawPkg) as Record<string, unknown>;
+  const lock = JSON.parse(rawLock) as { lockfileVersion?: unknown; packages?: Record<string, Record<string, unknown>> };
+  if (!lock.packages || typeof lock.packages !== 'object') {
+    return createHash('sha256').update(rawPkg).update('\0').update(rawLock).digest('hex').slice(0, 12);
+  }
+  const prodPackages = Object.entries(lock.packages)
+    .filter(([key, entry]) => key !== '' && !entry.dev && !entry.devOptional)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return createHash('sha256').update(JSON.stringify({
+    dependencies: pkg.dependencies ?? null,
+    bundledDependencies: pkg.bundledDependencies ?? null,
+    overrides: pkg.overrides ?? null,
+    lockfileVersion: lock.lockfileVersion ?? null,
+    packages: prodPackages,
+  })).digest('hex').slice(0, 12);
 }
 
 /**
@@ -312,6 +338,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
   let mailboxHandler: ((connectionId: string, request: RemoteMailboxRequest) => Promise<unknown>) | null = null;
   let fields: SettingsPatch | null = null;
   let version: string | null = null;
+  let depsHash: string | null = null;
   let closed = false;
   let pingSeq = 0;
 
@@ -607,12 +634,15 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
       // Taken at the first connect, which for a connection kept on is the engine's start: so no Mac with no connection
       // reads its files for it, and the files copied are the ones the version names.
       version ??= engineVersion();
+      depsHash ??= depsVersion();
       const folder = `~/.poly/engine/${version}`;
       // One round trip: the home, the system and processor, which of Poly's Node.js builds and whether this engine
-      // are there, and which download tool. The machine's own `node` is not asked about: it is never used.
+      // (with an intact `node_modules` directory or symlink target) are there, and which download tool. The machine's
+      // own `node` is not asked about: it is never used.
       const nodes = Object.keys(NODE_SHA256).map(build => `test -d ~/.poly/node/${nodeName(build)} && echo "POLY-NODE ${build}"`);
       const check = await run(m, ssh, [...SSH_OPTIONS, '--', host, login([
-        'echo "POLY-HOME $HOME"', 'echo POLY-SYSTEM', 'uname -sm', ...nodes, `test -d ${folder} && echo POLY-INSTALLED`,
+        'echo "POLY-HOME $HOME"', 'echo POLY-SYSTEM', 'uname -sm', ...nodes,
+        `test -f ${folder}/server/remote-bridge.ts && test -d ${folder}/node_modules && echo POLY-INSTALLED`,
         'command -v curl >/dev/null && echo POLY-CURL', 'command -v wget >/dev/null && echo POLY-WGET', 'echo POLY-DONE',
       ].join('; '))], { time: CHECK_TIME });
       if (stale()) return;
@@ -646,23 +676,71 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
         if (download.code !== 0) return set(m, 'install-failed', null, tail(download.all));
       }
       if (!installed) {
-        const partial = `${folder}.partial`;
-        const prepare = await run(m, ssh, [...SSH_OPTIONS, '--', host, login(`rm -rf ${partial} && mkdir -p ${partial}`)]);
+        const partialTag = randomUUID().slice(0, 8);
+        const partialName = `${version}.partial-${partialTag}`;
+        const partial = `$HOME/.poly/engine/${partialName}`;
+        const engineDir = `$HOME/.poly/engine/${version}`;
+        const deps = depsName(build, depsHash);
+        const depsPartialName = `${deps}.partial-${partialTag}`;
+        const depsPartial = `$HOME/.poly/deps/${depsPartialName}`;
+        const depsDir = `$HOME/.poly/deps/${deps}`;
+        const prepare = await run(m, ssh, [...SSH_OPTIONS, '--', host, login(`rm -rf "${partial}" && mkdir -p "${partial}"`)]);
         if (stale()) return;
         if (prepare.code === 255) return unreached(m, prepare);
         if (prepare.code !== 0) return set(m, 'install-failed', null, tail(prepare.all));
         const scp = findCommand('scp');
         if (!scp) return set(m, 'install-failed', null, 'scp is not on the login shell’s PATH.');
-        const copy = await run(m, scp, ['-r', ...OPTIONS, '--', ...SOURCES, scpTarget(host, home, `.poly/engine/${version}.partial/`)], { cwd: ROOT });
+        const copy = await run(m, scp, ['-r', ...OPTIONS, '--', ...SOURCES, scpTarget(host, home, `.poly/engine/${partialName}/`)], { cwd: ROOT });
         if (stale()) return;
         if (copy.code !== 0) return set(m, 'install-failed', null, tail(copy.all));
-        // Poly's Node.js leads `PATH` here and nowhere else, with its own npm named by path, so that npm
-        // and node-gyp build `node-pty` for the Node.js that loads it, against its own headers (`npm_config_nodedir`);
-        // npm's cache is the engine's folder's own, so nothing is written outside `~/.poly/`.
+        // Dependencies live in `~/.poly/deps/<node>-<depsHash>/node_modules` and are symlinked into each engine version
+        // so code-only updates skip `npm ci`. On a cold deps miss, Poly's Node.js leads `PATH` here and nowhere else,
+        // with its own npm named by path, so `node-pty` builds for the Node.js that loads it against its own headers
+        // (`npm_config_nodedir`); npm's temp cache stays inside the partial deps folder and is deleted once installed.
         const own = `$HOME/.poly/node/${name}`;
-        const install = await run(m, ssh, [...SSH_OPTIONS, '--', host, login(
-          `cd ${partial} && PATH="${own}/bin:$PATH" npm_config_nodedir="${own}" npm_config_cache="$HOME/.poly/engine/${version}.partial/.npm" "${own}/bin/npm" ci --omit=dev --omit=optional --no-audit --no-fund && cd .. && mv ${version}.partial ${version}`,
-        )]);
+        const installScript = [
+          'set -e',
+          `if [ ! -d "${depsDir}/node_modules" ]; then`,
+          `  rm -rf "${depsPartial}" && mkdir -p "${depsPartial}"`,
+          `  cp "${partial}/package.json" "${partial}/package-lock.json" "${depsPartial}/"`,
+          `  if ! (cd "${depsPartial}" && PATH="${own}/bin:$PATH" npm_config_nodedir="${own}" npm_config_cache="${depsPartial}/.npm" "${own}/bin/npm" ci --omit=dev --omit=optional --no-audit --no-fund); then`,
+          `    rm -rf "${depsPartial}" "${partial}"; exit 1`,
+          '  fi',
+          `  rm -rf "${depsPartial}/.npm"`,
+          `  if [ ! -d "${depsDir}/node_modules" ]; then`,
+          `    mv "${depsPartial}" "${depsDir}" 2>/dev/null || true`,
+          `    if [ ! -d "${depsDir}/node_modules" ]; then`,
+          `      if [ -d "${depsDir}/${depsPartialName}/node_modules" ]; then`,
+          `        mv "${depsDir}/${depsPartialName}" "${depsPartial}"`,
+          '      fi',
+          `      if [ ! -d "${depsDir}/node_modules" ] && { [ -e "${depsDir}" ] || [ -L "${depsDir}" ]; }; then`,
+          `        mv "${depsDir}" "${depsDir}.partial-broken-${partialTag}" 2>/dev/null || rm -rf "${depsDir}"`,
+          `        rm -rf "${depsDir}.partial-broken-${partialTag}"`,
+          '      fi',
+          `      mv "${depsPartial}" "${depsDir}" || test -d "${depsDir}/node_modules"`,
+          '    fi',
+          '  fi',
+          `  rm -rf "${depsDir}/${depsPartialName}" "${depsPartial}"`,
+          `  test -d "${depsDir}/node_modules"`,
+          'fi',
+          `ln -s "../../deps/${deps}/node_modules" "${partial}/node_modules"`,
+          `if [ ! -f "${engineDir}/server/remote-bridge.ts" ] || [ ! -d "${engineDir}/node_modules" ]; then`,
+          `  mv "${partial}" "${engineDir}" 2>/dev/null || true`,
+          `  if [ ! -f "${engineDir}/server/remote-bridge.ts" ] || [ ! -d "${engineDir}/node_modules" ]; then`,
+          `    if [ -f "${engineDir}/${partialName}/server/remote-bridge.ts" ]; then`,
+          `      mv "${engineDir}/${partialName}" "${partial}"`,
+          '    fi',
+          `    if { [ ! -f "${engineDir}/server/remote-bridge.ts" ] || [ ! -d "${engineDir}/node_modules" ]; } && { [ -e "${engineDir}" ] || [ -L "${engineDir}" ]; }; then`,
+          `      mv "${engineDir}" "${engineDir}.partial-broken-${partialTag}" 2>/dev/null || rm -rf "${engineDir}"`,
+          `      rm -rf "${engineDir}.partial-broken-${partialTag}"`,
+          '    fi',
+          `    mv "${partial}" "${engineDir}" || { test -f "${engineDir}/server/remote-bridge.ts" && test -d "${engineDir}/node_modules"; }`,
+          '  fi',
+          'fi',
+          `rm -rf "${engineDir}/${partialName}" "${partial}"`,
+          `test -f "${engineDir}/server/remote-bridge.ts" && test -d "${engineDir}/node_modules"`,
+        ].join('\n');
+        const install = await run(m, ssh, [...SSH_OPTIONS, '--', host, login(installScript)]);
         if (stale()) return;
         if (install.code === 255 && !install.out) return unreached(m, install);
         if (install.code !== 0) return set(m, 'install-failed', null, tail(install.all));

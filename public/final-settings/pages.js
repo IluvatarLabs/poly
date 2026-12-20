@@ -1,5 +1,6 @@
 // Settings pages, loaded lazily on first use: 8 pages with aliases preserving legacy deep links.
 import { poly, shell } from '../core.js';
+import { setMenuKeysCapturing, sendMenuKeys } from '../keys.js';
 import { THEMES, resolveTheme, button, prefer, mac, macNative, splitChoices, splitOpens } from '../settings.js';
 import { mediaCapabilities, mediaList, chooseMicrophone } from '../final-media/controls.js';
 import { SOUNDS, test as testNotification, notificationRefusal } from '../notify.js';
@@ -15,13 +16,14 @@ import { GATEWAY_ROWS, byMaker, byProviderRank, modelMaker, optionName, provider
 import { createRemoteAccess } from './remote-access.js';
 
 const { el, icon } = poly.ui;
-// 9 settings pages grouped by area, with ALIASES preserving retired/merged page IDs.
+// 10 settings pages grouped by area, with ALIASES preserving retired/merged page IDs.
 const PAGES = [
   ['agents', 'Agents', 'AI Capabilities'],
   ['providers', 'Providers', 'AI Capabilities'],
   ['general', 'General', 'Set Up'],
   ['extensions', 'Extensions', 'Set Up'],
-  ['appearance', 'Appearance & Keys', 'Interface'],
+  ['appearance', 'Appearance', 'Interface'],
+  ['keys', 'Keyboard Shortcuts', 'Interface'],
   ['git', 'Git & Worktrees', 'Workflows'],
   ['terminal', 'Terminal', 'Workflows'],
   ['connections', 'SSH hosts', 'Remote Hosts'],
@@ -36,7 +38,9 @@ const ALIASES = {
   prompts: 'extensions',
   skills: 'extensions',
   notifications: 'appearance',
-  keys: 'appearance',
+  shortcuts: 'keys',
+  'keyboard-shortcuts': 'keys',
+  keybindings: 'keys',
   sidebar: 'appearance',
   browser: 'general',
   archived: 'general',
@@ -57,14 +61,52 @@ const EXTENSION_TABS = [
 let extensionsTab = 'mcp';
 let customizeSubTab = 'skills';
 const pageTitle = name => PAGES.find(([key]) => key === name)?.[1] || 'General';
-// Group assignments for Keyboard shortcuts. Fixed shortcuts and untitled commands are omitted; uncategorized titled
-// commands default to App.
-const GROUPS = {
-  Chat: ['chat.prev', 'chat.next', 'chat.needs-you', 'chat.rename', 'chat.pin', 'chat.archive', 'chat.stop'],
-  Composer: ['composer.focus', 'model.pick', 'file.goto-line'],
+// Category assignments for Keyboard Shortcuts: explicit overrides plus prefix rules so every command lands in a clear,
+// scannable category rather than a single catch-all list. Fixed shortcuts and untitled commands are omitted.
+const KEY_GROUP_ORDER = [
+  'Chats',
+  'Composer & Dictation',
+  'Tabs & Panes',
+  'Navigation & Panels',
+  'Files & Editor',
+  'Terminal',
+  'Projects',
+  'App & Workspace',
+];
+const KEY_GROUPS_EXACT = {
+  'view.bottom': 'Terminal',
+  'view.chat-tabs': 'Tabs & Panes',
+  'unreads.clear': 'Chats',
+  'tags.edit': 'Chats',
+  focusMainChat: 'Chats',
+  focusSideChat: 'Chats',
+  openSideChat: 'Chats',
+  copyConversationMarkdown: 'Chats',
+  copyConversationTranscript: 'Chats',
+  downloadConversationMarkdown: 'Chats',
+  downloadConversationTranscript: 'Chats',
+  copyLastCodeBlock: 'Chats',
+  'chat.width-standard': 'Navigation & Panels',
+  'chat.width-wide': 'Navigation & Panels',
+  'chat.width-full': 'Navigation & Panels',
+  'chat.width-cycle': 'Navigation & Panels',
+  'chat.style-bubbles': 'Navigation & Panels',
+  'chat.style-plain': 'Navigation & Panels',
+  'chat.style-terminal': 'Navigation & Panels',
+  'projects.open': 'Navigation & Panels',
 };
 const FIXED_COMMANDS = new Set(['tab.close', 'chat.find', 'chat.find-next', 'chat.find-prev', 'terminal.find', 'terminal.find-next', 'terminal.find-prev']);
-const groupOf = id => Object.keys(GROUPS).find(group => GROUPS[group].includes(id)) || 'App';
+function groupOf(id) {
+  if (KEY_GROUPS_EXACT[id]) return KEY_GROUPS_EXACT[id];
+  if (id.startsWith('chat.')) return 'Chats';
+  if (id.startsWith('composer.') || id.startsWith('model.') || id.startsWith('media.')) return 'Composer & Dictation';
+  if (id.startsWith('tab.') || id.startsWith('doc.')) return 'Tabs & Panes';
+  if (id.startsWith('view.') || id.startsWith('nav.') || id.startsWith('sidebar.')) return 'Navigation & Panels';
+  if (id.startsWith('file.') || id.startsWith('files.')) return 'Files & Editor';
+  if (id.startsWith('terminal.')) return 'Terminal';
+  if (id.startsWith('project.')) return 'Projects';
+  return 'App & Workspace';
+}
 // Reserved shortcuts that cannot be bound to user commands: system/app defaults plus ⌘1 through ⌘9 (`keys.js` `bind`).
 // ⌘= ⌘- ⌘0 are the commands Zoom In, Zoom Out and Actual Size (`workbench.js`); the window's zoom keeps the app's keys.
 const TAKEN = [['⌘W', 'Close'], ['⌘F', 'Find'], ['⌘G', 'Find Next'], ['⇧⌘G', 'Find Previous'],
@@ -2829,7 +2871,6 @@ function appearance() {
     { heading: 'Fonts', rows: rest.filter(row => row.section === 'fonts').concat([font, size]) },
     { heading: 'CSS snippets', className: 'settings-snippets-section', rows: [snippetsRow()] },
     ...notifSections.map(part => ({ ...part, heading: 'Notifications', className: 'settings-notifications-section' })),
-    { heading: 'Keyboard shortcuts', className: 'settings-keys-container', rows: [], note: page ? keysSectionBody() : null },
   ];
 }
 
@@ -2914,14 +2955,27 @@ function notifications() {
 }
 
 // ---- Keyboard shortcuts ----------------------------------------------------------------------------------------------
-// Every command with a title and a group, its key in force, a click to change it, and the keys that never change.
+// Separate Keyboard Shortcuts tab with logical categories, live keycap recorder dialog, clear/unbind, conflict
+// resolution, and Press vs. Long press (hold) trigger modes.
 const labels = spec => String(spec || '').split(/,\s+/).map(shell.keyLabel).filter(Boolean).join(', ');
 let keyFilter = '';
 let capturing = null;
 const editable = () => poly.commands.list().filter(command => command.title && !FIXED_COMMANDS.has(command.id));
-// A key pressed, in the notation commands register with (`⌥⇧⌘T`), or null for a modifier alone.
 const CODE_KEYS = { Backquote: '`', BracketLeft: '[', BracketRight: ']', Period: '.', Comma: ',', Slash: '/', Backslash: '\\', Semicolon: ';', Quote: "'", Minus: '-', Equal: '=' };
 const NAMED_KEYS = { Enter: 'Return', Tab: 'Tab', ' ': 'Space', ArrowUp: '↑', ArrowDown: '↓', ArrowLeft: '←', ArrowRight: '→', Backspace: '⌫' };
+const MODIFIER_CODE_LABELS = {
+  AltLeft: shell.isMac ? 'Left ⌥' : 'Left Alt',
+  AltRight: shell.isMac ? 'Right ⌥' : 'Right Alt',
+  MetaLeft: shell.isMac ? 'Left ⌘' : 'Left Meta',
+  MetaRight: shell.isMac ? 'Right ⌘' : 'Right Meta',
+  ControlLeft: shell.isMac ? 'Left ⌃' : 'Left Ctrl',
+  ControlRight: shell.isMac ? 'Right ⌃' : 'Right Ctrl',
+  ShiftLeft: shell.isMac ? 'Left ⇧' : 'Left Shift',
+  ShiftRight: shell.isMac ? 'Right ⇧' : 'Right Shift',
+};
+const MODIFIER_KEY_NAMES = new Set(['Meta', 'Control', 'Alt', 'Shift', 'CapsLock', 'Fn']);
+
+// A key pressed, in the notation commands register with (`⌥⇧⌘T`), or null for a modifier alone.
 function specOf(event) {
   let key = null;
   if (/^Key[A-Z]$/.test(event.code)) key = event.code.slice(3);
@@ -2935,8 +2989,36 @@ function specOf(event) {
 const sameKey = (a, b) => {
   const [x] = shell.parseKey(a);
   const [y] = shell.parseKey(b);
-  return Boolean(x && y && x.meta === y.meta && x.ctrl === y.ctrl && x.alt === y.alt && x.shift === y.shift && (x.code || x.key) === (y.code || y.key));
+  return Boolean(x && y && Boolean(x.modifierOnly) === Boolean(y.modifierOnly)
+    && x.meta === y.meta && x.ctrl === y.ctrl && x.alt === y.alt && x.shift === y.shift && (x.code || x.key) === (y.code || y.key));
 };
+const sameBinding = (a, b) => {
+  const [x] = shell.parseKey(a);
+  const [y] = shell.parseKey(b);
+  return Boolean(x && y && Boolean(x.hold) === Boolean(y.hold) && sameKey(a, b));
+};
+// Renders a shortcut spec (e.g. `⇧⌘K`, `hold:AltRight`, `hold:⌥Space`) as crisp individual <kbd> keycaps.
+function renderKeycaps(spec, { emptyText = 'Not set' } = {}) {
+  const wrap = el('span', { class: 'shortcut-caps' });
+  const parsedList = shell.parseKey(spec);
+  if (!parsedList.length) {
+    wrap.append(el('span', { class: 'shortcut-none' }, emptyText));
+    return wrap;
+  }
+  parsedList.forEach((parsed, idx) => {
+    if (idx > 0) wrap.append(el('span', { class: 'shortcut-sep' }, ','));
+    if (parsed.hold) wrap.append(el('span', { class: 'shortcut-hold-badge' }, 'Hold'));
+    if (parsed.modifierOnly) {
+      wrap.append(el('kbd', { class: 'shortcut-cap' }, parsed.label));
+      return;
+    }
+    const parts = shell.isMac
+      ? [parsed.ctrl && '⌃', parsed.alt && '⌥', parsed.shift && '⇧', parsed.meta && '⌘', parsed.label].filter(Boolean)
+      : [parsed.ctrl && 'Ctrl', parsed.alt && 'Alt', parsed.shift && 'Shift', parsed.label].filter(Boolean);
+    for (const part of parts) wrap.append(el('kbd', { class: 'shortcut-cap' }, part));
+  });
+  return wrap;
+}
 function terminalLocationRow() {
   return { id: 'terminal-location', title: 'Where terminals open', keywords: 'terminal bottom right location default',
     controls: () => select([['', 'Last placement'], ['down', 'Bottom'], ['right', 'Right']], poly.store.get('terminal-location', ''), value => prefer('terminal-location', value), 'Where terminals open') };
@@ -2951,74 +3033,261 @@ function terminalShellRow() {
       return host;
     } };
 }
-// While recording a shortcut, capture keydown on the window before `keys.js` or any other listener: `stopImmediatePropagation`
-// blocks page handlers and `preventDefault` prevents WebKit from forwarding the key to the Mac app menu bar. Plain Tab
-// and ⇧Tab still move focus. Returns a cleanup function.
-function recordKeys(onKey) {
-  const listen = event => {
+// While recording a shortcut, capture keydown on the window before `keys.js` or any other listener and suspend AppKit
+// menu bar equivalents so keys like ⌘N or ⌘B are never stolen by native menus. Plain Tab / ⇧Tab still move focus.
+function recordKeys(onKey, { onKeyUp = null, onBlur = null, allowModifiers = false, passButtons = false } = {}) {
+  setMenuKeysCapturing(true);
+  const listenDown = event => {
     if (event.key === 'Tab' && !event.metaKey && !event.ctrlKey && !event.altKey) return;
+    if (passButtons && document.activeElement?.matches?.('button') && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey && (event.key === 'Enter' || event.key === ' ')) return;
+    if (event.isComposing) return;
+    if (!allowModifiers && MODIFIER_KEY_NAMES.has(event.key)) return;
     event.preventDefault();
     event.stopImmediatePropagation();
-    if (event.isComposing || ['Meta', 'Control', 'Alt', 'Shift', 'CapsLock', 'Fn'].includes(event.key)) return;
     onKey(event);
   };
-  window.addEventListener('keydown', listen, true);
-  return () => window.removeEventListener('keydown', listen, true);
-}
-let stopCapture = null;
-function capture(command, keyButton) {
-  // One recording at a time: a click on another key ends the one under way.
-  stopCapture?.();
-  const line = rowOf(`key:${command.id}`);
-  capturing = command.id;
-  keyButton.textContent = 'Press the new key sequence';
-  keyButton.classList.add('capturing');
-  keyButton.setAttribute('aria-label', `Shortcut capture for ${command.title}`);
-  // WebKit, the Mac app's engine, gives a clicked button no focus (`HTMLFormControlElement::isMouseFocusable`): it is
-  // given here, so that the button says what it waits for and a click elsewhere, its blur, ends the recording.
-  keyButton.focus({ preventScroll: true });
-  const stopRecording = recordKeys(onKey);
-  // The capture ends: its listeners go and the key shows again; `end` also draws the page afresh.
-  const stop = () => {
-    if (stopCapture === stop) stopCapture = null;
-    capturing = null;
-    stopRecording();
-    keyButton.removeEventListener('blur', onBlur);
-    keyButton.classList.remove('capturing');
-    keyButton.textContent = labels(command.key) || 'none';
-    keyButton.setAttribute('aria-label', `Change shortcut for ${command.title}`);
+  const listenUp = event => {
+    if (!onKeyUp) return;
+    if (passButtons && document.activeElement?.matches?.('button') && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey && (event.key === 'Enter' || event.key === ' ')) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    onKeyUp(event);
   };
-  stopCapture = stop;
-  const end = () => { stop(); draw('appearance'); };
-  const onBlur = () => { if (capturing === command.id) end(); };
-  function onKey(event) {
-    if (event.key === 'Escape') { end(); return; }
-    const spec = specOf(event);
-    if (!spec) return;
-    if (!event.metaKey && !event.ctrlKey && !event.altKey && !/^F\d+$/.test(spec.replace(/^[⇧]+/, ''))) {
-      line?.showError('Use a key with ⌘, ⌃ or ⌥, or a function key');
-      return;
+  const listenBlur = () => onBlur?.();
+  window.addEventListener('keydown', listenDown, true);
+  if (onKeyUp) window.addEventListener('keyup', listenUp, true);
+  if (onBlur) window.addEventListener('blur', listenBlur);
+  return () => {
+    window.removeEventListener('keydown', listenDown, true);
+    if (onKeyUp) window.removeEventListener('keyup', listenUp, true);
+    if (onBlur) window.removeEventListener('blur', listenBlur);
+    setMenuKeysCapturing(false);
+    sendMenuKeys();
+  };
+}
+
+// Conventional modal Shortcut Recorder (VS Code / Raycast / macOS style): shows live pressed modifiers and registered
+// keycaps, supports Press vs. Long press (including standalone modifier keys like Right ⌥), live conflict preview,
+// Clear (unbind), Reset default, and explicit Save/Cancel.
+async function openShortcutRecorder(command) {
+  const initialSpec = command.key || '';
+  const initialParsed = shell.parseKey(initialSpec)[0] || null;
+  let mode = initialParsed?.hold ? 'hold' : 'press';
+  let draftSpec = null; // null = listening (not yet recorded a new key)
+  let heldMods = { ctrl: false, alt: false, shift: false, meta: false };
+  let loneModCode = null; // tracks a single modifier key held down in Long press mode
+  let loneModSpoiled = false;
+  let closeDialog = null;
+  let stopRecording = null;
+
+  const stage = el('div', { class: 'shortcut-stage', tabindex: '0', role: 'status', 'aria-live': 'polite' });
+  const stageCaps = el('div', { class: 'shortcut-stage-caps' });
+  const stageHint = el('p', { class: 'setting-hint shortcut-stage-hint' });
+  const statusLine = el('p', { class: 'shortcut-stage-status' });
+  stage.append(stageCaps, stageHint);
+
+  const pressBtn = el('button', { type: 'button', 'aria-pressed': String(mode === 'press') }, 'Press');
+  const holdBtn = el('button', { type: 'button', 'aria-pressed': String(mode === 'hold') }, 'Long press');
+  const modeSwitch = el('div', { class: 'segmented shortcut-mode', role: 'group', 'aria-label': 'Shortcut trigger mode' }, pressBtn, holdBtn);
+
+  const currentLine = el('p', { class: 'setting-hint shortcut-current' },
+    'Current: ', renderKeycaps(command.key, { emptyText: 'Not set' }));
+
+  let saveBtn = null;
+  const clearBtn = el('button', { type: 'button', class: 'btn' }, 'Clear');
+  const defaultChanged = (command.key || '') !== (command.defaultKey || '');
+  const resetBtn = defaultChanged ? el('button', { type: 'button', class: 'btn' }, 'Reset default') : null;
+
+  function validateDraft(spec) {
+    if (!spec) return { valid: false, error: '', conflict: null };
+    const [parsed] = shell.parseKey(spec);
+    if (!parsed) return { valid: false, error: 'Unsupported key', conflict: null };
+    if (!parsed.modifierOnly && !parsed.meta && !parsed.ctrl && !parsed.alt && !/^F\d+$/.test(parsed.key || '')) {
+      return { valid: false, error: mode === 'hold' ? 'Hold a modifier key (like Right ⌥), a key with ⌘/⌃/⌥, or a function key' : 'Use a key with ⌘, ⌃ or ⌥, or a function key', conflict: null };
     }
-    if (String(command.key || '').split(/,\s+/).some(own => sameKey(own, spec))) { end(); return; }
-    const fixed = TAKEN.find(([key]) => sameKey(key, spec));
-    if (fixed) { line?.showError(`Already used by ${fixed[1]}`); return; }
+    const fixed = !parsed.modifierOnly && TAKEN.find(([key]) => sameKey(key, spec));
+    if (fixed) return { valid: false, error: `Reserved by ${fixed[1]}`, conflict: null };
     const holder = poly.commands.holder(spec);
     if (holder && holder !== command.id) {
       const other = poly.commands.list().find(item => item.id === holder);
       const name = other?.title || holder;
-      if (FIXED_COMMANDS.has(holder) || !other?.title) { line?.showError(`Already used by ${name}`); return; }
-      // The question stays on the row, the capture over, until Reassign or Cancel.
-      stop();
-      line?.showError(`Already used by ${name}`,
-        ' ', button('Reassign', () => { poly.commands.setKey(holder, null); poly.commands.setKey(command.id, spec); end(); }),
-        ' ', button('Cancel', () => line?.showError('')));
+      if (FIXED_COMMANDS.has(holder) || !other?.title) return { valid: false, error: `Already used by ${name}`, conflict: null };
+      return { valid: true, error: '', conflict: { id: holder, name } };
+    }
+    return { valid: true, error: '', conflict: null };
+  }
+
+  function paint() {
+    pressBtn.setAttribute('aria-pressed', String(mode === 'press'));
+    holdBtn.setAttribute('aria-pressed', String(mode === 'hold'));
+    const activeModLabels = shell.isMac
+      ? [heldMods.ctrl && '⌃', heldMods.alt && '⌥', heldMods.shift && '⇧', heldMods.meta && '⌘'].filter(Boolean)
+      : [heldMods.ctrl && 'Ctrl', heldMods.alt && 'Alt', heldMods.shift && 'Shift', heldMods.meta && 'Meta'].filter(Boolean);
+
+    stage.classList.toggle('has-live', activeModLabels.length > 0 || Boolean(loneModCode));
+    stage.classList.toggle('has-draft', Boolean(draftSpec));
+
+    if (mode === 'hold' && loneModCode && !loneModSpoiled && MODIFIER_CODE_LABELS[loneModCode]) {
+      stageCaps.replaceChildren(
+        el('span', { class: 'shortcut-hold-badge live' }, 'Hold'),
+        el('kbd', { class: 'shortcut-cap live' }, MODIFIER_CODE_LABELS[loneModCode]),
+      );
+      stageHint.textContent = 'Release to register this long-press modifier, or press another key to combine';
+    } else if (activeModLabels.length > 0) {
+      stageCaps.replaceChildren(
+        ...(mode === 'hold' ? [el('span', { class: 'shortcut-hold-badge live' }, 'Hold')] : []),
+        ...activeModLabels.map(mod => el('kbd', { class: 'shortcut-cap live' }, mod)),
+        el('span', { class: 'shortcut-plus' }, '+ …'),
+      );
+      stageHint.textContent = 'Press a key to complete the shortcut';
+    } else if (draftSpec) {
+      stageCaps.replaceChildren(renderKeycaps(draftSpec));
+      stageHint.textContent = 'Press another shortcut to replace, or press Return to save';
+    } else {
+      stageCaps.replaceChildren(el('span', { class: 'shortcut-placeholder' }, mode === 'hold' ? 'Press a modifier key or shortcut…' : 'Press a key combination…'));
+      stageHint.textContent = mode === 'hold'
+        ? 'Triggers after holding for 0.35 s — works with Right ⌥, Left ⌥, ⌃, ⌥Space, ⌘+key, or F1–F12'
+        : 'Press a key with ⌘, ⌃, or ⌥, or a function key (F1–F12)';
+    }
+
+    const check = validateDraft(draftSpec);
+    statusLine.className = 'shortcut-stage-status';
+    if (!draftSpec) {
+      statusLine.textContent = '';
+      if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = 'Save'; }
+    } else if (!check.valid) {
+      statusLine.classList.add('error');
+      statusLine.textContent = check.error;
+      if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = 'Save'; }
+    } else if (check.conflict) {
+      statusLine.classList.add('warn');
+      statusLine.textContent = `Currently used by ${check.conflict.name} — saving will reassign it.`;
+      if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = 'Save & Reassign'; }
+    } else if (sameBinding(command.key, draftSpec)) {
+      statusLine.classList.add('ok');
+      statusLine.textContent = 'Already assigned to this command.';
+      if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = 'Save'; }
+    } else {
+      statusLine.classList.add('ok');
+      statusLine.textContent = `Registered: ${labels(draftSpec)}`;
+      if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = 'Save'; }
+    }
+  }
+
+  function commit() {
+    const check = validateDraft(draftSpec);
+    if (!check.valid || !draftSpec) return false;
+    if (check.conflict) poly.commands.setKey(check.conflict.id, null);
+    poly.commands.setKey(command.id, draftSpec);
+    return true;
+  }
+
+  function setMode(next) {
+    if (mode === next) return;
+    mode = next;
+    loneModCode = null;
+    loneModSpoiled = false;
+    // Convert existing draft between Press and Long press if possible.
+    if (draftSpec) {
+      const [parsed] = shell.parseKey(draftSpec);
+      if (mode === 'press') {
+        draftSpec = parsed?.modifierOnly ? null : draftSpec.replace(/^hold:/i, '');
+      } else {
+        draftSpec = draftSpec.startsWith('hold:') ? draftSpec : `hold:${draftSpec}`;
+      }
+    }
+    paint();
+    stage.focus({ preventScroll: true });
+  }
+
+  pressBtn.onclick = () => setMode('press');
+  holdBtn.onclick = () => setMode('hold');
+  clearBtn.onclick = () => { poly.commands.setKey(command.id, null); closeDialog?.(true); };
+  if (resetBtn) resetBtn.onclick = () => { poly.commands.resetKey(command.id); closeDialog?.(true); };
+
+  function syncMods(event) {
+    heldMods = { ctrl: event.ctrlKey, alt: event.altKey, shift: event.shiftKey, meta: event.metaKey };
+  }
+
+  function onKeyDown(event) {
+    syncMods(event);
+    const noMods = !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey;
+    if (noMods && event.key === 'Escape') { closeDialog?.(false); return; }
+    if (noMods && event.key === 'Enter') {
+      if (draftSpec && saveBtn && !saveBtn.disabled && commit()) closeDialog?.(true);
       return;
     }
-    poly.commands.setKey(command.id, spec);
-    end();
+    if (noMods && event.key === 'Backspace') {
+      if (draftSpec) { draftSpec = null; paint(); }
+      return;
+    }
+
+    if (MODIFIER_KEY_NAMES.has(event.key)) {
+      if (mode === 'hold' && Object.hasOwn(MODIFIER_CODE_LABELS, event.code)) {
+        const count = Number(event.ctrlKey) + Number(event.altKey) + Number(event.shiftKey) + Number(event.metaKey);
+        if (count === 1 && !loneModCode) {
+          loneModCode = event.code;
+          loneModSpoiled = false;
+        } else if (count > 1) {
+          loneModSpoiled = true;
+        }
+      }
+      paint();
+      return;
+    }
+
+    // Non-modifier key pressed: any lone modifier press is now a combo.
+    if (loneModCode) loneModSpoiled = true;
+    const raw = specOf(event);
+    if (!raw) { paint(); return; }
+    draftSpec = mode === 'hold' ? `hold:${raw}` : raw;
+    heldMods = { ctrl: false, alt: false, shift: false, meta: false };
+    loneModCode = null;
+    paint();
   }
-  keyButton.addEventListener('blur', onBlur);
-  line?.showError('');
+
+  function onKeyUp(event) {
+    syncMods(event);
+    if (mode === 'hold' && loneModCode && event.code === loneModCode) {
+      if (!loneModSpoiled && Object.hasOwn(MODIFIER_CODE_LABELS, loneModCode)) {
+        draftSpec = `hold:${loneModCode}`;
+      }
+      loneModCode = null;
+      loneModSpoiled = false;
+    }
+    paint();
+  }
+
+  function onWindowBlur() {
+    heldMods = { ctrl: false, alt: false, shift: false, meta: false };
+    loneModCode = null;
+    loneModSpoiled = false;
+    paint();
+  }
+
+  capturing = command.id;
+  try {
+    await shell.dialog({
+      title: `Shortcut for ${command.title}`,
+      className: 'settings-dialog shortcut-recorder-dialog',
+      submit: 'Save',
+      cancel: 'Cancel',
+      extra: [clearBtn, resetBtn].filter(Boolean),
+      body: [modeSwitch, stage, statusLine, currentLine],
+      onSubmit: () => commit(),
+      onOpen: (node, close) => {
+        closeDialog = close;
+        saveBtn = node.querySelector('button[type="submit"]');
+        paint();
+        stopRecording = recordKeys(onKeyDown, { onKeyUp, onBlur: onWindowBlur, allowModifiers: true, passButtons: true });
+        requestAnimationFrame(() => stage.focus({ preventScroll: true }));
+      },
+    });
+  } finally {
+    stopRecording?.();
+    capturing = null;
+    draw('keys');
+  }
 }
 // Fixed shortcuts displayed read-only from the ⌘/ shortcut sheet (`keys.js`), reflecting the active send shortcut.
 function fixedKeys() {
@@ -3028,28 +3297,39 @@ function fixedKeys() {
     ...(poly.app.native ? [['Zoom window in · out · actual size', '⌥⌘= · ⌥⌘− · ⌥⌘0']] : []),
     ['Full screen', '⌃⌘F'], ['Quit · hide', '⌘Q · ⌘H'], ['Allow once · deny', '⏎ · Esc'], ['A question\'s options · answer', '1 … 9 · ⏎']];
 }
-function keys() {
-  const groups = ['App', 'Chat', 'Composer'].map(group => ({
+function keysSections() {
+  const all = editable();
+  const byGroup = new Map(KEY_GROUP_ORDER.map(name => [name, []]));
+  for (const command of all) {
+    const group = groupOf(command.id);
+    (byGroup.get(group) || byGroup.get('App & Workspace')).push(command);
+  }
+  const groups = KEY_GROUP_ORDER.filter(group => byGroup.get(group).length > 0).map(group => ({
     heading: group, className: 'settings-keys',
-    rows: editable().filter(command => groupOf(command.id) === group).map(command => ({
-      id: `key:${command.id}`, title: command.title, keywords: `shortcut key keyboard ${labels(command.key)} ${command.id}`,
+    rows: byGroup.get(group).map(command => ({
+      id: `key:${command.id}`, title: command.title,
+      keywords: `shortcut key keyboard ${group} ${labels(command.key)} ${command.id}`,
       controls: () => {
         const changed = (command.key || '') !== (command.defaultKey || '');
-        const keyButton = el('button', { type: 'button', class: 'settings-key', 'aria-label': `Change shortcut for ${command.title}`, onclick: () => capture(command, keyButton) },
-          labels(command.key) || 'none');
-        return [changed ? button('Restore defaults', () => poly.commands.resetKey(command.id)) : null, keyButton];
+        const keyButton = el('button', {
+          type: 'button',
+          class: `settings-key${command.key ? '' : ' is-empty'}`,
+          'aria-label': `Change shortcut for ${command.title}`,
+          onclick: () => openShortcutRecorder(command),
+        }, renderKeycaps(command.key, { emptyText: 'Not set' }));
+        return [changed ? button('Reset', () => poly.commands.resetKey(command.id), { class: 'btn btn-small', title: `Restore default (${labels(command.defaultKey) || 'Not set'})` }) : null, keyButton];
       },
     })),
   }));
   const fixed = {
     heading: 'Keys that do not change', className: 'settings-keys',
-    rows: fixedKeys().map(([name, key]) => ({ id: `fixed:${name}`, title: name, keywords: `shortcut key keyboard ${key}`, controls: () => el('kbd', { class: 'settings-key fixed' }, key) })),
+    rows: fixedKeys().map(([name, key]) => ({ id: `fixed:${name}`, title: name, keywords: `shortcut key keyboard fixed ${key}`, controls: () => el('kbd', { class: 'settings-key fixed' }, key) })),
   };
   return [{ rows: [numberShortcuts()] }, ...groups, fixed];
 }
-// The page's own bar: "Search shortcuts" and "Reset all to defaults", over the groups.
+// The page's own bar: "Search shortcuts", "Search by keys", and "Reset all to defaults", over the categorized groups.
 function keysBar() {
-  const field = el('input', { class: 'input', type: 'search', value: keyFilter, placeholder: 'Search shortcuts', autocomplete: 'off', 'aria-label': 'Search keyboard shortcuts' });
+  const field = el('input', { class: 'input', type: 'search', value: keyFilter, placeholder: 'Search shortcuts by name or key…', autocomplete: 'off', 'aria-label': 'Search keyboard shortcuts' });
   field.addEventListener('input', () => { keyFilter = field.value; filterKeys(); });
   const reset = button('Reset all to defaults', async () => {
     const ok = await shell.dialog({ title: 'Reset all keyboard shortcuts?', body: el('p', { class: 'dialog-body' }, 'This will discard all custom shortcuts and restore the defaults'), submit: 'Reset all', cancel: 'Cancel', danger: true, focusCancel: true });
@@ -3057,11 +3337,12 @@ function keysBar() {
   });
   return el('div', { class: 'settings-keys-bar' }, field, shortcutSearch(field), reset);
 }
-function keysSectionBody() {
-  return el('div', { class: 'settings-keys-wrap' },
+function keysPage() {
+  const body = el('div', { class: 'settings-keys-wrap' },
     keysBar(),
-    ...keys().map(sectionNode),
+    ...keysSections().map(sectionNode),
     el('p', { class: 'settings-empty settings-keys-empty', hidden: true }, 'No matching shortcuts'));
+  return [{ className: 'settings-keys-container', rows: [], note: body }];
 }
 // The Storage dialog loads lazily on first use from `final-frame/storage.js`.
 const storageDialogs = () => import('../final-frame/storage.js');
@@ -3071,9 +3352,14 @@ const storageRow = () => ({ id: 'storage', title: 'Storage', keywords: 'storage 
 const fullViewRow = () => ({ id: 'default-full-view', title: 'Open new chats in full view',
   keywords: 'workspace layout full view default', controls: () => toggle(poly.store.get('default-full-view', false), 'Open new chats in full view',
     value => prefer('default-full-view', value)) });
-function filterKeys() {
-  const node = sections.get('appearance')?.querySelector('.settings-keys-wrap');
+function filterKeys({ clear = false } = {}) {
+  const node = sections.get('keys')?.querySelector('.settings-keys-wrap');
   if (!node) return;
+  if (clear) {
+    keyFilter = '';
+    const input = node.querySelector('.settings-keys-bar input[type="search"]');
+    if (input) input.value = '';
+  }
   const words = keyFilter.trim().toLowerCase().split(/\s+/).filter(Boolean);
   let shown = 0;
   for (const line of node.querySelectorAll('.setting')) {
@@ -3213,27 +3499,50 @@ function themeCardSheet() {
 function shortcutSearch(field) {
   let recording = false;
   let stopRecording = null;
-  // The keys pressed while searching by keys are heard first and run nothing, as a recorded key is (`recordKeys`).
+  let loneMod = null;
+  let spoiled = false;
   const heard = event => {
     if (event.key === 'Escape') { setRecording(false); return; }
+    if (MODIFIER_KEY_NAMES.has(event.key)) {
+      const mods = shell.isMac
+        ? [event.ctrlKey && '⌃', event.altKey && '⌥', event.shiftKey && '⇧', event.metaKey && '⌘'].filter(Boolean)
+        : [event.ctrlKey && 'Ctrl', event.altKey && 'Alt', event.shiftKey && 'Shift', event.metaKey && 'Meta'].filter(Boolean);
+      if (mods.length === 1 && Object.hasOwn(MODIFIER_CODE_LABELS, event.code) && !loneMod) { loneMod = event.code; spoiled = false; }
+      else if (mods.length > 1) spoiled = true;
+      field.placeholder = mods.length ? `Listening: ${mods.join(' ')} + …` : 'Press shortcut to search…';
+      return;
+    }
+    if (loneMod) spoiled = true;
     const key = specOf(event);
-    if (key) { keyFilter = labels(key); field.value = keyFilter; filterKeys(); }
+    if (key) { keyFilter = labels(key); field.value = keyFilter; filterKeys(); setRecording(false); }
+  };
+  const heardUp = event => {
+    if (loneMod && event.code === loneMod) {
+      if (!spoiled && Object.hasOwn(MODIFIER_CODE_LABELS, loneMod)) {
+        keyFilter = labels(`hold:${loneMod}`);
+        field.value = keyFilter;
+        filterKeys();
+        setRecording(false);
+      }
+      loneMod = null;
+      spoiled = false;
+    }
   };
   const setRecording = value => {
     recording = value; capturing = value ? 'search' : null;
+    loneMod = null; spoiled = false;
     stopRecording?.();
-    stopRecording = value ? recordKeys(heard) : null;
+    stopRecording = value ? recordKeys(heard, { onKeyUp: heardUp, allowModifiers: true }) : null;
     capture.setAttribute('aria-pressed', String(recording));
-    field.placeholder = recording ? 'Press shortcut to search' : 'Search shortcuts';
+    field.placeholder = recording ? 'Press shortcut to search…' : 'Search shortcuts by name or key…';
     field.readOnly = recording;
   };
   const capture = button('Search by keys', () => {
     setRecording(!recording); field.focus();
   }, { 'aria-pressed': 'false' });
-  // The field keeps the focus through a click on the button, so that the click ends the search by keys, never ends it
-  // by the field's blur and starts it again.
   capture.addEventListener('mousedown', event => event.preventDefault());
   field.addEventListener('blur', () => { if (recording) setRecording(false); });
+  disposers.get('keys')?.push(() => { if (recording) setRecording(false); });
   return capture;
 }
 // Status bar item visibility synced with `status-bar.js`'s right-click menu via `status-bar.items` (`readStatusBarItems`
@@ -4475,6 +4784,7 @@ poly.on('connection', () => {
 });
 function hostSections(name, parts) {
   if (!settingsHost || name === 'extensions' || name === 'providers') return parts;
+  if (!HOST_PAGES.has(name)) return [];
   const ids = new Set([
     'projectless-folder',
     'worktree-root',
@@ -5147,12 +5457,13 @@ const remoteAccess = createRemoteAccess({
   isVisible: () => viewingRemote,
 });
 
-// ---- The 9 Pages ----------------------------------------------------------------------------------------
+// ---- The 10 Pages ----------------------------------------------------------------------------------------
 const DRAW = {
   general,
   agents,
   providers: providersPage,
   appearance,
+  keys: keysPage,
   git: gitPage,
   terminal,
   extensions: extensionsPage,
@@ -5195,7 +5506,7 @@ function draw(name) {
     ...hostSections(name, [...DRAW[name](), ...(name === 'general' ? [{ rows: macRows() }] : [])]).map(sectionNode));
   if (old) old.replaceWith(node); else content.insertBefore(node, empty);
   sections.set(name, node);
-  if (name === 'appearance') filterKeys();
+  if (name === 'keys') filterKeys();
   filter();
   if (focused) node.querySelector(`.setting[data-row="${CSS.escape(focused)}"]`)?.querySelector('select, input, button')?.focus({ preventScroll: true });
 }
@@ -5236,7 +5547,10 @@ function filter() {
     const heading = node.querySelector(':scope > .settings-page-heading');
     if (heading) heading.hidden = !words.length;
     const bar = node.querySelector('.settings-keys-bar');
-    if (bar && name === 'appearance') bar.hidden = words.length > 0;
+    if (bar && name === 'keys') {
+      bar.hidden = words.length > 0;
+      if (words.length > 0) filterKeys({ clear: true });
+    }
     if (!words.length) {
       node.hidden = name !== pageName;
       for (const part of node.querySelectorAll('.setting')) part.hidden = part.dataset.unavailable === '1';
@@ -5298,6 +5612,7 @@ function show(rawName, row = null) {
   filter();
   content.parentElement.scrollTop = 0;
   const id = row && pageName === 'connections' && !String(row).startsWith('connection:') && !['add-connection'].includes(row) ? `connection:${row}` : row;
+  if (id && pageName === 'keys') filterKeys({ clear: true });
   const line = id ? rowOf(String(id)) : null;
   if (line && !line.hidden) {
     line.classList.add('marked');
@@ -5306,7 +5621,6 @@ function show(rawName, row = null) {
   } else if (!row) {
     // Scroll cleanly to merged sub-section when navigated via legacy alias.
     const anchorSelector = requested === 'notifications' ? '.settings-notifications-section'
-      : requested === 'keys' ? '.settings-keys-container'
       : requested === 'sidebar' ? '.settings-sidebar-section'
       : requested === 'worktrees' ? '.setting[data-row="worktree-root"]'
       : requested === 'sitrep' ? '.setting[data-row="sitrep-on"]'
@@ -5453,9 +5767,9 @@ function rows() {
       for (const spec of part.rows) out.push({ page: name, pageTitle: label, row: spec.id, title: spec.label || spec.title, keywords: spec.keywords || '' });
     }
   }
-  // Include Keyboard shortcuts (rendered inside Appearance & Keys) and Extensions sub-tabs for ⌘K search.
-  for (const part of keys()) {
-    for (const spec of part.rows) out.push({ page: 'appearance', pageTitle: 'Appearance & Keys', row: spec.id, title: spec.label || spec.title, keywords: spec.keywords || '', shortcut: true });
+  // Include Keyboard Shortcuts (rendered inside keysPage's note wrapper) and Extensions sub-tabs for ⌘K search.
+  for (const part of keysSections()) {
+    for (const spec of part.rows) out.push({ page: 'keys', pageTitle: 'Keyboard Shortcuts', row: spec.id, title: spec.label || spec.title, keywords: spec.keywords || '', shortcut: true });
   }
   for (const [tabId, tabTitle, kw] of [
     ['mcp', 'MCP servers', 'mcp servers integrations tools claude codex antigravity'],
@@ -5553,11 +5867,12 @@ poly.on('cua', event => {
     if (page && pageName === 'general') draw('general');
   }
 });
-poly.on('keys', () => { if (!capturing) draw('appearance'); });
+poly.on('keys', () => { if (!capturing) draw('keys'); });
 poly.on('notification-outcome', () => draw('appearance'));
 poly.on('prefs', ({ key } = {}) => {
   if (capturing) return;
-  if (key === 'send-shortcut' || (!syncingAppearance && (key === 'chat-style' || key === 'css-snippets'))) draw('appearance');
+  if (key === 'send-shortcut') draw('keys');
+  if (!syncingAppearance && (key === 'chat-style' || key === 'css-snippets')) draw('appearance');
   if (!syncingStatusBar && (key === 'status-bar' || key === 'status-bar.items')) draw('appearance');
   if (!syncingSidebarPref && SIDEBAR_PREF_KEYS.has(key)) draw('appearance');
 });

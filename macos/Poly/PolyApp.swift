@@ -216,19 +216,29 @@ final class MenuKeys {
         "window.reload": nil,
     ]
     private var keys = MenuKeys.table
+    /// Suspended while the Settings shortcut recorder is open so AppKit menu equivalents never steal keys being bound.
+    private var capturing = false
     /// The commands whose items are disabled, as the page last said (`off`); none until it says.
     private(set) var off: Set<String> = []
 
     /// The key the item of `command` shows and answers, or none.
-    subscript(command: String) -> KeyboardShortcut? { keys[command] ?? nil }
+    subscript(command: String) -> KeyboardShortcut? { capturing ? nil : (keys[command] ?? nil) }
 
-    /// Takes the page's `{ keys: { [command id]: { key, modifiers } | null }, off }`: each command it names that has an
-    /// item here gets that key, or none for null, and each it does not name its key of the table. A command with no item
-    /// in this build's menu bar is passed over, and a key the menu bar cannot show leaves its item with none, so that one
-    /// entry never keeps every other item at its old key, which the page lets pass and the item would run. Answers which
-    /// keys it could not show, or nil.
+    /// Takes the page's `{ keys: { [command id]: { key, modifiers } | null }, off }` or `{ capturing: Bool }`: each
+    /// command it names that has an item here gets that key, or none for null, and each it does not name its key of the
+    /// table. A command with no item in this build's menu bar is passed over, and a key the menu bar cannot show leaves
+    /// its item with none, so that one entry never keeps every other item at its old key, which the page lets pass and
+    /// the item would run. Answers which keys it could not show, or nil.
     func take(_ message: Any) -> String? {
-        guard let given = (message as? [String: Any])?["keys"] as? [String: Any] else { return "No keys were given." }
+        guard let body = message as? [String: Any] else { return "No keys were given." }
+        if let rec = body["capturing"] as? Bool {
+            capturing = rec
+            Self.redrawMenuBar()
+            if body["keys"] == nil { return nil }
+        } else if body["keys"] != nil {
+            capturing = false
+        }
+        guard let given = body["keys"] as? [String: Any] else { return "No keys were given." }
         var taken = Self.table
         var unshown: [String] = []
         for (command, value) in given where Self.table.keys.contains(command) {
