@@ -32,6 +32,19 @@
 
         <div id="pair-error" class="pair-error" role="alert" hidden></div>
 
+        <div id="pair-verify" class="pair-verify" hidden>
+          <p class="pair-verify-heading">Confirm on your Mac</p>
+          <p class="pair-verify-desc">Check that this 6-digit code matches the confirmation in Settings › Remote Access on your Mac, then click Approve.</p>
+          <div class="pair-verify-code-wrap">
+            <code id="pair-verify-code" class="pair-verify-code" aria-label="Verification code"></code>
+          </div>
+          <div class="pair-verify-meta" role="status">
+            <span class="spinner" aria-hidden="true"></span>
+            <span id="pair-verify-countdown">Waiting for approval…</span>
+          </div>
+          <button id="pair-verify-cancel" type="button" class="btn pair-cancel">Cancel</button>
+        </div>
+
         <form id="pair-form" class="pair-form" novalidate>
           <label class="field" for="pair-code">
             <span>Pairing code</span>
@@ -66,7 +79,7 @@
           <button id="pair-submit" type="submit" class="btn btn-primary pair-submit">Pair device</button>
         </form>
 
-        <p class="pair-hint">Open Settings › Remote Access on your Mac to show a QR code or pairing code.</p>
+        <p id="pair-hint" class="pair-hint">Open Settings › Remote Access on your Mac to show a QR code or pairing code.</p>
       </section>
     </main>
   </body>

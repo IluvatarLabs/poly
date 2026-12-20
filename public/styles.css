@@ -1017,6 +1017,13 @@
 .pair-code-input { font-family: var(--mono); font-size: var(--text-lg); font-weight: var(--weight-bold); letter-spacing: .12em; text-transform: uppercase; font-variant-numeric: tabular-nums; }
 .pair-submit { width: 100%; min-height: 44px; font-size: var(--text-base); }
 .pair-hint { margin: 0; color: var(--fg-muted); font-size: var(--text-sm); line-height: 20px; }
+.pair-verify { display: flex; flex-direction: column; gap: var(--space-3); }
+.pair-verify-heading { margin: 0; color: var(--fg-strong); font-size: var(--text-md); font-weight: var(--weight-bold); line-height: 22px; }
+.pair-verify-desc { margin: 0; color: var(--fg-muted); font-size: var(--text-sm); line-height: 20px; }
+.pair-verify-code-wrap { display: flex; justify-content: center; padding: var(--space-4) var(--space-3); border: 1px solid var(--border-strong); border-radius: var(--radius-md); background: var(--code-bg); }
+.pair-verify-code { color: var(--fg-strong); font-family: var(--mono); font-size: 28px; font-weight: var(--weight-bold); letter-spacing: .18em; line-height: 1.2; font-variant-numeric: tabular-nums; user-select: all; -webkit-user-select: all; }
+.pair-verify-meta { display: flex; align-items: center; justify-content: center; gap: var(--space-2); color: var(--fg-muted); font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
+.pair-cancel { width: 100%; min-height: 44px; font-size: var(--text-base); }
 
 /* A question card's free-text input (`final-tasks/cards.js`): multiline field growing with its content from one line. */
 .question-card textarea.question-own { height: auto; min-height: 28px; max-height: 240px; padding: 4px 8px; font: inherit; font-size: var(--text-sm); line-height: 18px; resize: none; overflow-y: auto; }

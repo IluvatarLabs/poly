@@ -70,6 +70,7 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
   let pendingRedraw = false;
   let savingPort = false;
   let savingTunnel = false;
+  let confirmingClaimId = null;
 
   function hasFocusedTextInput() {
     const active = document.activeElement;
@@ -101,6 +102,7 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
       status = null;
       loadError = null;
       localSubscribed = null;
+      confirmingClaimId = null;
     }
     draftPort = null;
     draftTunnelHost = null;
@@ -164,6 +166,7 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
 
   async function read() {
     const current = ++ticket;
+    const prevPendingId = status?.pendingApproval?.claimId || null;
     try {
       const nextSession = await readRemoteSession();
       if (current !== ticket) return;
@@ -188,7 +191,8 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
       status = null;
       loadError = error?.message || 'Remote Access status could not be read.';
     }
-    redraw();
+    const nextPendingId = status?.pendingApproval?.claimId || null;
+    redraw({ force: prevPendingId !== nextPendingId });
   }
 
   async function updateSettings(rowId, patch) {
@@ -254,6 +258,58 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
       redraw();
       rowOf('remote-access-pair')?.showError(error?.message || String(error));
     }
+  }
+
+  async function approvePair(claimId) {
+    if (!claimId || confirmingClaimId === claimId) return;
+    rowOf('remote-access-pair')?.showError('');
+    confirmingClaimId = claimId;
+    redraw({ force: true });
+    let err = null;
+    try {
+      const next = await poly.post('/api/remote-access/pair/approve', { claimId });
+      if (next && typeof next === 'object') {
+        status = next;
+        syncSelectedBaseUrl(status);
+      }
+    } catch (error) {
+      err = error;
+    } finally {
+      if (confirmingClaimId === claimId) confirmingClaimId = null;
+    }
+    if (err) {
+      await read();
+      rowOf('remote-access-pair')?.showError(err?.message || String(err));
+      return;
+    }
+    redraw({ force: true });
+    tell('Device approved and paired');
+  }
+
+  async function denyPair(claimId) {
+    if (!claimId || confirmingClaimId === claimId) return;
+    rowOf('remote-access-pair')?.showError('');
+    confirmingClaimId = claimId;
+    redraw({ force: true });
+    let err = null;
+    try {
+      const next = await poly.post('/api/remote-access/pair/deny', { claimId });
+      if (next && typeof next === 'object') {
+        status = next;
+        syncSelectedBaseUrl(status);
+      }
+    } catch (error) {
+      err = error;
+    } finally {
+      if (confirmingClaimId === claimId) confirmingClaimId = null;
+    }
+    if (err) {
+      await read();
+      rowOf('remote-access-pair')?.showError(err?.message || String(err));
+      return;
+    }
+    redraw({ force: true });
+    tell('Pairing request denied');
   }
 
   async function revokeDevice(device) {
@@ -451,6 +507,9 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
     const rawPairing = status?.activePairing || null;
     const pairingExpiresMs = rawPairing?.expiresAt ? Date.parse(rawPairing.expiresAt) : NaN;
     const activePairing = rawPairing && Number.isFinite(pairingExpiresMs) && pairingExpiresMs > Date.now() ? rawPairing : null;
+    const rawPending = status?.pendingApproval || null;
+    const pendingExpiresMs = rawPending?.expiresAt ? Date.parse(rawPending.expiresAt) : NaN;
+    const pendingApproval = rawPending && Number.isFinite(pendingExpiresMs) && pendingExpiresMs > Date.now() ? rawPending : null;
     const push = status?.push || { enabled: Boolean(settings.pushEnabled), publicKey: null, subscriptionCount: 0 };
     const port = Number(settings.port || status?.port || 4681);
 
@@ -637,11 +696,14 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
         rows: [{
           id: 'remote-access-pair',
           title: 'Pair a phone or browser',
-          hint: loopbackOnly
-            ? 'Turn on Tailscale or configure a Custom HTTPS tunnel above to connect from a phone.'
-            : 'Scan the QR code with your phone camera, or enter the code on /pair.',
-          keywords: 'remote access pair qr code scan phone link',
+          hint: pendingApproval
+            ? 'Verify that the 6-digit code matches the one shown on your device before approving.'
+            : loopbackOnly
+              ? 'Turn on Tailscale or configure a Custom HTTPS tunnel above to connect from a phone.'
+              : 'Scan the QR code with your phone camera, or enter the code on /pair.',
+          keywords: 'remote access pair qr code scan phone link approve confirm verify',
           controls: () => {
+            if (pendingApproval) return [];
             const controls = [];
             if (choices.length > 1) {
               controls.push(select(choices, currentBase, next => {
@@ -662,7 +724,43 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
             }
             return controls;
           },
-          ...(activePairing ? {
+          ...(pendingApproval ? {
+            body: () => {
+              const expiryNode = el('span', { class: 'ra-expiry' }, formatCountdown(pendingApproval.expiresAt));
+              if (isVisible()) {
+                let expiredRefresh = false;
+                const timer = setInterval(() => {
+                  if (!isVisible() || !expiryNode.isConnected) {
+                    clearInterval(timer);
+                    return;
+                  }
+                  const label = formatCountdown(pendingApproval.expiresAt);
+                  expiryNode.textContent = label;
+                  if (label === 'Expired' && !expiredRefresh) {
+                    expiredRefresh = true;
+                    clearInterval(timer);
+                    void read();
+                  }
+                }, 1000);
+                addDisposer(() => clearInterval(timer));
+              }
+
+              const busy = confirmingClaimId === pendingApproval.claimId;
+              const approveBtn = el('button', { type: 'button', class: 'btn btn-primary', disabled: busy }, 'Approve');
+              const denyBtn = el('button', { type: 'button', class: 'btn btn-danger', disabled: busy }, 'Deny');
+              approveBtn.addEventListener('click', () => { void approvePair(pendingApproval.claimId); });
+              denyBtn.addEventListener('click', () => { void denyPair(pendingApproval.claimId); });
+
+              return el('div', { class: 'ra-confirm-box', role: 'region', 'aria-label': 'Pairing confirmation' },
+                el('div', { class: 'ra-confirm-head' },
+                  el('span', { class: 'ra-confirm-title' }, `${pendingApproval.deviceName || 'A device'} wants to pair`),
+                  expiryNode),
+                el('p', { class: 'ra-confirm-desc' }, 'Confirm this 6-digit code matches the code shown on the device.'),
+                el('div', { class: 'ra-confirm-row' },
+                  el('code', { class: 'ra-code ra-confirm-code' }, pendingApproval.verifyCode || ''),
+                  el('div', { class: 'ra-confirm-actions' }, approveBtn, denyBtn)));
+            },
+          } : activePairing ? {
             body: () => {
               const qrWrap = el('div', { class: 'ra-qr-frame' });
               try {

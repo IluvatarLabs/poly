@@ -1015,7 +1015,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
     );
   }
 
-  function send(m: Machine, request: { method: 'GET' | 'POST'; path: string; body?: string; range?: string }, timeoutMs = 0): Promise<RelayReply> {
+  function send(m: Machine, request: { method: 'GET' | 'POST'; path: string; body?: string; range?: string; remoteClient?: boolean }, timeoutMs = 0): Promise<RelayReply> {
     const stdin = m.engine?.stdin;
     if (!stdin || stdin.destroyed || !stdin.writable) return Promise.reject(notConnected(m));
     const id = ++m.next;
@@ -1041,6 +1041,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
           path: request.path,
           ...(request.body !== undefined ? { body: request.body } : {}),
           ...(request.range !== undefined ? { range: request.range } : {}),
+          ...(request.remoteClient ? { remoteClient: true } : {}),
           ...(cmdId ? { cmdId } : {}),
         })}\n`);
         entry.written = true;
@@ -1272,7 +1273,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
       return warnings;
     },
 
-    request(id: string, request: { method: 'GET' | 'POST'; path: string; body?: string; range?: string }) {
+    request(id: string, request: { method: 'GET' | 'POST'; path: string; body?: string; range?: string; remoteClient?: boolean }) {
       const m = machines.get(id);
       if (!m) return Promise.reject(new PolyError('not-found', 'No such connection.'));
       if (m.state !== 'connected' || !m.engine) return Promise.reject(notConnected(m));
@@ -1284,6 +1285,10 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
         ?? (chat ? chats.get(chat) : undefined)
         ?? (group ? compareGroups.get(group) : undefined)
         ?? null;
+    },
+
+    chatOfTerminal(terminalId: string) {
+      return terminalChats.has(terminalId) ? (terminalChats.get(terminalId) ?? '') : null;
     },
 
     turns: () => [...machines.values()].reduce((count, m) => count + (m.state === 'connected' ? m.running.size : 0), 0),

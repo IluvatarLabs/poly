@@ -9,7 +9,7 @@ import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import type { Engine } from '../src/index.ts';
 import { PIECE } from './explorer.ts';
-import { SECURITY_HEADERS, errorReply, get, json, post, type Body, type Reply } from './routes.ts';
+import { SECURITY_HEADERS, errorReply, get, json, post, type Body, type Reply, type RequestContext } from './routes.ts';
 
 export interface InflightEntry {
   cancelled: boolean;
@@ -187,12 +187,13 @@ export async function answerRequest(engine: Engine, request: Record<string, unkn
   try {
     // Parsed as the HTTP server parses `req.url`: only the path and the query are used.
     const url = new URL(String(request.path), 'http://app');
-    if (request.method === 'GET') return await get(engine, url, typeof request.range === 'string' ? { range: request.range } : {});
+    const context: RequestContext | undefined = request.remoteClient === true ? { remoteClient: { deviceId: 'forwarded' } } : undefined;
+    if (request.method === 'GET') return await get(engine, url, typeof request.range === 'string' ? { range: request.range } : {}, context);
     if (request.method !== 'POST') return json(405, { error: 'Use GET or POST.' });
     let body: unknown = null;
     try { body = JSON.parse(typeof request.body === 'string' && request.body ? request.body : '{}'); } catch { /* refused below */ }
     if (!body || typeof body !== 'object' || Array.isArray(body)) return json(400, { error: 'Invalid JSON request.' });
-    return await post(engine, url, body as Body);
+    return await post(engine, url, body as Body, context);
   } catch (error) {
     return errorReply(error);
   } finally {

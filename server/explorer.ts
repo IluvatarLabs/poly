@@ -44,7 +44,7 @@ function mediaType(bytes: Buffer, relative: string): string {
  */
 export async function openMedia(folder: ExplorerFolder, relative: string, options: OpenOptions = {}): Promise<{ type: string; size: number; stream: (start: number, end: number) => Readable; close: () => Promise<void> }> {
   if (!relative) fail('Choose a file.');
-  const handle = await fs.promises.open(resolveInside(folder, relative), fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+  const handle = await fs.promises.open(resolveInside(folder, relative, { confine: options.confine }), fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
   try {
     const info = await handle.stat();
     if (!info.isFile()) fail('Only regular files can be opened.');
@@ -81,7 +81,9 @@ function fileMasks(include: string[]): string[] {
   }
   return masks;
 }
-export function fileLocation(folder: ExplorerFolder, relative: string): string { return resolveInside(folder, relative); }
+export function fileLocation(folder: ExplorerFolder, relative: string, options: ConfineOptions = {}): string {
+  return resolveInside(folder, relative, { confine: options.confine });
+}
 /** Codex's home as the Codex CLI finds it: `$CODEX_HOME` when set and not empty, else `~/.codex` (codex-rs
  *  `utils/home-dir/src/lib.rs`, `find_codex_home`). */
 export const codexHome = (): string => path.resolve(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'));
@@ -270,8 +272,9 @@ export const EXCLUDED = [...UNSEARCHED].flatMap(name => [`:(exclude,glob)**/${na
 // 20 MB or 300,000 lines), which is the page's. Text, images, PDFs and media alike.
 const CONFIRM_LOCAL = 1024 * 1024 * 1024;
 const CONFIRM_REMOTE = 10 * 1024 * 1024;
-/** `anyway`: the person said "Open Anyway"; `remote`: the read is for a Mac from another machine. */
-export interface OpenOptions { anyway?: boolean; remote?: boolean }
+/** `anyway`: the person said "Open Anyway"; `remote`: the read is for a Mac from another machine; `confine`: restrict strictly within `folder.path`. */
+export interface ConfineOptions { confine?: boolean }
+export interface OpenOptions extends ConfineOptions { anyway?: boolean; remote?: boolean }
 export interface AssetOptions extends OpenOptions { root?: string }
 export const confirmAbove = (options: OpenOptions = {}): number => (options.anyway ? Infinity : options.remote ? CONFIRM_REMOTE : CONFIRM_LOCAL);
 // VS Code's `ByteSize.formatSize`.
@@ -317,11 +320,109 @@ function located(folder: ExplorerFolder, relative: string): string {
   return path.resolve(folder.path, relative);
 }
 
+const CONFINED_ERR = 'Remote clients may only access files inside the project folder.';
+const MAX_SYMLINK_HOPS = 40;
+
+/**
+ * Walks `relative` segment by segment inside `realFolder`, iteratively resolving every symlink hop (including chained
+ * existing or dangling symlinks such as `a -> b -> /outside/pwn`) without lexically collapsing `..` across symlinks.
+ * Rejects escapes, loops, or chains exceeding `MAX_SYMLINK_HOPS` with 403.
+ */
+function verifyConfinedRelative(realFolder: string, resolvedFolder: string, relative: string): string {
+  if (typeof relative !== 'string') fail('Choose a folder or file.');
+  if (relative.includes('\0')) fail('A file path cannot hold a NUL character.');
+  if (relative.startsWith('/') || relative === '~' || relative.startsWith('~/') || relative.split(/[/\\]/).includes('..')) {
+    fail(CONFINED_ERR, 403);
+  }
+  const queue = relative.split('/').filter(part => part && part !== '.');
+  let cur = realFolder;
+  let hops = 0;
+
+  while (queue.length > 0) {
+    const part = queue.shift()!;
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (folded(cur) === folded(realFolder)) fail(CONFINED_ERR, 403);
+      cur = path.dirname(cur);
+      if (!withinPath(cur, realFolder)) fail(CONFINED_ERR, 403);
+      continue;
+    }
+    const next = path.join(cur, part);
+    if (!withinPath(next, realFolder)) fail(CONFINED_ERR, 403);
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(next);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        cur = next;
+        for (const rest of queue) {
+          if (!rest || rest === '.') continue;
+          if (rest === '..') fail(CONFINED_ERR, 403);
+          cur = path.join(cur, rest);
+          if (!withinPath(cur, realFolder)) fail(CONFINED_ERR, 403);
+        }
+        return cur;
+      }
+      throw error;
+    }
+    if (st.isSymbolicLink()) {
+      hops += 1;
+      if (hops > MAX_SYMLINK_HOPS) fail(CONFINED_ERR, 403);
+      let rawLink: string;
+      try { rawLink = fs.readlinkSync(next); } catch { fail(CONFINED_ERR, 403); }
+      if (rawLink.includes('\0')) fail(CONFINED_ERR, 403);
+      if (path.isAbsolute(rawLink)) {
+        if (rawLink.split(/[/\\]/).includes('..')) fail(CONFINED_ERR, 403);
+        const normLink = path.normalize(rawLink);
+        let rel: string;
+        if (withinPath(normLink, realFolder)) {
+          rel = path.relative(realFolder, normLink);
+        } else if (folded(resolvedFolder) !== folded(realFolder) && withinPath(normLink, resolvedFolder)) {
+          rel = path.relative(resolvedFolder, normLink);
+        } else {
+          fail(CONFINED_ERR, 403);
+        }
+        const linkParts = rel ? rel.split(path.sep).filter(p => p && p !== '.') : [];
+        cur = realFolder;
+        queue.unshift(...linkParts);
+      } else {
+        const linkParts = rawLink.split('/').filter(p => p && p !== '.');
+        queue.unshift(...linkParts);
+      }
+      continue;
+    }
+    cur = next;
+  }
+  return cur;
+}
+
+function assertConfinedPath(folder: ExplorerFolder, relative: string): { realFolder: string; target: string } {
+  if (typeof relative !== 'string') fail('Choose a folder or file.');
+  if (relative.includes('\0')) fail('A file path cannot hold a NUL character.');
+  if (relative.startsWith('/') || relative === '~' || relative.startsWith('~/') || relative.split(/[/\\]/).includes('..')) {
+    fail(CONFINED_ERR, 403);
+  }
+  let realFolder: string;
+  try {
+    realFolder = fs.realpathSync(folder.path);
+  } catch {
+    fail('The project folder is unavailable.', 403);
+  }
+  const resolvedFolder = path.resolve(folder.path);
+  verifyConfinedRelative(realFolder, resolvedFolder, relative);
+  const target = path.resolve(realFolder, relative);
+  if (!withinPath(target, realFolder)) fail(CONFINED_ERR, 403);
+  return { realFolder, target };
+}
+
 // The absolute path for the one a request names (`located`), a link followed as any editor follows it. With `missing`, the
 // last step may not exist yet (a save, a new name); with `change`, it is refused where it or what it leads to is in a CLI's
-// session store, which Poly never changes.
-function resolveInside(folder: ExplorerFolder, relative: string, { missing = false, change = false } = {}): string {
-  const target = located(folder, relative);
+// session store, which Poly never changes; with `confine`, every existing ancestor and symlink component must remain
+// strictly inside `fs.realpathSync(folder.path)`.
+function resolveInside(folder: ExplorerFolder, relative: string, { missing = false, change = false, confine = false } = {}): string {
+  const confined = confine ? assertConfinedPath(folder, relative) : null;
+  const target = confined ? confined.target : located(folder, relative);
   const shown = relative || target;
   let real: string;
   try {
@@ -332,12 +433,19 @@ function resolveInside(folder: ExplorerFolder, relative: string, { missing = fal
     // A link that leads nowhere is still there itself, to be renamed, moved or put in the Trash.
     let dangling = false;
     try { dangling = fs.lstatSync(target).isSymbolicLink(); } catch { /* Not there at all. */ }
-    if (dangling) return target;
+    if (dangling) {
+      if (change && inSessionStore(target)) fail(storeWords(shown));
+      return target;
+    }
     if (!missing) fail(`There is no ${shown}.`, 404);
     let parent: string;
     try { parent = fs.realpathSync(path.dirname(target)); } catch { return fail(`There is no ${shown}.`, 404); }
     real = path.join(parent, path.basename(target));
+    if (confined && (!withinPath(parent, confined.realFolder) || !withinPath(real, confined.realFolder))) {
+      fail(CONFINED_ERR, 403);
+    }
   }
+  if (confined && !withinPath(real, confined.realFolder)) fail(CONFINED_ERR, 403);
   if (change && (inSessionStore(target) || inSessionStore(real))) fail(storeWords(shown));
   return target;
 }
@@ -371,14 +479,22 @@ export function verifyOpenable(folder: ExplorerFolder, relative = ''): string {
   return target;
 }
 
-export async function listFolder(folder: ExplorerFolder, relative = '', offset = 0): Promise<Listing> {
+export async function listFolder(folder: ExplorerFolder, relative = '', offset = 0, options: ConfineOptions = {}): Promise<Listing> {
   if (!Number.isSafeInteger(offset) || offset < 0) fail('Invalid directory offset.');
-  const target = resolveInside(folder, relative);
+  const confine = options.confine === true;
+  const target = resolveInside(folder, relative, { confine });
+  let realFolder: string | null = null;
+  let resolvedFolder = '';
+  if (confine) {
+    try { realFolder = fs.realpathSync(folder.path); } catch { fail('The project folder is unavailable.', 403); }
+    resolvedFolder = path.resolve(folder.path);
+  }
   let realTarget = target;
   try { realTarget = fs.realpathSync(target); } catch { /* Handled by statSync below. */ }
   if (inSessionStore(target) || inSessionStore(realTarget)) fail(storeWords(relative || target));
   if (!fs.statSync(target).isDirectory()) fail('Choose a directory.');
-  const external = relative === '~' || relative.startsWith('~/') || relative.startsWith('/');
+  const targetRel = realFolder ? path.relative(realFolder, realTarget).split(path.sep).join('/') : '';
+  const external = !confine && (relative === '~' || relative.startsWith('~/') || relative.startsWith('/'));
   const base = external ? target : relative.replace(/\/+$/, '');
   const join = (name: string) => (!base ? name : base === '/' ? `/${name}` : `${base}/${name}`);
   // Every name but those VS Code hides, a link listed as what it leads to (a link that leads nowhere as a file, which
@@ -388,8 +504,19 @@ export async function listFolder(folder: ExplorerFolder, relative = '', offset =
     const full = path.join(target, entry.name);
     if (inSessionStore(full)) return [];
     if (entry.isSymbolicLink()) {
+      if (realFolder) {
+        const entryRel = targetRel ? `${targetRel}/${entry.name}` : entry.name;
+        try { verifyConfinedRelative(realFolder, resolvedFolder, entryRel); } catch { return []; }
+      }
       let stat: fs.Stats | null = null;
-      try { stat = fs.statSync(full); if (inSessionStore(fs.realpathSync(full))) return []; } catch { /* Leads nowhere. */ }
+      try {
+        const real = fs.realpathSync(full);
+        if (inSessionStore(real)) return [];
+        if (realFolder && !withinPath(real, realFolder)) return [];
+        stat = fs.statSync(real);
+      } catch {
+        // Dangling link inside `realFolder` (verified above) stays listed as a link.
+      }
       return [{ name: entry.name, full, directory: stat?.isDirectory() === true, link: true, stat }];
     }
     return entry.isDirectory() || entry.isFile()
@@ -445,9 +572,9 @@ async function readRegularTarget(target: string, limit: number, tooLarge: string
 }
 
 // A regular file's bytes, a link followed to the file it leads to, up to `limit`.
-async function readRegular(folder: ExplorerFolder, relative: string, limit: number, tooLarge: string | ((size: number) => string)): Promise<{ target: string; bytes: Buffer; info: fs.Stats }> {
+async function readRegular(folder: ExplorerFolder, relative: string, limit: number, tooLarge: string | ((size: number) => string), options: ConfineOptions = {}): Promise<{ target: string; bytes: Buffer; info: fs.Stats }> {
   if (!relative) fail('Choose a file.');
-  const target = resolveInside(folder, relative);
+  const target = resolveInside(folder, relative, { confine: options.confine });
   return readRegularTarget(target, limit, tooLarge);
 }
 
@@ -480,7 +607,7 @@ const indexes = new Map<string, FileIndex>();
  * (`UNSEARCHED`) and the CLIs' session stores. A linked folder is walked once, and not where it leads back inside the
  * folder, which is walked already.
  */
-async function walkFolder(base: string): Promise<{ entries: string[]; ignored: Set<string>; truncated: boolean }> {
+async function walkFolder(base: string, confine = false): Promise<{ entries: string[]; ignored: Set<string>; truncated: boolean }> {
   let root = base;
   try { root = fs.realpathSync(base); } catch { /* Read as named. */ }
   const started = Date.now();
@@ -508,6 +635,7 @@ async function walkFolder(base: string): Promise<{ entries: string[]; ignored: S
         try { real = await fs.promises.realpath(full); } catch { continue; }
         const stat = await fs.promises.stat(real).catch(() => null);
         if (!stat || inSessionStore(real)) continue;
+        if (confine && !withinPath(real, root)) continue;
         directory = stat.isDirectory();
         file = stat.isFile();
         if (directory && (real === root || real.startsWith(`${root}${path.sep}`) || walked.has(real))) continue;
@@ -524,10 +652,10 @@ async function walkFolder(base: string): Promise<{ entries: string[]; ignored: S
 
 // A new walk of the index's folder, one at a time; a change while it runs marks the index for the one after. A walk that
 // fails leaves the last one answering, marked for another; the first one's failure is the request's.
-function rewalk(index: FileIndex, base: string): Promise<void> {
+function rewalk(index: FileIndex, base: string, confine = false): Promise<void> {
   if (index.building) return index.building;
   index.dirty = false;
-  index.building = walkFolder(base).then(found => {
+  index.building = walkFolder(base, confine).then(found => {
     Object.assign(index, found, { builtAt: Date.now() });
   }, error => {
     index.dirty = true;
@@ -537,10 +665,11 @@ function rewalk(index: FileIndex, base: string): Promise<void> {
 }
 
 /** The folder's index, walked at its first use and kept while used. */
-async function indexOf(folder: ExplorerFolder): Promise<FileIndex> {
-  const base = resolveInside(folder, '');
-  let key = base;
-  try { key = fs.realpathSync(base); } catch { /* Kept by its name. */ }
+async function indexOf(folder: ExplorerFolder, confine = false): Promise<FileIndex> {
+  const base = resolveInside(folder, '', { confine });
+  let realKey = base;
+  try { realKey = fs.realpathSync(base); } catch { /* Kept by its name. */ }
+  const key = confine ? `${realKey}\0confined` : realKey;
   let index = indexes.get(key);
   if (!index) {
     const made: FileIndex = { entries: [], ignored: new Set(), truncated: false, builtAt: 0, dirty: true, building: null, watcher: null, idle: null };
@@ -569,13 +698,13 @@ async function indexOf(folder: ExplorerFolder): Promise<FileIndex> {
   held.idle = setTimeout(() => { held.watcher?.close(); if (indexes.get(key) === held) indexes.delete(key); }, INDEX_IDLE_TIME);
   held.idle.unref();
   if (held.builtAt === 0) {
-    try { await rewalk(held, base); } catch (error) {
+    try { await rewalk(held, base, confine); } catch (error) {
       held.watcher?.close();
       clearTimeout(held.idle);
       if (indexes.get(key) === held) indexes.delete(key);
       throw error;
     }
-  } else if (held.dirty || (!held.watcher && Date.now() - held.builtAt > INDEX_UNWATCHED_TIME)) void rewalk(held, base).catch(() => {});
+  } else if (held.dirty || (!held.watcher && Date.now() - held.builtAt > INDEX_UNWATCHED_TIME)) void rewalk(held, base, confine).catch(() => {});
   return held;
 }
 
@@ -645,8 +774,8 @@ function score(path: string, words: string[], fuzzy: boolean): number | null {
  * among equals; `truncated` where more matched, or where the walk ended before the folder did. `fuzzy: false` (Files'
  * filter) keeps only the entries that hold every word.
  */
-export async function searchFiles(folder: ExplorerFolder, query: string, options: { limit?: number; kind?: 'file' | 'directory'; fuzzy?: boolean } = {}): Promise<{ entries: { path: string; kind: 'file' | 'directory' }[]; truncated: boolean }> {
-  const index = await indexOf(folder);
+export async function searchFiles(folder: ExplorerFolder, query: string, options: { limit?: number; kind?: 'file' | 'directory'; fuzzy?: boolean; confine?: boolean } = {}): Promise<{ entries: { path: string; kind: 'file' | 'directory' }[]; truncated: boolean }> {
+  const index = await indexOf(folder, options.confine === true);
   // No more than the listing gives, so that a query never sends the folder whole.
   const limit = Number.isSafeInteger(options.limit) && options.limit! > 0 ? Math.min(options.limit!, INDEX_LIST_LIMIT) : INDEX_SEARCH_LIMIT;
   const words = (typeof query === 'string' ? query : '').trim().toLowerCase().slice(0, 256).split(/\s+/).filter(Boolean);
@@ -723,7 +852,7 @@ const hashOf = (bytes: Buffer | string): string => createHash('sha256').update(b
  * since.
  */
 export async function readText(folder: ExplorerFolder, relative: string, options: OpenOptions = {}): Promise<{ path: string; bytes: Buffer; encoding: string; mtime: number; size: number; hash: string }> {
-  const { bytes, info } = await readRegular(folder, relative, confirmAbove(options), veryLarge);
+  const { bytes, info } = await readRegular(folder, relative, confirmAbove(options), veryLarge, options);
   let encoding: string;
   if (/\.html?$/i.test(relative)) encoding = pageEncoding(bytes);
   else {
@@ -739,7 +868,7 @@ export async function readText(folder: ExplorerFolder, relative: string, options
 
 /** An image's or a PDF's bytes, which the page shows as themselves. */
 export async function readRaw(folder: ExplorerFolder, relative: string, options: OpenOptions = {}): Promise<{ type: string; data: Buffer }> {
-  const { bytes } = await readRegular(folder, relative, confirmAbove(options), veryLarge);
+  const { bytes } = await readRegular(folder, relative, confirmAbove(options), veryLarge, options);
   const type = imageMime(bytes) ?? (bytes.subarray(0, 5).toString('latin1') === '%PDF-' ? 'application/pdf' : null);
   if (!type) fail('Only PNG, JPEG, GIF and WebP images and PDFs show here.', 415);
   return { type, data: bytes };
@@ -808,7 +937,7 @@ const isEnvFilename = (name: string): boolean => {
  */
 export async function readAsset(folder: ExplorerFolder, relative: string, options: AssetOptions = {}): Promise<{ type: string; data: Buffer }> {
   if (!relative) fail('Choose a file.');
-  const target = resolveInside(folder, relative);
+  const target = resolveInside(folder, relative, { confine: options.confine });
   let realTarget: string;
   try {
     realTarget = fs.realpathSync(target);
@@ -818,7 +947,7 @@ export async function readAsset(folder: ExplorerFolder, relative: string, option
     throw error;
   }
   if (refusedPaths([target, realTarget]).length) fail(storeWords(relative), 403);
-  const rawRoot = options.root ? options.root : folder.path;
+  const rawRoot = options.confine ? folder.path : (options.root ? options.root : folder.path);
   if (rawRoot.includes('\0')) fail('A file path cannot hold a NUL character.');
   let realRoot: string;
   try {
@@ -856,10 +985,14 @@ export async function readAsset(folder: ExplorerFolder, relative: string, option
  * `conflict`, carrying its current `mtime` (null when it went), and the tab offers Compare, Reload or Save anyway.
  * Without it the text is written whatever is there, and a missing file is recreated.
  */
-export async function writeText(folder: ExplorerFolder, relative: string, text: string, mtime?: number | null, hash?: string | null): Promise<{ mtime: number; hash: string }> {
+export async function writeText(folder: ExplorerFolder, relative: string, text: string, mtime?: number | null, hash?: string | null, options: ConfineOptions = {}): Promise<{ mtime: number; hash: string }> {
   if (typeof text !== 'string') fail('Send the file’s text.');
   if (!relative) fail('Choose a file.');
-  const target = resolveInside(folder, relative, { missing: true, change: true });
+  const confine = options.confine === true;
+  const target = resolveInside(folder, relative, { missing: true, change: true, confine });
+  if (confine && fs.lstatSync(target, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    fail(CONFINED_ERR, 403);
+  }
   let now: fs.Stats | null = null;
   try { now = await fs.promises.stat(target); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   if (now && !now.isFile()) fail('Only regular files can be saved.');
@@ -867,7 +1000,14 @@ export async function writeText(folder: ExplorerFolder, relative: string, text: 
     const same = typeof hash === 'string' && now !== null && hashOf(await fs.promises.readFile(target)) === hash;
     if (!same) throw Object.assign(new PolyError('conflict', 'This file changed on disk since it was opened.'), { mtime: now?.mtimeMs ?? null });
   }
-  const handle = await fs.promises.open(target, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC, 0o644);
+  const openFlags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | (confine ? fs.constants.O_NOFOLLOW : 0);
+  let handle: fs.promises.FileHandle;
+  try {
+    handle = await fs.promises.open(target, openFlags, 0o644);
+  } catch (error) {
+    if (confine && (error as NodeJS.ErrnoException).code === 'ELOOP') fail(CONFINED_ERR, 403);
+    throw error;
+  }
   try {
     if (!(await handle.stat()).isFile()) fail('Only regular files can be saved.');
     await handle.writeFile(text, 'utf8');
@@ -884,9 +1024,9 @@ export async function writeText(folder: ExplorerFolder, relative: string, text: 
 const taken = (relative: string): never => fail(`${relative} already exists.`, 409);
 
 /** Creates an empty file at `relative`, in a folder that exists. */
-export async function createFile(folder: ExplorerFolder, relative: string): Promise<void> {
+export async function createFile(folder: ExplorerFolder, relative: string, options: ConfineOptions = {}): Promise<void> {
   if (!relative) fail('Name the new file.');
-  const target = resolveInside(folder, relative, { missing: true, change: true });
+  const target = resolveInside(folder, relative, { missing: true, change: true, confine: options.confine });
   let handle: fs.promises.FileHandle;
   try {
     handle = await fs.promises.open(target, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o644);
@@ -898,9 +1038,9 @@ export async function createFile(folder: ExplorerFolder, relative: string): Prom
 }
 
 /** Creates a folder at `relative`, in a folder that exists. */
-export async function makeFolder(folder: ExplorerFolder, relative: string): Promise<void> {
+export async function makeFolder(folder: ExplorerFolder, relative: string, options: ConfineOptions = {}): Promise<void> {
   if (!relative) fail('Name the new folder.');
-  const target = resolveInside(folder, relative, { missing: true, change: true });
+  const target = resolveInside(folder, relative, { missing: true, change: true, confine: options.confine });
   try {
     await fs.promises.mkdir(target);
   } catch (error) {
@@ -913,10 +1053,12 @@ export async function makeFolder(folder: ExplorerFolder, relative: string): Prom
  * Gives a file or folder a new name, `to`, inside the same workspace folder. The same entry under another case of
  * its name (on a case-insensitive filesystem) is a rename, not a name conflict.
  */
-export async function renameEntry(folder: ExplorerFolder, relative: string, to: string): Promise<void> {
+export async function renameEntry(folder: ExplorerFolder, relative: string, to: string, options: ConfineOptions = {}): Promise<void> {
   if (!relative || !to) fail('Name what to rename and its new name.');
-  const from = resolveInside(folder, relative, { change: true });
-  const target = resolveInside(folder, to, { missing: true, change: true });
+  const confine = options.confine === true;
+  const from = resolveInside(folder, relative, { change: true, confine });
+  if (confine && folded(path.resolve(from)) === folded(fs.realpathSync(folder.path))) fail(CONFINED_ERR, 403);
+  const target = resolveInside(folder, to, { missing: true, change: true, confine });
   if (from === target) return;
   let there: fs.Stats | null = null;
   try { there = await fs.promises.lstat(target); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
@@ -960,12 +1102,14 @@ async function copyWhole(from: string, to: string): Promise<void> {
  * Duplicate and Paste: a copy of the file or folder `relative`, at `to` where it is given (refused where taken), else
  * beside it under the first free "name copy.ext" (`freeName`). Answers the copy's path, as the request names paths.
  */
-export async function copyEntry(folder: ExplorerFolder, relative: string, to?: string | null): Promise<{ path: string }> {
+export async function copyEntry(folder: ExplorerFolder, relative: string, to?: string | null, options: ConfineOptions = {}): Promise<{ path: string }> {
   if (!relative) fail('Name what to copy.');
-  const from = resolveInside(folder, relative);
+  const confine = options.confine === true;
+  const from = resolveInside(folder, relative, { confine });
+  if (confine && folded(path.resolve(from)) === folded(fs.realpathSync(folder.path))) fail(CONFINED_ERR, 403);
   const directory = fs.statSync(from, { throwIfNoEntry: false })?.isDirectory() === true;
   if (typeof to === 'string' && to) {
-    const target = resolveInside(folder, to, { missing: true, change: true });
+    const target = resolveInside(folder, to, { missing: true, change: true, confine });
     try { fs.lstatSync(target); taken(to); } catch (error) { if ((error as { status?: number }).status) throw error; }
     await copyWhole(from, target);
     return { path: to };
@@ -982,10 +1126,10 @@ export async function copyEntry(folder: ExplorerFolder, relative: string, to?: s
  * each under its own name, or the first free "name copy.ext" where that is taken, as Orca's explorer takes a drop
  * (`dropped-path-resolution.ts`) and VS Code pastes one. `paths` are absolute. Answers each copy's path.
  */
-export async function importEntries(folder: ExplorerFolder, paths: string[], to = ''): Promise<{ paths: string[] }> {
+export async function importEntries(folder: ExplorerFolder, paths: string[], to = '', options: ConfineOptions = {}): Promise<{ paths: string[] }> {
   if (!Array.isArray(paths) || !paths.length || paths.some(item => typeof item !== 'string' || !path.isAbsolute(item))) fail('Send the dropped files by their absolute paths.');
   if (typeof to !== 'string') fail('Choose the folder they go into.');
-  const dir = resolveInside(folder, to, { change: true });
+  const dir = resolveInside(folder, to, { change: true, confine: options.confine });
   if (!fs.statSync(dir).isDirectory()) fail('Choose a folder to drop into.');
   const made: string[] = [];
   for (const source of paths) {
@@ -1005,10 +1149,13 @@ export async function importEntries(folder: ExplorerFolder, paths: string[], to 
  * Trash. Delete it permanently?"; with `permanent`, it is deleted for good (Orca's `deletePath({ permanent: true })`).
  * A link goes itself, not what it leads to. The folder itself is refused.
  */
-export async function trashEntry(folder: ExplorerFolder, relative: string, permanent = false): Promise<{ trashed: boolean; reason?: string }> {
+export async function trashEntry(folder: ExplorerFolder, relative: string, permanent = false, options: ConfineOptions = {}): Promise<{ trashed: boolean; reason?: string }> {
   if (!relative) fail('Choose what to move to the Trash.');
-  const target = resolveInside(folder, relative, { change: true });
-  if (path.resolve(target) === path.resolve(folder.path)) fail('A folder of the project is removed from the project, not put in the Trash here.');
+  const confine = options.confine === true;
+  const target = resolveInside(folder, relative, { change: true, confine });
+  if (path.resolve(target) === path.resolve(folder.path) || (confine && folded(path.resolve(target)) === folded(fs.realpathSync(folder.path)))) {
+    fail('A folder of the project is removed from the project, not put in the Trash here.');
+  }
   if (permanent) {
     await fs.promises.rm(target, { recursive: true, force: true });
     return { trashed: true };
@@ -1105,10 +1252,10 @@ function posixPattern(source: string): string {
  * matches case-insensitively unless `caseSensitive`. When `include` or `dir` are given, restricts the search to matching
  * files under that directory; each returned path remains relative to the folder.
  */
-export async function findInFiles(folder: ExplorerFolder, q: string, { regex = false, caseSensitive = false, include = [], dir = '' }: FindOptions = {}): Promise<{ matches: Match[]; truncated: boolean }> {
+export async function findInFiles(folder: ExplorerFolder, q: string, { regex = false, caseSensitive = false, include = [], dir = '', confine = false }: FindOptions & ConfineOptions = {}): Promise<{ matches: Match[]; truncated: boolean }> {
   if (typeof q !== 'string' || !q) fail('Type what to find.');
-  const cwd = resolveInside(folder, '');
-  if (dir && !fs.statSync(resolveInside(folder, dir)).isDirectory()) fail('Choose a directory.');
+  const cwd = resolveInside(folder, '', { confine });
+  if (dir && !fs.statSync(resolveInside(folder, dir, { confine })).isDirectory()) fail('Choose a directory.');
   // A CLI's session store under the folder (a project at the home folder, say) is left out, as it is from every list.
   let root = cwd;
   try { root = fs.realpathSync(cwd); } catch { /* As named. */ }
@@ -1137,11 +1284,21 @@ export async function findInFiles(folder: ExplorerFolder, q: string, { regex = f
   // An overflow cuts the last line short.
   if (found.overflow) lines.pop();
   const matches: Match[] = [];
+  const confinedCache = confine ? new Map<string, boolean>() : null;
+  const allowedMatch = (file: string): boolean => {
+    if (!confinedCache) return true;
+    const cached = confinedCache.get(file);
+    if (cached !== undefined) return cached;
+    let ok = false;
+    try { resolveInside(folder, file, { confine: true }); ok = true; } catch { ok = false; }
+    confinedCache.set(file, ok);
+    return ok;
+  };
   for (const line of lines) {
     // With -z each line is the path, the line number, the column and the text, apart by NUL.
     const [named, number, column, ...rest] = line.split('\0');
     const file = named.replace(/^\.\//, '');
-    if (!rest.length || !shownIn(file, UNSEARCHED)) continue;
+    if (!rest.length || !shownIn(file, UNSEARCHED) || !allowedMatch(file)) continue;
     if (matches.length === MATCH_LIMIT) return { matches, truncated: true };
     matches.push({ path: file, line: Number(number), column: Number(column), text: rest.join('\0').replace(/\r$/, '').slice(0, LINE_LIMIT) });
   }

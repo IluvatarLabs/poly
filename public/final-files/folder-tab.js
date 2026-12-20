@@ -93,6 +93,54 @@ export function createFolderTab({
   const { make, button, iconButton } = kit;
   const say = error => poly.ui.toast(error?.message || String(error));
   const currentScope = () => (typeof scopeOf === 'function' ? scopeOf() : scope);
+  const isRemoteSession = () => poly.state.remoteSession?.remote === true;
+
+  function confinementRoot(absPath) {
+    const clean = trimPath(absPath);
+    const active = currentScope();
+    const candidates = [];
+    if (active?.folder) candidates.push(trimPath(active.folder));
+    if (!active?.foreign) {
+      for (const item of poly.state.project?.folders || []) {
+        const p = trimPath(item?.path);
+        if (p && !candidates.includes(p)) candidates.push(p);
+      }
+    }
+    const matching = candidates
+      .filter(root => root && (clean === root || clean.startsWith(`${root}/`)))
+      .sort((a, b) => b.length - a.length);
+    return matching[0] || (active?.folder ? trimPath(active.folder) : '');
+  }
+
+  function apiParamsFor(absPath) {
+    const clean = trimPath(absPath);
+    if (!isRemoteSession()) return { path: clean };
+    const active = currentScope();
+    const scopeRoot = trimPath(active?.folder || '');
+    const root = confinementRoot(clean);
+    if (!root) return { path: clean };
+    const rel = clean === root ? '' : clean.startsWith(`${root}/`) ? clean.slice(root.length + 1) : clean;
+    const folder = root !== scopeRoot ? root : undefined;
+    return { path: rel, ...(folder ? { folder } : {}) };
+  }
+
+  function allowedParent(absPath) {
+    const up = parentFolder(absPath);
+    if (!up) return null;
+    if (!isRemoteSession()) return up;
+    const root = confinementRoot(absPath);
+    if (!root) return null;
+    return (up === root || up.startsWith(`${root}/`)) ? up : null;
+  }
+
+  function confinedCrumbs(absPath) {
+    const parts = crumbParts(absPath);
+    if (!isRemoteSession()) return parts;
+    const root = confinementRoot(absPath);
+    if (!root) return parts;
+    const filtered = parts.filter(part => part.path === root || part.path.startsWith(`${root}/`));
+    return filtered.length ? filtered : [{ label: folderTitle(absPath), path: trimPath(absPath) }];
+  }
 
   let currentPath = trimPath(initialPath);
   const backStack = [];
@@ -156,7 +204,7 @@ export function createFolderTab({
         if (SVG_IMAGE.test(entry.name)) {
           const ctrl = new AbortController();
           thumbControllers.add(ctrl);
-          poly.raw(kit.api('/api/files/read', { path: entry.absPath }, currentScope()), { signal: ctrl.signal })
+          poly.raw(kit.api('/api/files/read', apiParamsFor(entry.absPath), currentScope()), { signal: ctrl.signal })
             .then(async response => {
               const sizeHeader = Number(response.headers.get('Content-Length')) || 0;
               if (sizeHeader > MAX_SVG_THUMB) { ctrl.abort(); fallback(); return; }
@@ -181,7 +229,7 @@ export function createFolderTab({
         img.draggable = false;
         img.onload = () => resolve();
         img.onerror = fallback;
-        img.src = poly.url(kit.api('/api/files/raw', { path: entry.absPath }, currentScope()));
+        img.src = poly.url(kit.api('/api/files/raw', apiParamsFor(entry.absPath), currentScope()));
         slot.replaceChildren(img);
       }),
     });
@@ -198,7 +246,7 @@ export function createFolderTab({
     if (prev) go(prev, { pushHistory: false });
   });
   const upBtn = iconButton('chevron-up', 'Parent folder', () => {
-    const up = parentFolder(currentPath);
+    const up = allowedParent(currentPath);
     if (up) go(up);
   });
   navGroup.append(backBtn, upBtn);
@@ -230,7 +278,7 @@ export function createFolderTab({
   const gridBtn = button('Grid', '', () => setMode('grid', true));
   viewSeg.append(listBtn, gridBtn);
 
-  const finderBtn = isRemote ? null : iconButton('folder', 'Reveal in Finder', () => revealInFinder(currentPath));
+  const finderBtn = (isRemote || isRemoteSession()) ? null : iconButton('folder', 'Reveal in Finder', () => revealInFinder(currentPath));
   const termBtn = iconButton('terminal', canOpenTerminal ? 'Open terminal here' : 'Terminal unavailable for another host', () => openTerminal(currentPath));
   termBtn.disabled = !canOpenTerminal;
   const copyBtn = iconButton('copy', 'Copy path', () => navigator.clipboard.writeText(currentPath).then(() => poly.ui.toast('Copied'), say));
@@ -315,9 +363,9 @@ export function createFolderTab({
   // ---- Breadcrumbs ----------------------------------------------------------------------------------------------------
   function renderCrumbs() {
     backBtn.disabled = backStack.length === 0;
-    upBtn.disabled = !parentFolder(currentPath);
+    upBtn.disabled = !allowedParent(currentPath);
     facts.title = currentPath;
-    const parts = crumbParts(currentPath);
+    const parts = confinedCrumbs(currentPath);
     const nodes = [];
     const MAX_SHOWN = 4;
     let shown = parts;
@@ -528,7 +576,7 @@ export function createFolderTab({
       syncMoreButton();
     }
     try {
-      const page = await poly.get(kit.api('/api/files', { path: currentPath, offset: offset || undefined }, currentScope()));
+      const page = await poly.get(kit.api('/api/files', { ...apiParamsFor(currentPath), offset: offset || undefined }, currentScope()));
       if (destroyed || ask !== ticket) return;
       if (offset === 0 && typeof page.folder === 'string' && page.folder.trim()) {
         const resolved = trimPath(page.folder);
@@ -594,6 +642,10 @@ export function createFolderTab({
   function go(nextPath, { pushHistory = true } = {}) {
     const clean = trimPath(nextPath);
     if (!clean || clean === currentPath) { load(0); return; }
+    if (isRemoteSession()) {
+      const root = confinementRoot(currentPath);
+      if (root && clean !== root && !clean.startsWith(`${root}/`)) return;
+    }
     hasNavigated = true;
     if (pushHistory && currentPath) backStack.push(currentPath);
     currentPath = clean;

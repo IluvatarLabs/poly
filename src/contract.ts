@@ -2060,9 +2060,11 @@ export interface Remotes {
    * Carries one request to the machine's engine as one line and resolves with its answer. Refused with
    * `unavailable`, "{name} is not connected.", while it is not Connected; `not-found` for no such connection.
    */
-  request(id: string, request: { method: 'GET' | 'POST'; path: string; body?: string }): Promise<RelayReply>;
+  request(id: string, request: { method: 'GET' | 'POST'; path: string; body?: string; range?: string; remoteClient?: boolean }): Promise<RelayReply>;
   /** The connection whose machine holds a chat, terminal, or compare group, learned from what each machine's engine answered or sent; null for the local machine. */
   machineOf(ref: { chat?: string; terminal?: string; group?: string }): string | null;
+  /** The chat id owning a known remote terminal (`''` for host-level terminals, null if unknown). */
+  chatOfTerminal(terminalId: string): string | null;
   /** How many chats run a turn on connected machines, as their engines' `summary` events last said ("Keep the Mac awake"). */
   turns(): number;
   /** Registers the handler for reverse mailbox RPCs sent by connected `--remote` engines over their stdio pipes. */
@@ -2466,8 +2468,12 @@ export interface Engine {
   setRemoteAccessTailscale(on: boolean): Promise<RemoteAccessStatus>;
   /** Generates a single-use 10-minute pairing QR URL and manual code. */
   createRemoteAccessPairing(baseUrl?: string): Promise<{ pairing: RemoteAccessPairing; status: RemoteAccessStatus }>;
-  /** Cancels any active pairing ticket. */
+  /** Cancels any active pairing ticket or pending pairing confirmation. */
   cancelRemoteAccessPairing(): Promise<RemoteAccessStatus>;
+  /** Approves a pending 6-digit SAS pairing confirmation on the Mac and mints the device token. */
+  approveRemoteAccessPairing(claimId: string): Promise<RemoteAccessStatus>;
+  /** Denies a pending 6-digit SAS pairing confirmation on the Mac. */
+  denyRemoteAccessPairing(claimId: string): Promise<RemoteAccessStatus>;
   /** Revokes a single paired device, its push subscriptions, and its SSE streams. */
   revokeRemoteAccessDevice(id: string): Promise<RemoteAccessStatus>;
   /** Revokes all paired devices, push subscriptions, and SSE streams. */
@@ -2575,6 +2581,14 @@ export interface RemoteAccessPairing {
   baseUrl: string;
 }
 
+export interface RemoteAccessPendingApproval {
+  claimId: string;
+  verifyCode: string;
+  deviceName: string;
+  createdAt: string;
+  expiresAt: string;
+}
+
 export interface RemoteAccessUrls {
   loopback: string | null;
   lan: string[];
@@ -2593,6 +2607,7 @@ export interface RemoteAccessStatus {
   tailscale: RemoteAccessTailscaleStatus;
   devices: RemoteAccessDevice[];
   activePairing: RemoteAccessPairing | null;
+  pendingApproval: RemoteAccessPendingApproval | null;
   push: {
     enabled: boolean;
     publicKey: string | null;

@@ -120,7 +120,7 @@ const META_SPAN = 64 * 1024;
  * How much heap the chat indexes kept beyond the six used last may hold together (`chatIndex`, `ChatIndex.weight`). An
  * index holds about 0.2 to 0.8 KB a record while its log takes 1 to 18 KB a record, and a whole read of a log holds the
  * engine's one thread 1.3 to 8 ms a MB: this keeps dozens of ordinary chats, or a 250 MB chat and its 880 MB side chat,
- * from being read again whole when a person switches among them (`perf-20261218/remote/`).
+ * from being read again whole when a person switches among them.
  */
 const INDEX_BUDGET = 64 * 1024 * 1024;
 /**
@@ -6392,6 +6392,14 @@ class PolyEngine implements Engine {
 
   cancelRemoteAccessPairing(): Promise<RemoteAccessStatus> {
     return this.requireRemoteAccess().cancelPairing();
+  }
+
+  approveRemoteAccessPairing(claimId: string): Promise<RemoteAccessStatus> {
+    return this.requireRemoteAccess().approvePairing(claimId);
+  }
+
+  denyRemoteAccessPairing(claimId: string): Promise<RemoteAccessStatus> {
+    return this.requireRemoteAccess().denyPairing(claimId);
   }
 
   revokeRemoteAccessDevice(id: string): Promise<RemoteAccessStatus> {

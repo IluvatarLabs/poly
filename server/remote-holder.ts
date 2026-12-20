@@ -330,7 +330,7 @@ async function main(): Promise<void> {
     const useIdempotency = Boolean(cmdId && method === 'POST' && !UNCACHEABLE_POST.test(pathname));
 
     if (useIdempotency && cmdId) {
-      const idemKey = `${pathname}\0${cmdId}`;
+      const idemKey = `${request.remoteClient === true ? '1' : '0'}\0${pathname}\0${cmdId}`;
       const now = Date.now();
       pruneIdempotency(now);
       const existing = idempotency.get(idemKey);

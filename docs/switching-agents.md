@@ -30,15 +30,15 @@ When you return to an agent that can resume its session, Poly fills in what it m
 
 ## Pin an excerpt for the next agent
 
-Select a short passage in a message or step, right-click it and choose **Pin to switch brief**. In **Brief** under **Pinned for switch**, click an excerpt to jump back to its source or click **×** to unpin it. Pins stay with the chat across handoffs. Pinning alone never sends a message.
+Inside **Trace View** (`⌥⌘T`), select a short passage on a card and choose **Pin for agent switch** from the floating selection bar, the right-click menu, or the Command Menu (`⌘K`). While a chat has pins, a chip under the message box lets you review, jump to, or unpin them; you can also manage them in **Brief** under **Pinned for agent switch**. Pins stay with the chat across handoffs and new sessions, and side chats inherit their parent chat's pins. Pinning alone never sends a message, and with Trace View off and nothing pinned, normal chats look and behave as usual.
 
-Pin up to 24 excerpts of 2,000 bytes each. The preview tells you if any won’t fit in the 16 KB handoff section. If you saved a custom brief, **Reset** restores the generated brief with your current pins.
+Pin up to 24 excerpts of 2,000 bytes each. The chip, list, and preview warn you if any won’t fit in the 16 KB handoff section. If you saved a custom brief, **Reset** restores the generated brief with your current pins.
 
 ## Trace a change across turns
 
-Click **Trace View** in the chat toolbar or press `⌥⌘T`. Filter by **Files** to find a change, then hover over a filename to highlight related reads and edits. Click it to hold the highlight while you scroll. Press `Esc` to clear it.
+Trace View is completely optional — click **Trace View** in the chat toolbar, press `⌥⌘T`, or choose **View › Toggle Trace View**. Filter by **Files**, **Reasoning**, **Errors**, or **Switches**, then hover over a filename, retry, error, sub-agent, or **Continued with …** switch badge to mark every related turn (`Read`, `Edited`, `Read and edited`, `In sent note`, `Failed`, `Retried`). Click it to lock the highlight and step through related turns across the chat with the arrows or `⌘G` / `⇧⌘G`. Press `Esc` to clear it.
 
-- Choose **Errors** to inspect failed steps or **Switches** to see handoffs. Click **Brief** on a switch to read what the agent received.
+- Click **Sent note** on a switch card to inspect the exact brief that turn received.
 - While a turn runs, follow the tool activity and any reasoning the agent shares. **Stop & Rewind** stops the turn and opens the rewind choices. You choose what to restore.
 - If you use SITREP, expand a session under **Agents › Sessions** and click a linked step to open it in SITREP.
 
@@ -59,7 +59,7 @@ Claude Code, Codex, and Antigravity report live plan-usage windows in the status
 
 Run one prompt across 2–3 agents or models side by side to compare approaches before committing to one:
 
-- Type `/compare [prompt]` in the composer or click the **Compare** button in the toolbar.
+- Click the **Compare** button in the top tab bar (or `+` → **Compare agents…**), press `⌥⌘C`, toggle **Compare agents** in the composer model menu, or type `/compare [prompt]`.
 - Pick 2 or 3 agents/models and choose **Isolated worktrees** (one dedicated Git worktree per agent so parallel edits never collide, optionally carrying uncommitted changes) or the shared folder.
 - Each pane shows live status and diff counts as the agents work. When you are ready, click **Keep this one** on the result you want — Poly confirms before archiving any losing worktree that still has uncommitted edits, new commits, or a running turn.
 

@@ -220,7 +220,7 @@ export function sideRecords(entry: ChatEntry, records: LogRecord[], own = record
     ? { ...record, totals: null, context: null, cache: null, spend: null } : record));
 }
 
-/** A chat index's heap, as measured on generated logs (`perf-20261218/remote/index-memory.mjs`): offsets and traces by
+/** A chat index's estimated heap footprint: offsets and traces by
  * record, the facts kept by fact, and what any index holds. Within about half of what V8 retains, either way. */
 const RECORD_BYTES = 64;
 const FACT_BYTES = 700;

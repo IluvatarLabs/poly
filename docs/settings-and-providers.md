@@ -19,12 +19,13 @@ Open Settings anytime with `⌘,` (**Poly › Settings…**). Use the search fie
 
 ## Use Poly from a phone
 
-A paired browser can use your chats, files and terminal. Only pair devices you trust. Keep Poly running on the Mac.
+A paired browser can use your chats, project files and chat terminals, staying confined to each project's folder (Mac-only settings, credentials, Computer Use and standalone host terminals are not exposed to paired sessions). Only pair devices you trust. Keep Poly running on the Mac.
 
 1. Open **Settings › Remote Access** on your Mac and turn on **Enable Remote Access**.
 2. Choose **Tailscale** for HTTPS with both devices on your tailnet, or configure your own HTTPS tunnel pointing to `127.0.0.1`.
 3. Click **Show QR code** and scan it, or open the pairing address and enter the fallback code. Each code works once and expires after ten minutes.
-4. For optional lock-screen alerts (requires HTTPS on every device), turn on **Phone push notifications** in **Settings › Remote Access** on your Mac, then open **Settings › Remote Access** on the paired device and turn on **Phone notifications**. On iPhone, also add Poly to the Home Screen and open it from there.
+4. Confirm that the 6-digit verification code shown on the new device matches the code shown in **Settings › Remote Access** on your Mac, then click **Approve** on your Mac to complete pairing.
+5. For optional lock-screen alerts (requires HTTPS on every device), turn on **Phone push notifications** in **Settings › Remote Access** on your Mac, then open **Settings › Remote Access** on the paired device and turn on **Phone notifications**. On iPhone, also add Poly to the Home Screen and open it from there.
 
 Use **Revoke** under **Paired devices** to disconnect a device. Turning off Remote Access stops the listener for everyone.
 
@@ -103,8 +104,8 @@ Open **Settings › Extensions** to manage each CLI's native extensions across *
 
 ## Appearance, notifications, and Mac app preferences
 
-- **Themes & colors (`Settings › Appearance & Keys`):** pick **System**, **Light**, or **Dark** mode across **88 built-in themes** (32 light, 56 dark), toggle **Increase contrast** or **Translucent sidebar**, open **Colors › Customize…** to override accent, background, text, and contrast per mode, choose **Mark agents by** (*Logo* or *Color*), adjust **Reduce motion**, and customize **UI font**, **Content font**, **Code font**, and font sizes in half-pixel steps: **UI font size**, **Chat font size** (the conversation's text alone; the UI font size's until set) and **Code font size**.
-- **Notifications (`Settings › Appearance & Keys › Notifications`):** check macOS notification permission, choose when turn-finished alerts fire (**When a turn ends**: *Never*, *When Poly is not in front*, *Always*), toggle **Permission notifications** and **Question notifications**, and pick or test a built-in or custom notification sound (Mac app).
+- **Themes, sidebar & colors (`Settings › Appearance`):** pick **System**, **Light**, or **Dark** mode across **88 built-in themes** (32 light, 56 dark), toggle **Increase contrast** or **Translucent sidebar**, open **Colors › Customize…** to override accent, background, text, and contrast per mode, choose **Mark agents by** (*Logo* or *Color*), configure **Sidebar tags** (*Off*, *Compact*, or *Full*) and **Show tag bar**, adjust **Reduce motion**, and customize **UI font**, **Content font**, **Code font**, and font sizes in half-pixel steps: **UI font size**, **Chat font size** (the conversation's text alone; the UI font size's until set) and **Code font size**.
+- **Notifications (`Settings › Appearance › Notifications`):** check macOS notification permission, choose when turn-finished alerts fire (**When a turn ends**: *Never*, *When Poly is not in front*, *Always*), toggle **Permission notifications** and **Question notifications**, and pick or test a built-in or custom notification sound (Mac app).
 - **Mac app & General preferences (`Settings › General`):**
   - **Split opens:** choose what a pane's **Split** button opens by default (*New terminal* unless changed, or *New chat*, *New side chat*, *New browser tab*, *New file*, *Open file…*, or *Show the menu*).
   - **Open files in & File viewers by type:** set a default external editor or per-extension viewer defaults (for example, opening `.html` files in a **Browser tab (in Poly)** or **Default browser**, or `.md` in **Preview**, **Live preview**, **Side by side**, or **Source**). Right-click any file to open it in another view once without changing your defaults.

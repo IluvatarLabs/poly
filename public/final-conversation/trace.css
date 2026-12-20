@@ -149,11 +149,10 @@
   & .trace-card.is-live { border-color: color-mix(in srgb, var(--accent) 55%, var(--border-strong)); }
   & .trace-card.is-failed { border-left: 3px solid var(--danger); }
   & .trace-card.is-switched:not(.is-failed) { border-left: 3px solid var(--accent); }
-  /* Unrelated cards fade while something is followed, yet every word stays readable (owner, Dec 19: at least 4.5:1). An
-     opacity alone low enough to read as faded drops secondary text under that, so a faded card recedes into the page
-     ground (`--bg`), drops its colours to the theme's secondary ink (which `check:tokens` holds at 7:1 or more on every
-     theme) and softens to .85, keeping the faintest text above 4.5:1 across dark and light themes (measured in
-     `trace-design-build-20261219/contrast.json`). */
+  /* Unrelated cards fade while something is followed, yet every word stays readable (>= 4.5:1). Lowering opacity alone
+     drops secondary text below that floor, so a faded card recedes into the page ground (`--bg`), maps its colours to
+     the theme's secondary ink (which `check:tokens` holds at 7:1 or more on every theme), and softens to .85, keeping
+     the faintest text above 4.5:1 across dark and light themes. */
   & .trace-card.is-causal-dim {
     opacity: .85;
     background: var(--bg);

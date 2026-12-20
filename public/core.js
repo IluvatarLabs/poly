@@ -1361,7 +1361,17 @@ document.addEventListener('contextmenu', event => {
 });
 // `POST /api/open`: a web address in the browser, a file in the application "Open files in" names, or a path in Finder;
 // for the chat on screen, or for the project named. An empty `path` with `finder` is the folder itself.
+// On paired remote devices, external http(s) links open locally in a new browser tab instead of invoking `/api/open` on the Mac.
 function open(target, { url: address = null, path, app: application = null, projectId = null } = {}) {
+  if (target === 'browser' && state.remoteSession?.remote === true) {
+    let parsed = null;
+    try { parsed = new URL(String(address || '')); } catch { /* refused below */ }
+    if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
+      return Promise.reject(new Error('Only a web address opens in the browser.'));
+    }
+    window.open(parsed.href, '_blank', 'noopener,noreferrer');
+    return Promise.resolve({});
+  }
   const where = projectId ? `/api/open?projectId=${enc(projectId)}` : '/api/open';
   return post(where, { target, ...(address ? { url: address } : {}), ...(path !== undefined ? { path } : {}), ...(application ? { app: application } : {}) });
 }
@@ -2052,12 +2062,17 @@ let markReady;
 const ready = new Promise(resolve => { markReady = resolve; });
 let firstRead = true;
 async function readAll() {
-  // The other machines, engine unread state, and remote-session identity are read beside the lists without holding the window back.
+  // The other machines and engine unread state are read beside the lists without holding the window back.
+  // Remote-session identity is awaited before `firstRoute()` so cold-loaded approval cards immediately know remote state.
   readConnections().catch(fail);
   readUnread();
-  readRemoteSession().catch(fail);
   try {
-    await Promise.all([readProjects(), readSettings(), readAgents()]);
+    await Promise.all([
+      readProjects(),
+      readSettings(),
+      readAgents(),
+      readRemoteSession().catch(error => { fail(error); return null; }),
+    ]);
   } catch (error) {
     toast(error.message, { action: 'Retry', run: readAll });
     return;
@@ -3938,7 +3953,7 @@ function unfoldedRoot(layout) {
 // its tabs still open in the chat's pane, and the room it takes back there at their least, as the tree would stand with
 // it undone. No margin beyond that least: the window's regions leave the panes the same room folded as unfolded, or
 // less (shell.js `fit`), so that undoing a fold never makes the room that folds it again, and a margin would keep the
-// split folded until the panel was back at its full width (measured, `steady.mjs`).
+// split folded until the panel was back at its full width.
 function restorable(layout, boxes) {
   const memory = layout.folds?.at(-1);
   if (!memory) return null;

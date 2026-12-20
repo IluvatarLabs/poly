@@ -215,6 +215,10 @@ export function files(poly, kit, seen) {
   let cli = { key: null, folders: [], loading: false, error: null };
   async function readCli() {
     const scope = kit.scope(), key = scope?.key || null;
+    if (poly.state.remoteSession?.remote === true) {
+      cli = { key, folders: [], loading: false, error: null };
+      return;
+    }
     // The chat's last reading stands while it is read again, so that Refresh does not take its rows away meanwhile.
     const reading = cli = { key, folders: cli.key === key ? cli.folders : [], loading: Boolean(scope), error: null };
     if (!scope) return;
@@ -508,7 +512,13 @@ export function files(poly, kit, seen) {
     return [];
   }
   // Remote machine path string as it appears on that host.
-  const pathOf = place => (place.folder ? (place.path ? `${place.folder}/${place.path}` : place.folder) : isAbsolute(place.path) ? place.path : kit.absolute(place.path));
+  const pathOf = place => (place.folder
+    ? (place.path ? `${place.folder}/${place.path}` : place.folder)
+    : isAbsolute(place.path)
+      ? place.path
+      : (place.scope?.foreign && place.scope.folder)
+        ? (place.path ? `${place.scope.folder}/${place.path}` : place.scope.folder)
+        : kit.absolute(place.path));
   const copyPath = place => navigator.clipboard.writeText(pathOf(place)).then(() => poly.ui.toast('Copied'), say);
   // File/folder context menu: direct view actions, Open with, Reveal in Finder (`open -R`), Copy path, and (in the tree)
   // Browse in tab, Open terminal here, New file, New folder, and Rename. Reveal in Finder is disabled for remote files.
@@ -1716,26 +1726,27 @@ export function files(poly, kit, seen) {
     const found = chatPlace(input, folder, chatId, connection);
     if (!found) { poly.ui.toast(`${String(input || '').trim() || 'This path'} is not a file Poly can open`); return null; }
     const { scope, value } = found;
-    if (JSON_FILE.test(value) && shownAs === 'tree') shownAs = 'preview';
-    const handler = viewerFor(value);
+    const docPath = (scope.folder && within(scope.folder, value)) || value;
+    if (JSON_FILE.test(docPath) && shownAs === 'tree') shownAs = 'preview';
+    const handler = viewerFor(docPath);
     const remote = Boolean(remoteNameFor(scope));
     if (!lineAt && !shownAs) {
-      if (typeof handler === 'string' && handler.startsWith('external:')) { openExternal({ folder: null, path: value, scope }, handler.slice(9)); return null; }
-      if (HTML.test(value) && handler === 'browser') {
-        if (poly.browser?.available) { openHtml({ folder: null, path: value, scope }, 'tab'); return null; }
+      if (typeof handler === 'string' && handler.startsWith('external:')) { openExternal({ folder: null, path: docPath, scope }, handler.slice(9)); return null; }
+      if (HTML.test(docPath) && handler === 'browser') {
+        if (poly.browser?.available) { openHtml({ folder: null, path: docPath, scope }, 'tab'); return null; }
         shownAs = 'preview';
-      } else if (HTML.test(value) && handler === 'browser-external') {
-        if (!remote) { openHtml({ folder: null, path: value, scope }, 'default'); return null; }
-        if (poly.browser?.available) { openHtml({ folder: null, path: value, scope }, 'tab'); return null; }
+      } else if (HTML.test(docPath) && handler === 'browser-external') {
+        if (!remote) { openHtml({ folder: null, path: docPath, scope }, 'default'); return null; }
+        if (poly.browser?.available) { openHtml({ folder: null, path: docPath, scope }, 'tab'); return null; }
         shownAs = 'preview';
       }
     }
-    const id = `file:${scope.key}|${value}`;
+    const id = `file:${scope.key}|${docPath}`;
     let doc = open.find(item => item.id === id);
     if (!doc) {
-      doc = docFor({ folder: null, path: value }, scope);
+      doc = docFor({ folder: null, path: docPath }, scope);
       doc.foreign = true;
-      const wanted = shownAs || preferredView(value, handler, remote);
+      const wanted = shownAs || preferredView(docPath, handler, remote);
       if (wanted) doc.view = wanted;
       open.push(doc);
     } else if (shownAs && doc.view !== shownAs) {
@@ -1916,7 +1927,7 @@ export function files(poly, kit, seen) {
       if (!doc.leaving && /Only regular files can be opened|EISDIR|is a directory/i.test(error?.message || '')) {
         const whole = pathOf(doc);
         try {
-          await poly.get(kit.api('/api/files', { path: whole }, doc.scope));
+          await poly.get(kit.api('/api/files', { path: doc.path, folder: doc.folder || undefined }, doc.scope));
           if (doc.leaving) return;
           const paneId = poly.tabs.list().find(tab => tab.id === doc.id)?.pane;
           doc.leaving = true;
@@ -1924,7 +1935,13 @@ export function files(poly, kit, seen) {
           open = open.filter(item => item !== doc);
           saveTabs();
           drop(doc);
-          await openFolder(whole, { mode: 'auto', pane: paneId, chatId: doc.foreign ? doc.scope.param[1] : null, connection: doc.foreign ? (doc.scope.connection || null) : null });
+          await openFolder(whole, {
+            mode: 'auto',
+            pane: paneId,
+            folder: doc.foreign ? (doc.scope.folder || null) : (doc.folder || null),
+            chatId: doc.foreign ? doc.scope.param[1] : null,
+            connection: doc.foreign ? (doc.scope.connection || null) : null,
+          });
           return;
         } catch { /* Not a listable directory; show original read error below. */ }
       }

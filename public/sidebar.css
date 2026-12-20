@@ -557,7 +557,7 @@
 }
 .history-full .hist-cells:not(.hist-columns):hover { background: var(--hover); }
 .history-full .hist-cells.selected { background: var(--active); }
-/* The Title column stays in sight while the others scroll sideways (round 11d), as a table's first column does: it wears
+/* The Title column stays in sight while the others scroll sideways, as a table's first column does: it wears
    its row's own background over the window's, from the row's edge. */
 .history-full .hist-cells > .hist-cell:first-child {
   position: sticky; left: 0; z-index: 1; margin-left: calc(-1 * var(--space-2)); padding-left: var(--space-2); border-radius: var(--radius-lg) 0 0 var(--radius-lg);
@@ -591,8 +591,8 @@
 .history-full .hist-sub .row-tools { display: none; }
 .history-full .hist-sub:is(:hover, :focus-visible, :has(:focus-visible), :has([aria-expanded="true"])) .row-tools { display: flex; }
 .history-full .hist-open { padding-left: calc(var(--space-6) + var(--space-4)); max-width: 720px; }
-/* A row's details stay in sight while the columns scroll sideways, as wide as the window shows (round 11g: at 700 px its
-   Import and Resume went out of sight with the columns), and its facts wrap there, whole. */
+/* A row's details stay in sight while the columns scroll sideways, as wide as the window shows (at 700 px its
+   Import and Resume otherwise scroll out of sight with the columns), and its facts wrap there, whole. */
 .history-full .hist-item:not(.nested) > .hist-open { position: sticky; left: var(--space-3); width: min(720px, calc(100cqw - 2 * var(--space-3))); max-width: none; }
 .history-full .hist-facts dd { overflow-wrap: anywhere; }
 .history-full .side-empty, .history-full .pick-state { padding: var(--space-3) var(--space-2); }

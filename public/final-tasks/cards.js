@@ -53,11 +53,18 @@ export function cardBuilders(view, { planActions, dismissOffer, markResolved = (
   }
   async function answer(requestId, body, controls) {
     const targetChatId = poly.state.chatId;
-    if (!targetChatId) return;
+    if (!targetChatId) return false;
     markResolved(requestId);
     for (const control of controls) control.disabled = true;
-    try { await poly.post(view.chatPath(targetChatId, 'answer'), { requestId, answer: body }); }
-    catch (error) { unmarkResolved(requestId); view.fail(error); for (const control of controls) control.disabled = false; }
+    try {
+      await poly.post(view.chatPath(targetChatId, 'answer'), { requestId, answer: body });
+      return true;
+    } catch (error) {
+      unmarkResolved(requestId);
+      view.fail(error);
+      for (const control of controls) control.disabled = false;
+      return false;
+    }
   }
   const commandBox = (text, label = 'Command') => {
     const pre = make('pre', 'card-command', text);
@@ -383,29 +390,46 @@ export function cardBuilders(view, { planActions, dismissOffer, markResolved = (
     const onceDigit = fits(plan ? choices.indexOf(once) + 1 : 1);
     const rowDigit = (choice, index) => fits(plan ? choices.indexOf(choice) + 1 : index + 2 < denyDigit ? index + 2 : 0);
     const controls = [];
-    const take = (choice, allow) => answer(request.id, { allow, ...(choice ? { choice: choice.id } : {}), ...(!allow && note?.value.trim() ? { note: note.value.trim() } : {}) }, [...controls, ...(note ? [note] : [])]);
+    const armedControls = [];
+    let resolved = false;
+    let arming = false;
+    const take = async (choice, allow) => {
+      resolved = true;
+      const ok = await answer(
+        request.id,
+        { allow, ...(choice ? { choice: choice.id } : {}), ...(!allow && note?.value.trim() ? { note: note.value.trim() } : {}) },
+        [...controls, ...(note ? [note] : [])],
+      );
+      if (!ok) {
+        resolved = false;
+        if (arming) {
+          for (const control of armedControls) control.disabled = true;
+        }
+      }
+    };
     const digitHint = digit => (digit ? [keyHint(String(digit))] : []);
     const words = choice => { const span = make('span'); span.append(...codeSpans(choice.label)); return span; };
     // A Claude plan's "3. No, keep planning" is a field in Claude Code ("Tell Claude what to change"): its digit opens the
     // field rather than refusing at once, ⏎ there keeps planning with the words (or none), and Esc keeps planning at once
     // (2.1.318's Select: a digit on an empty input row focuses it; an empty submit is its cancel).
     const noteDigit = plan && noteButton ? denyDigit : 0;
-    const denyButton = button('btn card-deny', '', () => take(deny, false));
+    const denyButton = button('btn card-deny', '', () => { void take(deny, false); });
     denyButton.append(plan && deny ? words(deny) : make('span', '', 'Deny'), keyHint('Esc'), ...digitHint(noteDigit ? 0 : denyDigit));
     if (noteDigit) {
       noteButton.append(keyHint(String(noteDigit)));
       noteButton.setAttribute('aria-keyshortcuts', String(noteDigit));
     }
     controls.push(denyButton);
-    const allowButton = button('btn btn-primary card-allow', '', () => take(once, true));
+    const allowButton = button('btn btn-primary card-allow', '', () => { void take(once, true); });
     allowButton.append(plan && once ? words(once) : make('span', '', 'Allow once'), keyHint('⏎'), ...digitHint(onceDigit));
+    armedControls.push(allowButton);
     // Every other choice the agent offers is a row of a list above the buttons, in its order, as the CLIs' prompts and
     // Zed's list them: Claude Code's and Codex's lasting ones, an ACP agent's "always" options to allow and to reject
     // alike, a plan's other ways to go ahead. The agent's words, with what it marks in backticks (a rule, a folder, a
     // command's start, a mode) as code, and the row's digit at its end.
     const byDigit = new Map();
     const rows = rest.map((choice, index) => {
-      const control = button('card-choice', '', () => take(choice, choice.kind !== 'deny'));
+      const control = button('card-choice', '', () => { void take(choice, choice.kind !== 'deny'); });
       const label = make('span', 'card-choice-words');
       label.append(...codeSpans(choice.label || { once: 'Allow once', session: 'Allow this conversation', always: 'Always allow', deny: 'Deny' }[choice.kind] || ''));
       control.append(label);
@@ -415,6 +439,7 @@ export function cardBuilders(view, { planActions, dismissOffer, markResolved = (
         control.setAttribute('aria-keyshortcuts', String(digit));
         byDigit.set(digit, control);
       }
+      if (choice.kind !== 'deny') armedControls.push(control);
       controls.push(control);
       return control;
     });
@@ -429,6 +454,21 @@ export function cardBuilders(view, { planActions, dismissOffer, markResolved = (
     actions.append(make('span', 'spacer'), ...(note ? [note, noteButton] : []), denyButton, allowButton);
     card.append(actions);
     tabbable(controls);
+    // Remote and mobile approval cards disable affirmative controls for 500 ms on mount to prevent accidental pocket or
+    // layout-shift taps; Deny remains immediately enabled and desktop Mac stays 0 ms instant. Fail closed for non-native
+    // browsers if `remoteSession` has not settled yet.
+    const isRemote = poly.state.remoteSession ? poly.state.remoteSession.remote === true : !poly.app.native;
+    const tapArm = Boolean(isRemote || window.matchMedia?.('(max-width: 768px)').matches);
+    if (tapArm) {
+      arming = true;
+      for (const control of armedControls) control.disabled = true;
+      setTimeout(() => {
+        arming = false;
+        if (!resolved && card.isConnected) {
+          for (const control of armedControls) control.disabled = false;
+        }
+      }, 500);
+    }
     if (onceDigit) byDigit.set(onceDigit, allowButton);
     if (denyDigit) byDigit.set(denyDigit, noteDigit ? noteButton : denyButton);
     allowButton.setAttribute('aria-keyshortcuts', onceDigit ? `Enter ${onceDigit}` : 'Enter');
@@ -437,16 +477,17 @@ export function cardBuilders(view, { planActions, dismissOffer, markResolved = (
       if (event.shiftKey || event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return;
       // With the card focused, ⏎ allows once (a plan: its first choice) unless the CLI marks the request to default to decline.
       if (event.key === 'Enter') {
-        if (event.target === note) { event.preventDefault(); denyButton.click(); return; }
+        if (event.target === note) { event.preventDefault(); if (!denyButton.disabled) denyButton.click(); return; }
         if (event.target.closest('button, summary, input, textarea')) return;
         event.preventDefault();
-        if (!request.defaultDeny) allowButton.click();
+        if (!request.defaultDeny && !allowButton.disabled) allowButton.click();
         return;
       }
       if (!numbered || !/^[1-9]$/.test(event.key) || event.target.closest('input, textarea')) return;
       const control = byDigit.get(Number(event.key));
       if (!control) return;
       event.preventDefault();
+      if (control.disabled) return;
       control.click();
     });
     return {

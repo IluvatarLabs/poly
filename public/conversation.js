@@ -4482,6 +4482,7 @@ export function mount(poly) {
   const traceCardInHost = turnId => (turnId ? traceHost.querySelector(`.trace-card[data-turn="${CSS.escape(turnId)}"]`) : null);
   const anchorTarget = ({ id, seq, node }) => {
     if (!traceView?.isShown()) return messageInLog(id);
+    if (node?.isConnected && traceHost.contains(node)) return node;
     const at = seq || node?.dataset.seq || (id?.startsWith('record:') ? id.slice(7) : null);
     return at ? traceHost.querySelector(`[data-seq="${CSS.escape(String(at))}"]`)
       : id ? traceHost.querySelector(`[data-trace-msg="${CSS.escape(id.replace(/^message-/, ''))}"]`) : null;
@@ -4617,6 +4618,11 @@ export function mount(poly) {
     if (!traceView?.isShown()) return transcriptAnchor(log, scroller);
     const frame = scroller.getBoundingClientRect().top;
     const top = traceHost.querySelector('.trace-bar')?.getBoundingClientRect().bottom ?? frame;
+    const sel = traceView.selectionAnchor?.();
+    if (sel && sel.isConnected) {
+      const box = sel.getBoundingClientRect();
+      if (box.height && box.bottom > top) return { id: sel.dataset.seq ? `record:${sel.dataset.seq}` : null, offset: box.top - frame, node: sel };
+    }
     for (const node of traceHost.querySelectorAll('[data-seq]')) {
       const box = node.getBoundingClientRect();
       if (box.height && box.bottom > top) return { id: `record:${node.dataset.seq}`, offset: box.top - frame, node };
@@ -4760,7 +4766,8 @@ export function mount(poly) {
       const current = liveEntry && !liveEntry.loose && liveEntry.id === live.id;
       const liveNode = current && !inTrace ? turns.blocks().get(live.id)?.node : null;
       if (current && simpleAppend && (inTrace || (liveNode && log.contains(liveNode)))) {
-        const nearEnd = atEnd(fromEnd());
+        const selectionHeld = Boolean(inTrace && traceView.hasSelectionBar?.());
+        const nearEnd = !selectionHeld && atEnd(fromEnd());
         const top = scroller.scrollTop;
         const held = !nearEnd ? anchor() : null;
         const past = nearEnd ? passed() : null;
@@ -4780,10 +4787,15 @@ export function mount(poly) {
         if (settling) { /* settle places it at its next frame */ }
         else if (nearEnd) { follow(past); lastTop = scroller.scrollTop; }
         else {
+          const prev = scroller.scrollTop;
           scroller.scrollTop = top;
           const kept = held && anchorTarget(held);
           if (kept) scroller.scrollTop += kept.getBoundingClientRect().top - scroller.getBoundingClientRect().top - held.offset;
           lastTop = scroller.scrollTop;
+          if (inTrace && traceView.hasSelectionBar?.()) {
+            if (scroller.scrollTop !== prev || scroller.scrollTop !== top) traceView.noteProgrammaticScroll?.(scroller);
+            traceView.syncSelectionBar?.();
+          }
         }
         placedFor = scroller.clientHeight;
         toBottom.hidden = fromEnd() < 240;
@@ -4812,7 +4824,8 @@ export function mount(poly) {
     }
     // Prepend the remote machine's colour dot (`connectionMark`) whenever the disconnected title updates.
     if (off && !awayTitle.querySelector('[data-connection-color]')) awayTitle.prepend(connectionMark(off.id));
-    const nearEnd = !keepAnchor && atEnd(fromEnd());
+    const selectionHeld = Boolean(traceActive && traceView?.isShown() && traceView.hasSelectionBar?.());
+    const nearEnd = !keepAnchor && !selectionHeld && atEnd(fromEnd());
     const top = scroller.scrollTop;
     const height = scroller.scrollHeight;
     const held = !nearEnd && !restoreFor ? anchor() : null;
@@ -4925,11 +4938,16 @@ export function mount(poly) {
     else if (nearEnd && opts?.kept && !stick.released()) settle(endOffset, true);
     else if (nearEnd) { follow(past); lastTop = scroller.scrollTop; }
     else if (held) {
+      const prev = scroller.scrollTop;
       scroller.scrollTop = top;
       const kept = anchorTarget(held);
       if (kept) scroller.scrollTop += kept.getBoundingClientRect().top - scroller.getBoundingClientRect().top - held.offset;
       else if (first !== null && firstSeq !== null && first < firstSeq) scroller.scrollTop = top + (scroller.scrollHeight - height);
       lastTop = scroller.scrollTop;
+      if (showingTrace && traceView.hasSelectionBar?.()) {
+        if (scroller.scrollTop !== prev || scroller.scrollTop !== top) traceView.noteProgrammaticScroll?.(scroller);
+        traceView.syncSelectionBar?.();
+      }
     } else if (first !== null && firstSeq !== null && first < firstSeq) {
       scroller.scrollTop = top + (scroller.scrollHeight - height);
       lastTop = scroller.scrollTop;
@@ -5298,7 +5316,7 @@ export function mount(poly) {
     const shorter = scroller.clientHeight < placedFor;
     const before = fromEnd() + scroller.clientHeight - placedFor;
     placedFor = scroller.clientHeight;
-    if (shorter && atEnd(before) && !goingUp) follow(passed());
+    if (shorter && atEnd(before) && !goingUp && !(traceView?.isShown() && traceView.hasSelectionBar?.())) follow(passed());
   }).observe(scroller);
   // The observer above is called when the box inside the padding changes, the text's width; the scroll handler's guard
   // compares the whole width. The rail's room (`createRail`, `rail-room`) is padding, and a pane widened by as much in the

@@ -5,6 +5,15 @@ Poly follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.13] - 2026-12-20
+
+- Pairing a remote device now asks you to confirm a 6-digit code on this Mac before the device connects.
+- Paired remote sessions stay within each project's folder and no longer access Mac-only settings, credentials, Computer Use or host terminals.
+- Remote and mobile approval cards pause briefly before accepting a tap to avoid accidental approvals.
+- In Trace View, shortcut tooltips update right away when keys change, and filter buttons keep keyboard focus when toggled.
+- In Trace View, the text-selection bar and locked related-turns bar stay steady while an agent streams a reply.
+- In the **Agents** panel, row **Stop** and **⋯** controls are reachable by keyboard and elapsed times update without moving focus.
+
 ## [0.3.12] - 2026-12-20
 
 - **Keyboard Shortcuts** is now its own Settings tab, separate from **Appearance**.

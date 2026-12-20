@@ -375,12 +375,6 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
   filtersHost.setAttribute('role', 'group');
   filtersHost.setAttribute('aria-label', 'Filter turns');
   const exitBtn = button('btn btn-small', 'Exit Trace', () => onClose?.());
-  // The key in force, as the chat bar's button shows it (`shell.js` `drawTrace`); read again each time the view shows.
-  const drawExitTitle = () => {
-    const key = poly.commands.keyLabel?.('chat.trace');
-    exitBtn.title = key ? `Return to normal chat (${key})` : 'Return to normal chat';
-  };
-  drawExitTitle();
   barControls.append(filtersHost, exitBtn);
   barTop.append(barTitle, statsHost, barControls);
 
@@ -407,12 +401,23 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
     node.setAttribute('aria-label', label);
     return node;
   };
-  const stepUp = iconButton('chevron-up', 'Previous turn ⇧⌘G', 'Previous turn', () => stepRelated(-1));
-  const stepDown = iconButton('chevron-down', 'Next turn ⌘G', 'Next turn', () => stepRelated(1));
+  const stepUp = iconButton('chevron-up', '', 'Previous turn', () => stepRelated(-1));
+  const stepDown = iconButton('chevron-down', '', 'Next turn', () => stepRelated(1));
   const openFile = button('btn btn-small', 'Open file', () => { if (currentFocus?.rawPath) view.openReference?.(currentFocus.rawPath); });
   const openNote = button('btn btn-small', 'Open sent note', () => { if (currentFocus?.key) onOpenBrief?.(currentFocus.key); });
   const closeFocus = iconButton('close', 'Close Esc', 'Close', () => onFocus?.(null));
   focusControls.append(focusCount, stepUp, stepDown, openFile, openNote, closeFocus);
+  // Keep shortcut tooltips live when bindings change in Settings › Keyboard Shortcuts.
+  const drawKeyTitles = () => {
+    const traceKey = poly.commands.keyLabel?.('chat.trace');
+    exitBtn.title = traceKey ? `Return to normal chat (${traceKey})` : 'Return to normal chat';
+    const prevKey = poly.commands.keyLabel?.('chat.find-prev');
+    stepUp.title = prevKey ? `Previous turn ${prevKey}` : 'Previous turn';
+    const nextKey = poly.commands.keyLabel?.('chat.find-next');
+    stepDown.title = nextKey ? `Next turn ${nextKey}` : 'Next turn';
+  };
+  drawKeyTitles();
+  const offKeys = poly.on?.('keys', drawKeyTitles);
   focusBar.append(focusLead, focusName, focusWhat, focusNote, showAll, focusFill, focusControls);
   // Return and ⇧Return step, as in the find bar, except on the bar's own action buttons.
   focusBar.addEventListener('keydown', event => {
@@ -574,10 +579,94 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
   let selectionBar = null;
   let selectionShown = null;
   let focusingSelectionBar = false;
+  let programmaticTop = null;
+  let programmaticFrame = 0;
+  function clearProgrammaticScroll() {
+    programmaticTop = null;
+    if (programmaticFrame) {
+      cancelAnimationFrame(programmaticFrame);
+      programmaticFrame = 0;
+    }
+  }
+  function noteProgrammaticScroll(el) {
+    if (!el) return;
+    programmaticTop = el.scrollTop;
+    if (programmaticFrame) cancelAnimationFrame(programmaticFrame);
+    // Clear after two animation frames in case the browser coalesced the scroll event without firing it.
+    programmaticFrame = requestAnimationFrame(() => {
+      programmaticFrame = requestAnimationFrame(() => {
+        programmaticTop = null;
+        programmaticFrame = 0;
+      });
+    });
+  }
   function hideSelectionBar() {
-    if (!selectionBar || selectionBar.hidden) return;
+    clearProgrammaticScroll();
+    if (!selectionBar || selectionBar.hidden) {
+      selectionShown = null;
+      return;
+    }
+    const inside = selectionBar.contains(document.activeElement);
     selectionBar.hidden = true;
     selectionShown = null;
+    if (inside) document.activeElement?.blur?.();
+  }
+  function placeSelectionBar(at) {
+    if (!selectionBar || selectionBar.hidden || !at) return;
+    const width = selectionBar.offsetWidth;
+    const height = selectionBar.offsetHeight;
+    const pane = root.closest('.chat-scroll')?.getBoundingClientRect() || { left: 0, right: innerWidth, top: 0, bottom: innerHeight };
+    const left = Math.round(Math.max(pane.left + 8, Math.min(pane.right - width - 8, at.x)));
+    let top = Math.round(at.top - height - 6);
+    if (top < pane.top + 4) top = Math.round(at.bottom + 6);
+    selectionBar.style.left = `${left}px`;
+    selectionBar.style.top = `${top}px`;
+    if (selectionShown) {
+      selectionShown.barTop = top;
+      selectionShown.boxTop = selectionShown.box.getBoundingClientRect().top;
+    }
+  }
+  function syncSelectionBar() {
+    if (!selectionShown) return;
+    if (root.hidden || !root.isConnected || !selectionShown.box.isConnected) {
+      hideSelectionBar();
+      return;
+    }
+    const pane = root.closest('.chat-scroll')?.getBoundingClientRect() || { left: 0, right: innerWidth, top: 0, bottom: innerHeight };
+    const inside = Boolean(selectionBar?.contains(document.activeElement));
+    if (!inside) {
+      const selection = getSelection();
+      if (!selection || !selection.rangeCount || selection.isCollapsed || !selectionWithin(selectionShown.box).trim()) {
+        hideSelectionBar();
+        return;
+      }
+      const range = selection.getRangeAt(0);
+      const rects = [...range.getClientRects()].filter(rect => rect.width > 1);
+      const idx = Number.isInteger(selectionShown.lineIndex) ? Math.max(0, Math.min(selectionShown.lineIndex, rects.length - 1)) : rects.length - 1;
+      const line = rects[idx] || rects.at(-1);
+      if (!line || line.bottom < pane.top || line.top > pane.bottom) {
+        hideSelectionBar();
+        return;
+      }
+      const x = Number.isFinite(selectionShown.xOffset) ? line.left + selectionShown.xOffset : line.left;
+      placeSelectionBar({ x, top: line.top, bottom: line.bottom });
+    } else {
+      // Focus is inside `selectionBar` (WebKit clears the page selection when Tab enters the toolbar): keep the bar
+      // anchored to its box across layout shifts, and hide it if its box disappears or leaves the viewport.
+      const boxRect = selectionShown.box.getBoundingClientRect();
+      if ((boxRect.width === 0 && boxRect.height === 0) || boxRect.bottom < pane.top || boxRect.top > pane.bottom) {
+        hideSelectionBar();
+        return;
+      }
+      if (Number.isFinite(selectionShown.boxTop) && Number.isFinite(selectionShown.barTop)) {
+        const dy = boxRect.top - selectionShown.boxTop;
+        if (Math.abs(dy) >= 0.5) {
+          selectionShown.barTop += dy;
+          selectionShown.boxTop = boxRect.top;
+          selectionBar.style.top = `${Math.round(selectionShown.barTop)}px`;
+        }
+      }
+    }
   }
   function showSelectionBar(ctx, at) {
     const actions = pinActions(ctx);
@@ -621,14 +710,7 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
     selectionBar.replaceChildren(...nodes);
     selectionBar.hidden = false;
     selectionShown = ctx;
-    const width = selectionBar.offsetWidth;
-    const height = selectionBar.offsetHeight;
-    const pane = root.closest('.chat-scroll')?.getBoundingClientRect() || { left: 0, right: innerWidth, top: 0 };
-    const left = Math.round(Math.max(pane.left + 8, Math.min(pane.right - width - 8, at.x)));
-    let top = Math.round(at.top - height - 6);
-    if (top < pane.top + 4) top = Math.round(at.bottom + 6);
-    selectionBar.style.left = `${left}px`;
-    selectionBar.style.top = `${top}px`;
+    placeSelectionBar(at);
   }
   root.addEventListener('mouseup', event => {
     if (event.button !== 0) return;
@@ -642,6 +724,8 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
       const rects = [...range.getClientRects()].filter(rect => rect.width > 1);
       const line = rects.find(rect => event.clientY >= rect.top && event.clientY <= rect.bottom) || rects.at(-1);
       if (!line) { hideSelectionBar(); return; }
+      ctx.lineIndex = rects.indexOf(line);
+      ctx.xOffset = event.clientX - line.left;
       showSelectionBar(ctx, { x: event.clientX, top: line.top, bottom: line.bottom });
     }, 0);
   });
@@ -655,10 +739,21 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
   const onPress = event => {
     if (selectionShown && !(event.target instanceof Node && selectionBar.contains(event.target))) hideSelectionBar();
   };
+  const onUserScrollIntent = event => {
+    if (programmaticTop === null) return;
+    if (event.target instanceof Node && livePanel.contains(event.target)) return;
+    clearProgrammaticScroll();
+  };
   const onScroll = event => {
     if (!selectionShown) return;
+    if (!selectionShown.box.isConnected) { hideSelectionBar(); return; }
     const t = event.target;
-    if (t === document || t === window || (t instanceof Node && (t.contains(root) || root.contains(t)))) hideSelectionBar();
+    if (t === root.closest('.chat-scroll') && programmaticTop !== null && Math.abs(t.scrollTop - programmaticTop) <= 1.5) {
+      clearProgrammaticScroll();
+      syncSelectionBar();
+      return;
+    }
+    if (t === document || t === window || (t instanceof Node && (t.contains(selectionShown.box) || selectionShown.box.contains(t)))) hideSelectionBar();
   };
   // Esc closes the bar and goes no further: never to the page's Esc that denies an approval or stops a turn. Tab, from
   // outside it, goes to its first action (T3's).
@@ -667,9 +762,7 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopImmediatePropagation();
-      const inside = selectionBar.contains(document.activeElement);
       hideSelectionBar();
-      if (inside) document.activeElement.blur();
       return;
     }
     if (event.key === 'Tab' && !event.shiftKey && !selectionBar.contains(document.activeElement)) {
@@ -683,6 +776,8 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
   };
   document.addEventListener('selectionchange', onSelectionChange);
   document.addEventListener('pointerdown', onPress, true);
+  document.addEventListener('wheel', onUserScrollIntent, { capture: true, passive: true });
+  document.addEventListener('touchmove', onUserScrollIntent, { capture: true, passive: true });
   document.addEventListener('scroll', onScroll, true);
   window.addEventListener('keydown', onSelectionKey, true);
   window.addEventListener('resize', hideSelectionBar);
@@ -734,14 +829,22 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
     cardsDrawn();
   }
 
+  // Filter buttons are created once and updated in place so keyboard focus stays put on Space/Enter.
+  const filterNodes = new Map();
+  for (const item of FILTERS) {
+    const btn = button('trace-filter', item.label, () => {
+      if (activeFilter !== item.id) setFilter(item.id);
+    });
+    btn.dataset.filter = item.id;
+    filterNodes.set(item.id, btn);
+    filtersHost.append(btn);
+  }
+
   function drawFilters() {
-    filtersHost.replaceChildren(...FILTERS.map(item => {
-      const btn = button('trace-filter', item.label, () => {
-        if (activeFilter !== item.id) setFilter(item.id);
-      });
-      btn.setAttribute('aria-pressed', String(activeFilter === item.id));
-      return btn;
-    }));
+    for (const [id, btn] of filterNodes.entries()) {
+      const pressed = String(activeFilter === id);
+      if (btn.getAttribute('aria-pressed') !== pressed) btn.setAttribute('aria-pressed', pressed);
+    }
   }
   drawFilters();
 
@@ -788,7 +891,7 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
   // Publish a replacement to both the cards and the rail whenever the index changes.
   function syncFocus(focus) {
     if (!focus?.locked) return applyCausal(focus);
-    const entity = currentIndex.entities.get(focus.id);
+    const entity = currentIndex?.entities.get(focus.id);
     if (entity?.turns === focus.turns) return applyCausal(focus);
     // A lock whose turns were all withdrawn (a rewind) closes; a switch's keeps its bar with no turn.
     onFocus(entity && (entity.turns.size || entity.kind === 'switch') ? { ...entity, locked: true } : null);
@@ -868,7 +971,7 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
   }
 
   const FILTER_NAMES = { reasoning: 'Reasoning', errors: 'Errors', files: 'Files', switches: 'Switches' };
-  // The bar's words for what is followed: its name, and how the related turns relate (SPEC "Exact words").
+  // The bar's words for what is followed: its name and how the related turns relate.
   function focusWords(focus, shown, hidden) {
     const all = [...shown, ...hidden];
     const roles = all.map(id => focus.turns.get(id));
@@ -934,7 +1037,8 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
     openFile.hidden = !(focus.kind === 'file' && focus.rawPath && view.openReference);
     openNote.hidden = focus.kind !== 'switch';
     // Cards below the sticky header land clear of it when stepped to.
-    root.style.setProperty('--trace-sticky', `${bar.offsetHeight}px`);
+    const nextSticky = `${bar.offsetHeight}px`;
+    if (root.style.getPropertyValue('--trace-sticky') !== nextSticky) root.style.setProperty('--trace-sticky', nextSticky);
   }
 
   // Each related card: a bar outside its left edge in its role's colour and, in its header after `#N`, its word; the
@@ -990,7 +1094,10 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
     }
     if (beforeTop !== null && anchor.isConnected) {
       const dy = anchor.getBoundingClientRect().top - beforeTop;
-      if (Math.abs(dy) >= 0.5) scroller.scrollTop += dy;
+      if (Math.abs(dy) >= 0.5) {
+        scroller.scrollTop += dy;
+        noteProgrammaticScroll(scroller);
+      }
     }
     for (const chip of cardsHost.querySelectorAll('[data-causal-id]')) {
       chip.classList.toggle('is-active', Boolean(focus && chip.dataset.causalId === focus.id));
@@ -999,6 +1106,7 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
       const hit = Boolean(hasSet && focus.stepIds?.has(stepNode.dataset.stepId));
       stepNode.classList.toggle('is-causal-step', hit);
     }
+    syncSelectionBar();
   }
 
   function stepDetailRow(step, turn) {
@@ -1509,6 +1617,7 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
     for (const { turn, turnNum } of matched) nodes.push(buildTurnCard(turn, turnNum, lastChat, lastLive, pins));
     if (hasLater()) nodes.push(pageButton(false));
     cardsHost.replaceChildren(...nodes);
+    syncSelectionBar();
   }
 
   function tickLiveClock() {
@@ -1657,7 +1766,10 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
     if (!running) return;
 
     const cardSig = liveCardSignature(running, lastLive);
-    if (cardSig === lastLiveCardSig) return;
+    if (cardSig === lastLiveCardSig) {
+      syncSelectionBar();
+      return;
+    }
 
     const existingCard = cardsHost.querySelector(`.trace-card[data-turn="${CSS.escape(lastLive.id)}"]`);
     const prevParts = lastLiveCardSig.split('\0');
@@ -1689,6 +1801,7 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
       if (allPatched) {
         lastLiveCardSig = cardSig;
         lastRenderSig = computeRenderSignature(lastEntries, lastChat, lastRecords, lastLive, lastNavRows);
+        syncSelectionBar();
         return;
       }
     }
@@ -1710,6 +1823,7 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
       lastRenderSig = computeRenderSignature(lastEntries, lastChat, lastRecords, lastLive, lastNavRows);
       syncFocus(focus ?? currentFocus);
       cardsDrawn();
+      syncSelectionBar();
       return;
     }
 
@@ -1725,6 +1839,7 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
       }
       lastLiveCardSig = cardSig;
       lastRenderSig = computeRenderSignature(lastEntries, lastChat, lastRecords, lastLive, lastNavRows);
+      syncSelectionBar();
       return;
     }
 
@@ -1836,7 +1951,7 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
   }
 
   function show(on) {
-    if (on && root.hidden) drawExitTitle();
+    if (on && root.hidden) drawKeyTitles();
     const was = !root.hidden;
     root.hidden = !on;
     if (!on) { clearTimeout(liveTimer); hideSelectionBar(); }
@@ -1852,12 +1967,16 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
 
   function dispose() {
     clearTimeout(liveTimer);
+    clearProgrammaticScroll();
+    offKeys?.();
     pinViews.delete(pinRanges);
     selectionBar?.remove();
     selectionBar = null;
     selectionShown = null;
     document.removeEventListener('selectionchange', onSelectionChange);
     document.removeEventListener('pointerdown', onPress, true);
+    document.removeEventListener('wheel', onUserScrollIntent, true);
+    document.removeEventListener('touchmove', onUserScrollIntent, true);
     document.removeEventListener('scroll', onScroll, true);
     window.removeEventListener('keydown', onSelectionKey, true);
     window.removeEventListener('resize', hideSelectionBar);
@@ -1877,6 +1996,10 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
     ensureSeqVisible,
     resetForChat,
     isShown: () => !root.hidden,
+    hasSelectionBar: () => Boolean(selectionShown && selectionBar && !selectionBar.hidden),
+    selectionAnchor: () => (selectionShown?.box?.isConnected ? selectionShown.box : null),
+    noteProgrammaticScroll,
+    syncSelectionBar,
     syncPins,
     stepRelated,
     selectionActions,

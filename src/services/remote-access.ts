@@ -15,6 +15,7 @@ import {
   type PushTestResult,
   type RemoteAccessDevice,
   type RemoteAccessPairing,
+  type RemoteAccessPendingApproval,
   type RemoteAccessSession,
   type RemoteAccessSettings,
   type RemoteAccessStatus,
@@ -22,7 +23,7 @@ import {
   type RemoteAccessUrls,
 } from '../contract.ts';
 import { readJson, writeJson } from '../log.ts';
-import type { PolyHttpServer } from '../../server/http-server.ts';
+import type { PolyHttpServer, RemoteClaimPending, RemoteClaimPollResult } from '../../server/http-server.ts';
 import type { Body } from '../../server/routes.ts';
 import type { SummarySnapshot } from './unread-service.ts';
 import { WebPushService, type PushKind, type PushSubscriptionInput } from './web-push.ts';
@@ -38,6 +39,8 @@ const DEFAULT_SETTINGS: RemoteAccessSettings = {
 };
 
 const PAIRING_TTL_MS = 10 * 60_000;
+const PENDING_APPROVAL_TTL_MS = 90_000;
+const APPROVAL_RESULT_TTL_MS = 30_000;
 const PAIRING_FAILURE_THRESHOLD = 5;
 const PAIRING_BACKOFF_MS = [5_000, 15_000, 60_000, 300_000];
 const PAIRING_STATE_TTL_MS = 15 * 60_000;
@@ -77,6 +80,23 @@ interface ActivePairingTicket {
   url: string;
   expiresAtMs: number;
   expiresAt: string;
+  timer: NodeJS.Timeout;
+}
+
+interface PendingPairingApproval {
+  claimId: string;
+  pollSecretHash: Buffer;
+  verifyCode: string;
+  deviceName: string;
+  userAgent: string;
+  ip: string;
+  createdAt: string;
+  expiresAtMs: number;
+  expiresAt: string;
+  state: 'pending' | 'approved' | 'denied' | 'expired';
+  approvedRawToken: string | null;
+  approvedDevice: { id: string; name: string } | null;
+  pickupExpiresAtMs: number | null;
   timer: NodeJS.Timeout;
 }
 
@@ -196,6 +216,11 @@ function generatePairingCode(): { formatted: string; normalized: string } {
   };
 }
 
+function generateVerifyCode(): string {
+  const digits = String(crypto.randomInt(0, 1_000_000)).padStart(6, '0');
+  return `${digits.slice(0, 3)} ${digits.slice(3, 6)}`;
+}
+
 function normalizeTailscaleDns(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const clean = raw.trim().replace(/\.+$/, '').toLowerCase();
@@ -306,7 +331,9 @@ export class RemoteAccessService {
   private readonly ownedTailscalePorts = new Set<number>();
   private readonly tailscaleProcs = new Set<ChildProcess>();
   private activeTicket: ActivePairingTicket | null = null;
+  private pendingApproval: PendingPairingApproval | null = null;
   private readonly claimClients = new Map<string, ClientClaimState>();
+  private readonly pollClients = new Map<string, ClientClaimState>();
   private globalCodeFailures: number[] = [];
   private readonly lastSeenSavedAt = new Map<string, number>();
   private opQueue: Promise<void> = Promise.resolve();
@@ -470,6 +497,7 @@ export class RemoteAccessService {
         maybeRefreshTailscale: () => this.maybeRefreshTailscale(),
         authenticateCookie: rawToken => this.authenticateCookie(rawToken),
         claimPairing: (body, meta) => this.claimPairing(body, meta),
+        pollPairing: (body, meta) => this.pollPairing(body, meta),
         signOutDevice: deviceId => this.signOutDevice(deviceId),
       },
     });
@@ -528,6 +556,43 @@ export class RemoteAccessService {
     if (!this.activeTicket) return;
     clearTimeout(this.activeTicket.timer);
     this.activeTicket = null;
+  }
+
+  private clearPendingApproval(): void {
+    if (!this.pendingApproval) return;
+    clearTimeout(this.pendingApproval.timer);
+    this.pendingApproval.approvedRawToken = null;
+    this.pendingApproval.approvedDevice = null;
+    this.pendingApproval = null;
+  }
+
+  private expirePendingApproval(pending: PendingPairingApproval): void {
+    if (this.pendingApproval !== pending) return;
+    clearTimeout(pending.timer);
+    pending.state = 'expired';
+    pending.approvedRawToken = null;
+    pending.approvedDevice = null;
+    pending.pickupExpiresAtMs = Date.now() + APPROVAL_RESULT_TTL_MS;
+    pending.timer = setTimeout(() => {
+      if (this.pendingApproval === pending) this.clearPendingApproval();
+    }, APPROVAL_RESULT_TTL_MS);
+    pending.timer.unref();
+  }
+
+  private currentPendingApproval(): RemoteAccessPendingApproval | null {
+    const pending = this.pendingApproval;
+    if (!pending || pending.state !== 'pending') return null;
+    if (Date.now() >= pending.expiresAtMs) {
+      this.expirePendingApproval(pending);
+      return null;
+    }
+    return {
+      claimId: pending.claimId,
+      verifyCode: pending.verifyCode,
+      deviceName: pending.deviceName,
+      createdAt: pending.createdAt,
+      expiresAt: pending.expiresAt,
+    };
   }
 
   private currentPairing(): RemoteAccessPairing | null {
@@ -886,6 +951,7 @@ export class RemoteAccessService {
       },
       devices,
       activePairing: this.currentPairing(),
+      pendingApproval: this.currentPendingApproval(),
       push: {
         enabled: this.pushActive,
         publicKey: this.pushActive ? this.webPush.getPublicKey() : null,
@@ -992,7 +1058,9 @@ export class RemoteAccessService {
     this.managedTailscalePort = null;
     this.tailscalePendingPort = null;
     this.clearPairing();
+    this.clearPendingApproval();
     this.claimClients.clear();
+    this.pollClients.clear();
     this.globalCodeFailures = [];
 
     if (cleanupPorts.size > 0) {
@@ -1103,6 +1171,7 @@ export class RemoteAccessService {
       this.unsavedDisable = null;
       if (prev.port !== next.port || prev.tunnelHost !== next.tunnelHost || prev.tailscale !== next.tailscale) {
         this.clearPairing();
+        this.clearPendingApproval();
       }
 
       if (!this.running || prev.port !== next.port) await this.startServer(opGen);
@@ -1176,6 +1245,7 @@ export class RemoteAccessService {
       }
 
       this.clearPairing();
+      this.clearPendingApproval();
       const secret = crypto.randomBytes(32).toString('base64url');
       const { formatted: code, normalized: codeNormalized } = generatePairingCode();
       const expiresAtMs = Date.now() + PAIRING_TTL_MS;
@@ -1211,18 +1281,104 @@ export class RemoteAccessService {
   async cancelPairing(): Promise<RemoteAccessStatus> {
     return this.enqueue(async () => {
       if (this.closed) throw new PolyError('unavailable', 'Poly is shutting down.');
-      if (this.activeTicket) {
+      if (this.activeTicket || this.pendingApproval) {
         this.clearPairing();
+        this.clearPendingApproval();
         this.host.emit({ type: 'remote-access' });
       }
       return this.status();
     });
   }
 
-  private pruneClaimClients(now: number): void {
-    for (const [entryKey, state] of this.claimClients) {
+  async approvePairing(claimId: string): Promise<RemoteAccessStatus> {
+    if (typeof claimId !== 'string' || !claimId.trim()) {
+      throw new PolyError('invalid', 'Missing pairing request ID.');
+    }
+    const id = claimId.trim();
+    return this.enqueue(async () => {
+      if (this.closed) throw new PolyError('unavailable', 'Poly is shutting down.');
+      if (!this.settings.enabled || !this.running) {
+        throw new PolyError('unavailable', 'Turn on Remote Access before approving a device.');
+      }
+      const pending = this.pendingApproval;
+      if (!pending || !constantTimeStringEqual(id, pending.claimId)) {
+        throw new PolyError('not-found', 'No matching pending pairing request.');
+      }
+      const now = Date.now();
+      if (pending.state !== 'pending' || now >= pending.expiresAtMs) {
+        if (pending.state === 'pending') {
+          this.expirePendingApproval(pending);
+          this.host.emit({ type: 'remote-access' });
+        }
+        throw new PolyError('unavailable', 'This pairing request has expired.');
+      }
+
+      const rawToken = crypto.randomBytes(32).toString('base64url');
+      const tokenHash = sha256Hex(rawToken);
+      const nowIso = new Date().toISOString();
+      const record: StoredRemoteDevice = {
+        id: crypto.randomUUID(),
+        name: pending.deviceName,
+        tokenHash,
+        createdAt: nowIso,
+        lastSeenAt: nowIso,
+        userAgent: pending.userAgent,
+      };
+      // Persist device hash synchronously BEFORE transitioning to approved or returning success.
+      this.saveDevices([...this.devices, record]);
+
+      clearTimeout(pending.timer);
+      pending.state = 'approved';
+      pending.approvedRawToken = rawToken;
+      pending.approvedDevice = { id: record.id, name: record.name };
+      pending.pickupExpiresAtMs = Date.now() + APPROVAL_RESULT_TTL_MS;
+      pending.timer = setTimeout(() => {
+        if (this.pendingApproval === pending) this.clearPendingApproval();
+      }, APPROVAL_RESULT_TTL_MS);
+      pending.timer.unref();
+      this.host.emit({ type: 'remote-access' });
+      return this.status();
+    });
+  }
+
+  async denyPairing(claimId: string): Promise<RemoteAccessStatus> {
+    if (typeof claimId !== 'string' || !claimId.trim()) {
+      throw new PolyError('invalid', 'Missing pairing request ID.');
+    }
+    const id = claimId.trim();
+    return this.enqueue(async () => {
+      if (this.closed) throw new PolyError('unavailable', 'Poly is shutting down.');
+      const pending = this.pendingApproval;
+      if (!pending || !constantTimeStringEqual(id, pending.claimId)) {
+        throw new PolyError('not-found', 'No matching pending pairing request.');
+      }
+      const now = Date.now();
+      if (pending.state !== 'pending' || now >= pending.expiresAtMs) {
+        if (pending.state === 'pending') {
+          this.expirePendingApproval(pending);
+          this.host.emit({ type: 'remote-access' });
+        }
+        throw new PolyError('unavailable', 'This pairing request has expired.');
+      }
+
+      clearTimeout(pending.timer);
+      pending.state = 'denied';
+      pending.approvedRawToken = null;
+      pending.approvedDevice = null;
+      pending.pickupExpiresAtMs = Date.now() + APPROVAL_RESULT_TTL_MS;
+      pending.timer = setTimeout(() => {
+        if (this.pendingApproval === pending) this.clearPendingApproval();
+      }, APPROVAL_RESULT_TTL_MS);
+      pending.timer.unref();
+      this.host.emit({ type: 'remote-access' });
+      return this.status();
+    });
+  }
+
+  private pruneClients(clients: Map<string, ClientClaimState>, now: number): void {
+    for (const [entryKey, state] of clients) {
       if (now >= state.lockedUntil && now - state.lastAttemptAt > PAIRING_STATE_TTL_MS) {
-        this.claimClients.delete(entryKey);
+        clients.delete(entryKey);
       }
     }
   }
@@ -1254,13 +1410,13 @@ export class RemoteAccessService {
     return null;
   }
 
-  private assertClaimNotLocked(key: string, now: number): void {
-    this.pruneClaimClients(now);
-    const state = this.claimClients.get(key);
+  private assertClientNotLocked(clients: Map<string, ClientClaimState>, key: string, now: number): void {
+    this.pruneClients(clients, now);
+    const state = clients.get(key);
     if (!state || now >= state.lockedUntil) return;
     // Touch LRU order.
-    this.claimClients.delete(key);
-    this.claimClients.set(key, state);
+    clients.delete(key);
+    clients.set(key, state);
     const retryAfter = Math.max(1, Math.ceil((state.lockedUntil - now) / 1000));
     throw Object.assign(new Error(`Too many invalid pairing attempts. Try again in ${retryAfter}s.`), {
       status: 429,
@@ -1268,23 +1424,23 @@ export class RemoteAccessService {
     });
   }
 
-  private recordClaimFailure(key: string, now: number): number | null {
-    this.pruneClaimClients(now);
-    let state = this.claimClients.get(key);
+  private recordClientFailure(clients: Map<string, ClientClaimState>, key: string, now: number): number | null {
+    this.pruneClients(clients, now);
+    let state = clients.get(key);
     if (state) {
-      this.claimClients.delete(key);
+      clients.delete(key);
     } else {
-      if (this.claimClients.size >= MAX_PAIRING_CLIENT_KEYS) {
+      if (clients.size >= MAX_PAIRING_CLIENT_KEYS) {
         // Evict only unlocked entries so rotating client keys can never flush active lockouts.
         let evictedKey: string | undefined;
-        for (const [entryKey, entry] of this.claimClients) {
+        for (const [entryKey, entry] of clients) {
           if (now >= entry.lockedUntil) {
             evictedKey = entryKey;
             break;
           }
         }
         if (evictedKey !== undefined) {
-          this.claimClients.delete(evictedKey);
+          clients.delete(evictedKey);
         } else {
           // All slots hold actively locked clients: rate-limit without evicting any active lockout.
           return Math.ceil(PAIRING_BACKOFF_MS[0] / 1000);
@@ -1301,17 +1457,21 @@ export class RemoteAccessService {
       state.lockedUntil = now + backoffMs;
       retryAfter = Math.ceil(backoffMs / 1000);
     }
-    this.claimClients.set(key, state);
+    clients.set(key, state);
     return retryAfter;
   }
 
-  claimPairing(input: Body, meta: { ip: string; userAgent: string }): { rawToken: string; device: { id: string; name: string } } {
+  claimPairing(input: Body, meta: { ip: string; userAgent: string }): RemoteClaimPending {
     const now = Date.now();
     const clientKey = (meta.ip || 'unknown').slice(0, 128);
-    this.assertClaimNotLocked(clientKey, now);
+    this.assertClientNotLocked(this.claimClients, clientKey, now);
 
     const rawSecret = typeof input.secret === 'string' ? input.secret.trim() : '';
     const rawCode = typeof input.code === 'string' ? input.code.trim() : '';
+    // Validate input shape before inspecting activeTicket so empty probes never reveal ticket state.
+    if (!rawSecret && !rawCode) {
+      throw new PolyError('invalid', 'Enter the pairing code or scan the QR code.');
+    }
     const isManualAttempt = !rawSecret;
 
     // Global cap protects short manual codes against distributed brute force while never blocking
@@ -1332,7 +1492,7 @@ export class RemoteAccessService {
         this.clearPairing();
         this.host.emit({ type: 'remote-access' });
       }
-      const clientRetry = this.recordClaimFailure(clientKey, now);
+      const clientRetry = this.recordClientFailure(this.claimClients, clientKey, now);
       const globalRetry = this.recordGlobalCodeFailure(now);
       const retryAfter = Math.max(clientRetry ?? 0, globalRetry ?? 0);
       if (retryAfter > 0) {
@@ -1342,10 +1502,6 @@ export class RemoteAccessService {
         });
       }
       throw Object.assign(new Error('No active pairing code. Generate a new one in Poly on your Mac.'), { status: 401 });
-    }
-
-    if (!rawSecret && !rawCode) {
-      throw new PolyError('invalid', 'Enter the pairing code or scan the QR code.');
     }
 
     let matched = false;
@@ -1359,7 +1515,7 @@ export class RemoteAccessService {
     if (!matched) {
       // Never globally cancel the active pairing code on failed guesses; apply per-client backoff
       // plus the global invalid-attempt cap instead.
-      const clientRetry = this.recordClaimFailure(clientKey, now);
+      const clientRetry = this.recordClientFailure(this.claimClients, clientKey, now);
       const globalRetry = this.recordGlobalCodeFailure(now);
       const retryAfter = Math.max(clientRetry ?? 0, globalRetry ?? 0);
       if (retryAfter > 0) {
@@ -1374,25 +1530,109 @@ export class RemoteAccessService {
     const customName = typeof input.name === 'string' ? input.name.trim().replace(/[\r\n\t]+/g, ' ').slice(0, 80) : '';
     const userAgent = String(meta.userAgent || '').slice(0, 300);
     const name = customName || inferDeviceName(userAgent);
-    const rawToken = crypto.randomBytes(32).toString('base64url');
-    const tokenHash = sha256Hex(rawToken);
-    const nowIso = new Date().toISOString();
+    const claimId = crypto.randomUUID();
+    const pollSecret = crypto.randomBytes(32).toString('base64url');
+    const pollSecretHash = sha256Buf(pollSecret);
+    const verifyCode = generateVerifyCode();
+    const createdAt = new Date(now).toISOString();
+    const expiresAtMs = now + PENDING_APPROVAL_TTL_MS;
+    const expiresAt = new Date(expiresAtMs).toISOString();
 
-    const record: StoredRemoteDevice = {
-      id: crypto.randomUUID(),
-      name,
-      tokenHash,
-      createdAt: nowIso,
-      lastSeenAt: nowIso,
-      userAgent,
-    };
-    // Both steps are synchronous. A failed save leaves the ticket available for retry.
-    this.saveDevices([...this.devices, record]);
+    // Atomically consume the active ticket so no second device can race a photographed QR,
+    // and wait for explicit 6-digit confirmation on the Mac before minting a device token.
     this.clearPairing();
+    this.clearPendingApproval();
+    const pending: PendingPairingApproval = {
+      claimId,
+      pollSecretHash,
+      verifyCode,
+      deviceName: name,
+      userAgent,
+      ip: clientKey,
+      createdAt,
+      expiresAtMs,
+      expiresAt,
+      state: 'pending',
+      approvedRawToken: null,
+      approvedDevice: null,
+      pickupExpiresAtMs: null,
+      timer: setTimeout(() => {
+        if (this.pendingApproval === pending && pending.state === 'pending') {
+          this.expirePendingApproval(pending);
+          this.host.emit({ type: 'remote-access' });
+        }
+      }, PENDING_APPROVAL_TTL_MS),
+    };
+    pending.timer.unref();
+    this.pendingApproval = pending;
     this.claimClients.delete(clientKey);
     this.host.emit({ type: 'remote-access' });
 
-    return { rawToken, device: { id: record.id, name: record.name } };
+    return { claimId, pollSecret, verifyCode, deviceName: name, expiresAt };
+  }
+
+  pollPairing(input: Body, meta: { ip: string }): RemoteClaimPollResult {
+    const now = Date.now();
+    const clientKey = (meta.ip || 'unknown').slice(0, 128);
+    const rawClaimId = typeof input.claimId === 'string' ? input.claimId.trim() : '';
+    const rawPollSecret = typeof input.pollSecret === 'string' ? input.pollSecret.trim() : '';
+    const pending = this.pendingApproval;
+
+    // Verify constant-time `(claimId, pollSecret)` BEFORE IP lockout checks so a legitimate
+    // holder of the 256-bit `pollSecret` cannot be DoS'd by noise from the same IP.
+    const canVerify = Boolean(rawClaimId && rawPollSecret && rawClaimId.length <= 128 && rawPollSecret.length <= 256 && pending);
+    let matched = false;
+    if (canVerify && pending) {
+      const idMatched = constantTimeStringEqual(rawClaimId, pending.claimId);
+      const secretMatched = crypto.timingSafeEqual(sha256Buf(rawPollSecret), pending.pollSecretHash);
+      matched = idMatched && secretMatched;
+    }
+
+    if (!matched || !pending) {
+      this.assertClientNotLocked(this.pollClients, clientKey, now);
+      const retryAfter = this.recordClientFailure(this.pollClients, clientKey, now);
+      if (retryAfter !== null) {
+        throw Object.assign(new Error(`Too many invalid pairing attempts. Try again in ${retryAfter}s.`), {
+          status: 429,
+          retryAfter,
+        });
+      }
+      // Identical message whether no approval exists or credentials mismatch (zero active-approval oracle).
+      throw Object.assign(new Error('Invalid or expired pairing confirmation.'), { status: 401 });
+    }
+
+    if (pending.state === 'pending') {
+      if (now >= pending.expiresAtMs) {
+        this.clearPendingApproval();
+        this.host.emit({ type: 'remote-access' });
+        return { status: 'expired' };
+      }
+      return { status: 'pending', expiresAt: pending.expiresAt };
+    }
+
+    if (pending.state === 'expired') {
+      this.clearPendingApproval();
+      return { status: 'expired' };
+    }
+
+    if (pending.state === 'denied') {
+      this.clearPendingApproval();
+      return { status: 'denied' };
+    }
+
+    if (!pending.approvedRawToken || !pending.approvedDevice
+      || (pending.pickupExpiresAtMs !== null && now >= pending.pickupExpiresAtMs)) {
+      this.clearPendingApproval();
+      return { status: 'expired' };
+    }
+
+    const rawToken = pending.approvedRawToken;
+    const device = pending.approvedDevice;
+    // Atomically wipe the approved token and clear pendingApproval: strictly single pickup.
+    this.clearPendingApproval();
+    this.claimClients.delete(clientKey);
+    this.pollClients.delete(clientKey);
+    return { status: 'approved', rawToken, device };
   }
 
   authenticateCookie(rawToken: string): { id: string; name: string } | null {
@@ -1418,6 +1658,9 @@ export class RemoteAccessService {
   }
 
   signOutDevice(id: string): void {
+    // Wipe any in-memory approved pickup token immediately before disk writes so even a write
+    // failure can never leave a revoked device's token redeemable.
+    if (this.pendingApproval?.approvedDevice?.id === id) this.clearPendingApproval();
     const next = this.devices.filter(item => item.id !== id);
     // Persist subscription removal first so a revoked device can never retain a push destination.
     // If the second save fails the device remains visible and revocation can be retried.
@@ -1440,6 +1683,7 @@ export class RemoteAccessService {
     if (this.devices.length) this.saveDevices([]);
     this.lastSeenSavedAt.clear();
     this.clearPairing();
+    this.clearPendingApproval();
     this.server?.disconnectAll();
     this.host.onDisconnect();
     this.host.emit({ type: 'remote-access' });
@@ -1516,7 +1760,9 @@ export class RemoteAccessService {
     this.pendingTeardownPort = null;
     this.tailscalePendingPort = null;
     this.clearPairing();
+    this.clearPendingApproval();
     this.claimClients.clear();
+    this.pollClients.clear();
     this.globalCodeFailures = [];
     // Terminate any in-flight tailscale child process (e.g. a slow `serve --bg`) before teardown
     // so it cannot recreate a route after Quit finishes.

@@ -1413,6 +1413,10 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
   const agentLabelOf = () => displayAgent(view, currentAgent);
   const canOpenInTerminal = () => resumesIn(view, currentAgent) && (!parent || asked);
   async function openInTerminal() {
+    if (poly.state.remoteSession?.remote === true) {
+      poly.ui.toast('Open in terminal is only available in Poly on your Mac.');
+      return;
+    }
     try {
       const answer = await poly.post(view.chatPath(id, 'resume-command'), {});
       const command = String(answer?.terminalCommand || answer?.command || '').trim();
@@ -2111,6 +2115,10 @@ export function mountSubagent(context, host) {
   // run in a terminal tab of the chat, as Orca's "Continue in terminal" (`SortableTabContextMenu.tsx`); Codex,
   // Antigravity, OpenCode, and Kilo have resumable child sessions (a Claude Code sub-agent has none, 409).
   async function openInTerminal() {
+    if (poly.state.remoteSession?.remote === true) {
+      poly.ui.toast('Open in terminal is only available in Poly on your Mac.');
+      return;
+    }
     try {
       const answer = await poly.get(`${view.chatPath(chatId, 'subagents')}/${enc(activeId)}/resume-command`);
       const command = String(answer?.terminalCommand || answer?.command || '').trim();

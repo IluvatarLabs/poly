@@ -35,11 +35,26 @@ const KEEPALIVE_MS = 15_000;
 const COOKIE_NAME = 'poly_device';
 const COOKIE_MAX_AGE = 31_536_000; // 1 year
 
+export interface RemoteClaimPending {
+  claimId: string;
+  pollSecret: string;
+  verifyCode: string;
+  deviceName: string;
+  expiresAt: string;
+}
+
+export type RemoteClaimPollResult =
+  | { status: 'pending'; expiresAt: string }
+  | { status: 'approved'; rawToken: string; device: { id: string; name: string } }
+  | { status: 'denied' }
+  | { status: 'expired' };
+
 export interface RemoteHttpAuth {
   allowedHosts(): RemoteAllowedHosts;
   maybeRefreshTailscale?(): void;
   authenticateCookie(rawToken: string): { id: string; name: string } | null;
-  claimPairing(body: Body, meta: { ip: string; userAgent: string }): { rawToken: string; device: { id: string; name: string } };
+  claimPairing(body: Body, meta: { ip: string; userAgent: string }): RemoteClaimPending;
+  pollPairing(body: Body, meta: { ip: string }): RemoteClaimPollResult;
   signOutDevice(deviceId: string): void;
 }
 
@@ -229,11 +244,6 @@ function buildDeviceCookie(value: string, maxAge: number, secure: boolean): stri
 function clientIpOf(req: IncomingMessage, parsedHost: ParsedHost, allowed: RemoteAllowedHosts): string {
   const remoteAddr = req.socket.remoteAddress || '';
   if (isLoopbackAddress(remoteAddr) && isConfiguredHttpsHost(parsedHost, allowed)) {
-    if (matchesConfiguredHost(parsedHost, allowed.tunnelHost) && req.headers['cf-ray']) {
-      const cfIp = req.headers['cf-connecting-ip'];
-      const cfValue = (Array.isArray(cfIp) ? cfIp[0] : cfIp)?.trim();
-      if (cfValue) return cfValue.slice(0, 128);
-    }
     const rawXff = req.headers['x-forwarded-for'];
     const headerValue = Array.isArray(rawXff) ? rawXff.join(',') : (typeof rawXff === 'string' ? rawXff : '');
     if (headerValue) {
@@ -320,6 +330,28 @@ export function createPolyHttpServer(options: PolyHttpServerOptions): PolyHttpSe
   };
 
   const broadcastEvent = (event: EngineEvent) => {
+    if (options.mode === 'remote') {
+      if (event.type === 'cua') return;
+      if (
+        (event.type === 'terminal' || event.type === 'terminals' || event.type === 'terminal-reset' || event.type === 'terminal-wait')
+        && !event.chat
+      ) return;
+      if (event.type === 'connection') {
+        const s = event.status;
+        const sanitized = {
+          type: 'connection',
+          status: {
+            id: s.id,
+            name: s.name,
+            state: s.state,
+            on: s.on,
+            ...(s.color ? { color: s.color } : {}),
+          },
+        };
+        broadcastRaw(`event: connection\ndata: ${JSON.stringify(sanitized)}\n\n`);
+        return;
+      }
+    }
     broadcastRaw(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
   };
 
@@ -430,22 +462,47 @@ export function createPolyHttpServer(options: PolyHttpServerOptions): PolyHttpSe
     const pathname = url.pathname;
     const asked = typeof req.headers.range === 'string' ? { range: req.headers.range } : {};
 
-    // Public unauthenticated assets, pairing page, and pairing claim endpoint.
+    // Public unauthenticated assets, pairing page, pairing claim, and SAS confirmation poll endpoints.
     if (req.method === 'GET' && (isPageFile(pathname) || pathname === '/pair' || pathname === '/favicon.ico')) {
       return sendReply(res, await get(poly, url, asked));
     }
     if (req.method === 'POST' && pathname === '/api/remote-access/claim') {
       const body = await readJsonBody(req, AUTH_BODY_LIMIT);
       if (closing) return sendReply(res, json(503, { error: 'Poly is stopping.' }));
-      const claimed = options.remoteAuth.claimPairing(body, {
+      const pending = options.remoteAuth.claimPairing(body, {
         ip: clientIpOf(req, parsedHost, allowed),
         userAgent: String(req.headers['user-agent'] || ''),
       });
-      const reply = json(200, { ok: true, device: claimed.device });
-      return sendReply(res, {
-        ...reply,
-        headers: { ...reply.headers, 'Set-Cookie': buildDeviceCookie(claimed.rawToken, COOKIE_MAX_AGE, httpsReq) },
+      return sendReply(res, json(202, {
+        ok: true,
+        status: 'pending',
+        claimId: pending.claimId,
+        pollSecret: pending.pollSecret,
+        verifyCode: pending.verifyCode,
+        deviceName: pending.deviceName,
+        expiresAt: pending.expiresAt,
+      }));
+    }
+    if (req.method === 'POST' && pathname === '/api/remote-access/claim/poll') {
+      const body = await readJsonBody(req, AUTH_BODY_LIMIT);
+      if (closing) return sendReply(res, json(503, { error: 'Poly is stopping.' }));
+      const polled = options.remoteAuth.pollPairing(body, {
+        ip: clientIpOf(req, parsedHost, allowed),
       });
+      if (polled.status === 'pending') {
+        return sendReply(res, json(200, { status: 'pending', expiresAt: polled.expiresAt }));
+      }
+      if (polled.status === 'approved') {
+        const reply = json(200, { ok: true, status: 'approved', device: polled.device });
+        return sendReply(res, {
+          ...reply,
+          headers: { ...reply.headers, 'Set-Cookie': buildDeviceCookie(polled.rawToken, COOKIE_MAX_AGE, httpsReq) },
+        });
+      }
+      if (polled.status === 'denied') {
+        return sendReply(res, json(403, { status: 'denied', error: 'Pairing was denied on your Mac.' }));
+      }
+      return sendReply(res, json(410, { status: 'expired', error: 'Pairing confirmation expired. Generate a new code in Poly on your Mac.' }));
     }
 
     // All remaining endpoints require a valid HttpOnly paired-device cookie.

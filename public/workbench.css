@@ -269,8 +269,8 @@ button.wb-diff-comment:hover { background: var(--hover); color: var(--fg); }
 .wb-agent-mark .icon { width: 16px; height: 16px; }
 .wb-agent-mark[data-state="done"] { color: var(--success); }
 .wb-agent-mark[data-state="failed"] { color: var(--danger); }
-.wb-agent-stop { position: absolute; right: var(--space-1); visibility: hidden; background: var(--bg); }
-.wb-agent:hover .wb-agent-stop, .wb-agent-stop:focus-visible { visibility: visible; }
+.wb-agent-stop { position: absolute; right: var(--space-1); opacity: 0; pointer-events: none; background: var(--bg); }
+.wb-agent:hover .wb-agent-stop, .wb-agent:has(:focus-visible) .wb-agent-stop, .wb-agent-stop:focus { opacity: 1; pointer-events: auto; }
 .wb-agents-fold { display: flex; align-items: center; gap: var(--space-1); width: 100%; height: 32px; margin-top: var(--space-3); padding: 0 var(--space-2); border: 0; border-radius: var(--radius-md, 8px); background: none; color: var(--fg-strong); font: var(--weight-bold) var(--text-base) var(--font); cursor: default; }
 .wb-agents-fold:hover { background: var(--hover); }
 .wb-agents-fold .icon { width: 14px; height: 14px; color: var(--fg-muted); }

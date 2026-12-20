@@ -145,13 +145,18 @@ export function agents(poly, host) {
     if (task.kind !== 'command' && task.agent) logo(task.agent).then(found => { if (found) node.replaceChildren(found); });
     return node;
   }
+  // Live time nodes updated in place on each 1 s tick so DOM, keyboard focus, and open menus stay undisturbed.
+  let timeNodes = [];
   function row(task) {
     const live = LIVE.has(task.state) && !stopped.has(task.id);
+    const ticking = LIVE.has(task.state);
     // Show state text only when attention is needed or an action is in progress ("Needs you", "Stopping…"). Working,
     // done, failed, and stopped are conveyed by the trailing icon (spinner, check, cross, stop) with the label in the
     // row tooltip.
     const word = stopped.has(task.id) ? 'Stopping…' : task.state === 'waiting' ? STATE.waiting : '';
     const time = task.state === 'idle' ? (task.at ? ago(task.at) : '') : elapsed(task.startedAt, live ? Date.now() : Date.parse(task.endedAt || '') || Date.now());
+    const timeEl = time ? el('span', { class: 'wb-agent-time' }, time) : null;
+    if (timeEl && (ticking || (task.state === 'idle' && task.at))) timeNodes.push({ node: timeEl, startedAt: task.startedAt, at: task.at, idle: task.state === 'idle' });
     // Subtitle under a sub-agent: its latest tool while working, "N tool uses · N tokens" once done. Its type is not
     // repeated here: meaningful types are in the name (`subagentName`), generic ones ("self") are omitted.
     const facts = [];
@@ -169,25 +174,26 @@ export function agents(poly, host) {
       typeof task.task === 'string' && task.task.trim() && task.task.trim() !== nameOf(task) ? task.task.trim().slice(0, 400) : '',
       task.cwd || '',
     ].filter(Boolean).join('\n');
-    const open = el('button', { type: 'button', class: 'wb-agent-open', title: tip, onclick: () => poly.background.open(task) },
+    const openKey = `open:${task.kind}:${task.id}`;
+    const open = el('button', { type: 'button', class: 'wb-agent-open', title: tip, dataset: { focusKey: openKey }, onclick: () => poly.background.open(task) },
       kindMark(task),
       el('span', { class: 'wb-agent-text' },
         el('span', { class: 'wb-agent-name' }, nameOf(task)),
         facts.length ? el('span', { class: 'wb-agent-facts' }, facts.join(' · ')) : null),
       el('span', { class: 'wb-agent-state', dataset: { state: stopped.has(task.id) ? 'stopped' : task.state || '' } },
-        word ? el('span', { class: 'wb-agent-word' }, word) : null, time ? el('span', { class: 'wb-agent-time' }, time) : null),
+        word ? el('span', { class: 'wb-agent-word' }, word) : null, timeEl),
       mark(task));
     // A side chat whose tab is open carries the open mark at its row's left edge, as an open item is marked in a list of
     // places (the Dock's dot, VS Code's active bar): one glance tells which are open, and a click on either kind goes to it.
     const node = el('div', { class: 'wb-agent', role: 'listitem', dataset: { live: String(live), ...(sideOpen ? { open: 'true' } : {}) } }, open);
-    if (live && task.stoppable) node.append(el('button', { type: 'button', class: 'icon-btn wb-agent-stop', title: 'Stop', 'aria-label': `Stop ${nameOf(task)}`, onclick: () => stop(task) }, icon('stop')));
+    if (live && task.stoppable) node.append(el('button', { type: 'button', class: 'icon-btn wb-agent-stop', title: 'Stop', 'aria-label': `Stop ${nameOf(task)}`, dataset: { focusKey: `stop:${task.id}`, fallbackFocus: openKey }, onclick: () => stop(task) }, icon('stop')));
     // A side chat's menu is a chat's (`projects.js` `sideChatMenu`): on its ⋯, as a session's row has one, and on a
     // right-click, as a chat's row in the sidebar has it.
     if (task.kind === 'side') {
       const parent = poly.state.chatId;
       const sideMenu = at => import('../projects.js').then(({ sideChatMenu }) => sideChatMenu(at, task.id, parent)).catch(error => poly.ui.toast(error.message));
       open.addEventListener('contextmenu', event => { event.preventDefault(); sideMenu({ x: event.clientX, y: event.clientY }); });
-      node.append(el('button', { type: 'button', class: 'icon-btn wb-agent-stop', title: 'More', 'aria-label': `${nameOf(task)} options`, 'aria-haspopup': 'menu', onclick: event => sideMenu(event.currentTarget) }, icon('more')));
+      node.append(el('button', { type: 'button', class: 'icon-btn wb-agent-stop', title: 'More', 'aria-label': `${nameOf(task)} options`, 'aria-haspopup': 'menu', dataset: { focusKey: `menu:side:${task.id}`, fallbackFocus: openKey }, onclick: event => sideMenu(event.currentTarget) }, icon('more')));
     }
     return node;
   }
@@ -290,10 +296,10 @@ export function agents(poly, host) {
     ];
     const title = `${agentName(session.agent)} session ${session.id}\n${session.folder || ''}`;
     const row = trace
-      ? el('button', { type: 'button', class: 'wb-agent-open wb-session', title, 'aria-expanded': String(open), onclick: () => { if (open) opened.delete(session.id); else opened.add(session.id); draw(); } }, parts)
+      ? el('button', { type: 'button', class: 'wb-agent-open wb-session', title, 'aria-expanded': String(open), dataset: { focusKey: `session:${session.id}` }, onclick: () => { if (open) opened.delete(session.id); else opened.add(session.id); draw(); } }, parts)
       : el('div', { class: 'wb-agent-open wb-session', title }, parts);
     const node = el('div', { class: 'wb-agent', role: 'listitem' }, row,
-      el('button', { type: 'button', class: 'icon-btn wb-agent-stop', title: 'More', 'aria-label': 'Session options', 'aria-haspopup': 'menu', onclick: menu }, icon('more')));
+      el('button', { type: 'button', class: 'icon-btn wb-agent-stop', title: 'More', 'aria-label': 'Session options', 'aria-haspopup': 'menu', dataset: { focusKey: `menu:session:${session.id}` }, onclick: menu }, icon('more')));
     return open && trace ? [node, traceOf(trace, page)] : [node];
   }
   function sessionsPart() {
@@ -309,13 +315,14 @@ export function agents(poly, host) {
     return parts;
   }
   function fold(label, count, open, key, set) {
-    return el('button', { type: 'button', class: 'wb-agents-fold', 'aria-expanded': String(open), onclick: () => {
+    return el('button', { type: 'button', class: 'wb-agents-fold', 'aria-expanded': String(open), dataset: { focusKey: `fold:${key}` }, onclick: () => {
       set(!open);
       poly.store.set(key, !open);
       draw();
     } }, icon(open ? 'chevron-down' : 'chevron-right'), el('span', null, label), el('span', { class: 'wb-agents-count' }, String(count)));
   }
   function draw() {
+    timeNodes = [];
     const { live, sides, done } = items();
     const groups = together(live);
     head.replaceChildren(...(groups.length ? [el('span', { class: 'spacer' }), ...groups.map(group => el('button', { type: 'button', class: 'btn btn-small', onclick: group.run }, icon('stop'), group.label))] : []));
@@ -332,26 +339,45 @@ export function agents(poly, host) {
     }
     if (!parts.length) parts.push(el('p', { class: 'wb-line' }, 'No sub-agents or background tasks'));
     parts.push(...sessionsPart());
-    const focusAt = [...list.querySelectorAll('button')].indexOf(document.activeElement);
+    const active = document.activeElement;
+    const inList = active instanceof Element && list.contains(active);
+    const focusKey = inList ? active.dataset.focusKey || '' : '';
+    const fallbackKey = inList ? active.dataset.fallbackFocus || '' : '';
+    const focusAt = inList && !focusKey ? [...list.querySelectorAll('button')].indexOf(active) : -1;
     list.replaceChildren(...parts);
-    if (focusAt >= 0) [...list.querySelectorAll('button')][focusAt]?.focus({ preventScroll: true });
+    if (inList) {
+      const target = (focusKey && list.querySelector(`button[data-focus-key="${CSS.escape(focusKey)}"]`))
+        || (fallbackKey && list.querySelector(`button[data-focus-key="${CSS.escape(fallbackKey)}"]`))
+        || (focusAt >= 0 ? [...list.querySelectorAll('button')][focusAt] : null);
+      target?.focus({ preventScroll: true });
+    }
     tick();
   }
-  // The times of what runs count on, each second, while the panel shows it.
+  // The times of what runs count on, each second, while the panel shows it — patched in place so focus stays put.
   let timer = 0;
   let shown = false;
+  function updateTimes() {
+    const now = Date.now();
+    for (const item of timeNodes) {
+      if (!item.node.isConnected) continue;
+      const next = item.idle ? ago(item.at) : elapsed(item.startedAt, now);
+      if (next && item.node.textContent !== next) item.node.textContent = next;
+    }
+    tick();
+  }
   function tick() {
     clearTimeout(timer);
     timer = 0;
-    if (!shown || document.visibilityState !== 'visible' || ![...items().live, ...items().sides].some(task => LIVE.has(task.state))) return;
-    timer = setTimeout(draw, 1000);
+    if (!shown || document.visibilityState !== 'visible' || !timeNodes.some(item => !item.idle)) return;
+    timer = setTimeout(updateTimes, 1000);
   }
+  const onVisibility = () => { if (document.visibilityState === 'visible' && shown) updateTimes(); else tick(); };
   const seen = new IntersectionObserver(entries => { shown = entries.some(entry => entry.isIntersecting); if (shown) { draw(); readSessions(); } else tick(); });
   seen.observe(root);
   // Arrows move along the rows, as Claude Code's ↑ and ↓ in its panel; Return opens (the button's own).
   list.addEventListener('keydown', event => {
     if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
-    const buttons = [...list.querySelectorAll('.wb-agent-open, .wb-agents-fold')];
+    const buttons = [...list.querySelectorAll('button.wb-agent-open, .wb-agents-fold')];
     const at = buttons.indexOf(document.activeElement);
     if (at < 0) return;
     event.preventDefault();
@@ -365,12 +391,12 @@ export function agents(poly, host) {
     if (shown && sessions.chatId === poly.state.chatId && sessions.status !== status) { sessions.status = status; if (status !== 'running') readSessions(); }
   }), poly.on('route', () => { stopped.clear(); draw(); if (shown) readSessions(); }), poly.on('tabs', () => { if (shown) draw(); }),
     poly.on('trace-mode', () => { if (shown) draw(); })];
-  document.addEventListener('visibilitychange', tick);
+  document.addEventListener('visibilitychange', onVisibility);
   draw();
   return () => {
     clearTimeout(timer);
     seen.disconnect();
-    document.removeEventListener('visibilitychange', tick);
+    document.removeEventListener('visibilitychange', onVisibility);
     for (const off of offs) if (typeof off === 'function') off();
   };
 }

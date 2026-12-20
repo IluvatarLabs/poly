@@ -422,6 +422,13 @@
 .settings-page .ra-pair-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .settings-page .ra-expiry { color: var(--fg-muted); font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
 .settings-page .ra-pair-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-top: var(--space-1); }
+.settings-page .ra-confirm-box { display: flex; flex-direction: column; gap: var(--space-3); padding: var(--space-4); border: 1px solid var(--border-strong); border-radius: var(--radius-lg); background: var(--surface-raised); }
+.settings-page .ra-confirm-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--space-2); }
+.settings-page .ra-confirm-title { color: var(--fg-strong); font-size: var(--text-md); font-weight: var(--weight-bold); line-height: 22px; }
+.settings-page .ra-confirm-desc { margin: 0; color: var(--fg-muted); font-size: var(--text-sm); line-height: 20px; }
+.settings-page .ra-confirm-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-4); }
+.settings-page .ra-confirm-code { font-size: 26px; letter-spacing: .16em; }
+.settings-page .ra-confirm-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .settings-page .ra-device-name { display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); }
 .settings-page .ra-devices-bar { margin: var(--space-2) 0 0; }
 .settings-page .ra-empty { padding: var(--space-3) 0; }

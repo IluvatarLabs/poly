@@ -632,6 +632,7 @@ export function copyResumeCommand(chatId) {
 // Open the chat's native CLI session directly in a Poly terminal tab (retiring any idle worker first).
 export async function openChatInTerminal(chatId) {
   if (!chatId) return false;
+  if (poly.state.remoteSession?.remote === true) { toast('Open in terminal is only available in Poly on your Mac.'); return false; }
   if (!poly.workbench?.terminal) { toast('Terminals are not available.', { error: true }); return false; }
   const chat = summaryOf(chatId) || (poly.state.chat?.id === chatId ? poly.state.chat : null);
   const why = chat ? resumeRefusal(chat) : null;
