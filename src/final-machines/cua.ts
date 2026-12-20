@@ -1,10 +1,11 @@
 // Fast, zero-port, strictly opt-in Computer & Browser Use (CUA) manager.
-// Inspects local prerequisites (Chrome >= 144 for `--autoConnect`, `lightpanda`, `agent-browser`, `playwright-cli`, `npx`), queries
+// Inspects local prerequisites (Chrome >= 144 for `--autoConnect`, `noca`, `lightpanda`, `agent-browser`, `playwright-cli`, `npx`), queries
 // live TCC Accessibility / Screen Recording permissions and status/frames/controls from computer use's helper app,
 // PolyCUA, over its Unix socket while computer use is on (`macos/PolyCUA/CuaHost.swift`, zero TCP ports), reads Codex's own effective `browser_use` / `computer_use` feature state
-// (`experimentalFeature/list`) and toggles them in its config (`config/batchWrite`), and registers/unregisters
+// (`experimentalFeature/list`) and toggles them in its config (`config/batchWrite`), registers/unregisters
 // multi-harness stdio MCP presets (`poly-cua`, `lightpanda`, `chrome-devtools-mcp --autoConnect`, `@playwright/mcp`, `@steipete/peekaboo-mcp`) strictly
-// through each CLI's own native MCP config (`claude mcp`, Codex `config/batchWrite`, `agy mcp`). Opens no ports and
+// through each CLI's own native MCP config (`claude mcp`, Codex `config/batchWrite`, `agy mcp`), and toggles NOCA's
+// native agent skill (`noca agent-skill install|uninstall`) for Claude Code and Codex. Opens no ports and
 // injects nothing into prompts.
 import fs from 'node:fs';
 import net from 'node:net';
@@ -13,7 +14,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { resolveBinary } from '../binaries.ts';
+import { resolveBinary, withBinaryPath } from '../binaries.ts';
 import { CodexClient } from '../codex.ts';
 import {
   PolyError,
@@ -456,8 +457,38 @@ const MCP_PRESETS: Record<McpPresetSpec['id'], McpPresetSpec> = {
   },
 };
 
-/** Detects Google Chrome on macOS and parses CFBundleShortVersionString (>= 144 supports native `--autoConnect`). */
+const NOCA_INSTALL_COMMAND = 'curl -fsSL https://github.com/NVIDIA/NOCA/releases/latest/download/install.sh | sh';
+
+/** Whether NOCA's native `noca-cli` skill is installed for Claude Code or Codex (`NOCA/internal/agentskill/installer.go`). */
+function nocaSkillInstalled(agent: 'claude' | 'codex'): boolean {
+  const folder = agent === 'claude' ? '.claude' : '.codex';
+  try {
+    return fs.statSync(path.join(os.homedir(), folder, 'skills', 'noca-cli', 'SKILL.md')).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/** Detects Google Chrome/Chromium and parses version (>= 144 supports native `--autoConnect`). */
 async function detectChrome(): Promise<CuaPrerequisites['chrome']> {
+  if (process.platform === 'linux') {
+    const bin =
+      resolveBinary('google-chrome')
+      || resolveBinary('google-chrome-stable')
+      || resolveBinary('chromium')
+      || resolveBinary('chromium-browser');
+    if (!bin) return { installed: false, version: null, autoConnect: false };
+    let version: string | null = null;
+    try {
+      const { stdout } = await execFileAsync(bin, ['--version'], { timeout: 2000 });
+      const match = /\b(\d+\.\d+(?:\.\d+)*)\b/.exec(stdout);
+      if (match?.[1]) version = match[1];
+    } catch {
+      /* Chrome/Chromium binary exists, version unavailable. */
+    }
+    const major = version ? Number.parseInt(version.split('.')[0] ?? '', 10) : Number.NaN;
+    return { installed: true, version, autoConnect: Number.isFinite(major) && major >= 144 };
+  }
   if (process.platform !== 'darwin') return { installed: false, version: null, autoConnect: false };
   const candidates = [
     '/Applications/Google Chrome.app/Contents/Info.plist',
@@ -497,6 +528,7 @@ async function detectPrerequisites(): Promise<CuaPrerequisites> {
   const chrome = await detectChrome();
   return {
     chrome,
+    noca: Boolean(resolveBinary('noca')),
     lightpanda: Boolean(resolveBinary('lightpanda')),
     agentBrowser: Boolean(resolveBinary('agent-browser')),
     playwrightCli: Boolean(resolveBinary('playwright-cli')),
@@ -622,6 +654,11 @@ async function listCua(
   });
   const polyServer = MCP_PRESETS['poly-cua'].serverName;
   const polyCuaAgents = mcpAgents(polyServer);
+  const nocaAgents: CuaPresetStatus['agents'] = {
+    claude: programs.claude ? nocaSkillInstalled('claude') : null,
+    codex: programs.codex ? nocaSkillInstalled('codex') : null,
+    antigravity: null,
+  };
   const lightpandaAgents = mcpAgents(MCP_PRESETS.lightpanda.serverName);
   const chromeAgents = mcpAgents(MCP_PRESETS['chrome-devtools'].serverName);
   const playwrightAgents = mcpAgents(MCP_PRESETS['playwright-mcp'].serverName);
@@ -649,6 +686,7 @@ async function listCua(
       name: MCP_PRESETS['poly-cua'].name,
       target: MCP_PRESETS['poly-cua'].target,
       kind: 'mcp',
+      platforms: ['darwin'],
       description: MCP_PRESETS['poly-cua'].description,
       tokenNote: MCP_PRESETS['poly-cua'].tokenNote,
       recommended: process.platform === 'darwin',
@@ -660,6 +698,21 @@ async function listCua(
       agents: polyCuaAgents,
       allRead,
       ...(legacyAgents.length ? { legacyAgents, legacyServers: OWN_SERVERS.filter(name => legacyServers.has(name)), legacyByAgent } : {}),
+    },
+    {
+      id: 'noca',
+      name: 'NOCA (VM & Multi-OS CUA)',
+      target: 'desktop',
+      kind: 'cli',
+      skillAgents: true,
+      description: 'NVIDIA Open Computer Agent CLI for isolated VMs and multi-OS desktop, browser, and terminal workflows.',
+      tokenNote: 'CLI + native agent skill · 0 upfront MCP schema tokens · macOS & Linux',
+      recommended: process.platform === 'linux',
+      ready: prerequisites.noca,
+      installed: Object.values(nocaAgents).some(value => value === true),
+      installCommand: process.platform === 'win32' ? null : NOCA_INSTALL_COMMAND,
+      serverName: null,
+      agents: nocaAgents,
     },
     {
       id: 'lightpanda',
@@ -733,6 +786,7 @@ async function listCua(
       name: MCP_PRESETS.peekaboo.name,
       target: MCP_PRESETS.peekaboo.target,
       kind: 'mcp',
+      platforms: ['darwin'],
       description: MCP_PRESETS.peekaboo.description,
       tokenNote: MCP_PRESETS.peekaboo.tokenNote,
       ready: prerequisites.npx && process.platform === 'darwin',
@@ -743,7 +797,7 @@ async function listCua(
     },
   ];
 
-  return { prerequisites, permissions, codexPolicy: codexState.policy, presets, acpAgents: acpMcpAgents('cua') };
+  return { platform: process.platform, prerequisites, permissions, codexPolicy: codexState.policy, presets, acpAgents: acpMcpAgents('cua') };
 }
 
 export async function applyPresetToHarness(
@@ -884,8 +938,53 @@ export async function cuaAction(
     if (presetId === 'agent-browser' || presetId === 'playwright-cli') {
       throw new PolyError('invalid', 'Install CLI presets from a terminal tab rather than registering an MCP server.');
     }
+    if (presetId === 'noca') {
+      if (typeof input.enabled !== 'boolean') throw new PolyError('invalid', 'Choose Enable or Disable.');
+      const target = (input.agent as string | undefined) ?? 'all';
+      if (!['claude', 'codex', 'all'].includes(target)) {
+        throw new PolyError('invalid', 'NOCA’s native skill installer supports Claude Code and Codex.');
+      }
+      const nocaBin = resolveBinary('noca');
+      if (!nocaBin) {
+        throw new PolyError(
+          'not-installed',
+          process.platform === 'win32'
+            ? 'NOCA CLI is not installed on PATH.'
+            : `NOCA CLI is not installed. Run: ${NOCA_INSTALL_COMMAND}`,
+        );
+      }
+      const targets: ('claude' | 'codex')[] =
+        target === 'all'
+          ? (['claude', 'codex'] as const).filter(agent => Boolean(programs[agent]))
+          : [target as 'claude' | 'codex'];
+      if (!targets.length) throw new PolyError('not-installed', 'No supported CLI harness is installed.');
+      const subcommand = input.enabled ? 'install' : 'uninstall';
+      const errors: string[] = [];
+      for (const harness of targets) {
+        if (!programs[harness]) {
+          const err = new PolyError('not-installed', `${harness === 'claude' ? 'Claude Code' : 'Codex'} is not installed.`);
+          if (target !== 'all') throw err;
+          errors.push(`${harness}: ${err.message}`);
+          continue;
+        }
+        try {
+          await execFileAsync(nocaBin, ['agent-skill', subcommand, '--agent', harness], {
+            timeout: 15_000,
+            env: withBinaryPath(nocaBin),
+          });
+        } catch (error) {
+          const out = error as { stderr?: string; stdout?: string; message?: string };
+          const detail = out.stderr?.trim() || out.stdout?.trim() || (error as Error).message;
+          const err = new PolyError('unavailable', `NOCA skill ${subcommand} failed: ${detail}`);
+          if (target !== 'all') throw err;
+          errors.push(`${harness}: ${err.message}`);
+        }
+      }
+      if (errors.length) throw new PolyError('unavailable', errors.join(' · '));
+      return listCua(safeCwd, programs, withCodex);
+    }
     if (!Object.hasOwn(MCP_PRESETS, presetId)) {
-      throw new PolyError('invalid', 'Choose poly-cua, lightpanda, chrome-devtools, playwright-mcp, or peekaboo.');
+      throw new PolyError('invalid', 'Choose poly-cua, noca, lightpanda, chrome-devtools, playwright-mcp, or peekaboo.');
     }
     if (typeof input.enabled !== 'boolean') throw new PolyError('invalid', 'Choose Enable or Disable.');
     const target = (input.agent as string | undefined) ?? 'all';

@@ -60,7 +60,8 @@ const SKIP_FORK_RECORD_TYPES = new Set<LogRecord['type']>([
 /**
  * Copies standing records into a forked chat as they stand, as before Trace View. Only Trace View's pins are remapped
  * through the new log's sequence numbers (capturing `entry.lastSeq + 1` before each append so automatic `META_SPAN`
- * meta writes never skew `seqMap`), with any pins/unpins recorded after `afterSeq` that reference copied records.
+ * meta writes never skew `seqMap`), with any pins/unpins recorded after `afterSeq` that reference copied records. A side
+ * chat's pin of its parent's record (`parent`), which names no record copied, stays behind, as the parent's own pins do.
  */
 export function copyForkRecords(
   entry: ChatEntry,
@@ -80,7 +81,7 @@ export function copyForkRecords(
     if (SKIP_FORK_RECORD_TYPES.has(record.type)) continue;
     const { seq: oldSeq, at: _at, ...body } = record;
     if (body.type === 'brief-pin') {
-      const mapped = seqMap.get(body.recordSeq);
+      const mapped = body.parent ? undefined : seqMap.get(body.recordSeq);
       if (!mapped) continue;
       appendOne(oldSeq, { ...body, recordSeq: mapped });
       copiedPins.add(body.id);
@@ -97,7 +98,7 @@ export function copyForkRecords(
   for (const record of all) {
     if (record.seq <= afterSeq) continue;
     if (record.type === 'brief-pin') {
-      const mapped = seqMap.get(record.recordSeq);
+      const mapped = record.parent ? undefined : seqMap.get(record.recordSeq);
       if (!mapped) continue;
       const { seq: oldSeq, at: _at, ...body } = record;
       appendOne(oldSeq, { ...body, recordSeq: mapped });

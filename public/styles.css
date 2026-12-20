@@ -884,6 +884,8 @@
 .palette-row .side-label { flex: 0 1 auto; }
 /* An action's key sits at the row's right edge. */
 .palette-row .menu-key { margin-left: auto; }
+.palette-row.is-reason { cursor: default; }
+.palette-row.is-reason .side-label { color: var(--fg-muted); }
 .palette-detail { flex: 1 1 0; min-width: 0; overflow: hidden; color: var(--fg-muted); font-size: var(--text-sm); text-overflow: ellipsis; white-space: nowrap; }
 .palette-empty { margin: 0; padding: var(--space-4); color: var(--fg-muted); font-size: var(--text-sm); text-align: center; }
 

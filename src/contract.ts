@@ -140,14 +140,30 @@ export interface ConversationNavigation {
   tokens?: number | null;
   pinned?: boolean;
   briefTurns?: string[];
+  /**
+   * Trace View's row of a turn with no message the person typed (a switch at a usage limit, a plain Continue), asked only
+   * with Trace View on: `message` and `text` empty, `seq` its `turn-end`'s (the last record of it so far while it runs).
+   */
+  turnOnly?: true;
 }
-/** A user-pinned text excerpt carried into `<pinned-context>` on harness switches (0 bytes on same-agent turns). */
+/**
+ * A user-pinned text excerpt carried into `<pinned-context>` in every note Poly sends that is not a same-agent resume (a
+ * switch, a return, a new session of the same agent; `engine.ts` `noteText`). `sourceAgent`, `sourceAt`: the pinned
+ * record's agent and time; `sourceFrom`: the chat that sent a peer message (its `from.name`); `parent`: a side chat's pin
+ * of its parent's record, `recordSeq` that log's number; `fits`: whether a note carries it within its 16,000 bytes
+ * (`brief.ts` `pinFits`), on `ChatState.briefPins`, `briefPins` and `BriefPreview.pins`.
+ */
 export interface BriefPin {
   id: string;
   recordSeq: number;
   quote: string;
   role: 'user' | 'assistant' | 'step';
   at: string;
+  sourceAgent?: Agent | null;
+  sourceAt?: string;
+  sourceFrom?: string;
+  parent?: true;
+  fits?: boolean;
 }
 export interface RecordRange {
   after?: number; before?: number; limit?: number; window?: boolean; messageId?: string; turnId?: string;
@@ -300,8 +316,16 @@ export interface ChatState {
   resumeAt?: string | null;
   /** The usage limit the last turn stopped at, while no turn is running; else null. */
   limit?: LimitState | null;
-  /** Active Switch Brief attention-lock pins on this chat, in pin order. */
+  /** The pins the chat's next note carries, in its order (a side chat's parent's first), each with `fits`; absent with none. */
   briefPins?: BriefPin[];
+  /**
+   * With `briefPins` only: what the next send to the selected agent does with them: `quiet`, carries no note with them (a
+   * same-agent resume, a turn of that agent running, Remote Control's process holding the note); `going`, carries them in
+   * its note; `edited`, carries the person's edited note instead.
+   */
+  pinState?: 'quiet' | 'going' | 'edited';
+  /** With `briefPins` only: the chat's last note, where it carried pins (`brief` record `pins`): its turn's agent, its time, how many. */
+  pinsSent?: { agent: Agent; at: string; count: number };
 }
 export interface BriefPreview {
   /** Whether the text is a user-edited override of the next handoff note, sent in place of the generated one. */
@@ -310,7 +334,7 @@ export interface BriefPreview {
   editTurns?: number;
   /** User-authored notes kept with the chat and carried in every switch handoff note. */
   notes?: string;
-  /** Excerpts pinned from the conversation for inclusion in `<pinned-context>` on harness switches. */
+  /** The pins the next note carries (`ChatState.briefPins`), each with `fits`. */
   pins?: BriefPin[];
 }
 /** Additional fields History attaches to a CLI session. */
@@ -328,10 +352,10 @@ export interface CliSession {
 export interface Engine {
   /** The user's own notes on the chat. */
   chatNotes(chatId: string, text?: string): { text: string };
-  /** Active switch-brief attention-lock pins on the chat. */
+  /** The pins the chat's next note carries (`ChatState.briefPins`). */
   briefPins(chatId: string): BriefPin[];
-  /** Pins a selected excerpt (by `recordSeq` and `quote`) into the switch brief's `<pinned-context>`. */
-  pinBrief(chatId: string, input: { recordSeq: number; quote: string; role?: 'user' | 'assistant' | 'step' }): BriefPin;
+  /** Pins a selected excerpt (by `recordSeq` and `quote`) for the next agent switch; `parent`: of a side chat's parent's record. */
+  pinBrief(chatId: string, input: { recordSeq: number; quote: string; role?: 'user' | 'assistant' | 'step'; parent?: boolean }): BriefPin;
   /** Removes a previously pinned switch-brief excerpt by id. */
   unpinBrief(chatId: string, id: string): void;
   /** Sets or clears the user's edited next handoff note to `agent`; null drops the edit. Returns the updated preview. */
@@ -604,8 +628,11 @@ export type RecordBody =
        */
       clearContext?: true;
     } & Selection)
-  /** The brief sent with this turn, exactly as sent. Written only when `turn.brief` is not `none`. */
-  | { type: 'brief'; turn: string; text: string }
+  /**
+   * The brief sent with this turn, exactly as sent. Written only when `turn.brief` is not `none`. `pins`: the ids of the
+   * pins it carried, on a generated note that carried any (none on an edited note or on what a session lacked since).
+   */
+  | { type: 'brief'; turn: string; text: string; pins?: string[] }
   /**
    * `user`: what the user typed, and only that (`steer` when it joined a running turn). `assistant`: a whole reply, or
    * with `partial` the text so far of a turn that stopped or failed. `error`: an error the agent reported. `notice`:
@@ -749,8 +776,15 @@ export type RecordBody =
   | { type: 'rewind-undo'; rewind: string }
   /** The user's own notes on the chat, whole; the last one stands. Carried in every switch's note. */
   | { type: 'notes'; text: string }
-  /** A pinned excerpt for a switch note. Only the rolling index adds `sourceTurn` for steps absent from its facts. */
-  | { type: 'brief-pin'; id: string; recordSeq: number; quote: string; role: 'user' | 'assistant' | 'step'; sourceTurn?: string }
+  /**
+   * A pinned excerpt for a switch note. Only the rolling index adds `sourceTurn` for steps absent from its facts.
+   * `sourceAgent`, `sourceAt`, `sourceFrom`: as `BriefPin`'s, read from the pinned record; `parent`: a side chat's pin of its
+   * parent's record (`recordSeq` that log's), written into the side chat's own log.
+   */
+  | {
+      type: 'brief-pin'; id: string; recordSeq: number; quote: string; role: 'user' | 'assistant' | 'step'; sourceTurn?: string;
+      sourceAgent?: Agent | null; sourceAt?: string; sourceFrom?: string; parent?: true;
+    }
   /** Removes a previously pinned `<pinned-context>` excerpt by id. */
   | { type: 'brief-unpin'; id: string }
   /** The next note to `agent`, as the user edited it, until a note goes to that agent; `text` null drops the edit. */
@@ -1853,13 +1887,14 @@ export interface SubagentDefaults {
   file: string | null;
 }
 /** Computer & Browser Use prerequisites, TCC permissions, Codex native policy, presets, and live stream types. */
-export type CuaPresetId = 'poly-cua' | 'lightpanda' | 'agent-browser' | 'chrome-devtools' | 'playwright-cli' | 'playwright-mcp' | 'peekaboo';
+export type CuaPresetId = 'poly-cua' | 'noca' | 'lightpanda' | 'agent-browser' | 'chrome-devtools' | 'playwright-cli' | 'playwright-mcp' | 'peekaboo';
 export interface CuaPermissions {
   accessibility: boolean | null;
   screenRecording: boolean | null;
 }
 export interface CuaPrerequisites {
   chrome: { installed: boolean; version: string | null; autoConnect: boolean };
+  noca: boolean;
   lightpanda: boolean;
   agentBrowser: boolean;
   playwrightCli: boolean;
@@ -1875,6 +1910,10 @@ export interface CuaPresetStatus {
   name: string;
   target: 'browser' | 'desktop';
   kind: 'cli' | 'mcp';
+  /** True for CLI presets that offer per-agent native skill toggles (e.g. `noca agent-skill`). */
+  skillAgents?: boolean;
+  /** Restricts the preset to specific Node platforms (e.g. `['darwin']`); omitted means cross-platform. */
+  platforms?: string[];
   description: string;
   tokenNote: string;
   recommended?: boolean;
@@ -1895,6 +1934,7 @@ export interface CuaPresetStatus {
   legacyByAgent?: Partial<Record<'claude' | 'codex' | 'antigravity', ('poly-cua' | 'poly-chats')[]>>;
 }
 export interface CuaState {
+  platform?: string;
   prerequisites: CuaPrerequisites;
   codexPolicy: CuaCodexPolicy;
   presets: CuaPresetStatus[];

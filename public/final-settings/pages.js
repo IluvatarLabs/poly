@@ -3651,15 +3651,20 @@ function sidebarRows() {
       value => writeSidebarPref('show-pinned-in-projects', value)),
   }, {
     id: 'show-tag-bar', title: 'Show tag bar',
-    tip: 'Show the single-row quick-filter tag strip when tags exist',
+    tip: 'Show the quick-filter tag strip at the top of the sidebar when tags exist',
     keywords: 'sidebar tag bar strip quick filter tags labels',
     controls: () => toggle(poly.store.get('show-tag-bar', true) !== false, 'Show tag bar',
       value => writeSidebarPref('show-tag-bar', value)),
   }, {
-    id: 'row-tags', title: 'Show tags on regular rows',
-    keywords: 'sidebar tags labels badges chips regular rows chats',
-    controls: () => toggle(poly.store.get('row-tags', true) !== false, 'Show tags on regular rows',
-      value => writeSidebarPref('row-tags', value)),
+    id: 'row-tags', title: 'Sidebar tags',
+    tip: 'Compact: single-row tag bar (+N) and one row of color squares per session; Full: all tags wrapped at top and full tag pills on their own row',
+    keywords: 'sidebar tags labels badges chips squares compact full off regular rows chats',
+    controls: () => {
+      const raw = poly.store.get('row-tags', 'compact');
+      const current = raw === false || raw === 'off' ? 'off' : raw === 'full' ? 'full' : 'compact';
+      return select([['off', 'Off'], ['compact', 'Compact'], ['full', 'Full']], current,
+        value => writeSidebarPref('row-tags', value), 'Sidebar tags');
+    },
   }, {
     id: 'tags', title: 'Tags',
     hint: () => {
@@ -4755,6 +4760,7 @@ async function chooseScope(nextScope) {
     hostSettings.delete(nextHost);
     claudeProvider = null; codexConfig = null;
     providerGroups = null; pickedProviders.clear();
+    resetCuaState();
   }
   filterHostPages();
   if (page && settingsHost && !HOST_PAGES.has(pageName)) show('general');
@@ -4794,7 +4800,13 @@ function hostSections(name, parts) {
     'force-push',
     'delete-history-with-chat',
   ]);
-  const kept = name === 'agents' ? () => true : name === 'general' || name === 'git' ? row => ids.has(row.id) : () => false;
+  const kept = name === 'agents'
+    ? () => true
+    : name === 'general'
+      ? row => ids.has(row.id) || (typeof row.id === 'string' && row.id.startsWith('cua-'))
+      : name === 'git'
+        ? row => ids.has(row.id)
+        : () => false;
   return parts.map(part => ({ ...part, rows: part.rows.filter(kept) })).filter(part => part.rows.length || part.note);
 }
 // Settings' model control is the message box's own picker (`model-picker.js` `createModelControl`), on this Mac or on the
@@ -5062,15 +5074,16 @@ function sitrepRows() {
   return [on, address, dashboard].filter(Boolean);
 }
 
-// ---- Computer & Browser Use (TCC permissions & poly-cua preset) -------------------------------------------------------
+// ---- Computer & Browser Use (TCC permissions & per-machine CUA presets) ------------------------------------------------
 const CUA_DEFAULTS = [
-  { id: 'poly-cua', name: 'Poly Native macOS CUA', kind: 'mcp', description: 'Desktop apps in the background, through Poly’s helper PolyCUA; Esc stops it', keywords: 'cua computer use macos desktop poly-cua native swift background accessibility screen recording' },
+  { id: 'poly-cua', name: 'Poly Native macOS CUA', kind: 'mcp', platforms: ['darwin'], description: 'Desktop apps in the background, through Poly’s helper PolyCUA; Esc stops it', keywords: 'cua computer use macos desktop poly-cua native swift background accessibility screen recording' },
+  { id: 'noca', name: 'NOCA (VM & Multi-OS CUA)', kind: 'cli', skillAgents: true, description: 'NVIDIA Open Computer Agent CLI for isolated VMs and multi-OS desktop, browser, and terminal workflows', installCommand: 'curl -fsSL https://github.com/NVIDIA/NOCA/releases/latest/download/install.sh | sh', keywords: 'cua computer use noca nvidia vm linux windows macos desktop browser terminal sandbox cli skill' },
   { id: 'lightpanda', name: 'Lightpanda MCP', kind: 'mcp', description: 'Fast Zig headless browser over stdio MCP (lightpanda mcp), low RAM with no Chrome overhead', installCommand: 'brew install lightpanda-io/browser/lightpanda', keywords: 'cua browser lightpanda zig headless mcp computer use' },
   { id: 'agent-browser', name: 'agent-browser', kind: 'cli', description: 'Fast Chromium automation over Unix socket', installCommand: 'npm install -g agent-browser', keywords: 'cua browser agent-browser vercel chromium cli computer use' },
   { id: 'chrome-devtools', name: 'Chrome DevTools (Live Chrome)', kind: 'mcp', description: 'Live authenticated Chrome via --autoConnect', keywords: 'cua browser chrome devtools mcp autoconnect live computer use' },
   { id: 'playwright-cli', name: 'Playwright CLI', kind: 'cli', description: 'Cross-browser Chromium, WebKit and Firefox', installCommand: 'npm install -g @playwright/cli', keywords: 'cua browser playwright cli webkit firefox computer use' },
   { id: 'playwright-mcp', name: 'Playwright MCP (Headless)', kind: 'mcp', description: 'Headless Chrome for each chat, its own clean profile', keywords: 'cua browser playwright mcp headless isolated chrome computer use' },
-  { id: 'peekaboo', name: 'Peekaboo MCP', kind: 'mcp', description: 'macOS desktop capture and background input', keywords: 'cua computer use macos desktop peekaboo mcp' },
+  { id: 'peekaboo', name: 'Peekaboo MCP', kind: 'mcp', platforms: ['darwin'], description: 'macOS desktop capture and background input', keywords: 'cua computer use macos desktop peekaboo mcp' },
 ];
 let cuaState = null;
 let cuaLiveStatus = null;
@@ -5078,42 +5091,67 @@ let cuaError = null;
 let cuaLoading = false;
 let cuaTicket = 0;
 const installingCua = new Set();
-const cuaAddress = ({ fresh = false } = {}) => {
-  const projectId = poly.state.project && !poly.state.project.connection ? poly.state.project.id : '';
-  return `/api/integrations?${new URLSearchParams({
+const pendingCuaRechecks = new Set();
+function resetCuaState() {
+  cuaState = null;
+  cuaError = null;
+  cuaLoading = false;
+  cuaTicket += 1;
+  pendingCuaRechecks.clear();
+}
+function applyCuaState(next) {
+  cuaTicket += 1;
+  cuaLoading = false;
+  cuaError = null;
+  cuaState = next;
+}
+const cuaAddress = ({ fresh = false, host = settingsHost } = {}) => {
+  const project = poly.state.project;
+  const projectId = project && (project.connection || '') === host ? project.id : '';
+  const base = `/api/integrations?${new URLSearchParams({
     kind: 'cua',
     ...(projectId ? { projectId } : {}),
     ...(fresh ? { fresh: '1' } : {}),
   })}`;
+  return hostAddress(base, host);
 };
-function readCua({ fresh = false, recheck = null } = {}) {
-  if (settingsHost) return;
-  const chatsLegacy = () => JSON.stringify(['claude', 'codex', 'antigravity'].map(legacyOf));
+function readCua({ fresh = false, recheck = null, host = settingsHost } = {}) {
+  const targetHost = host;
+  if (targetHost !== settingsHost) return;
+  if (recheck) pendingCuaRechecks.add(recheck);
+  const chatsLegacy = () => (targetHost ? '' : JSON.stringify(['claude', 'codex', 'antigravity'].map(legacyOf)));
   const before = chatsLegacy();
   const ticket = ++cuaTicket;
   cuaLoading = true;
   cuaError = null;
   draw('general');
   Promise.allSettled([
-    poly.get(cuaAddress({ fresh })),
-    poly.get('/api/cua/status'),
+    poly.get(cuaAddress({ fresh, host: targetHost })),
+    targetHost ? Promise.resolve(null) : poly.get('/api/cua/status'),
   ]).then(([integrationsRes, statusRes]) => {
-    if (ticket !== cuaTicket) return;
+    if (ticket !== cuaTicket || targetHost !== settingsHost) return;
     if (integrationsRes.status === 'fulfilled') {
       cuaState = integrationsRes.value || null;
       cuaError = null;
       for (const preset of cuaState?.presets || []) {
-        if (preset.ready === true || (recheck === preset.id && preset.ready === false)) {
-          installingCua.delete(preset.id);
+        if (preset.ready === true || (pendingCuaRechecks.has(preset.id) && preset.ready === false)) {
+          installingCua.delete(`${targetHost}:${preset.id}`);
         }
       }
+      pendingCuaRechecks.clear();
     } else {
       cuaError = integrationsRes.reason?.message || String(integrationsRes.reason);
     }
-    if (statusRes.status === 'fulfilled' && statusRes.value) {
+    if (!targetHost && statusRes.status === 'fulfilled' && statusRes.value) {
       cuaLiveStatus = statusRes.value;
     }
-  }).finally(() => { if (ticket === cuaTicket) { cuaLoading = false; draw('general'); if (chatsLegacy() !== before) draw('agents'); } });
+  }).finally(() => {
+    if (ticket === cuaTicket && targetHost === settingsHost) {
+      cuaLoading = false;
+      draw('general');
+      if (!targetHost && chatsLegacy() !== before) draw('agents');
+    }
+  });
 }
 // Computer use's helper, PolyCUA, holds both, so they are known only while it runs, as computer use is on.
 function cuaPermissions() {
@@ -5152,19 +5190,24 @@ function presetAgentState(preset, agentId) {
 function legacyBanner(rowId, servers, who = '', agent = null) {
   const what = servers.length > 1 ? 'Computer use and Message other chats run'
     : servers[0] === 'poly-chats' ? 'Message other chats runs' : 'Computer use runs';
+  const host = settingsHost;
   const upgradeBtn = button('Switch to native', async () => {
     rowOf(rowId)?.showError('');
     upgradeBtn.disabled = true;
     try {
-      const answer = await poly.post(cuaAddress(), { kind: 'cua', action: 'upgrade-poly-cua', ...(agent ? { agent } : {}) });
-      if (answer?.prerequisites) { cuaState = answer; draw('general'); draw('agents'); }
-      else readCua({ fresh: true });
+      const answer = await poly.post(cuaAddress({ host }), { kind: 'cua', action: 'upgrade-poly-cua', ...(agent ? { agent } : {}) });
+      if (host !== settingsHost) return;
+      if (answer?.prerequisites) { applyCuaState(answer); draw('general'); draw('agents'); }
+      else readCua({ fresh: true, host });
     } catch (error) {
+      if (host !== settingsHost) return;
       const msg = error?.message || String(error);
       try {
-        const next = await poly.get(cuaAddress({ fresh: true }));
-        if (next?.prerequisites) cuaState = next;
+        const next = await poly.get(cuaAddress({ fresh: true, host }));
+        if (host !== settingsHost) return;
+        if (next?.prerequisites) applyCuaState(next);
       } catch { /* keep current state */ }
+      if (host !== settingsHost) return;
       draw('general');
       draw('agents');
       rowOf(rowId)?.showError(msg);
@@ -5177,34 +5220,50 @@ function legacyBanner(rowId, servers, who = '', agent = null) {
 }
 // What each CLI's settings still run through Node (`cua.ts` `legacyByAgent`), as computer use's list last read it.
 const legacyOf = agentId => {
+  if (settingsHost) return [];
   const own = cuaState?.presets?.find(preset => preset.id === 'poly-cua')?.legacyByAgent?.[agentId];
   return Array.isArray(own) ? own : [];
 };
-function cuaPresetList() {
+function cuaPresetList({ isRemote = false, hostPlatform = null } = {}) {
   const byId = new Map(CUA_DEFAULTS.map(item => [item.id, item]));
   const backend = Array.isArray(cuaState?.presets) ? cuaState.presets : [];
-  if (!backend.length) return CUA_DEFAULTS;
-  const merged = backend.map(item => {
-    const fallback = byId.get(item.id) || {};
-    const kind = item.kind || item.type || fallback.kind || (['chrome-devtools', 'playwright-mcp', 'peekaboo', 'poly-cua', 'lightpanda'].includes(item.id) ? 'mcp' : 'cli');
-    return {
-      ...fallback, ...item, kind,
-      name: item.name || item.title || fallback.name || item.id,
-      description: item.description || item.summary || fallback.description || '',
-      installCommand: item.installCommand || item.install || fallback.installCommand || '',
-      keywords: `${fallback.keywords || ''} cua browser computer use ${item.id || ''} ${item.name || ''}`,
-    };
+  const raw = backend.length
+    ? (() => {
+        const merged = backend.map(item => {
+          const fallback = byId.get(item.id) || {};
+          const kind = item.kind || item.type || fallback.kind || (['chrome-devtools', 'playwright-mcp', 'peekaboo', 'poly-cua', 'lightpanda'].includes(item.id) ? 'mcp' : 'cli');
+          return {
+            ...fallback, ...item, kind,
+            name: item.name || item.title || fallback.name || item.id,
+            description: item.description || item.summary || fallback.description || '',
+            installCommand: item.installCommand !== undefined ? item.installCommand : (item.install || fallback.installCommand || null),
+            keywords: `${fallback.keywords || ''} cua browser computer use ${item.id || ''} ${item.name || ''}`,
+          };
+        });
+        for (const fallback of CUA_DEFAULTS) {
+          if (!merged.some(item => item.id === fallback.id)) merged.push(fallback);
+        }
+        return merged;
+      })()
+    : CUA_DEFAULTS;
+  return raw.filter(preset => {
+    if (isRemote && preset.id === 'poly-cua') return false;
+    if (Array.isArray(preset.platforms) && preset.platforms.length) {
+      if (hostPlatform) return preset.platforms.includes(hostPlatform);
+      if (isRemote) return false;
+    }
+    return true;
   });
-  for (const fallback of CUA_DEFAULTS) {
-    if (!merged.some(item => item.id === fallback.id)) merged.push(fallback);
-  }
-  return merged;
 }
 function cuaRows() {
+  const host = settingsHost;
+  const isRemote = Boolean(host);
+  const hostPlatform = cuaState?.platform || (isRemote ? null : 'darwin');
+  const isMac = hostPlatform === 'darwin';
   const settings = selectedSettings();
   const prereqs = cuaState?.prerequisites || null;
-  const installedHarnesses = HARNESS_TABS.filter(([id]) => hostAgentsList().some(agent => agent.id === id && agent.installed));
-  const here = Boolean(poly.state.project && !poly.state.project.connection);
+  const installedHarnesses = HARNESS_TABS.filter(([id]) => hostAgentsList(host).some(agent => agent.id === id && agent.installed));
+  const here = terminalHere(host);
 
   const perms = cuaPermissions();
   // A card only for what the helper read: none while unknown. `listed` is the entry macOS lists in that pane: PolyCUA's
@@ -5215,28 +5274,28 @@ function cuaRows() {
       el('span', { class: `cua-perm-status ${granted ? 'ok' : 'warn'}` }, granted ? 'Granted' : `Turn on ${listed}`)),
     granted ? null : button('Open Settings', () => openMacPermission(kind)));
 
-  const permissionsRow = {
+  const permissionsRow = !isRemote && isMac ? {
     id: 'cua-permissions', title: 'macOS permissions & live viewer',
     tip: 'Accessibility (listed as PolyCUA) and Screen Recording (listed as Poly), read by Poly’s computer-use helper while computer use is on',
     keywords: 'cua permissions tcc accessibility screen recording macos live viewer computer use',
     controls: () => [
       button('Open Live Viewer', () => { close(); poly.commands.run('cua.viewer'); }),
       el('button', { type: 'button', class: 'icon-btn', title: 'Check permissions', 'aria-label': 'Check macOS permissions again',
-        'aria-busy': String(cuaLoading), disabled: cuaLoading, onclick: () => readCua({ fresh: true }) }, icon('refresh')),
+        'aria-busy': String(cuaLoading), disabled: cuaLoading, onclick: () => readCua({ fresh: true, host }) }, icon('refresh')),
     ],
     body: perms.accessibility === null && perms.screenRecording === null ? null : () => el('div', { class: 'cua-perm-cards' },
       permCard('accessibility', 'Accessibility', perms.accessibility, 'PolyCUA'),
       permCard('screenRecording', 'Screen Recording', perms.screenRecording, 'Poly')),
-  };
+  } : null;
 
   const prereqRow = {
     id: 'cua-prerequisites', title: 'Prerequisites',
     hint: cuaError || (!prereqs && cuaLoading ? 'Checking installed tools…' : ''),
-    keywords: 'cua browser chrome autoconnect lightpanda agent-browser playwright npx prerequisites computer use',
+    keywords: 'cua browser chrome autoconnect noca lightpanda agent-browser playwright npx prerequisites computer use',
     controls: () => [
-      cuaError ? button('Retry', () => readCua({ fresh: true })) : null,
+      cuaError ? button('Retry', () => readCua({ fresh: true, host })) : null,
       el('button', { type: 'button', class: 'icon-btn', title: 'Refresh', 'aria-label': 'Check prerequisites again',
-        'aria-busy': String(cuaLoading), disabled: cuaLoading, onclick: () => readCua({ fresh: true }) }, icon('refresh')),
+        'aria-busy': String(cuaLoading), disabled: cuaLoading, onclick: () => readCua({ fresh: true, host }) }, icon('refresh')),
     ],
     body: () => {
       if (!prereqs) return null;
@@ -5247,6 +5306,8 @@ function cuaRows() {
         el('span', { class: `cua-prereq${chromeTone ? ` ${chromeTone}` : ''}` }, el('i'), chromeLabel,
           chrome.installed ? el('span', { class: `badge ${chrome.autoConnect ? 'cua-badge-ok' : 'cua-badge-warn'}` },
             chrome.autoConnect ? '--autoConnect ready' : 'Chrome 144+ needed') : null),
+        el('span', { class: `cua-prereq${prereqs.noca ? ' ok' : ''}` }, el('i'),
+          prereqs.noca ? 'NOCA' : 'NOCA · Not installed'),
         el('span', { class: `cua-prereq${prereqs.lightpanda ? ' ok' : ''}` }, el('i'),
           prereqs.lightpanda ? 'Lightpanda' : 'Lightpanda · Not installed'),
         el('span', { class: `cua-prereq${prereqs.agentBrowser ? ' ok' : ''}` }, el('i'),
@@ -5258,7 +5319,7 @@ function cuaRows() {
     },
   };
 
-  const claudeChromeRow = settings ? {
+  const claudeChromeRow = !isRemote && settings ? {
     // Claude Code's "Enabled by default" setting (`claudeInChromeDefaultEnabled`, written the same way `/chrome` does).
     id: 'cua-claude-chrome', title: 'Claude in Chrome', tip: 'Claude Code’s own setting, as /chrome sets it',
     keywords: 'cua browser chrome claude native computer use --chrome',
@@ -5276,33 +5337,37 @@ function cuaRows() {
       rowOf(rowId)?.showError('');
       node.disabled = true;
       try {
-        const answer = await poly.post(cuaAddress(), { kind: 'cua', action: 'codex-policy', key, enabled: checked });
-        if (answer?.prerequisites) { cuaState = answer; draw('general'); }
-        else readCua({ fresh: true });
+        const answer = await poly.post(cuaAddress({ host }), { kind: 'cua', action: 'codex-policy', key, enabled: checked });
+        if (host !== settingsHost) return;
+        if (answer?.prerequisites) { applyCuaState(answer); draw('general'); }
+        else readCua({ fresh: true, host });
       } catch (error) {
         node.checked = !checked;
-        rowOf(rowId)?.showError(error.message);
+        if (host === settingsHost) rowOf(rowId)?.showError(error.message);
       } finally { node.disabled = false; }
     }),
   })) : [];
 
   const installControl = preset => {
-    if (installingCua.has(preset.id)) return button('Check again', () => readCua({ fresh: true, recheck: preset.id }), { disabled: cuaLoading });
+    const key = `${host}:${preset.id}`;
+    if (installingCua.has(key)) return button('Check again', () => readCua({ fresh: true, recheck: preset.id, host }), { disabled: cuaLoading });
     const cmd = preset.installCommand;
     if (!cmd) return el('span', { class: 'setting-hint' }, 'Not installed');
     return button('Install', async () => {
       const ok = await shell.dialog({
-        title: `Install ${preset.name}?`, submit: 'Install', className: 'settings-dialog',
+        title: `Install ${preset.name}${onHost(host)}?`, submit: 'Install', className: 'settings-dialog',
         body: [el('pre', { class: 'settings-command' }, el('code', null, cmd)),
-          el('p', { class: 'setting-hint' }, 'Runs in a terminal tab, where you can follow it.')],
+          el('p', { class: 'setting-hint' }, `Runs in a terminal window${onHost(host)}, where you can follow it.`)],
       });
       if (!ok) return;
-      installingCua.add(preset.id);
+      installingCua.add(key);
       draw('general');
-      close();
-      try { await poly.workbench.terminal({ command: cmd }); }
-      catch (error) { installingCua.delete(preset.id); tell(error.message); draw('general'); }
-    }, { disabled: !here, title: here ? `Runs ${cmd}` : 'Open a project on this Mac first' });
+      try {
+        await terminalDialog({ title: `Install ${preset.name}${onHost(host)}`, command: cmd, host, under: 'Done checks for the installed CLI.' });
+        if (host !== settingsHost) { installingCua.delete(key); return; }
+        readCua({ fresh: true, recheck: preset.id, host });
+      } catch (error) { installingCua.delete(key); tell(error.message); draw('general'); }
+    }, { disabled: !here, title: here ? `Runs ${cmd}` : 'Host is not connected' });
   };
 
   const agentPills = (preset, rowId, { disableOff = false } = {}) =>
@@ -5314,9 +5379,12 @@ function cuaRows() {
         const blocked = disableOff && !enabled;
         const check = enabled ? icon('check') : null;
         if (check) check.classList.add('cua-pill-check');
+        const unavailableTip = preset.id === 'noca' && agentId === 'antigravity'
+          ? 'NOCA’s native skill installer supports Claude Code and Codex'
+          : `${full} configuration unavailable`;
         const pill = el('button', {
           type: 'button', class: 'btn cua-pill', 'aria-pressed': String(enabled),
-          title: unavailable ? `${full} configuration unavailable`
+          title: unavailable ? unavailableTip
             : blocked ? `Install ${preset.name} first`
             : `${enabled ? 'Disable' : 'Enable'} ${preset.name} for ${full}`,
           disabled: !cuaState || unavailable || blocked,
@@ -5324,32 +5392,35 @@ function cuaRows() {
             rowOf(rowId)?.showError('');
             pill.disabled = true;
             try {
-              const answer = await poly.post(cuaAddress(), {
+              const answer = await poly.post(cuaAddress({ host }), {
                 kind: 'cua', action: 'toggle-preset', preset: preset.id, agent: agentId, enabled: !enabled,
               });
-              if (answer?.prerequisites) { cuaState = answer; draw('general'); }
-              else readCua({ fresh: true });
+              if (host !== settingsHost) return;
+              if (answer?.prerequisites) { applyCuaState(answer); draw('general'); }
+              else readCua({ fresh: true, host });
             } catch (error) {
               pill.disabled = false;
-              rowOf(rowId)?.showError(error.message);
+              if (host === settingsHost) rowOf(rowId)?.showError(error.message);
             }
           },
         }, agentMark(agentId, full), label, check);
         return pill;
       }));
 
-  const presetRows = cuaPresetList().map(preset => {
+  const presetRows = cuaPresetList({ isRemote, hostPlatform }).map(preset => {
     const rowId = `cua-preset:${preset.id}`;
     const isMcp = preset.kind === 'mcp';
-    const legacyAgents = preset.id === 'poly-cua' && Array.isArray(preset.legacyAgents) ? preset.legacyAgents : [];
+    const hasAgentPills = isMcp || preset.skillAgents === true;
+    const legacyAgents = !isRemote && preset.id === 'poly-cua' && Array.isArray(preset.legacyAgents) ? preset.legacyAgents : [];
     return {
       id: rowId, title: preset.name, tip: preset.description || '',
       // Why computer use's helper could not start, while it could not (`cua-stream.ts` `withStartFailure`).
       hint: preset.helperError || '',
       keywords: preset.keywords,
       controls: () => {
-        if (isMcp) {
-          if (!cuaState && preset.installCommand) return el('span', { class: 'setting-hint' }, cuaError ? 'Unavailable' : 'Checking…');
+        if (hasAgentPills) {
+          if (!cuaState && (preset.installCommand || preset.skillAgents)) return el('span', { class: 'setting-hint' }, cuaError ? 'Unavailable' : 'Checking…');
+          if (preset.skillAgents && Boolean(cuaState) && preset.ready === false) return installControl(preset);
           const needsInstall = Boolean(cuaState) && preset.ready === false && Boolean(preset.installCommand);
           if (needsInstall) {
             const anyEnabled = installedHarnesses.some(([id]) => presetAgentState(preset, id) === true);
@@ -5359,7 +5430,7 @@ function cuaRows() {
           if (!installedHarnesses.length) return el('span', { class: 'setting-hint' }, 'No compatible agent installed');
           return agentPills(preset, rowId);
         }
-        if (!cuaState && cuaLoading) return el('span', { class: 'setting-hint' }, 'Checking…');
+        if (!cuaState && (cuaLoading || isHostLoading(host))) return el('span', { class: 'setting-hint' }, 'Checking…');
         const installed = preset.installed === true
           || preset.ready === true
           || (preset.id === 'agent-browser' && prereqs?.agentBrowser === true)
@@ -5472,7 +5543,7 @@ const DRAW = {
 };
 const ON_SHOW = {
   general: () => { readEditors(); readSitrep(); readCua(); },
-  agents: () => { readStarts(); readSubagentDefaults(); readAgentConfigs(); if (poly.app.native && !cuaState && !cuaLoading) readCua(); for (const agent of hostAgentsList().filter(item => KEY_AGENTS.has(item.id) && item.installed)) { readAgentKeys(agent, settingsHost, true); readOwnOff(agent); } if (settingsHost) readModels(true); else shell.readAgents().then(() => readModels(true), shell.fail); },
+  agents: () => { readStarts(); readSubagentDefaults(); readAgentConfigs(); if (poly.app.native && !settingsHost && !cuaState && !cuaLoading) readCua(); for (const agent of hostAgentsList().filter(item => KEY_AGENTS.has(item.id) && item.installed)) { readAgentKeys(agent, settingsHost, true); readOwnOff(agent); } if (settingsHost) readModels(true); else shell.readAgents().then(() => readModels(true), shell.fail); },
   git: readReviewWorktrees,
   extensions: loadExtensionsTab,
   // Poly's kept keys, and each key-carrying agent's own list, read again whenever the page shows.
@@ -5686,6 +5757,7 @@ function close() {
   if (settingsHost && !connectedHosts().some(item => item.id === settingsHost)) {
     settingsScope = 'all';
     settingsHost = '';
+    resetCuaState();
   }
   const app = document.getElementById('shell');
   if (app) app.inert = false;
@@ -5700,8 +5772,10 @@ function open(name = '', row = null, back = undefined) {
   if (page) { shell.closeOverlays?.(); focusIn(show(target, row)); return true; }
   // Ensure reopening Settings never lands on a disconnected remote host (or keeps a stale remote when none exist).
   if (!hasRemoteMachines() || (settingsHost && !connectedHosts().some(item => item.id === settingsHost))) {
+    const hadHost = Boolean(settingsHost);
     settingsScope = 'all';
     settingsHost = '';
+    if (hadHost) resetCuaState();
   }
   focusBack = back === undefined ? shell.focusBefore() : back;
   shell.closeOverlays?.();
@@ -5819,27 +5893,25 @@ DRAW.general = () => {
       controls: () => toggle(poly.store.get('media-dictation-mode', 'toggle') === 'hold', 'Hold the shortcut to dictate',
         checked => prefer('media-dictation-mode', checked ? 'hold' : 'toggle')) });
   return [...mediaGeneral(), ...(mediaRows.length ? [{ heading: 'Dictation', rows: mediaRows }] : []),
-    ...(settingsHost ? [] : [
-      {
-        id: 'settings-scheduled',
-        heading: 'Scheduled tasks',
-        className: 'settings-integration-section settings-scheduled-section',
-        rows: [{
-          id: 'scheduled-tasks',
-          title: 'Scheduled tasks',
-          untitled: true,
-          keywords: 'scheduled tasks automations cron recurring timer schedule',
-          body: () => {
-            const host = el('div', { class: 'settings-scheduled-host' });
-            const dispose = mountSchedules(host, close);
-            disposers.get('general')?.push(dispose);
-            return host;
-          },
-        }],
-      },
-      { heading: 'Computer & Browser Use', rows: cuaRows() },
-      { heading: 'SITREP', rows: sitrepRows() },
-    ])];
+    ...(settingsHost ? [] : [{
+      id: 'settings-scheduled',
+      heading: 'Scheduled tasks',
+      className: 'settings-integration-section settings-scheduled-section',
+      rows: [{
+        id: 'scheduled-tasks',
+        title: 'Scheduled tasks',
+        untitled: true,
+        keywords: 'scheduled tasks automations cron recurring timer schedule',
+        body: () => {
+          const host = el('div', { class: 'settings-scheduled-host' });
+          const dispose = mountSchedules(host, close);
+          disposers.get('general')?.push(dispose);
+          return host;
+        },
+      }],
+    }]),
+    { heading: 'Computer & Browser Use', rows: cuaRows() },
+    ...(settingsHost ? [] : [{ heading: 'SITREP', rows: sitrepRows() }])];
 };
 poly.on('media-ready', () => draw('general'));
 poly.on('settings', () => { draw('general'); draw('agents'); draw('git'); if (!capturing) draw('appearance'); });
@@ -5879,10 +5951,12 @@ poly.on('prefs', ({ key } = {}) => {
 poly.on('connection', data => { draw('connections'); afterConnect(data?.status); });
 poly.on('remote-access', () => { if (viewingRemote) void remoteAccess.read(); });
 window.addEventListener('focus', () => {
-  if (page && pageName === 'general' && !settingsHost) {
+  if (page && pageName === 'general') {
     readCua({ fresh: false });
-    const updateRow = rowOf('mac-auto-update');
-    if (updateRow && updateRow.dataset.unavailable !== '1' && !updateRow.hidden) refreshUpdateStatus();
+    if (!settingsHost) {
+      const updateRow = rowOf('mac-auto-update');
+      if (updateRow && updateRow.dataset.unavailable !== '1' && !updateRow.hidden) refreshUpdateStatus();
+    }
   }
   if (viewingRemote) void remoteAccess.read();
 });

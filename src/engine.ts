@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { antigravitySubagentInfo, antigravitySubagentsFor, messageAntigravitySubagent, modeFor, onAcpFacts, readAcpSession, readAntigravitySubagent, type OfflineSubagentHandle } from './acp.ts';
 import { makerPlan, modelLabel, modelProvider, otherProviders, planOf } from './acp-settings.ts';
 import { resolveBinary } from './binaries.ts';
-import { brief, continueText, drawnOrder, PROMPT_LIMIT, readWorkspace, type Workspace } from './brief.ts';
+import { brief, continueText, drawnOrder, pinFits, PROMPT_LIMIT, readWorkspace, type Workspace } from './brief.ts';
 import { onReading, prOf, readAfterTurn } from './checks.ts';
 import { readClaudeSubagent } from './claude.ts';
 import { approveCodexDenial, CODEX_COMPACT, codexHookInventory, nameThread, readCodexSubagent, storedGoal } from './codex.ts';
@@ -213,6 +213,8 @@ class PolyEngine implements Engine {
   private readonly resumeTimers = new Map<string, NodeJS.Timeout>();
   private readonly sessionLists = new WeakMap<ChatEntry, { version: string; agent: Agent | null; sessions: Omit<ChatSession, 'kind'>[] }>();
   private readonly chatCache = new WeakMap<ChatEntry, ChatDerivedCache>();
+  // A side chat's state over its note's conversation, by the facts it was derived from (`noteState`).
+  private readonly noteStates = new WeakMap<ChatEntry, { key: unknown[]; derived: Derived }>();
   private readonly dirCache = new Map<string, { ok: boolean; at: number }>();
   private readonly bringing = new Map<string, Promise<void>>();
   private readonly unreadable: { file: string; error: string }[] = [];
@@ -994,6 +996,7 @@ class PolyEngine implements Engine {
       entry.planProgress = planProgressOf(derive(this.facts(entry)).plan);
       // A record a note named holds no turn withdrawn since (`recordFile`).
       if (fs.existsSync(this.recordFile(entry))) this.writeRecord(entry);
+      this.touchUnforkedChildren(entry, true);
     }
     this.touched(entry);
     // The chat's meta is written again at the end once it has fallen this far behind, so start-up finds it (`open`).
@@ -1294,6 +1297,7 @@ class PolyEngine implements Engine {
           this.pages.delete(oldest);
           this.polledOnly.delete(oldest);
           this.chatCache.delete(oldest);
+          this.noteStates.delete(oldest);
           weight -= held.weight;
           if (!onlyPolled) used -= 1;
         }
@@ -1319,11 +1323,13 @@ class PolyEngine implements Engine {
 
   /**
    * The conversation an agent of the chat is given and decided by (its session, its note, a Continue's
-   * words): the chat's own records; a side chat's after its parent's up to its making (`sideBefore`).
+   * words): the chat's own records; a side chat's after its parent's up to its making (`sideBefore`), with any
+   * `parent: true` pins referencing withdrawn, out-of-scope, or deleted parent records stripped.
    */
   private conversation(entry: ChatEntry, until?: number): LogRecord[] {
     const before = this.sideBefore(entry, until);
-    return before ? [...before.records, ...this.load(entry)] : this.load(entry);
+    const own = this.sideOwnRecords(entry, this.load(entry), before);
+    return before ? [...before.records, ...own] : own;
   }
 
   /**
@@ -1377,19 +1383,86 @@ class PolyEngine implements Engine {
    * `lackedBy`'s start, so a resumed session of the side chat, which took the parent's conversation by its fork or its
    * first note, is never given it again.
    */
-  private sideBefore(entry: ChatEntry, until?: number, indexed = false): { records: LogRecord[]; parent: ChatEntry } | null {
+  private sideBefore(entry: ChatEntry, until?: number, indexed = false): {
+    records: LogRecord[];
+    parent: ChatEntry;
+    scope: NonNullable<ReturnType<PolyEngine['sideScope']>>;
+    upTo: LogRecord[];
+    withdrawn: Set<string>;
+  } | null {
     const scope = this.sideScope(entry, until);
     if (!scope) return null;
     const { parent, includes } = scope;
     const upTo = (indexed ? this.facts(parent) : this.load(parent)).filter(includes);
-    const records = shown(upTo, derive(upTo).withdrawn).filter(record => !PARENT_ONLY.has(record.type));
+    const withdrawn = withdrawnOf(upTo);
+    const records = shown(upTo, withdrawn).filter(record => !PARENT_ONLY.has(record.type));
     const shift = (records.at(-1)?.seq ?? 0) + 1;
     return {
       parent,
+      scope,
+      upTo,
+      withdrawn,
       records: records.map(record => Object.assign(
         record.type === 'turn-end' ? { ...record, totals: null, context: null, cache: null, spend: null } : { ...record }, { seq: record.seq - shift, earlier: record.seq },
       )),
     };
+  }
+
+  /**
+   * Ids of `parent: true` pins in a side chat's own log that no longer point to a standing in-scope parent record:
+   * either the parent chat is gone (`sideOrigin === 'gone'`), or the parent record is outside `before.scope` or
+   * belongs to a turn in `before.withdrawn`.
+   */
+  private droppedParentPins(
+    entry: ChatEntry,
+    own: LogRecord[],
+    before: { parent: ChatEntry; scope: { includes: (record: LogRecord) => boolean }; upTo: LogRecord[]; withdrawn: Set<string> } | null,
+    indexed = false,
+  ): Set<string> {
+    const dropped = new Set<string>();
+    const parentPins = own.filter((record): record is Of<'brief-pin'> => record.type === 'brief-pin' && record.parent === true);
+    if (!parentPins.length) return dropped;
+    if (!before) {
+      if (this.sideOrigin(entry) === 'gone') for (const pin of parentPins) dropped.add(pin.id);
+      return dropped;
+    }
+    const { parent, scope, upTo, withdrawn } = before;
+    let bySeq: Map<number, LogRecord> | undefined;
+    const lookup = (seq: number): LogRecord | null => {
+      if (seq < 1 || seq > parent.lastSeq) return null;
+      bySeq ??= new Map(upTo.map(record => [record.seq, record]));
+      const hit = bySeq.get(seq);
+      if (hit) return hit;
+      if (!indexed) return null;
+      const target = this.chatIndex(parent).one(seq);
+      return scope.includes(target) ? target : null;
+    };
+    for (const pin of parentPins) {
+      const target = lookup(pin.recordSeq);
+      if (!target || hidden(target, withdrawn)) dropped.add(pin.id);
+    }
+    return dropped;
+  }
+
+  private sideOwnRecords(
+    entry: ChatEntry,
+    own: LogRecord[],
+    before: { parent: ChatEntry; scope: { includes: (record: LogRecord) => boolean }; upTo: LogRecord[]; withdrawn: Set<string> } | null,
+    indexed = false,
+  ): LogRecord[] {
+    const dropped = this.droppedParentPins(entry, own, before, indexed);
+    if (!dropped.size) return own;
+    return own.filter(record => !((record.type === 'brief-pin' || record.type === 'brief-unpin') && dropped.has(record.id)));
+  }
+
+  /** Refreshes open unforked side or promoted chats whose inherited pins depend on `entry`'s live log. */
+  private touchUnforkedChildren(entry: ChatEntry, rewriteRecord = false): void {
+    for (const child of this.entries.values()) {
+      if ((child.meta.sideParent === entry.id || child.meta.promotedFrom === entry.id) && !this.branchService.sideForked(child)) {
+        if (rewriteRecord && fs.existsSync(this.recordFile(child))) this.writeRecord(child);
+        this.touched(child);
+      }
+    }
   }
 
   private sideScope(entry: ChatEntry, until?: number) {
@@ -2448,6 +2521,13 @@ class PolyEngine implements Engine {
     this.pages.delete(entry);
     this.polledOnly.delete(entry);
     this.chatCache.delete(entry);
+    this.noteStates.delete(entry);
+    for (const child of this.entries.values()) {
+      if (child.meta.promotedFrom === entry.id) {
+        if (fs.existsSync(this.recordFile(child))) this.writeRecord(child);
+        this.touched(child);
+      }
+    }
     clearTimeout(entry.liveTimer);
     this.rewindService.forget(chatId);
     this.mailbox.forget(chatId);
@@ -2633,6 +2713,8 @@ class PolyEngine implements Engine {
     // session lacks later is read from (`lackedSince`).
     const note: HeldNote | null = choice.brief === 'none' || !text ? null : {
       text, session: choice.session, why: choice.why, brief: choice.brief as 'full' | 'delta', upTo: entry.lastSeq, withdrawn: [...d.withdrawn].sort(), edit: d.edits.claude ?? null, pins: d.pins.map(pin => pin.id),
+      // The pins its text carries, where it is the generated note (`noteText`), not the person's edited one.
+      sent: d.edits.claude === undefined ? carriedPins(d.pins, choice.why) : [],
     };
     // A resumed session given the note is forked under an id of Poly's (`WorkerConfig.fork`), which the log names at once.
     const fork = note && session && !this.forksAtStart(entry, session) ? randomUUID() : null;
@@ -2780,6 +2862,12 @@ class PolyEngine implements Engine {
     this.lastDeleted = null;
     this.historyService.invalidateHeld();
     this.releaseSchedules(this.entry(last.id));
+    for (const child of this.entries.values()) {
+      if (child.meta.promotedFrom === last.id) {
+        if (fs.existsSync(this.recordFile(child))) this.writeRecord(child);
+        this.touched(child);
+      }
+    }
     this.index();
     return this.summary(this.entry(last.id));
   }
@@ -2967,6 +3055,73 @@ class PolyEngine implements Engine {
     return next;
   }
 
+  /**
+   * The chat's state over the conversation its note is written from (`conversation`), by the index's facts (state reads
+   * only, as `facts`): a side chat's own after its parent's records to where it branched off (`sideBefore`), whose pins
+   * its note carries, the parent's first; any other chat's, and a side chat's while neither log in that scope holds a
+   * pin, its own (`own`, of `facts`).
+   */
+  private noteState(entry: ChatEntry, own: Derived, facts: LogRecord[]): Derived {
+    const origin = this.sideOrigin(entry);
+    if (origin === null) return own;
+    if (origin === 'gone') {
+      if (!facts.some(record => record.type === 'brief-pin' && record.parent === true)) return own;
+      const key: unknown[] = [facts, facts.length, 'gone'];
+      const held = this.noteStates.get(entry);
+      if (held && held.key.length === key.length && key.every((item, index) => item === held.key[index])) return held.derived;
+      const derived = derive(this.sideOwnRecords(entry, facts, null, true));
+      this.noteStates.set(entry, { key, derived });
+      return derived;
+    }
+    const scope = this.sideScope(entry);
+    if (!scope) return own;
+    const parentFacts = this.facts(scope.parent);
+    if (!facts.some(record => record.type === 'brief-pin') && !parentFacts.some(record => record.type === 'brief-pin' && scope.includes(record))) return own;
+    const key: unknown[] = [facts, facts.length, parentFacts, parentFacts.length, entry.meta.sideSeq];
+    const held = this.noteStates.get(entry);
+    if (held && held.key.length === key.length && key.every((item, index) => item === held.key[index])) return held.derived;
+    const before = this.sideBefore(entry, undefined, true);
+    const ownFacts = this.sideOwnRecords(entry, facts, before, true);
+    const derived = before ? derive([...before.records, ...ownFacts]) : own;
+    this.noteStates.set(entry, { key, derived });
+    return derived;
+  }
+
+  /** The pins the chat's next note carries, in its order (`noteState`). */
+  private notePins(entry: ChatEntry): BriefPin[] {
+    const facts = this.facts(entry);
+    return this.noteState(entry, this.chatDerived(entry, facts).derived, facts).pins;
+  }
+
+  /**
+   * What the chat's state says of the pins its next note carries, only where it has any (`ChatState.briefPins`,
+   * `pinState`, `pinsSent`): in memory, from the facts, with no read of Git or of a CLI's record.
+   */
+  private pinFacts(entry: ChatEntry, d: Derived, records: LogRecord[]): Pick<ChatState, 'briefPins' | 'pinState' | 'pinsSent'> {
+    const note = this.noteState(entry, d, records);
+    if (!note.pins.length) return {};
+    // The saved selection's next send: none of its own note while a turn of that agent runs or Remote Control's process
+    // holds the note that covers the chat and can still take the next turn (`bareTakes`, `lackedSince`), nor on a
+    // same-agent resume; else its note, the person's edited one where they edited it.
+    const selection = this.pick(d, {});
+    const holder = selection.agent === 'claude' ? this.noteHolder(entry) : undefined;
+    let pinState: NonNullable<ChatState['pinState']> = 'quiet';
+    if (entry.run?.agent !== selection.agent) {
+      const next = sessionFor(note, selection, this.reach(entry, selection));
+      const held = Boolean(
+        holder?.note
+        && this.bareTakes(holder, this.startFields(entry, note, selection, next, this.forksAtStart(entry, stateOf(note, selection.agent).session)), selection)
+        && this.lackedSince(holder.note, note, []) !== null,
+      );
+      if (!held && next.why !== 'same-agent' && next.brief !== 'none') pinState = note.edits[selection.agent] !== undefined ? 'edited' : 'going';
+    }
+    // The chat's last note: its turn's own (first) `brief`, not what a session lacked since, written after it.
+    const last = records.findLast((record): record is Of<'brief'> => record.type === 'brief' && !d.withdrawn.has(record.turn));
+    const sent = last && records.find((record): record is Of<'brief'> => record.type === 'brief' && record.turn === last.turn);
+    const agent = sent?.pins?.length ? d.turns.find(info => info.rec.turn === sent.turn)?.rec.agent : undefined;
+    return { briefPins: fitted(note.pins), pinState, ...(sent?.pins?.length && agent ? { pinsSent: { agent, at: sent.at, count: sent.pins.length } } : {}) };
+  }
+
   /** Cached `isDirectory(folder)` with a short TTL so `chat(id)` polling does not call `statSync` 8x/sec on the main thread. */
   private isDirectoryCached(folder: string): boolean {
     const now = Date.now();
@@ -3077,8 +3232,8 @@ class PolyEngine implements Engine {
       resumeAt: entry.meta.resumeAt ?? null,
       ...(entry.meta.compare ? { compare: entry.meta.compare } : {}),
       limit: this.limitOf(entry, records, d),
-      // Trace View's pins, only where the chat has any: a chat without pins is sent as before Trace View.
-      ...(d.pins.length ? { briefPins: d.pins } : {}),
+      // Pins, only where the chat has any: a chat without pins is sent as before Trace View.
+      ...this.pinFacts(entry, d, records),
       // An agent session's queue, whose summary no project's list holds.
       ...(entry.meta.sideParent ? {
         followUps: entry.meta.followUps.map(copyFollowUp),
@@ -3590,9 +3745,11 @@ class PolyEngine implements Engine {
       expandLog(entry.file);
       const records = this.load(entry);
       const withdrawn = withdrawnSet ? new Set(withdrawnSet) : withdrawnOf(records);
+      const droppedPins = records.some(record => record.type === 'brief-pin' && record.parent === true)
+        ? this.droppedParentPins(entry, records, this.sideBefore(entry)) : new Set<string>();
       const hasFollowUps = records.some(record => record.type === 'meta' && record.followUps !== undefined);
       fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-      if (!withdrawn.size && !hasFollowUps) fs.copyFileSync(entry.file, temporary);
+      if (!withdrawn.size && !droppedPins.size && !hasFollowUps) fs.copyFileSync(entry.file, temporary);
       else {
         const filter = agentRecordFilter(entry, records, withdrawn);
         const fd = fs.openSync(temporary, 'w', 0o600);
@@ -3600,6 +3757,7 @@ class PolyEngine implements Engine {
           let index = 0;
           scanLog(entry.file, 'all', line => {
             const record = records[index++];
+            if ((record.type === 'brief-pin' || record.type === 'brief-unpin') && droppedPins.has(record.id)) return true;
             const kept = filter(record);
             if (!kept) return true;
             // The in-memory step may be shortened. Copy its original bytes, re-encoding only changed metadata.
@@ -3644,50 +3802,67 @@ class PolyEngine implements Engine {
     return { text };
   }
 
-  /** Visible pins for this chat, including steps outside the current page. */
+  /** The pins the chat's next note carries, in its order (a side chat's parent's first), steps outside the current page too, each with `fits`. */
   briefPins(chatId: string): BriefPin[] {
-    const entry = this.entry(chatId);
-    return this.chatDerived(entry, this.facts(entry)).derived.pins;
+    return fitted(this.notePins(this.entry(chatId)));
   }
 
-  /** Pins a selected text excerpt from `recordSeq` into the switch brief's `<pinned-context>` (0 bytes on same-agent turns). */
-  pinBrief(chatId: string, input: { recordSeq: number; quote: string; role?: 'user' | 'assistant' | 'step' }): BriefPin {
+  /**
+   * Pins a selected text excerpt from `recordSeq` for the next agent switch's `<pinned-context>`. `parent`: a side chat's
+   * pin of its parent's record within what its note carries of the parent (`sideScope`), written into the side chat's own
+   * log (the page's Undo of a parent's pin unpinned in the side chat).
+   */
+  pinBrief(chatId: string, input: { recordSeq: number; quote: string; role?: 'user' | 'assistant' | 'step'; parent?: boolean }): BriefPin {
     const entry = this.unarchivedEntry(chatId);
     const rawSeq = input?.recordSeq as unknown;
     const recordSeq = typeof rawSeq === 'number' ? rawSeq : typeof rawSeq === 'string' && /^\d+$/.test(rawSeq.trim()) ? Number(rawSeq) : NaN;
     const quote = typeof input?.quote === 'string' ? input.quote.trim() : '';
+    const parent = input?.parent === true;
     if (!Number.isSafeInteger(recordSeq) || recordSeq < 1) throw invalid('Choose a message or step in this chat to pin.');
-    if (!quote) throw invalid('Select text to pin to the switch brief.');
-    if (Buffer.byteLength(quote) > 2_000) throw invalid('A pinned excerpt may be at most 2 KB.');
-    if (recordSeq > entry.lastSeq) throw new PolyError('not-found', 'That message is not in this chat.');
-    const index = this.chatIndex(entry);
+    if (!quote) throw invalid('Select text to pin for agent switch.');
+    if (Buffer.byteLength(quote) > 2_000) throw invalid('Over 2 KB: shorten selection');
+    const scope = parent ? this.sideScope(entry) : null;
+    if (parent && !scope) throw invalid('This chat has no parent chat to pin from.');
+    const source = scope ? scope.parent : entry;
+    if (recordSeq > source.lastSeq) throw new PolyError('not-found', 'That message is not in this chat.');
+    const index = this.chatIndex(source);
     const target = index.one(recordSeq);
+    if (scope && !scope.includes(target)) throw new PolyError('not-found', 'That message is not in this chat.');
     const pinnable = (target.type === 'message' && !target.displayOnly && (!target.autoReview || target.autoReview.approved === true))
       || (target.type === 'step' && target.kind !== 'plan')
       || (target.type === 'turn' && typeof target.words === 'string');
     if (!pinnable) throw invalid('Choose a message or step in this chat to pin.');
-    const d = this.chatDerived(entry, index.facts).derived;
-    if ('turn' in target && typeof target.turn === 'string' && d.withdrawn.has(target.turn)) {
+    // A parent's turn withdrawn by then is not in what the side chat's note carries of it (`sideBefore`).
+    const withdrawn = scope ? withdrawnOf(index.facts.filter(scope.includes)) : this.chatDerived(entry, index.facts).derived.withdrawn;
+    if ('turn' in target && typeof target.turn === 'string' && withdrawn.has(target.turn)) {
       throw invalid('Cannot pin text from a rewound turn.');
     }
-    const existing = d.pins.find(pin => pin.recordSeq === recordSeq && pin.quote === quote);
+    const pins = this.briefPins(chatId);
+    const existing = pins.find(pin => pin.recordSeq === recordSeq && pin.quote === quote && (pin.parent === true) === parent);
     if (existing) return existing;
-    if (d.pins.length >= 24) throw invalid('At most 24 excerpts may be pinned to a switch brief. Unpin an older one first.');
+    if (pins.length >= 24) throw invalid('24 pinned: unpin one to pin more');
     const role: 'user' | 'assistant' | 'step' = target.type === 'step' ? 'step'
       : (target.type === 'turn' || (target.type === 'message' && target.role === 'user')) ? 'user' : 'assistant';
+    // Who wrote the pinned record and when, for the page's rows: its agent (a step's own), its time, a peer message's sender.
+    const from = target.type === 'message' ? target.from?.name : undefined;
     const id = randomUUID();
-    this.append(entry, { type: 'brief-pin', id, recordSeq, quote, role });
+    this.append(entry, {
+      type: 'brief-pin', id, recordSeq, quote, role, sourceAgent: (target as { agent?: Agent | null }).agent ?? null, sourceAt: target.at,
+      ...(typeof from === 'string' ? { sourceFrom: from } : {}), ...(parent ? { parent: true as const } : {}),
+    });
+    this.touchUnforkedChildren(entry);
     const added = this.briefPins(chatId).find(pin => pin.id === id);
     if (!added) throw new PolyError('unavailable', 'The pinned excerpt is missing from the chat.');
     return added;
   }
 
-  /** Unpins a previously pinned switch-brief excerpt by id. */
+  /** Unpins a pinned excerpt by id; a side chat's of its parent's pins, for the side chat alone. */
   unpinBrief(chatId: string, id: string): void {
     const entry = this.unarchivedEntry(chatId);
     if (typeof id !== 'string' || !id.trim()) throw invalid('Name the pinned excerpt to remove.');
-    if (!this.briefPins(chatId).some(pin => pin.id === id)) return;
+    if (!this.notePins(entry).some(pin => pin.id === id)) return;
     this.append(entry, { type: 'brief-unpin', id });
+    this.touchUnforkedChildren(entry);
   }
 
   /** Sets or clears the user's edited next note to `agent`, sent in place of the generated one on the next turn carrying a note to it; null drops the edit. */
@@ -4063,7 +4238,7 @@ class PolyEngine implements Engine {
         && last && settledTurn(last) && last.rec.cause !== 'import' && last.rec.agent === selection.agent;
       // A promoted chat that already owns its session still inherits its parent's state and Claude read path.
       const prior = plain && entry.meta.promotedFrom ? this.sideBefore(entry, undefined, true) : null;
-      const direct = prior ? derive([...prior.records, ...index.facts]) : state;
+      const direct = prior ? derive([...prior.records, ...this.sideOwnRecords(entry, index.facts, prior, true)]) : state;
       const choice = plain && !direct.rewind[selection.agent] ? sessionFor(direct, selection, reach) : null;
       const resume = choice?.session === 'resume' && choice.why === 'same-agent' && choice.brief === 'none'
         ? { state: direct, choice, prior } : undefined;
@@ -4385,6 +4560,8 @@ class PolyEngine implements Engine {
       since: since === null ? null : since.size ? this.noteText(entry, noteD, noteRecords, selection, { brief: 'delta', why: 'same-agent', lacked: since }, read!, message, false, false) : '',
     });
     const ready = choice.brief === 'none' && !since?.size ? notes(null) : workspace ? notes(workspace) : null;
+    // The pins the turn's note carries where it is the generated one (`noteText`), for its record: none on an edited note.
+    const sent = choice.brief !== 'none' && noteD.edits[selection.agent] === undefined ? carriedPins(noteD.pins, choice.why) : [];
     if (ready !== null) {
       prompt(ready.brief);
       if (ready.since) prompt(ready.since);
@@ -4434,7 +4611,7 @@ class PolyEngine implements Engine {
     }
     if (!holder) for (const words of notices) this.notice(entry, words);
     const start = ({ brief, since: lacks }: { brief: string; since: string | null }): void => {
-      if (brief && !holder) this.append(entry, { type: 'brief', turn: run.id, text: brief });
+      if (brief && !holder) this.append(entry, { type: 'brief', turn: run.id, text: brief, ...(sent.length ? { pins: sent } : {}) });
       if (how.text !== null) {
         this.append(entry, {
           type: 'message', id: randomUUID(), turn: run.id, role: 'user', agent: selection.agent, text: how.text, ...(how.shell !== undefined ? { shell: true } : {}),
@@ -4469,7 +4646,10 @@ class PolyEngine implements Engine {
           peer: { from: `poly:${how.from.chat ?? 'chat'}`, name: how.from.name, ...(how.from.mode ? { fromMode: how.from.mode } : {}) },
         } : {}),
         ...(holder ? {
-          deferred: { brief, notices, taken: lacks === null ? null : { prompt: prompt(lacks), ...(apart && lacks ? { note: lacks } : {}), since: lacks } },
+          deferred: {
+            brief, notices, taken: lacks === null ? null : { prompt: prompt(lacks), ...(apart && lacks ? { note: lacks } : {}), since: lacks },
+            ...(brief && sent.length ? { pins: sent } : {}),
+          },
         } : {}),
       };
       // The chat's first turn after its worktree's creation waits for its setup script.
@@ -4533,7 +4713,7 @@ class PolyEngine implements Engine {
     }, held?.session === 'new' ? null : stateOf(derive(this.facts(entry)), proc.agent).totals ?? unknownUsage());
     if (held) {
       proc.note = undefined;
-      this.append(entry, { type: 'brief', turn: run.id, text: held.text });
+      this.append(entry, { type: 'brief', turn: run.id, text: held.text, ...(held.sent.length ? { pins: held.sent } : {}) });
     }
     clearTimeout(proc.idleTimer);
     proc.run = run;
@@ -4818,7 +4998,7 @@ class PolyEngine implements Engine {
       if (held) {
         const taken = deferred!.taken!;
         live.note = undefined;
-        this.append(entry, { type: 'brief', turn: run.id, text: held.text });
+        this.append(entry, { type: 'brief', turn: run.id, text: held.text, ...(held.sent.length ? { pins: held.sent } : {}) });
         // What its session lacked since the note, given with the turn as a resumed session's note is, kept beside it.
         if (taken.since) this.append(entry, { type: 'brief', turn: run.id, text: taken.since });
         this.tell(live, { type: 'turn', turn: { ...given, prompt: taken.prompt, note: taken.note } });
@@ -4849,7 +5029,7 @@ class PolyEngine implements Engine {
   /** A turn whose note waited (`begin`, `DeferredNote`) and goes with it after all: its record and its notices, as `begin` writes them. */
   private said(entry: ChatEntry, run: Run, deferred: DeferredNote | undefined): void {
     if (!deferred) return;
-    if (deferred.brief) this.append(entry, { type: 'brief', turn: run.id, text: deferred.brief });
+    if (deferred.brief) this.append(entry, { type: 'brief', turn: run.id, text: deferred.brief, ...(deferred.pins?.length ? { pins: deferred.pins } : {}) });
     for (const words of deferred.notices) this.notice(entry, words);
   }
 
@@ -7089,14 +7269,28 @@ function noteBasis(all: LogRecord[], d: Derived, agent: Agent): string {
   return JSON.stringify([read.length, read.at(-1)?.seq ?? null, [...d.withdrawn].sort(), d.notes, d.pins.map(pin => pin.id), d.edits[agent] ?? null]);
 }
 
-/** A note preview's pins (Trace View's), only where the chat has any: a preview without pins is as before Trace View. */
-const previewPins = (d: Derived): Pick<BriefPreview, 'pins'> => (d.pins.length ? { pins: d.pins } : {});
+/** Pins with whether a note carries each (`pinFits`), as the note reckons it. */
+const fitted = (pins: BriefPin[]): BriefPin[] => {
+  const fits = pinFits(pins);
+  return pins.map((pin, index) => ({ ...pin, fits: fits[index] }));
+};
+/** The ids of the pins a generated note carries (`noteText`): none on a same-agent resume. */
+const carriedPins = (pins: BriefPin[], why: string): string[] => {
+  if (why === 'same-agent') return [];
+  const fits = pinFits(pins);
+  return pins.filter((_, index) => fits[index]).map(pin => pin.id);
+};
+/** A note preview's pins, only where the chat has any: a preview without pins is as before Trace View. */
+const previewPins = (d: Derived): Pick<BriefPreview, 'pins'> => (d.pins.length ? { pins: fitted(d.pins) } : {});
 
 /** The last of a side chat's parent's records its agent is given, by its number in the parent's log (`sideBefore`). */
 const lastEarlier = (records: LogRecord[]): number => Math.max(...records.map(record => (record as { earlier?: number }).earlier ?? -Infinity));
 
-/** The records of a side chat's parent that only the parent's own sessions and screen read, which its agent is not given (`sideBefore`). */
-const PARENT_ONLY = new Set<LogRecord['type']>(['chat', 'meta', 'checkout', 'session', 'rewind', 'selection', 'restore', 'rewind-undo', 'note-edit', 'brief-pin', 'brief-unpin']);
+/**
+ * The records of a side chat's parent that only the parent's own sessions and screen read, which its agent is not given
+ * (`sideBefore`). Its pins and unpins are given: a side chat's note carries the parent's pins, as it does its notes.
+ */
+const PARENT_ONLY = new Set<LogRecord['type']>(['chat', 'meta', 'checkout', 'session', 'rewind', 'selection', 'restore', 'rewind-undo', 'note-edit']);
 
 /** A side chat's own first message: the first user message after its first `selection` record (`open`). */
 function sideFirst(file: string): string | undefined {

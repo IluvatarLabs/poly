@@ -94,8 +94,14 @@ const readPinnedProjectOrder = () => {
   return Array.isArray(saved) ? saved.filter(id => typeof id === 'string' && id) : [];
 };
 const readShowPinnedInProjects = () => poly.store.get('show-pinned-in-projects', false) === true;
+const ROW_TAG_MODES = [['off', 'Off'], ['compact', 'Compact'], ['full', 'Full']];
 const readShowTagBar = () => poly.store.get('show-tag-bar', true) !== false;
-const readRowTags = () => poly.store.get('row-tags', true) !== false;
+const readRowTags = () => {
+  const raw = poly.store.get('row-tags', 'compact');
+  if (raw === false || raw === 'off') return 'off';
+  if (raw === 'full') return 'full';
+  return 'compact';
+};
 const readShowWorkingSides = () => poly.store.get('sidebar-working-sides', false) === true;
 const readShowEmptyTrees = () => poly.store.get('worktrees-empty', true) !== false;
 
@@ -854,13 +860,11 @@ function emojiOf(project) {
   const mark = projectMark(project);
   return mark?.classList?.contains('project-emoji') ? mark : null;
 }
-// Optional second metadata line under a regular chat row: tags (when `rowTags` is on), project/machine name (in flat
-// List view so line 1 keeps room for the title), working tree label, active task progress (when a second line is
-// already shown), and next scheduled run.
+// Optional second metadata line under a regular chat row: project/machine name (in flat List view so line 1 keeps room
+// for the title), working tree label, active task progress (when a second line is already shown), and next scheduled
+// run. Tags sit on their own wrapping row (`rowTagsLine`) so they never crowd narrow sidebar metadata.
 function rowLine(chat, withTree, owner = null) {
   const parts = [];
-  const tags = rowTags ? tagChips(chat.tags, { max: 3 }) : null;
-  if (tags) parts.push(tags);
   if (owner) parts.push(el('span', { class: 'chat-line-part' }, emojiOf(owner), el('span', { class: 'chat-line-words' }, owner.name)));
   // Render remote host mark (server icon + status corner dot) and host name.
   if (owner?.connection) parts.push(el('span', { class: 'chat-line-part', title: machineTitle(owner.connection) }, connectionMark(owner.connection), el('span', { class: 'chat-line-words' }, machineName(owner.connection))));
@@ -872,6 +876,22 @@ function rowLine(chat, withTree, owner = null) {
     if (plan) parts.push(plan);
   }
   return parts.some(Boolean) ? el('span', { class: 'chat-line' }, parts) : null;
+}
+// Dedicated tags row under a session row (controlled by `row-tags`: `'off'` | `'compact'` | `'full'`, and `pinned-tags`
+// on Tall Pinned rows). `'compact'` (default) renders one row of 10 px rounded color squares with per-square hover
+// tooltips and no pill outline; `'full'` renders full outlined pill chips wrapping cleanly on their own row.
+function rowTagsLine(chat, { tallPinned = false, compactPinned = false } = {}) {
+  if (compactPinned) return null;
+  const mode = tallPinned ? (pinnedTags ? (rowTags === 'full' ? 'full' : 'compact') : 'off') : rowTags;
+  if (mode === 'off') return null;
+  if (mode === 'full') {
+    const chips = tagChips(chat.tags);
+    return chips ? el('span', { class: 'chat-tags-row chat-tags-full' }, chips) : null;
+  }
+  const held = new Set(chat.tags || []);
+  const shown = (poly.state.settings?.tags || []).filter(tag => held.has(tag.id));
+  if (!shown.length) return null;
+  return el('span', { class: 'chat-tags-row chat-tags-compact' }, ...shown.map(tag => tagDot(tag, { title: true })));
 }
 function nextRunPart(chat) {
   const schedule = scheduleOf(chat);
@@ -901,16 +921,8 @@ function pinnedTallLine(chat, owner) {
   }
   const treeMode = rowWorktree === 'off' ? 'off' : grouped ? 'always' : rowWorktree;
   const treeWords = checkoutWords(chat, treeMode);
-  const treePart = treeWords
-    ? el('span', { class: 'chat-line-part', title: treeWords }, icon('branch'), el('span', { class: 'chat-line-words' }, treeWords))
-    : null;
-  const tagsPart = pinnedTags ? tagChips(chat.tags, { max: 3 }) : null;
-  if (grouped) {
-    if (treePart) parts.push(treePart);
-    if (tagsPart) parts.push(tagsPart);
-  } else {
-    if (tagsPart) parts.push(tagsPart);
-    if (treePart) parts.push(treePart);
+  if (treeWords) {
+    parts.push(el('span', { class: 'chat-line-part', title: treeWords }, icon('branch'), el('span', { class: 'chat-line-words' }, treeWords)));
   }
   parts.push(agentsPart(chat));
   parts.push(planLinePart(chat));
@@ -951,8 +963,11 @@ export function chatRow(chat, { project = false, line: withLine = rowWorktree, i
   const owner = project ? shell.projectById(chat.project) : null;
   const tallPinned = inPinned && pinnedStyle === 'tall';
   const compactPinned = inPinned && !tallPinned;
-  // Compact Pinned is 1 line; Tall Pinned uses `pinnedTallLine`; regular rows use `rowLine`.
+  // Compact Pinned is 1 line; Tall Pinned uses `pinnedTallLine`; regular rows use `rowLine`. Tags sit on their own
+  // wrapping `tagsRow` so they never share horizontal space with branch/project metadata.
   const second = tallPinned ? pinnedTallLine(chat, grouped ? null : owner) : compactPinned ? null : rowLine(chat, withLine, owner);
+  const tagsRow = rowTagsLine(chat, { tallPinned, compactPinned });
+  const hasExtraLine = Boolean(second || tagsRow);
   const parentTitle = side ? chat.sideParentTitle || rowChat(chat.sideParent)?.title || 'New chat' : '';
   const names = tagNames(chat.tags);
   const tagText = Array.isArray(names) ? names.filter(Boolean).join(', ') : String(names || '').trim();
@@ -962,7 +977,7 @@ export function chatRow(chat, { project = false, line: withLine = rowWorktree, i
   const rowTitle = tagText ? [side ? baseTitle : (forkText ? `${title}\n${forkText}` : title), `Tags: ${tagText}`].join('\n') : baseTitle;
   const showPr = !inPinned || tallPinned || grouped;
   const row = el('div', {
-    class: `side-row chat-row${side && !inPinned ? ' side-chat-row' : ''}${selected ? ' selected' : ''}${selection.has(chat.id) ? ' multi-selected' : ''}${unread.has(chat.id) ? ' unread' : ''}${second ? ' has-line' : ''}`,
+    class: `side-row chat-row${side && !inPinned ? ' side-chat-row' : ''}${selected ? ' selected' : ''}${selection.has(chat.id) ? ' multi-selected' : ''}${unread.has(chat.id) ? ' unread' : ''}${hasExtraLine ? ' has-line' : ''}`,
     role: 'treeitem', tabIndex: -1, 'aria-selected': String(selection.size ? selection.has(chat.id) : selected),
     title: rowTitle, draggable: 'true',
     dataset: { chat: chat.id, nav: '', ...(side ? { parent: chat.sideParent } : {}) },
@@ -991,7 +1006,7 @@ export function chatRow(chat, { project = false, line: withLine = rowWorktree, i
       inPinned && chat.pinned ? toolButton('pin', 'Unpin', () => pinChat(chat.id).catch(shell.fail), { title: 'Unpin', aria: `Unpin ${title}` }) : null,
       // In Pinned, Unpin replaces Archive as the hover shortcut (Archive stays in ⋯ / right-click) to keep two hover icons.
       chat.archived || (inPinned && chat.pinned) || side ? null : toolButton('archive', 'Archive chat', () => archiveChat(chat.id).catch(shell.fail), { title: `Archive chat${keyOf('chat.archive') ? ` ${keyOf('chat.archive')}` : ''}` }),
-      toolButton('more', 'More', event => (side ? sideMenu(event.currentTarget, chat) : sidebarChatMenu(event.currentTarget, chat.id)), { aria: `${title} options` }))), second);
+      toolButton('more', 'More', event => (side ? sideMenu(event.currentTarget, chat) : sidebarChatMenu(event.currentTarget, chat.id)), { aria: `${title} options` }))), second, tagsRow);
   const chatProject = shell.projectById(chat.project);
   const canDragSideWorktree = side && group === 'worktree' && chatProject && chatProject.repo !== false && !chatProject.standalone;
   if (side && !inPinned && !canDragSideWorktree) row.draggable = false;
@@ -2714,13 +2729,22 @@ function pinnedItems() {
 function sortMenu(anchor) {
   const section = (title, value, entries, set) => [{ heading: title }, ...entries.map(([key, label]) => ({ label, checked: value === key, run: () => set(key) })), '-'];
   const tags = poly.state.settings?.tags || [];
+  const rowTagsDetail = ROW_TAG_MODES.find(([key]) => key === rowTags)?.[1] || 'Compact';
   const worktreeDetail = ROW_WORKTREE_MODES.find(([key]) => key === rowWorktree)?.[1] || 'Off';
   const flag = (label, get, key) => ({ label, checked: get(), keepOpen: true, run: next => writePref(key, typeof next === 'boolean' ? next : !get()) });
   const displayItems = [
     { heading: 'Display' },
     ...(tags.length ? [
       flag('Show tag bar', () => showTagBar, 'show-tag-bar'),
-      flag('Show tags on rows', () => rowTags, 'row-tags'),
+      {
+        label: 'Sidebar tags',
+        detail: rowTagsDetail,
+        items: ROW_TAG_MODES.map(([mode, label]) => ({
+          label,
+          checked: rowTags === mode,
+          run: () => writePref('row-tags', mode),
+        })),
+      },
     ] : []),
     flag('Working side chats', () => showWorkingSides, 'sidebar-working-sides'),
     ...(group === 'worktree' ? [flag('Empty worktrees', () => showEmptyTrees, 'worktrees-empty')] : []),
@@ -2847,13 +2871,17 @@ function clearFilters() {
   render();
 }
 
-// ---- Single-row Tag strip, Active Filter strip, and stay-open Filter popover ------------------------------------------
+// ---- Tag strip (Compact single-row with +N overflow vs Full multi-row wrap), Active Filter strip, and Filter popover -
 const overflowTagIds = new Set();
 let tagBarState = null;
 function fitTagBar() {
-  if (!tagBar || tagBar.hidden || !tagBarState) {
+  if (!tagBar || tagBar.hidden || !tagBarState || rowTags === 'full') {
     const had = overflowTagIds.size > 0;
     overflowTagIds.clear();
+    if (tagBarState) {
+      for (const chip of tagBarState.chips) { chip.hidden = false; chip.classList.remove('sole'); }
+      tagBarState.overflowButton.hidden = true;
+    }
     return had;
   }
   const { orderedTags, counts, chips, matchChip, overflowButton, addChip } = tagBarState;
@@ -2874,12 +2902,10 @@ function fitTagBar() {
   if (totalChips + fixedWidth <= available) {
     return before.size > 0;
   }
-  // If only 1 tag exists and it exceeds available space, ellipsize it rather than showing an empty `+0` button.
   if (chips.length === 1) {
     chips[0].classList.add('sole');
     return before.size > 0;
   }
-  // Reserve room for the `[+N ⌄]` overflow button and show as many chips as fit on 1 row.
   overflowButton.hidden = false;
   overflowButton.replaceChildren(el('span', null, `+${orderedTags.length}`), icon('chevron-down'));
   const ovWidth = overflowButton.offsetWidth + gap;
@@ -2930,13 +2956,15 @@ function tagMatchPill() {
     },
   }, tagMatch === 'all' ? 'All' : 'Any');
 }
-// Single-row tag strip (shown only when tags exist and `show-tag-bar` is on): active tags promoted to front, overflow
-// menu `[+N ⌄]` when needed, `[Any]`/`[All]` pill for 2+ selected tags, and right-edge `+` quick-add button.
+// Tag strip (shown when tags exist and `show-tag-bar` is on): in Compact mode, strictly 1 row with `+N ⌄` overflow;
+// in Full mode (`tag-bar-full`), wraps across rows so every tag is visible at once.
 function drawTags() {
   if (!tagBar) return;
   const tags = poly.state.settings?.tags || [];
   const hide = !tags.length || !showTagBar;
   if (tagBar.hidden !== hide) tagBar.hidden = hide;
+  const full = rowTags === 'full';
+  tagBar.classList.toggle('tag-bar-full', full);
   if (hide) {
     tagBarState = null;
     overflowTagIds.clear();
@@ -2944,9 +2972,9 @@ function drawTags() {
     return;
   }
   const counts = tagCounts();
-  if (!headChanged('tags', [tags, [...counts], [...filters.tags], tagMatch])) return;
+  if (!headChanged('tags', [tags, [...counts], [...filters.tags], tagMatch, full])) return;
   const realSelected = tags.filter(tag => filters.tags.has(tag.id));
-  const orderedTags = [...realSelected, ...tags.filter(tag => !filters.tags.has(tag.id))];
+  const orderedTags = full ? tags : [...realSelected, ...tags.filter(tag => !filters.tags.has(tag.id))];
   const chips = orderedTags.map(tag => {
     const active = filters.tags.has(tag.id);
     const count = counts.get(tag.id) || 0;
@@ -2974,8 +3002,6 @@ function drawTags() {
   tagBarState = { orderedTags, counts, chips, matchChip, overflowButton, addChip };
   fitTagsSoon();
 }
-// The chips that fit, measured before the next frame is drawn rather than at once, so that drawing them reads no layout:
-// the frame would lay them out anyway, and several draws in one frame are measured once.
 let fitFrame = 0;
 function fitTagsSoon() {
   if (fitFrame) return;
@@ -3016,7 +3042,7 @@ function drawActiveFilters() {
   const tags = poly.state.settings?.tags || [];
   const realSelected = tags.filter(tag => filters.tags.has(tag.id));
   for (const tag of realSelected) {
-    if (showTagBar && !overflowTagIds.has(tag.id)) continue;
+    if (showTagBar && !tagBar?.hidden && !overflowTagIds.has(tag.id)) continue;
     pills.push(el('button', {
       type: 'button', class: 'active-pill', title: `Remove ${tag.name} filter`,
       onclick: () => toggleTagFilter(tag.id),

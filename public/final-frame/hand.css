@@ -5,6 +5,10 @@ body.tab-dragging { -webkit-user-select: none; user-select: none; }
 body.tab-dragging .poly-tooltip { display: none; }
 .pane-tab .pane-tab-field { flex: 1; height: 24px; font-size: var(--text-sm); }
 .menu-detail { color: var(--fg-muted); font-size: var(--text-sm); line-height: 18px; white-space: normal; }
+/* A disabled item with its reason (`menu` `reason`): at full strength (not 50%, `styles.css` `button:disabled`), its name
+   muted and the reason under it. */
+.menu-item.is-reason:disabled { opacity: 1; cursor: default; }
+.menu-item.is-reason .menu-name { color: var(--fg-muted); }
 .menu-heading { padding: var(--space-2) var(--space-2) var(--space-1); color: var(--fg-muted); font-size: var(--text-sm); font-weight: var(--weight-medium); line-height: 18px; }
 .menu-mark { display: grid; place-items: center; flex: none; width: 16px; height: 16px; }
 .menu-mark .connection-mark { margin-inline-end: 0; }

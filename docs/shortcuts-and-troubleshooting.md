@@ -35,7 +35,8 @@ Open **Settings › Keyboard Shortcuts** to customize bindings:
 | Activity | `⌥⌘U` |
 | Next Chat Needing Attention | `⌥⌘A` |
 | Undo / Redo Last Action | `⌘Z` / `⇧⌘Z` |
-| Zoom In / Out / Actual Size | `⌘+` / `⌘−` / `⌘0` |
+| Zoom Tab In / Out / Actual Size | `⌘+` / `⌘−` / `⌘0` |
+| Zoom Window In / Out / Actual Size | `⌥⌘=` / `⌥⌘−` / `⌥⌘0` |
 | Enter / Exit Full Screen | `⌃⌘F` |
 | Hide / Quit Poly | `⌘H` / `⌘Q` |
 
@@ -51,6 +52,7 @@ Open **Settings › Keyboard Shortcuts** to customize bindings:
 | Attach Files and Folders | `⌘U` |
 | Stop Running Turn | `⌘.` |
 | Open Side Chat | `⌥⌘S` |
+| Compare Agents | `⌥⌘C` |
 | Toggle Trace View | `⌥⌘T` |
 | Rename Chat | `⌥⌘R` |
 | Pin / Unpin Chat | `⌥⌘P` |

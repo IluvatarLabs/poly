@@ -192,7 +192,7 @@ export interface BriefInput {
   message: string;
   /** The user's own notes on the chat, carried whole in every switch's note; '' for none. */
   notes?: string;
-  /** Excerpts explicitly pinned by the user from this chat, carried under a bounded budget in `<pinned-context>`. */
+  /** Excerpts the user pinned (a side chat's parent's among them, `parent`), carried under a bounded budget in `<pinned-context>`. */
   pins?: BriefPin[];
 }
 
@@ -384,35 +384,47 @@ function unfinishedTask(records: LogRecord[], from: number, words: Words): strin
 export const PIN_BUDGET = 16_000;
 const PIN_ITEM_MAX = 2_000;
 
-function pinnedContext(pins: BriefPin[]): string {
-  if (!pins.length) return '';
-  const lead = 'Excerpts the user pinned from this conversation to preserve across the handoff:';
-  const entries: string[] = [];
-  for (const pin of pins) {
+const PIN_LEAD = 'Excerpts the user pinned from this conversation to preserve across the handoff:';
+const droppedLine = (count: number) => `(${count} more pinned ${count === 1 ? 'excerpt' : 'excerpts'} left out to keep the handoff bounded.)`;
+
+/**
+ * Each pin's line in `<pinned-context>` (null for one with no text), and whether the note carries it: all while they fit
+ * in `PIN_BUDGET`; past it, in order, those that fit in what is left once the line counting the rest is set aside, so a
+ * later pin can push an earlier one out. A side chat's parent's pin is named by its number in that log, as the note
+ * names that log's records (`recordName`).
+ */
+function pinLines(pins: BriefPin[]): { entries: (string | null)[]; fits: boolean[] } {
+  const entries = pins.map(pin => {
     const clean = pin.quote.replace(/\r\n/g, '\n').trim();
-    if (!clean) continue;
+    if (!clean) return null;
     const bounded = bytes(clean) > PIN_ITEM_MAX ? boundedText(clean, PIN_ITEM_MAX, '…', 'bytes') : clean;
     const indented = bounded.split('\n').map((line, idx) => (idx === 0 ? line : `  ${line}`)).join('\n');
-    entries.push(`- [record ${pin.recordSeq}, ${pin.role}]: ${indented}`);
-  }
-  if (!entries.length) return '';
-  const overhead = bytes('<pinned-context>\n') + bytes(lead) + bytes('\n</pinned-context>');
-  const totalBytes = overhead + entries.reduce((sum, entry) => sum + 1 + bytes(entry), 0);
-  if (totalBytes <= PIN_BUDGET) return part('pinned-context', [lead, ...entries].join('\n'));
-  const droppedLine = (count: number) => `(${count} more pinned ${count === 1 ? 'excerpt' : 'excerpts'} left out to keep the handoff bounded.)`;
-  const limit = PIN_BUDGET - (1 + bytes(droppedLine(entries.length)));
-  const lines: string[] = [lead];
+    return `- [record ${pin.recordSeq}${pin.parent ? " of the parent chat's log" : ''}, ${pin.role}]: ${indented}`;
+  });
+  const given = entries.filter((entry): entry is string => entry !== null);
+  const overhead = bytes('<pinned-context>\n') + bytes(PIN_LEAD) + bytes('\n</pinned-context>');
+  if (overhead + given.reduce((sum, entry) => sum + 1 + bytes(entry), 0) <= PIN_BUDGET) return { entries, fits: entries.map(entry => entry !== null) };
+  const limit = PIN_BUDGET - (1 + bytes(droppedLine(given.length)));
   let spent = overhead;
-  let dropped = 0;
-  for (const entry of entries) {
-    const cost = 1 + bytes(entry);
-    if (spent + cost > limit) { dropped += 1; continue; }
-    lines.push(entry);
-    spent += cost;
-  }
-  if (lines.length === 1) return '';
-  if (dropped) lines.push(droppedLine(dropped));
-  return part('pinned-context', lines.join('\n'));
+  return {
+    entries,
+    fits: entries.map(entry => {
+      if (entry === null || spent + 1 + bytes(entry) > limit) return false;
+      spent += 1 + bytes(entry);
+      return true;
+    }),
+  };
+}
+
+/** Whether a note carries each pin (`pinnedContext`), in the same order: the page says so by the same reckoning. */
+export const pinFits = (pins: BriefPin[]): boolean[] => pinLines(pins).fits;
+
+function pinnedContext(pins: BriefPin[]): string {
+  const { entries, fits } = pinLines(pins);
+  const kept = entries.filter((entry, index): entry is string => fits[index]);
+  if (!kept.length) return '';
+  const dropped = entries.filter(entry => entry !== null).length - kept.length;
+  return part('pinned-context', [PIN_LEAD, ...kept, ...(dropped ? [droppedLine(dropped)] : [])].join('\n'));
 }
 
 /** The brief for an agent, as plain text. Throws `invalid` when the prompt cannot stay within its limit. */

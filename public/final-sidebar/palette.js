@@ -76,6 +76,9 @@ const connected = id => (poly.state.connections || []).some(connection => connec
 let node = null;
 
 export function open() {
+  // Text selected in a Trace View card, read before the field takes the focus and the selection with it: its actions act
+  // on this copy (`conversation.js` `page.trace.selection`); none outside Trace View.
+  const picked = node ? null : poly.trace?.selection?.() || null;
   if (node) { node.querySelector('.palette-field').focus(); return true; }
   const field = el('input', { class: 'palette-field', type: 'text', placeholder: PLACEHOLDER, autocomplete: 'off', 'aria-label': PLACEHOLDER, role: 'combobox', 'aria-expanded': 'true', 'aria-controls': 'palette-list' });
   field.spellcheck = false;
@@ -206,16 +209,22 @@ export function open() {
     field.setAttribute('aria-activedescendant', row.node.id);
     row.node.scrollIntoView({ block: 'nearest' });
   }
-  function item({ mark = null, label, detail = '', end = [], title = '', className = '', stay = false, run }) {
+  function item({ mark = null, label, detail = '', end = [], title = '', className = '', stay = false, disabled = false, run }) {
     const at = rows.length;
     const button = el('button', {
       type: 'button', class: `palette-row${className ? ` ${className}` : ''}`, role: 'option', id: `palette-row-${at}`, tabIndex: -1, title: title || null,
+      'aria-disabled': disabled ? 'true' : null,
       onclick: () => choose(rows[at]), onmousemove: () => { if (active !== at) highlight(at); },
     }, el('span', { class: 'palette-mark' }, mark), el('span', { class: 'side-label' }, label),
     detail ? el('span', { class: 'palette-detail' }, detail) : null, el('span', { class: 'palette-end' }, ...[end].flat()));
     rows.push({ node: button, run, stay });
     return button;
   }
+  const pickedItem = action => item({
+    mark: icon(action.icon), label: action.label, detail: action.reason || '', className: action.reason ? 'is-reason' : '',
+    title: action.reason ? `${action.label}: ${action.reason}` : '', stay: Boolean(action.reason), disabled: Boolean(action.reason),
+    run: action.reason ? () => {} : action.run,
+  });
   const ageOf = iso => el('span', { class: 'palette-age' }, age(iso));
   // Chat row matching the sidebar: agent logo and unread dot, title, and status or age.
   function chatItem({ chat, project }, { key = '', detail = projectLabel(project) } = {}) {
@@ -309,6 +318,7 @@ export function open() {
     const middle = [...settingsRows.filter(setting => !(setting.shortcut && named.has(setting.title))).map(setting => ({ setting })),
       ...commands.map(command => ({ command }))];
     return [
+      { id: 'selected', title: 'Selected text', items: picked ? ranked(query, picked, action => [action.label, action.reason || '']) : [], row: pickedItem },
       { id: 'tabs', title: 'Open tabs', items: ranked(query, tabs, tab => [tab.title, (KINDS[tab.kind] || [])[1]]), row: tabItem },
       { id: 'chats', title: 'Chats', items: chats, row: entry => chatItem(entry) },
       { id: 'messages', title: 'Messages', items: hits.filter(hit => (scope === 'Text' || !titled.has(hit.chat)) && inFilter(hit.project)), row: hitItem },
@@ -319,7 +329,7 @@ export function open() {
       { id: 'middle', title: 'Actions & Settings', items: rankedActions(query, middle, entry => (entry.setting ? [entry.setting.title, ...keywords(entry.setting)] : [entry.command.title])), row: entry => (entry.setting ? settingItem(entry.setting) : actionItem(entry.command)) },
     ].filter(section => section.items.length && (scope === 'All'
       || (scope === 'Chats' && ['chats', 'archived'].includes(section.id))
-      || (scope === 'Actions' && section.id === 'middle')
+      || (scope === 'Actions' && ['selected', 'middle'].includes(section.id))
       || (scope === 'Files' && section.id === 'files')
       || (scope === 'Text' && section.id === 'messages')));
   }
@@ -349,10 +359,12 @@ export function open() {
     if (typed.startsWith('>') || scope === 'Actions' && !typed) {
       // Leading `>` filters directly to actions.
       const query = queryOf(typed.slice(1));
+      if (picked?.length) parts.push(...group('Selected text', (query.length ? ranked(query, picked, action => [action.label, action.reason || '']) : picked).map(pickedItem)));
       parts.push(...group('Actions', (query.length ? ranked(query, actions(), command => [command.title]) : actions()).map(actionItem)));
     } else if (!typed && (scope === 'Files' || scope === 'Text')) {
       // No explanatory filler when the search box already has focus.
     } else if (!typed) {
+      parts.push(...group('Selected text', (picked || []).map(pickedItem)));
       parts.push(...group('Recent chats', recent.filter(entry => inFilter(entry.project.id)).map((entry, at) => {
         const button = chatItem(entry, { key: shell.keyLabel(`⌘${at + 1}`) });
         recentRows.push(rows.at(-1));

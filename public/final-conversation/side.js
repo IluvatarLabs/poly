@@ -24,6 +24,7 @@ import {
 } from '../composer.js';
 import { chatViews, copySelection, createRail, createSteps, createTurns, pageView, placeIn, placeTop, sendsNow, stickToEnd, transcriptAnchor } from '../conversation.js';
 import { subagentName } from '../final-frame/agents.js';
+import { registerDictationTarget } from '../final-media/controls.js';
 import { confirmFull, createPicker, optionName } from '../model-picker.js';
 
 const barePath = value => String(value || '').replace(/\/+$/, '');
@@ -1318,6 +1319,7 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
     if (change?.key === 'send-shortcut') drawAction();
     if (change?.key === 'full-access-confirmed') drawPerms();
   });
+  const unregisterDictation = registerDictationTarget({ actions, root: place, input, insert });
   richMode();
   resize();
   drawAction();
@@ -1339,7 +1341,7 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
     owns: target => place.contains(target),
     hasFocus: () => place.contains(document.activeElement),
     blur: () => { (rich?.dom || input).blur?.(); },
-    destroy() { if (typeof offPrefs === 'function') offPrefs(); if (typeof offCliPerms === 'function') offCliPerms(); destroyBarObserver?.(); picker?.dispose(); rich?.destroy(); rich = null; },
+    destroy() { unregisterDictation(); if (typeof offPrefs === 'function') offPrefs(); if (typeof offCliPerms === 'function') offCliPerms(); destroyBarObserver?.(); picker?.dispose(); rich?.destroy(); rich = null; },
   };
 }
 
@@ -1617,7 +1619,34 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
       open.setAttribute('aria-label', 'Open in terminal');
       tools.append(open);
     }
-    head.replaceChildren(...[whereNode, who, context, tools].filter(Boolean));
+    // The pins chip keeps its place while the rest is drawn anew (WebKit loses a click on a button moved mid-press).
+    const chip = pins?.node?.parentNode === head ? pins.node : null;
+    if (!chip) head.replaceChildren(...[whereNode, who, context, tools].filter(Boolean));
+    else {
+      for (const child of [...head.childNodes]) if (child !== chip) child.remove();
+      chip.before(...[whereNode, who, context].filter(Boolean));
+      chip.after(tools);
+    }
+    drawPins();
+  }
+  // Pins for agent switch: its main chat's, which its note carries (`final-compose/pins.js`, loaded once it has any).
+  // A row of its main chat's opens the main chat at it; Unpin here unpins for this side chat only. Brief shows only the
+  // main chat's note, so its list has no Open Brief.
+  let pins = null;
+  let pinsLoad = null;
+  function drawPins() {
+    if (pins) { pins.update(); return; }
+    if (pinsLoad || !isRealSide || !chat?.briefPins?.length) return;
+    pinsLoad = import('../final-compose/pins.js').then(({ mountPinsChip }) => {
+      if (ended) return;
+      pins = mountPinsChip(sideView, {
+        chat: () => chat,
+        place: node => head.insertBefore(node, head.querySelector(':scope > .session-tools')),
+        jump: pin => (pin.parent && typeof view.revealMessage === 'function' ? () => view.revealMessage(parent, pin.recordSeq, pin.quote.slice(0, 60)) : null),
+        brief: false,
+      });
+      pins.update();
+    }).catch(error => { pinsLoad = null; view.fail(error); });
   }
   // Empty side chat state: show only the agent heading without redundant explanatory subcopy.
   const emptyTitle = make('h3', 'side-empty-title', agentLabelOf() ? `Side chat with ${agentLabelOf()}` : 'Side chat');
@@ -1825,7 +1854,7 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
   function teardown() {
     if (gone) return;
     gone = true;
-    ended = true; unsubscribe(); seen(); offLayout(); conversation.dispose(); composer.destroy(); panes.delete(tab);
+    ended = true; unsubscribe(); seen(); offLayout(); pins?.close?.(); conversation.dispose(); composer.destroy(); panes.delete(tab);
     if (parent) forgetTab(poly, parent, id);
   }
   const pane = {

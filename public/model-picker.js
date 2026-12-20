@@ -431,8 +431,18 @@ export function createPicker(view, composer, { heading = null, project: inProjec
   // chat box's menu only (`compare`), in a project, as `/compare` is offered.
   const compareRow = button('picker-row picker-foot picker-foot-next', 'Compare agents…', () => { close(); compare(); });
   compareRow.hidden = true;
+  // Compare in the menu itself, as VS Code's Compare Models and Cursor's Use Multiple Models: a switch under the search
+  // turns the model rows into ticks, 2–3 of any agents' models (`ticks`), and Send starts the comparison (`composer.js`
+  // `sendCompare`, `compare.js` `startCompare`). Where `compareRow` is, in a menu opened for nothing else.
+  const compareSwitch = make('input', 'toggle');
+  compareSwitch.type = 'checkbox';
+  compareSwitch.setAttribute('role', 'switch');
+  const compareTag = make('span', 'picker-switch-tag');
+  const compareBar = make('label', 'picker-switch');
+  compareBar.append(make('span', 'picker-switch-name', 'Compare agents'), compareTag, compareSwitch);
+  compareBar.hidden = true;
   const body = make('div', 'picker-body');
-  body.append(title, head, status, list, customToggle, custom, providerRow, manageRow, compareRow);
+  body.append(title, head, compareBar, status, list, customToggle, custom, providerRow, manageRow, compareRow);
   popup.append(rail, body);
   // The agent whose models the menu lists while no search is typed.
   let railAgent = null;
@@ -628,7 +638,9 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     for (const value of otherLists(agent)) { const found = (value.models || []).find(isDefault); if (found) return found; }
     return null;
   }
+  // The row the box runs; while the open menu compares, a row ticked (`ticks`), as VS Code's rows are the attempts then.
   const selected = (agent, row) => {
+    if (ticking()) return ticks().some(tick => tick.agent === agent.id && tick.model === idOf(row));
     const selection = composer.selection();
     if (selection.agent !== agent.id) return false;
     return (selection.model || olderPick(selection) || '') === idOf(row);
@@ -653,6 +665,73 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     }
     return Object.keys(next).length ? next : null;
   }
+  // ---- Compare: the switch and its ticks ------------------------------------------------------------------------------
+  // Each chat's own ticks (a new chat's by its project), in memory only, as VS Code's and T3 Code's picks are: `{ on,
+  // ticks: [{ agent, model }] }`, `model` '' for an agent's Default row. 2–3, as Compare takes (`src/compare.ts`).
+  const COMPARE_MOST = 3;
+  const compares = new Map();
+  const compareKey = () => poly.state.chatId || `new:${poly.state.project?.id || ''}`;
+  // The menu's key while it is open (`show`), by which closing it settles the chat it was opened on.
+  let openKey = null;
+  // Compare is offered where Compare agents… is: the chat box's menu, in a project, a chat neither archived nor away.
+  const compareOffered = () => Boolean(compare) && !only && Boolean(poly.state.project) && !view.chat()?.archived && !composer.off?.();
+  // The switch on for this chat, in a menu opened for nothing else.
+  const comparing = () => !purpose && compareOffered() && Boolean(compares.get(compareKey())?.on);
+  const ticking = () => isOpen() && comparing();
+  // Its ticks, an agent hidden or gone since dropping its own (VS Code's `retainModels`).
+  function ticks() {
+    const state = compares.get(compareKey());
+    if (!state?.on) return [];
+    const shown = new Set(agents().map(agent => agent.id));
+    state.ticks = state.ticks.filter(tick => shown.has(tick.agent));
+    return state.ticks;
+  }
+  // The box's own pick as a tick: its row (`selected`).
+  const ownTick = () => { const selection = composer.selection(); return { agent: selection.agent, model: selection.model || olderPick(selection) || '' }; };
+  // Nothing to compare: fewer than two rows in the whole menu (one agent shown with one model).
+  function compareBlocked() {
+    if (agents().reduce((count, agent) => count + rowsOf(agent).length, 0) >= 2) return '';
+    return agents().some(agent => fetching.has(agent.id)) ? 'Loading…' : 'Needs a second model';
+  }
+  // The switch: on, the box's own pick is the first tick (T3 Code's); off, the ticks go and the box is on its own pick,
+  // which ticks never change (VS Code's).
+  function setCompare(on) {
+    if (on) compares.set(compareKey(), { on: true, ticks: [ownTick()] });
+    else compares.delete(compareKey());
+    highlighted = -1;
+    draw();
+    changedCompare();
+  }
+  function toggleTick(agent, model) {
+    const state = compares.get(compareKey());
+    if (!state?.on) return;
+    const at = ticks().findIndex(tick => tick.agent === agent && tick.model === model);
+    if (at >= 0) state.ticks.splice(at, 1);
+    else if (state.ticks.length < COMPARE_MOST) state.ticks.push({ agent, model });
+    const row = navigable().findIndex(node => node.classList.contains('active'));
+    draw();
+    highlight(row, false);
+    changedCompare();
+  }
+  // The box redrawn as the ticks change: its chip, Send and placeholder (`composer.js` `update`, which updates this).
+  const changedCompare = () => (typeof composer.update === 'function' ? composer.update() : update());
+  // The ticks Send compares, each `{ agent, model, own }` (`own`: the box's own pick): 2–3 while the switch is on; else null.
+  function comparePicks() {
+    if (!comparing()) return null;
+    const list = ticks();
+    if (list.length < 2) return null;
+    const own = ownTick();
+    return list.map(tick => ({ agent: tick.agent, model: tick.model, own: tick.agent === own.agent && tick.model === own.model }));
+  }
+  // The chip's words for the ticks: each agent's name, an agent ticked twice by its models too ("Claude · Opus").
+  function pickWords(picks) {
+    return picks.map(pick => {
+      const name = view.agentName(pick.agent);
+      const twice = picks.filter(other => other.agent === pick.agent).length > 1;
+      return twice ? `${name} · ${pick.model ? wordsOf(pick.agent, pick.model) : defaultModelLabel(pick.agent)}` : name;
+    });
+  }
+  compareSwitch.addEventListener('change', () => setCompare(compareSwitch.checked));
   // Resolve actual CLI-configured default model/effort so "Default" labels show what will actually run; an ACP agent's,
   // the model its settings list says it starts with.
   function defaultModelLabel(agentId) {
@@ -928,7 +1007,8 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     const shown = node => (node.hidden || !node.textContent ? 0 : node.offsetHeight + 8);
     // Reserve space for the optional provider footer row whenever any agent in the menu displays one.
     const next = agents().some(agent => providerWords(agent.id)) ? ROW : 0;
-    return Math.min(LIST_MOST, tallest * ROW) + CHROME + next + shown(title) + (status.textContent ? status.offsetHeight : 0);
+    const switchRow = compareBar.hidden ? 0 : compareBar.offsetHeight + 4;
+    return Math.min(LIST_MOST, tallest * ROW) + CHROME + next + switchRow + shown(title) + (status.textContent ? status.offsetHeight : 0);
   }
   // Keep the popover within viewport bounds: open above the trigger when space permits, else below, scrolling internally.
   function position() {
@@ -963,9 +1043,11 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     option.setAttribute('aria-selected', String(selected(agent, row)));
     option.dataset.nav = 'true';
     option.title = row.description && row.description !== idOf(row) ? row.description : idOf(row) || '';
-    // Another agent cannot take over a running turn: the user must stop the turn first.
+    // Another agent cannot take over a running turn: the user must stop the turn first. A comparison forks the chat's
+    // last completed reply, so any agent's row ticks meanwhile; past three, an unticked row is off (VS Code's at a max).
     const otherWhileRunning = view.chat()?.status === 'running' && agent.id !== composer.selection().agent;
-    option.disabled = saving || otherWhileRunning;
+    const full = ticking() && !selected(agent, row) && ticks().length >= COMPARE_MOST;
+    option.disabled = saving || (ticking() ? full : otherWhileRunning);
     // Every agent's: an ACP agent reports no plan usage, but its last turn's limit marks its model as any agent's does.
     const limited = reached(agent.id, idOf(row) || null);
     const free = !limited && isGeneric(agent.id) && row.free === true;
@@ -973,6 +1055,7 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     option.append(svg('check'), make('span', 'picker-row-name', label ?? (idOf(row) ? withProvider(agent.id, row) : nameOf(row))),
       ...(where ? [make('span', 'picker-row-where', where)] : []),
       make('span', `picker-row-tag${free ? ' picker-row-free' : ''}`, limited ? 'Usage limit reached' : free ? 'Free' : ''));
+    if (full) option.title = `Up to ${COMPARE_MOST} agents`;
     return option;
   }
   const navigable = () => [...list.querySelectorAll('.picker-row')].filter(row => row.dataset.nav === 'true' && !row.disabled);
@@ -1161,8 +1244,20 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     // Only where the sheet opens (`pages.js` `manageModels`): the agent's list names a model, or it is OpenCode's own switch.
     manageRow.hidden = !inProject || !poly.state.project || !isGeneric(listedAgent()) || (!OWN_SWITCH.has(listedAgent()) && !listsModels(listedAgent()));
     compareRow.hidden = !compare || !poly.state.project || Boolean(view.chat()?.archived) || Boolean(composer.off?.());
-    const compareKey = poly.commands.keyLabel('chat.compare');
-    compareRow.title = compareKey ? `Run 2–3 agents side by side (${compareKey})` : 'Run 2–3 agents side by side';
+    const compareKeyLabel = poly.commands.keyLabel('chat.compare');
+    compareRow.title = compareKeyLabel ? `Run 2–3 agents side by side (${compareKeyLabel})` : 'Run 2–3 agents side by side';
+    // The switch: "N of 3" while on; off, with why where there is nothing to compare.
+    compareBar.hidden = Boolean(purpose) || !compareOffered();
+    if (!compareBar.hidden) {
+      const on = comparing();
+      const blocked = on ? '' : compareBlocked();
+      compareSwitch.checked = on;
+      compareSwitch.disabled = Boolean(blocked) || composer.locked();
+      compareTag.textContent = on ? `${ticks().length} of ${COMPARE_MOST}` : blocked;
+      compareBar.title = blocked || 'Run 2–3 agents side by side';
+      compareSwitch.setAttribute('aria-label', 'Compare agents');
+    }
+    list.setAttribute('aria-multiselectable', String(ticking()));
     // The one refresh turning while any list is read again.
     const busy = listsBusy();
     refreshButton.setAttribute('aria-busy', String(busy));
@@ -1218,11 +1313,15 @@ export function createPicker(view, composer, { heading = null, project: inProjec
   }
   async function choose(agent, row) {
     if (saving) return;
+    // While the open menu compares, a row (a Recent one, a search's, a typed model ID) is ticked or unticked in place.
+    if (ticking()) { toggleTick(agent.id, idOf(row) || ''); return; }
     saving = true;
     failure = '';
     draw();
     try {
       await composer.selectModel(agent.id, idOf(row) || null);
+      // A model picked alone (⌃⌘M, `@`, another menu) ends a comparison set up here, as VS Code's single pick does.
+      if (compares.delete(compareKey())) changedCompare();
       const then = purpose?.onChoose;
       close();
       if (then) await then(agent.id); else composer.focus();
@@ -1253,6 +1352,7 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     // No agent installed (`view.noAgent`) or chat selection still loading (`unsettled`): do not open a stale menu.
     if (view.noAgent?.() || composer.unsettled?.()) return;
     purpose = anchor === trigger ? null : { ...options, anchor };
+    openKey = purpose ? null : compareKey();
     scope = inProject ? poly.state.project.id : null;
     query = '';
     highlighted = -1;
@@ -1307,6 +1407,15 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     anchor.setAttribute('aria-expanded', 'false');
     if (popup.contains(document.activeElement) || document.activeElement === document.body) anchor.focus();
     purpose = null;
+    // Closed (Esc, a click away, the chat changing) with fewer than two ticks: the switch goes off, the box on its own pick,
+    // as VS Code keeps no comparison short of two; two or three stay, as T3 Code's picks apply as made.
+    const key = openKey;
+    openKey = null;
+    const state = key ? compares.get(key) : null;
+    if (state?.on && state.ticks.length < 2) {
+      compares.delete(key);
+      changedCompare();
+    }
   });
   // Like core.js's menu, listen on the document: draw() can remove the focused row.
   function onEscape(event) {
@@ -1361,10 +1470,18 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     const pickedRow = inProject && selection.model ? rowFor(agent.id, selection.model) : null;
     const pickedOn = providerOf(agent.id, pickedRow);
     const barePicked = pickedOn ? inFamily(pickedRow, pickedOn, familyOf(pickedRow, pickedOn)) : '';
-    const nextTriggerSig = pickedOn ? `p:${agent.id}:${barePicked}:${model}` : `n:${agent.id}:${agent.name}:${model}`;
+    // Comparing: each ticked agent's logo and "Claude + Codex", in the words a short row cuts last (`picker-model`, which
+    // the status bar reads as the model's).
+    const picks = comparePicks();
+    const pickedNames = picks ? pickWords(picks) : null;
+    const nextTriggerSig = picks ? `c:${picks.map(pick => pick.agent).join()}:${pickedNames.join(' + ')}`
+      : pickedOn ? `p:${agent.id}:${barePicked}:${model}` : `n:${agent.id}:${agent.name}:${model}`;
     if (nextTriggerSig !== triggerSig) {
       triggerSig = nextTriggerSig;
-      if (pickedOn) {
+      if (picks) {
+        const marks = [...new Set(picks.map(pick => pick.agent))].map(id => view.mark(id));
+        trigger.replaceChildren(...marks, make('span', 'picker-model picker-compare', pickedNames.join(' + ')), svg('chevron-down'));
+      } else if (pickedOn) {
         const alone = make('span', 'picker-model', barePicked);
         alone.dataset.words = model;
         trigger.replaceChildren(view.mark(agent.id), alone, svg('chevron-down'));
@@ -1382,12 +1499,15 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     const words = [agent.name, model].filter(Boolean);
     // Show the active shortcut from Settings › Keyboard shortcuts (omitted for Settings' own controls).
     const key = inProject && poly.state.project ? poly.commands.keyLabel('model.pick') : '';
-    trigger.title = `${words.join(' · ')}${key ? ` ${key}` : ''}`;
-    trigger.setAttribute('aria-label', `Select model. Current: ${words.join(', ')}`);
+    // Comparing: every tick in full, "Claude · Sonnet 4.6 + Codex · Default (gpt-5.4)".
+    const compared = picks ? picks.map(pick => `${view.agentName(pick.agent)} · ${pick.model ? wordsOf(pick.agent, pick.model) : defaultModelLabel(pick.agent)}`) : null;
+    trigger.title = `${compared ? `Compare ${compared.join(' + ')}` : words.join(' · ')}${key ? ` ${key}` : ''}`;
+    trigger.setAttribute('aria-label', compared ? `Select models. Comparing: ${compared.join(', ')}` : `Select model. Current: ${words.join(', ')}`);
     const { list: shown, offered, standard, current, word: wordOf, noun, key: ownKey } = levels();
     const Noun = noun.charAt(0).toUpperCase() + noun.slice(1);
     const fast = speeds();
-    effort.hidden = !offered && !fast.offered;
+    // The box's own effort, for its own pick: hidden while a comparison leaves its agent out (`comparesOwn`).
+    effort.hidden = (!offered && !fast.offered) || (Boolean(picks) && !picks.some(pick => pick.agent === selection.agent));
     // What the control calls the effort ("effort", an ACP agent's own "thinking"), for the status bar's words.
     if (effort.dataset.noun !== noun) effort.dataset.noun = noun;
     if (!effort.hidden) {
@@ -1450,6 +1570,11 @@ export function createPicker(view, composer, { heading = null, project: inProjec
   composer.node.append(popup);
   return {
     trigger, effort, update, close, dispose, remember, recent, stepEffort, cycleEffort, acpMode,
+    // Compare in this menu: its ticks for Send (`comparePicks`), the chat they belong to (`compareKey`), and their end
+    // once a comparison has started (`endCompare`, `compare.js` `createComparison`).
+    comparePicks,
+    compareKey,
+    endCompare: (key = compareKey()) => { if (compares.delete(key)) changedCompare(); },
     open: () => show(trigger),
     openFor: (anchor, options) => show(anchor, options),
     // Display name for a model (with its provider before it, "OpenRouter · Claude Sonnet 4.5", unless `bare` is true, a

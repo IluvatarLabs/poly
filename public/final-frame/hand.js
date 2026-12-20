@@ -124,7 +124,9 @@ export function prompt({ title, value = '', placeholder = '' }) {
 }
 
 // A menu anchored at an element or point (a context menu event, or `{ x, y }`). Items are `{ label, detail?, key?,
-// danger?, checked?, keepOpen?, disabled?, title?, run }`, where `detail` is a line under the label; null or '-' draws
+// danger?, checked?, keepOpen?, disabled?, reason?, title?, run }`, where `detail` is a line under the label, and `reason`
+// is why a disabled item cannot run, its line under the label at full strength (Orca's `NativeChatContextMenuItems`:
+// a disabled row cannot show a button's tooltip, so its reason sits under the label); null or '-' draws
 // a separator. Stays open until selection, Esc, or pointerdown outside it, then gives the focus back where it was before
 // the menu opened (`core.js` `returnFocus`: the message box if the person was typing there, not the ⋯ or the row that was
 // clicked), unless its item put the focus somewhere of its own (a field, a dialog), or names where it goes after (`focus`,
@@ -208,9 +210,9 @@ export function menu(anchor, items, { whole = false } = {}) {
       const nested = Array.isArray(item.items);
       const checkSlot = checkable || gutter ? el('span', { class: 'menu-check' }, checkable ? checkMark(item) : null) : null;
       const button = el('button', {
-        type: 'button', class: `menu-item${item.danger ? ' danger' : ''}`, role: checkable ? 'menuitemcheckbox' : 'menuitem',
+        type: 'button', class: `menu-item${item.danger ? ' danger' : ''}${item.reason ? ' is-reason' : ''}`, role: checkable ? 'menuitemcheckbox' : 'menuitem',
         'aria-checked': checkable ? (item.checked === 'mixed' ? 'mixed' : String(Boolean(item.checked))) : null, 'aria-haspopup': nested ? 'menu' : null, 'aria-expanded': nested ? 'false' : null,
-        disabled: Boolean(item.disabled), title: item.title || null,
+        disabled: Boolean(item.disabled || item.reason), title: item.title || (item.reason ? `${item.label}: ${item.reason}` : null),
         onclick: () => {
           if (nested) { openSubmenu(button, item.items, level + 1, true); return; }
           if (item.keepOpen) {
@@ -232,7 +234,7 @@ export function menu(anchor, items, { whole = false } = {}) {
         },
       }, checkSlot,
       markGutter ? el('span', { class: 'menu-mark' }, item.mark instanceof Node ? item.mark : null) : null,
-      el('span', { class: 'menu-label' }, el('span', { class: 'menu-name' }, item.label), item.detail ? el('span', { class: 'menu-detail' }, item.detail) : null),
+      el('span', { class: 'menu-label' }, el('span', { class: 'menu-name' }, item.label), item.detail || item.reason ? el('span', { class: 'menu-detail' }, item.reason || item.detail) : null),
       item.key ? el('kbd', { class: 'menu-key' }, keyLabel(item.key)) : null,
       nested ? el('span', { class: 'menu-more' }, icon('chevron-right')) : null);
       button.dataset.level = String(level);
@@ -423,6 +425,7 @@ export function newTabMenu(anchor, paneId) {
   items.push({ label: 'New terminal', key: commands.keyLabel('terminal.new'), run: () => poly.workbench?.terminal({ pane: paneId }) });
   // The browser tab, in the Mac app (`browser.js`); the backup's browser is the one it runs in.
   if (poly.browser?.available) items.push({ label: 'New browser tab', key: commands.keyLabel('tab.new'), run: () => poly.browser.open({ pane: paneId }) });
+  if (project) items.push({ label: 'Compare agents…', key: commands.keyLabel('chat.compare'), run: () => poly.commands.run('chat.compare') });
   const folders = Array.isArray(project?.folders) ? project.folders : [];
   if (folders.length > 1) {
     const own = String((state.chat && state.chat.id === state.chatId ? state.chat.cwd : null) || project.path || '').replace(/\/+$/, '');

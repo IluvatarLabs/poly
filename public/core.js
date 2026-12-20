@@ -2181,7 +2181,7 @@ function setConnected(value) {
 }
 const parse = event => { try { return JSON.parse(event.data); } catch { return null; } };
 // Per-tab client presence and engine-backed unread sync (`GET /api/unread`, `POST /api/presence`).
-// LAN HTTP has Web Crypto's random bytes but no secure-context-only randomUUID.
+// Non-secure HTTP contexts have Web Crypto's random bytes but no secure-context-only randomUUID.
 export function randomId() {
   if (crypto.randomUUID) return crypto.randomUUID();
   const bytes = crypto.getRandomValues(new Uint8Array(16));
@@ -5603,7 +5603,7 @@ export const shell = {
 // `updateTooltip` → `setupManagedHover`), never the native `title`.
 (function mountInstantTooltips() {
   if (typeof document === 'undefined' || !document.body) return;
-  const SCOPE = '.pane-row, #header, .bar-lead, .bar-end, .bar-corner, #status-bar, .sidebar-top, .side-head, .heading-tools, .composer, .message-rail, .row-tools, .browser-toolbar, .lower-section';
+  const SCOPE = '.pane-row, #header, .bar-lead, .bar-end, .bar-corner, #status-bar, .sidebar-top, .side-head, .heading-tools, .composer, .message-rail, .row-tools, .browser-toolbar, .lower-section, .chat-tags-compact';
   const tip = el('div', { class: 'poly-tooltip', role: 'tooltip', hidden: true });
   document.body.append(tip);
   let active = null;

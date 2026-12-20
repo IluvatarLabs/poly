@@ -1,15 +1,14 @@
 // On-device dictation (recorded in place and inserted at the composer caret with no dialog).
 // Nothing initializes at page load.
 import { poly, shell } from './core.js';
-import { mediaCapabilities, setDictationLevel, setDictationState, setMediaBusy } from './final-media/controls.js';
+import {
+  mediaCapabilities, resolveDictationTarget, setDictationLevel, setDictationState, setDictationTarget, setMediaBusy,
+} from './final-media/controls.js';
 
 const { el, toast } = poly.ui;
 const native = () => window.webkit?.messageHandlers?.media;
 const callNative = (action, extra = {}) => native().postMessage({ action, ...extra });
-const origin = () => ({ chat: poly.state.chatId, project: poly.state.project?.id });
-const same = source => source.chat === poly.state.chatId && source.project === poly.state.project?.id;
-const input = () => document.querySelector('.tab-chat:not(.chat-away) .composer-input');
-const available = () => Boolean(poly.state.project && input() && !input().disabled && poly.tabs.isShown('chat'));
+const targetMatches = source => Boolean(source?.target?.same(source) && source.target.available());
 const capabilities = mediaCapabilities();
 const NON_RETRYABLE = new Set([
   'The recording contains no audio.',
@@ -80,8 +79,8 @@ function meter(stream) {
 async function deliverTranscript(transcript, source) {
   const text = (transcript || '').trim();
   if (!text) return false;
-  if (same(source) && available()) {
-    poly.composer.insert(text);
+  if (targetMatches(source)) {
+    source.target.insert(text);
     return true;
   }
   try {
@@ -109,6 +108,7 @@ function retryDictation(source) {
   if (!native() || active) return;
   active = true;
   setMediaBusy(true);
+  setDictationTarget(source?.target || null);
   setDictationState('transcribing');
   callNative('retry', { language: language(), noiseReduction: noiseReduction() }).then(
     async result => {
@@ -120,6 +120,7 @@ function retryDictation(source) {
   ).finally(() => {
     active = false;
     setMediaBusy(false);
+    setDictationTarget(null);
     setDictationState('idle');
   });
 }
@@ -128,9 +129,9 @@ function retryDictation(source) {
 // the shortcut again, releasing in Hold mode, or pressing Esc finishes recording and keeps the transcribed text. Words
 // transcribe on-device with no duration or size limit and insert at the caret with spacing before prior text so they
 // can be edited before sending. A brief tap of the held shortcut discards the recording.
-async function dictate(mode = 'toggle', gen = null, started = () => {}) {
+async function dictate(target, mode = 'toggle', gen = null, started = () => {}) {
   if (gen !== null && gen !== generation) return;
-  const source = origin();
+  const source = target.origin();
   let stream, recognition, speechEnded, speechFailure, transcript = '', finished, endMeter;
   let stopping = false, stopError = null, stopWarning = '';
   const done = new Promise(resolve => { finished = resolve; });
@@ -160,6 +161,7 @@ async function dictate(mode = 'toggle', gen = null, started = () => {}) {
   };
   dictationMode = mode;
   dictationStarting = true;
+  setDictationTarget(target);
   setDictationState('starting');
   try {
     if (native()) await callNative('record', { microphone: String(poly.store.get('media-microphone', '')), noiseReduction: noiseReduction() });
@@ -190,6 +192,7 @@ async function dictate(mode = 'toggle', gen = null, started = () => {}) {
     if (native()) await callNative('cancel').catch(error => toast(error.message));
     recognition?.abort();
     stream?.getTracks().forEach(track => track.stop());
+    setDictationTarget(null);
     setDictationState('idle');
   }
   // Surface retryable warnings/errors only after `cancel` finishes so clicking Retry cannot race cleanup.
@@ -197,10 +200,10 @@ async function dictate(mode = 'toggle', gen = null, started = () => {}) {
   if (stopError) showRetryToast(stopError.message, source);
 }
 
-function toggleDictation() {
+function toggleDictation(target = null) {
   if (finishDictation) return finishDictation();
   if (dictationStarting) { finishWhenReady = true; return true; }
-  return capabilities.dictation ? run(dictate) : false;
+  return capabilities.dictation ? run(resolved => dictate(resolved), target) : false;
 }
 
 // Hold-to-dictate gesture state: pressing starts dictation and releasing finishes it; releasing within 100 ms while
@@ -220,7 +223,7 @@ function begin(mode) {
   const listening = new Promise(resolve => { started = resolve; });
   Promise.all([listening, new Promise(resolve => setTimeout(resolve, mode === 'hold' ? TAP_MS : 0))])
     .then(() => { if (pendingGeneration === gen) pendingGeneration = null; });
-  const go = () => run(() => dictate(mode, gen, started)).finally(started);
+  const go = () => run(resolved => dictate(resolved, mode, gen, started)).finally(started);
   const result = ending.then(go, go);
   ending = result.catch(() => {});
   return result;
@@ -244,25 +247,26 @@ function release() {
 }
 
 function requireOrigin(source) {
-  if (!same(source) || !available()) throw new Error('The chat changed while you dictated. Start again in the chat you meant.');
+  if (!targetMatches(source)) throw new Error('The chat changed while you dictated. Start again in the chat you meant.');
 }
 
-async function run(action) {
-  if (active || !available()) return false;
+async function run(action, requestedTarget = null) {
+  const target = requestedTarget || resolveDictationTarget();
+  if (active || !target || !target.available()) return false;
   active = true;
   setMediaBusy(true);
-  try { await action(); } catch (error) { if (error.name !== 'NotAllowedError' && error.name !== 'AbortError') toast(error.message, { error: true }); else toast('Capture was cancelled or permission was denied.'); }
+  try { await action(target); } catch (error) { if (error.name !== 'NotAllowedError' && error.name !== 'AbortError') toast(error.message, { error: true }); else toast('Capture was cancelled or permission was denied.'); }
   finally { active = false; setMediaBusy(false); }
   return true;
 }
 
-export function perform(action, trigger) {
+export function perform(action, arg) {
   switch (action) {
     // The shortcut's press and release; a long-press binding already waited 350 ms so skip the extra TAP_MS discard window.
-    case 'dictation': return trigger === 'long-press' ? toggleDictation() : holding() ? press() : toggleDictation();
-    case 'toggle': return toggleDictation();
+    case 'dictation': return arg === 'long-press' ? toggleDictation() : holding() ? press() : toggleDictation();
+    case 'toggle': return toggleDictation(arg || null);
     case 'finish':
-      if (trigger !== 'long-press' && holding()) return release();
+      if (arg !== 'long-press' && holding()) return release();
       if (dictationStarting) finishWhenReady = true; return finishDictation?.() ?? false;
     default: throw new Error('Unknown media action.');
   }

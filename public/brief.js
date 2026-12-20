@@ -156,40 +156,42 @@ export function createBrief(view) {
     } catch { /* the field stays empty; a save says why it failed */ }
   }
   // The pins made in Trace View, listed while any stand, Trace View on or off (they go with the next note); none, none.
+  // Their words, toasts and sheet (`final-compose/pins.js`) load with the first chat that has pins; drawn once loaded.
+  let pinsKit = null;
+  let pinsKitLoad = null;
   function pinsPart(chatId) {
     const pins = Array.isArray(view.chat()?.briefPins) ? view.chat().briefPins : Array.isArray(preview?.pins) ? preview.pins : [];
     if (!pins.length) return null;
+    if (!pinsKit) {
+      pinsKitLoad ||= import('./final-compose/pins.js').then(module => { pinsKit = module; draw(); }, error => { pinsKitLoad = null; view.fail(error); });
+      return null;
+    }
+    const { PIN, pinFrom, unpinWithUndo, loadPinsSheet } = pinsKit;
+    loadPinsSheet();
     const part = make('section', 'brief-pins');
     const head = make('div', 'brief-meta');
-    const title = make('h4', 'brief-subheading', 'Pinned for switch');
-    const count = make('span', 'brief-pins-count', `${pins.length} / 24`);
-    count.title = 'Up to 2 KB per excerpt. Generated switch notes include up to 16 KB of pinned context.';
+    const title = make('h4', 'brief-subheading', PIN.head);
+    const count = make('span', 'brief-pins-count', PIN.of24(pins.length));
+    count.title = PIN.limitsTip;
     head.append(title, count);
     const list = make('ul', 'brief-pins-list');
-    const roleLabel = { user: 'You', assistant: 'Reply', step: 'Step' };
     for (const pin of pins) {
-      const row = make('li', 'brief-pin-item');
-      const jump = button('brief-pin-body', '', () => {
-        if (typeof view.revealMessage === 'function') view.revealMessage(chatId, pin.recordSeq, pin.quote.slice(0, 60));
-      });
-      jump.title = `Jump to this excerpt in the chat\n\n${pin.quote}`;
-      const badge = make('span', 'brief-pin-badge', roleLabel[pin.role] || 'Excerpt');
+      const row = make('li', `brief-pin-item${pin.fits === false ? ' is-out' : ''}`);
+      // A side chat's pin of its main chat's names a record of that log, not this one: no jump from here.
+      const reach = !pin.parent && typeof view.revealMessage === 'function';
+      const jump = reach ? button('brief-pin-body', '', () => view.revealMessage(chatId, pin.recordSeq, pin.quote.slice(0, 60))) : make('div', 'brief-pin-body');
+      jump.title = reach ? `${PIN.jump}\n\n${pin.quote}` : pin.quote;
+      const badge = make('span', 'brief-pin-badge', pinFrom(view, pin));
       const quote = make('span', 'brief-pin-quote', pin.quote.replace(/\s+/g, ' ').trim());
       jump.append(badge, quote);
+      if (pin.fits === false) jump.append(make('span', 'pins-out', PIN.wontFitRow));
       const remove = button('icon-btn brief-pin-remove', '', async () => {
         remove.disabled = true;
-        try {
-          await poly.post(view.chatPath(chatId, 'brief-unpin'), { id: pin.id });
-          view.announce('Unpinned from switch brief');
-          load();
-        } catch (error) {
-          remove.disabled = false;
-          if (view.fail) view.fail(error);
-          else poly.ui.toast(error.message, { error: true });
-        }
+        if (await unpinWithUndo(view, chatId, pin)) load();
+        else remove.disabled = false;
       });
-      remove.title = 'Unpin from switch brief';
-      remove.setAttribute('aria-label', 'Unpin from switch brief');
+      remove.title = PIN.unpin;
+      remove.setAttribute('aria-label', PIN.unpin);
       remove.append(poly.ui.icon('close'));
       row.append(jump);
       if (!view.chat()?.archived) row.append(remove);
@@ -264,17 +266,31 @@ export function createBrief(view) {
     const pinned = chatId ? pinsPart(chatId) : null;
     const mine = chatId ? [...(pinned ? [pinned] : []), notesPart(chatId)] : [];
     if (chatId) readNotes(chatId);
+    const show = (...nodes) => { element.replaceChildren(head, ...nodes, ...mine); landOnPins(pinned); };
     // A message sent while its agent's turn runs goes into that turn (a steer, or the queue after it): no note goes.
     const chat = view.chat();
     if (chat?.status === 'running' && chat.turn?.agent === agent) {
-      element.replaceChildren(head, make('p', 'brief-sentence', `${view.agentName(agent)} takes it in its running turn; nothing is added.`), ...mine);
+      show(make('p', 'brief-sentence', `${view.agentName(agent)} takes it in its running turn; nothing is added.`));
       return;
     }
-    if (!started()) { element.replaceChildren(head, make('p', 'brief-sentence', 'A new chat sends no brief.'), ...mine); return; }
-    if (failure || !preview) { element.replaceChildren(head, make('p', 'brief-sentence', failure), ...mine); return; }
+    if (!started()) { show(make('p', 'brief-sentence', 'A new chat sends no brief.')); return; }
+    if (failure || !preview) { show(make('p', 'brief-sentence', failure)); return; }
     const sentence = make('p', 'brief-sentence', sentenceOf(preview, agent));
     sentence.title = WHY[preview.why] || preview.why;
-    element.replaceChildren(head, sentence, ...(preview.brief !== 'none' && typeof preview.text === 'string' ? editor(chatId, agent) : []), ...mine);
+    show(sentence, ...(preview.brief !== 'none' && typeof preview.text === 'string' ? editor(chatId, agent) : []));
+  }
+  // Opened at its pins (Trace View's count, the pins list's and toasts' Open Brief): scrolled to them once they are drawn.
+  let toPins = false;
+  function landOnPins(pinned) {
+    if (!toPins) return;
+    if (!pinned) {
+      // None to land on (their words still loading draws again).
+      if (!pinsKitLoad || pinsKit) toPins = false;
+      return;
+    }
+    toPins = false;
+    // A frame later than the note's fields take their heights (`refit`, on the frame they are drawn), which moves the pins.
+    requestAnimationFrame(() => requestAnimationFrame(() => { if (pinned.isConnected) pinned.scrollIntoView({ block: 'start' }); }));
   }
   // Fetch only while the tab is visible, since previewing a brief inspects Git: refresh when brought to front, when a
   // turn starts or ends, when switching chats, or when selecting another agent while visible.
@@ -332,11 +348,12 @@ export function createBrief(view) {
     poly.panels.right.open('brief');
     draw();
   }
-  function route() { turnShown = null; preview = null; key = null; }
-  // Opens the Brief tab on the next note (the status bar's context item, `status-bar.js` `openBrief`; Trace View's pins),
-  // read again even where the tab already shows an earlier switch's note (`showTurn` keyed it as current).
+  function route() { turnShown = null; preview = null; key = null; toPins = false; }
+  // Opens the Brief tab on the next note (the status bar's context item, `status-bar.js` `openBrief`), read again even
+  // where the tab already shows an earlier switch's note (`showTurn` keyed it as current); `{ pins: true }` (Trace View's
+  // count, Open Brief in the pins list and toasts) lands on the pinned section.
   Object.assign(poly.brief, {
-    open() { turnShown = null; key = null; poly.panels.right.open('brief'); update(); },
+    open({ pins = false } = {}) { turnShown = null; key = null; toPins = Boolean(pins); poly.panels.right.open('brief'); update(); },
   });
   return { update, route, showTurn };
 }
@@ -412,7 +429,7 @@ function writeNote(items) {
   return `${out}${NOTE_TAIL}`;
 }
 // Each part by what it holds, in words; a part this page does not know by its tag, its dashes read as spaces.
-const TITLES = { 'owner-notes': 'Your notes', 'pinned-context': 'Pinned for switch', conversation: 'The conversation', 'work-done': 'Work done', 'unfinished-task': 'The unfinished task',
+const TITLES = { 'owner-notes': 'Your notes', 'pinned-context': 'Pinned for agent switch', conversation: 'The conversation', 'work-done': 'Work done', 'unfinished-task': 'The unfinished task',
   'files-the-request-names': 'Files the request names', 'workspace-now': 'The folder now', 'full-record': 'The whole record' };
 function partTitle(item) {
   const title = TITLES[item.name] || item.name.replace(/-/g, ' ').replace(/^./, letter => letter.toUpperCase());

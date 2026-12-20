@@ -350,6 +350,11 @@ page.trace ||= {
     if (!chatId) return false;
     return page.trace.set(chatId, !traceModeByChat.get(chatId));
   },
+  // The actions for text selected in a Trace View card, in whichever chat view holds it; null for none.
+  selection() {
+    for (const v of chatViews) if (v.alive()) { const actions = v.traceSelection?.(); if (actions) return actions; }
+    return null;
+  },
 };
 // What is drawn or done only when a person asks, loaded at that first use (`final-conversation/later.js`).
 let laterLoad;
@@ -2129,6 +2134,8 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
       // Render hand-off checkout notices inline between turns (`handoffNode`).
       else if (record.type === 'checkout') order.push({ loose: record });
       else if (record.type === 'meta' && record.turnPatch) turnOf(record.turnPatch.turn).patch = record.turnPatch;
+      // How many pins a turn's note carried (`brief.pins`), said on its switch divider; none, nothing.
+      else if (record.type === 'brief' && record.pins?.length && boundTurn) turnOf(boundTurn, null).pinsSent = record.pins.length;
     }
     if (listed) listed.lastList = true;
     // A message the person sent while the agent wrote a reply (`during`: Antigravity, which reads it once that reply
@@ -2151,6 +2158,9 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
       const from = previous?.model;
       const to = entry.model;
       if (previous?.agent === entry.agent && from && to && from !== to && entry.cause !== 'import') entry.modelChanged = { from, to };
+      // A session the CLI lost went on in the next turn, a new session given the whole note: its line says what pins went
+      // (a switch to another agent carries its own divider with the count, so never show it twice).
+      if (previous?.end?.error?.category === 'session-gone' && !entry.switched && entry.pinsSent) previous.goneSent = entry.pinsSent;
       previous = entry;
     }
     return order;
@@ -2859,6 +2869,12 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
     const said = [`Continued with ${view.agentName(turn.agent)}${on ? ` on ${on}` : ''}`, ...facts, why].filter(Boolean).join(' · ');
     const text = make('span', '', said);
     text.title = said;
+    // What pins the note carried, a record of that switch (it stays after they are unpinned).
+    if (turn.pinsSent) {
+      const sent = ` · ${turn.pinsSent} pinned sent`;
+      text.append(make('span', 'switch-pins', sent));
+      text.title = `${said}${sent}`;
+    }
     words.append(view.mark(turn.agent), text);
     line.append(words);
     return line;
@@ -3034,7 +3050,7 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
     // turn, as Claude Code's terminal keeps the backgrounded agent's line, till its end writes its step (`late`).
     const working = running ? [] : (chat?.background || []).filter(task => task.kind === 'agent' && task.turn === turn.id && !turn.items.some(item => item.type === 'step' && item.id === task.id))
       .map(task => ({ type: 'step', kind: 'agent', id: task.id, turn: turn.id, agent: task.agent, title: task.type || task.title, input: { type: task.type, task: task.task }, status: null }));
-    const signature = running ? null : JSON.stringify([agentStates, working.map(step => `${step.id}:${chat.background.find(task => task.id === step.id)?.state}`), turn.cause, Boolean(chat?.archived), Boolean(opened.get(`fold:${turn.id}`)), turn.items.map(item => item.seq), turn.hooks?.map(item => item.seq), turn.generated?.map(item => item.seq), turn.end?.seq, turn.prompt?.seq, Boolean(turn.carried), Boolean(turn.under), turn.switched, turn.switched ? providerWords(turn.agent, turn.ranOn) : null, turn.modelChanged, turn.patch?.undone, isLast, idle, signIn?.command || null, keyed?.id || null, Boolean(turn.lastList) && Boolean(chat?.plan?.length),
+    const signature = running ? null : JSON.stringify([agentStates, working.map(step => `${step.id}:${chat.background.find(task => task.id === step.id)?.state}`), turn.cause, Boolean(chat?.archived), Boolean(opened.get(`fold:${turn.id}`)), turn.items.map(item => item.seq), turn.hooks?.map(item => item.seq), turn.generated?.map(item => item.seq), turn.end?.seq, turn.prompt?.seq, Boolean(turn.carried), Boolean(turn.under), turn.switched, turn.pinsSent || 0, turn.goneSent || 0, turn.switched ? providerWords(turn.agent, turn.ranOn) : null, turn.modelChanged, turn.patch?.undone, isLast, idle, signIn?.command || null, keyed?.id || null, Boolean(turn.lastList) && Boolean(chat?.plan?.length),
       isLast ? [composer.pending(), composer.busy(), composer.selection().agent, composer.selection().model, poly.prompts?.enabled?.('continue')] : null, composer.picker.names()]);
     const kept = blocks.get(turn.id);
     if (kept && signature && kept.signature === signature) return kept.node;
@@ -3053,7 +3069,7 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
     if (turn.switched) {
       const model = turn.model || (running ? live?.model : turn.end?.effectiveModel) || null;
       const on = providerWords(turn.agent, turn.ranOn);
-      const sKey = `${turn.agent}:${turn.switched}:${on}:${model || ''}:${turn.effort || ''}:${turn.cause || ''}:${composer.picker.names()}`;
+      const sKey = `${turn.agent}:${turn.switched}:${on}:${model || ''}:${turn.effort || ''}:${turn.cause || ''}:${turn.pinsSent || 0}:${composer.picker.names()}`;
       if (!switchCache || switchCache.key !== sKey) switchCache = { key: sKey, node: switchNode(turn, running ? live : null) };
       parts.push(switchCache.node);
     }
@@ -3089,7 +3105,12 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
       if (!headCache || headCache.key !== hKey) headCache = { key: hKey, node: headNode(turn, running ? live : null) };
       parts.push(headCache.node);
     }
-    if (gone) parts.push(make('div', 'note', `${view.agentName(turn.agent)} could not resume its session, so this turn went on in a new session, given the conversation so far.`));
+    if (gone) {
+      const said = `${view.agentName(turn.agent)} could not resume its session, so this turn went on in a new session, given the conversation so far`;
+      const note = make('div', 'note', turn.goneSent ? said : `${said}.`);
+      if (turn.goneSent) note.append(make('span', 'switch-pins', ` · ${turn.goneSent} pinned sent`));
+      parts.push(note);
+    }
     // Codex writer conflict (`session-busy` category from engine): replace raw error + diagnostics with one callout
     // offering Retry and Fork chat.
     const conflict = failed && isLast && category === 'session-busy';
@@ -3635,12 +3656,15 @@ export function createRail(view, { scroller, log, rows, reveal }) {
   const RAIL_PANE = 640;
   // The conversation's own place, the scroll area's parent (in the main chat, put there after the rail is made).
   const hostOf = () => scroller.parentElement;
+  // Trace View's related turns: each tick in its role's colour (read, edited, quoted by a sent note, failed, retried), the
+  // rest dimmed; a switch's own turn keeps its ordinary tick. Nothing related, nothing dimmed.
+  const RAIL_ROLE = { both: 'write', note: 'match' };
   function applyRailCausal() {
     const active = Boolean(causalFocus && causalFocus.turns?.size);
     for (const item of items) {
-      if (!active) { delete item.mark.dataset.causal; continue; }
+      if (!active || item.turn === causalFocus.subject) { delete item.mark.dataset.causal; continue; }
       const role = causalFocus.turns.get(item.turn);
-      item.mark.dataset.causal = role || 'dim';
+      item.mark.dataset.causal = role ? RAIL_ROLE[role] || role : 'dim';
     }
   }
   function place() {
@@ -3653,7 +3677,7 @@ export function createRail(view, { scroller, log, rows, reveal }) {
     }
     if (disposed || failed) return;
     const height = scroller.scrollHeight;
-    const wanted = (waiting || items).length >= 2 && scroller.clientHeight > 0 && (traceMode || height > scroller.clientHeight + 40) && document.documentElement.dataset.jumpRail !== 'off';
+    const wanted = (waiting ? waiting.filter(r => !r.turnOnly) : items).length >= 2 && scroller.clientHeight > 0 && (traceMode || height > scroller.clientHeight + 40) && document.documentElement.dataset.jumpRail !== 'off';
     const roomy = wanted && scroller.getBoundingClientRect().width >= RAIL_PANE;
     const host = hostOf();
     if (host && host.classList.contains('rail-room') !== roomy) host.classList.toggle('rail-room', roomy);
@@ -3744,7 +3768,9 @@ export function createRail(view, { scroller, log, rows, reveal }) {
     lastRows = Array.isArray(list) ? list : [];
     const was = railMarks.get(railHover.mark);
     const before = new Map(items.map(item => [item.id, item.mark]));
-    items = lastRows.map((row, index) => {
+    // Trace View's rows for turns with no message of the person's (a usage-limit switch, a Continue) number its cards and
+    // join its related turns; the rail marks messages only.
+    items = lastRows.filter(row => !row.turnOnly).map((row, index) => {
       const { words, reply } = plainOfRow(row);
       // A file as the chat's folder sees it, once (a turn's steps may name one file both ways).
       const files = [...new Set((row.files || []).map(path => view.shortPath(path) || path))];
@@ -4215,6 +4241,21 @@ export function mount(poly) {
           },
           onOpenBrief: turnId => brief?.showTurn(turnId),
           onRevealMessage: (seq, text) => { if (poly.state.chatId) revealMessage(poly.state.chatId, seq, text); },
+          // A related turn's card, its page read first where it is not in the window (as the rail's `reveal` does).
+          onRevealTurn: async turnId => {
+            const chatId = view.chat()?.id;
+            if (!chatId || poly.state.chatId !== chatId) return null;
+            stick.letGo();
+            stopSettling();
+            const shown = traceCardInHost(turnId);
+            if (shown) return shown;
+            const row = messageRail.rowsData().find(item => item.turn === turnId);
+            if (!row) return null;
+            const entry = await revealAt(chatId, row.message && !row.turnOnly ? { id: row.message, seq: row.seq } : { seq: row.seq });
+            if (poly.state.chatId !== chatId || !entry || !traceView?.isShown()) return null;
+            traceView.ensureTurnVisible(entry.id);
+            return traceCardInHost(turnId);
+          },
           onCardsDrawn: () => find.refresh(),
           onPage: older => { stopSettling(); goingUp = older; return movePage(older); },
           hasEarlier: () => winStart > 0 || hasEarlierServer(),
@@ -5193,6 +5234,9 @@ export function mount(poly) {
     return true;
   }
   view.revealMessage = revealMessage;
+  // ⌘K's "Selected text": this chat's Trace View's actions for a selection in one of its cards (`trace.js` `selectionActions`).
+  view.traceSelection = () => (traceView?.isShown() ? traceView.selectionActions() : null);
+  view.providerWords = providerWords;
   page.conversation ||= { reveal: (chatId, seq, text = '') => [...chatViews].find(item => item.alive() && item.poly.state.chatId === chatId)?.revealMessage(chatId, seq, text) ?? false };
   // Persist scroll position (`placeAsLeft`: "end" or top message + offset + wrapped line anchor) shortly after scrolling
   // stops or on chat switch (`route`). Never sample during `route` itself (re-parenting resets `scrollTop` to 0) or
@@ -5390,8 +5434,10 @@ export function mount(poly) {
       return true;
     },
   });
-  poly.commands.register('chat.find-next', { title: 'Find Next', key: '⌘G', run: () => (find.isOpen() ? find.step(1) : false) });
-  poly.commands.register('chat.find-prev', { title: 'Find Previous', key: '⇧⌘G', run: () => (find.isOpen() ? find.step(-1) : false) });
+  // With find closed, the same keys step Trace View's related turns while they are locked (its bar's up and down).
+  const stepsRelated = () => Boolean(!find.isOpen() && causalFocus?.locked && traceView?.isShown() && poly.tabs.isShown('chat'));
+  poly.commands.register('chat.find-next', { title: 'Find Next', key: '⌘G', run: () => (find.isOpen() ? find.step(1) : stepsRelated() ? (traceView.stepRelated(1), true) : false) });
+  poly.commands.register('chat.find-prev', { title: 'Find Previous', key: '⇧⌘G', run: () => (find.isOpen() ? find.step(-1) : stepsRelated() ? (traceView.stepRelated(-1), true) : false) });
   poly.commands.register('chat.stop', { title: 'Stop', key: '⌘.', run: () => (view.chat()?.status === 'running' || composer.canCancelSend?.() ? composer.stop() : false) });
   function lastCodeInTokens(tokens) {
     let last = null;

@@ -32,15 +32,20 @@
 .message-rail.is-trace .message-rail-jump[data-pinned="true"]::after {
   content: ''; position: absolute; left: 0; width: 3px; height: 3px; border-radius: 9999px; background: var(--accent);
 }
+/* A related turn's tick in its role's colour, the card word's (`trace.js` `RELATED_WORDS`): read, edited (the Edit step's
+   own colour), quoted by a sent note, failed, retried. While something is followed these win over Trace's switched and
+   failed ticks above (same weight, later), so a switched turn that only read the file shows Read. */
 .message-rail-jump[data-causal="dim"] { opacity: .28; }
-.message-rail-jump[data-causal="read"] { color: var(--step-read); }
-.message-rail-jump[data-causal="read"]::before { width: 10px; background: var(--step-read); }
-.message-rail-jump[data-causal="write"] { color: var(--accent); }
-.message-rail-jump[data-causal="write"]::before { width: 12px; height: 3px; background: var(--accent); }
-.message-rail-jump[data-causal="error"] { color: var(--danger); }
-.message-rail-jump[data-causal="error"]::before { width: 12px; height: 3px; background: var(--danger); }
-.message-rail-jump[data-causal="match"] { color: var(--accent); }
-.message-rail-jump[data-causal="match"]::before { width: 11px; height: 3px; background: var(--accent); }
+.message-rail .message-rail-jump[data-causal="read"] { color: var(--step-read); }
+.message-rail.is-trace .message-rail-jump[data-causal="read"]::before, .message-rail-jump[data-causal="read"]::before { width: 10px; height: 2px; background: var(--step-read); }
+.message-rail .message-rail-jump[data-causal="write"] { color: var(--step-edit); }
+.message-rail.is-trace .message-rail-jump[data-causal="write"]::before, .message-rail-jump[data-causal="write"]::before { width: 12px; height: 3px; background: var(--step-edit); }
+.message-rail .message-rail-jump[data-causal="error"] { color: var(--danger); }
+.message-rail.is-trace .message-rail-jump[data-causal="error"]::before, .message-rail-jump[data-causal="error"]::before { width: 12px; height: 3px; background: var(--danger); }
+.message-rail .message-rail-jump[data-causal="retry"] { color: var(--warn); }
+.message-rail.is-trace .message-rail-jump[data-causal="retry"]::before, .message-rail-jump[data-causal="retry"]::before { width: 12px; height: 3px; background: var(--warn); }
+.message-rail .message-rail-jump[data-causal="match"] { color: var(--accent); }
+.message-rail.is-trace .message-rail-jump[data-causal="match"]::before, .message-rail-jump[data-causal="match"]::before { width: 11px; height: 3px; background: var(--accent); }
 .rail-card-trace { margin: var(--space-1) 0 0; color: var(--fg-muted); font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
 /* Jump-rail hover preview card (`createRail`, `railHover`): 320 px raised surface matching menu border and shadow,
    13 px on 20 px lines throughout. Shows the user message in strong medium text (up to two lines), the reply underneath
@@ -383,6 +388,8 @@
   & .switch-words { display: inline-flex; align-items: center; gap: 8px; flex: 0 1 auto; min-width: 0; height: 28px; padding: 0 12px; border-radius: 9999px; background: var(--chip-bg); }
   & .switch-words > :first-child { flex: none; }
   & .switch-words > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* What pins a switch's note, or a new session's, carried (`switchNode`, `drawTurn`). */
+  & :is(.switch-line, .note) .switch-pins { color: var(--fg-muted); white-space: nowrap; }
   & .switch-line:hover .switch-words { background-image: linear-gradient(var(--hover), var(--hover)); }
   /* Provider key-fallback notice styled as a static non-interactive chip between horizontal rules. */
   & .key-line { display: flex; align-items: center; gap: 12px; width: 100%; height: 28px; font-size: var(--text-sm); color: var(--fg); }
@@ -595,6 +602,7 @@
   & :is(.picker-trigger, .composer-chip) .icon { width: 14px; height: 14px; }
   & .picker-agent { color: var(--fg); font-weight: 500; }
   & .picker-model { color: var(--fg); }
+  & .picker-compare { font-weight: 500; }
   /* A press on the model control, a chip, Send/Stop or the usage ring lands on the button itself, never on its logo,
      icon or words: the composer draws those afresh as reads answer (a chat's branches, models or usage; `model-picker.js`
      `update`, `composer.js` `drawAction`), and a click whose press began on a node since taken out of the page never
@@ -760,6 +768,11 @@
   & .picker-head { display: flex; align-items: center; gap: 4px; }
   & .picker-head > .picker-search { flex: 1 1 auto; }
   & .picker-refresh { flex: none; width: 28px; height: 28px; color: var(--fg-muted); }
+  /* Compare's switch under the search (`model-picker.js` `compareBar`): its name, "2 of 3", the switch; a hairline under. */
+  & .picker-switch { display: flex; align-items: center; gap: 8px; min-height: 32px; margin-top: 4px; padding: 0 8px; border-bottom: 1px solid var(--border); color: var(--fg); font-size: var(--text-sm); cursor: default; }
+  & .picker-switch[hidden] { display: none; }
+  & .picker-switch-name { flex: 1 1 auto; min-width: 0; }
+  & .picker-switch-tag { color: var(--fg-muted); white-space: nowrap; }
   /* Inside an agent's list (OpenCode's dialog): "Recent" and each provider's name, its plan marked; a gateway's makers
      folded, each a row with its count that opens in place. */
   & .picker-group { display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 8px; color: var(--fg-muted); font-size: var(--text-sm); font-weight: 500; }

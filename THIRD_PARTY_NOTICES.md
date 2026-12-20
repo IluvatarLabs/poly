@@ -788,7 +788,7 @@ POSSIBILITY OF SUCH DAMAGE.
 
 ## The packages of `package.json`
 
-Installed by `npm ci` into `node_modules/`, each with its own licence there: `@anthropic-ai/claude-agent-sdk` 0.3.318,
+Installed by `npm ci` into `node_modules/`, each with its own licence there: `@anthropic-ai/claude-agent-sdk` 0.3.353,
 under Anthropic's terms ("© Anthropic PBC. All rights reserved. Use is subject to the Legal Agreements outlined here:
 https://code.claude.com/docs/en/legal-and-compliance.", its `LICENSE.md`); `node-pty` 1.1.0, MIT, Copyright (c)
 2012-2015, Christopher Jeffrey, Copyright (c) 2016, Daniel Imms, and Copyright (c) 2018 - present Microsoft Corporation;

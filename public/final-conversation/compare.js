@@ -506,6 +506,75 @@ async function resolveCompare(group, winnerId, { disposition = 'archive', connec
 
 // ---- Compare Setup Dialog -------------------------------------------------------------------------------------------
 
+// The chat's own pick the first row starts from: the chat's selection; a new chat's (no id), the pick in its box
+// (`boxSelection`, the model menu's).
+const ownSelectionOf = (sourceChatId, boxSelection = null) => liveChatFor(sourceChatId)?.selection || (sourceChatId ? null : boxSelection) || null;
+
+// The first row: the chat's own pick (`activeSel`) with its effort, speed, permissions and Plan; else New chats start
+// with's for that agent.
+function ownSlotFor(project, activeSel, firstAgent) {
+  const host = settingsForHost(project?.connection || null);
+  const firstGeneric = isGenericAcp(firstAgent, project);
+  // An ACP agent's picks come as its model and effort do: the chat's, else its Settings defaults.
+  const ownOptions = activeSel?.options && Object.keys(activeSel.options).length && firstGeneric ? activeSel.options : null;
+  return withOptions({
+    agent: firstAgent,
+    model: activeSel?.model ?? (host?.start?.agent === firstAgent ? host.start.model : null) ?? null,
+    effort: activeSel?.effort ?? (host?.start?.agent === firstAgent ? host.start.effort : null) ?? null,
+    speed: activeSel?.speed ?? null,
+    ...(firstGeneric
+      ? (activeSel?.approval === 'full' ? { approval: 'full' } : {})
+      : { approval: activeSel?.approval || 'cli', ...(activeSel?.plan ? { plan: true } : {}) }),
+  }, ownOptions || defaultOptionsFor(firstAgent, project));
+}
+
+// Every other row: the agent's Settings default model and effort (Settings › Agents), its CLI's own permissions, an ACP
+// agent's Settings picks.
+function defaultSlotFor(project, agent) {
+  const def = settingsForHost(project?.connection || null)?.agentDefaults?.[agent];
+  return withOptions({
+    agent,
+    model: def?.model ?? null,
+    effort: def?.effort ?? null,
+    speed: null,
+    ...(isGenericAcp(agent, project) ? {} : { approval: 'cli' }),
+  }, defaultOptionsFor(agent, project));
+}
+
+// A row given another model of its agent, as a row's model menu does (`model-picker.js` `createModelControl`): the effort
+// kept where that model offers it (an ACP agent's, in `options` under its effort's id), else its default.
+function slotWithModel(slot, model, picker) {
+  const next = { ...slot, model: model || null };
+  const allowed = picker?.supportedEfforts?.(next.agent, next.model);
+  if (next.effort && Array.isArray(allowed) && !allowed.includes(next.effort)) next.effort = null;
+  const key = picker?.effortKey?.(next.agent, next.model) || null;
+  if (key && next.options?.[key] && Array.isArray(allowed) && !allowed.includes(next.options[key])) {
+    const options = { ...next.options };
+    delete options[key];
+    next.options = Object.keys(options).length ? options : undefined;
+  }
+  if (!next.options) delete next.options;
+  return next;
+}
+
+// The rows for the model menu's ticks (`model-picker.js` `comparePicks`, each `{ agent, model, own }`, `model` '' for an
+// agent's Default row), filled as the dialog fills its own: the tick that is the box's own pick (else the first of the
+// box's agent) is the first row, the chat's own; every other tick its agent's default row, given the ticked model.
+function slotsFromPicks(project, picks, activeSel, picker) {
+  const ownAgent = activeSel?.agent || null;
+  let first = picks.findIndex(pick => pick.own && pick.agent === ownAgent);
+  if (first < 0) first = picks.findIndex(pick => pick.agent === ownAgent);
+  const ordered = first < 0 ? picks : [picks[first], ...picks.filter((_, at) => at !== first)];
+  return ordered.map((pick, at) => {
+    if (at === 0 && first >= 0) {
+      const own = ownSlotFor(project, activeSel, ownAgent);
+      return pick.own ? own : slotWithModel(own, pick.model, picker);
+    }
+    const slot = defaultSlotFor(project, pick.agent);
+    return pick.model ? slotWithModel(slot, pick.model, picker) : slot;
+  });
+}
+
 // The first slot is the chat's own pick; a new chat's (no id) is the pick in its box (`boxSelection`, the model menu's).
 function defaultTargetsFor(project, sourceChatId, boxSelection = null) {
   const host = settingsForHost(project?.connection || null);
@@ -516,31 +585,158 @@ function defaultTargetsFor(project, sourceChatId, boxSelection = null) {
   const sorted = [...installed].sort((a, b) => rank(a.id) - rank(b.id));
   const fallback = sorted.length ? sorted.map(item => item.id) : ['claude', 'codex'];
 
-  const activeSel = liveChatFor(sourceChatId)?.selection || (sourceChatId ? null : boxSelection) || null;
+  const activeSel = ownSelectionOf(sourceChatId, boxSelection);
   const firstAgent = activeSel?.agent || host?.start?.agent || fallback[0] || 'claude';
-  const firstGeneric = isGenericAcp(firstAgent, project);
-  // An ACP agent's picks come as its model and effort do: the chat's, else its Settings defaults.
-  const ownOptions = activeSel?.options && Object.keys(activeSel.options).length && firstGeneric ? activeSel.options : null;
-  const first = withOptions({
-    agent: firstAgent,
-    model: activeSel?.model ?? (host?.start?.agent === firstAgent ? host.start.model : null) ?? null,
-    effort: activeSel?.effort ?? (host?.start?.agent === firstAgent ? host.start.effort : null) ?? null,
-    speed: activeSel?.speed ?? null,
-    ...(firstGeneric
-      ? (activeSel?.approval === 'full' ? { approval: 'full' } : {})
-      : { approval: activeSel?.approval || 'cli', ...(activeSel?.plan ? { plan: true } : {}) }),
-  }, ownOptions || defaultOptionsFor(firstAgent, project));
-  const secondAgent = fallback.find(id => id !== firstAgent) || firstAgent;
-  const secondGeneric = isGenericAcp(secondAgent, project);
-  const secondDef = host?.agentDefaults?.[secondAgent];
-  const second = withOptions({
-    agent: secondAgent,
-    model: secondDef?.model ?? null,
-    effort: secondDef?.effort ?? null,
-    speed: null,
-    ...(secondGeneric ? {} : { approval: 'cli' }),
-  }, defaultOptionsFor(secondAgent, project));
-  return { targets: [first, second], orderedAgents: fallback, agentDefaults: host?.agentDefaults || {} };
+  const first = ownSlotFor(project, activeSel, firstAgent);
+  const second = defaultSlotFor(project, fallback.find(id => id !== firstAgent) || firstAgent);
+  return { targets: [first, second], orderedAgents: fallback };
+}
+
+// What a comparison starts from, read before the dialog opens and before the model menu's Send: whether worktrees can be
+// made, and the chat's completed replies, the latest (or `turn`'s) the one forked from.
+async function readStart(project, sourceChatId, turn = null) {
+  const [worktreeStart, branchPoints] = await Promise.all([
+    project.standalone
+      ? Promise.resolve({ available: false, repository: null })
+      : page.get(`/api/projects/${enc(project.id)}/worktree`).catch(() => ({ available: false, repository: null })),
+    sourceChatId
+      ? page.post(`/api/chats/${enc(sourceChatId)}/branch-points`, {}).catch(() => [])
+      : Promise.resolve([]),
+  ]);
+  const worktreeAvailable = Boolean(!project.standalone && worktreeStart?.available);
+  const hasHistory = Array.isArray(branchPoints) && branchPoints.length > 0;
+  const latestPoint = hasHistory ? branchPoints[branchPoints.length - 1] : null;
+  const pickedPoint = turn && hasHistory ? branchPoints.find(p => p.turn === turn) || latestPoint : latestPoint;
+  return { worktreeAvailable, hasHistory, pickedPoint };
+}
+
+// Shared folder runs each agent read-only, which Poly keeps only where the agent has a read-only mode: Claude Code's
+// and Codex's own, Antigravity's plan mode (`src/acp.ts` `antigravityModeFor`), another ACP agent's `AgentInfo.modes.read`.
+const readsOnly = (id, project) => id === 'claude' || id === 'codex' || id === 'antigravity'
+  || Boolean(agentsForProject(project).find(item => item.id === id)?.modes?.read);
+// The agents of `rows` with no read-only mode, in words ("Kilo has no read-only mode"); '' for none.
+function unsharedOf(rows, project) {
+  const lacking = [...new Set(rows.map(row => row.agent).filter(id => !readsOnly(id, project)))];
+  return lacking.length ? `${listed(lacking.map(id => agentNameOf(id, project)))} ${lacking.length === 1 ? 'has' : 'have'} no read-only mode` : '';
+}
+
+// Images in the prompt for an agent of `rows` that takes none: the words that say so; '' for none.
+function imagelessWarningOf(rows, attachments, project) {
+  if (!attachments.some(item => typeof item.text !== 'string')) return '';
+  const bad = [];
+  rows.forEach((row, idx) => {
+    const name = imagelessName(row.agent, project);
+    if (name) bad.push({ name, index: idx + 1 });
+  });
+  if (!bad.length) return '';
+  if (bad.length === 1) {
+    return `${bad[0].name} doesn’t accept images — remove the image or swap agent ${bad[0].index} before comparing.`;
+  }
+  const unique = [...new Set(bad.map(item => item.name))];
+  return `${listed(unique)} ${unique.length === 1 ? 'doesn’t' : 'don’t'} accept images — remove the image or swap those agents before comparing.`;
+}
+
+// The rows as `/api/compare` takes them.
+function targetsOf(rows, { project, isolationMode, contextMode, sourceChatId, sourceAgent, sourceOptions }) {
+  const rowLabels = labelsForTargets(rows, project);
+  return rows.map((row, idx) => {
+    const genericAcp = isGenericAcp(row.agent, project);
+    let targetOptions = null;
+    if (genericAcp) {
+      const nextOpts = { ...(row.options || {}) };
+      if (isolationMode === 'shared') {
+        delete nextOpts.mode;
+        delete nextOpts.modes;
+      }
+      if (contextMode === 'fork' && sourceChatId && row.agent === sourceAgent && sourceOptions) {
+        for (const key of Object.keys(sourceOptions)) {
+          if (!(key in nextOpts)) nextOpts[key] = null;
+        }
+      }
+      if (Object.keys(nextOpts).length) targetOptions = nextOpts;
+    }
+    const modeFields = isolationMode === 'shared'
+      ? { plan: false }
+      : {
+        approval: row.approval || 'cli',
+        plan: Boolean(row.plan),
+      };
+    return {
+      agent: row.agent,
+      model: row.model ?? null,
+      effort: row.effort ?? null,
+      ...(row.speed ? { speed: row.speed } : {}),
+      access: isolationMode === 'shared' ? 'read' : 'edit',
+      label: rowLabels[idx],
+      // An ACP agent's picks by selector id: its effort, its mode and its other choices.
+      ...(targetOptions ? { options: targetOptions } : {}),
+      ...modeFields,
+    };
+  });
+}
+
+// The one send of a comparison, the dialog's and the model menu's: the chats made and their first messages sent
+// (`POST /api/compare`), the box's draft cleared where unchanged and its menu's ticks ended (`pickKey`), the chats
+// opened side by side, and any chat whose message did not go named.
+async function createComparison({ project, sourceChatId, pickedPoint, contextMode, isolationMode, targets, prompt, images, carry, draftSnapshot, sourceComposer, pickKey }) {
+  const connection = project.connection || null;
+  const query = connection ? `?connection=${enc(connection)}` : '';
+  const created = await page.post(`/api/compare${query}`, {
+    projectId: project.id,
+    ...(contextMode === 'fork' && sourceChatId ? { sourceChatId, ...(pickedPoint?.turn ? { turn: pickedPoint.turn } : {}) } : {}),
+    targets,
+    mode: isolationMode,
+    ...(prompt ? { prompt } : {}),
+    ...(images.length ? { images } : {}),
+    ...(isolationMode === 'worktree' && contextMode === 'fresh' && carry ? { carry: true } : {}),
+  });
+  if (draftSnapshot) sourceComposer?.clearDraftIfMatches?.(draftSnapshot);
+  // The draft went to the comparison: the box starts on its own pick again, as VS Code's after Run N Attempts.
+  if (pickKey) sourceComposer?.picker?.endCompare?.(pickKey);
+  await openCompareLayout(created.chats.map(c => c.id), { group: created.group, connection });
+  const failed = Object.entries(created.sends || {}).filter(([, info]) => !info?.ok);
+  if (failed.length) {
+    const names = failed.map(([id, info]) => {
+      const c = created.chats.find(item => item.id === id);
+      return `${c?.compare?.label || c?.title || 'Agent'}: ${info.error || 'failed to send'}`;
+    }).join('; ');
+    page.ui.toast(`Compare started with warnings: ${names}`, { error: true });
+  }
+  return created;
+}
+
+// Send from a chat box whose model menu compares (`composer.js` `sendCompare`): the comparison the dialog would start
+// with these agents and its defaults (fork this chat where it has replies, else fresh; isolated worktrees where they can
+// be made, else the shared folder read-only), its prompt the box's draft. Throws, leaving the draft and ticks, where the
+// dialog would refuse.
+export async function startCompare({ chatId = null, project: givenProject = null, selection = null, picks = [], pickKey: givenPickKey = null, draft = null, box = null } = {}) {
+  const sourceChatId = typeof chatId === 'string' ? chatId : null;
+  const project = givenProject || projectForChat(sourceChatId);
+  if (!project) throw new Error('Open a project to compare agents.');
+  if (isHostDisconnected(project)) throw new Error(`${hostNameOf(project)} is disconnected.`);
+  if (!Array.isArray(picks) || picks.length < 2 || picks.length > 3) throw new Error('Choose 2 or 3 agents to compare.');
+  const sourceComposer = box || composerForChat(sourceChatId);
+  const pickKey = givenPickKey || sourceComposer?.picker?.compareKey?.() || null;
+  const draftSnapshot = draft || (typeof sourceComposer?.exportDraft === 'function' ? sourceComposer.exportDraft() : null);
+  const attachments = draftSnapshot ? draftSnapshot.attachments.map(item => ({ ...item })) : [];
+  const sourceSel = liveChatFor(sourceChatId)?.selection || (sourceChatId ? selection : null) || null;
+  const sourceAgent = sourceSel?.agent || null;
+  const sourceOptions = sourceSel?.options && Object.keys(sourceSel.options).length && isGenericAcp(sourceAgent, project) ? { ...sourceSel.options } : null;
+  const { worktreeAvailable, hasHistory, pickedPoint } = await readStart(project, sourceChatId);
+  const contextMode = hasHistory ? 'fork' : 'fresh';
+  const isolationMode = worktreeAvailable ? 'worktree' : 'shared';
+  const ownSel = liveChatFor(sourceChatId)?.selection || selection || null;
+  const rows = slotsFromPicks(project, picks, ownSel, sourceComposer?.picker);
+  const prompt = [draftSnapshot?.text || '', ...attachments.filter(item => typeof item.text === 'string').map(item => item.text)]
+    .filter(Boolean).join('\n').trim();
+  const images = await toCompareImages(attachments);
+  if (!prompt && !images.length) throw new Error('Enter a prompt or attach an image to send to each agent.');
+  const imagelessWarn = imagelessWarningOf(rows, attachments, project);
+  if (imagelessWarn) throw new Error(imagelessWarn);
+  const reason = isolationMode === 'shared' ? unsharedOf(rows, project) : '';
+  if (reason) throw new Error(`${reason}, so this folder can't be shared read-only. Choose another agent.`);
+  const targets = targetsOf(rows, { project, isolationMode, contextMode, sourceChatId, sourceAgent, sourceOptions });
+  return createComparison({ project, sourceChatId, pickedPoint, contextMode, isolationMode, targets, prompt, images, carry: false, draftSnapshot, sourceComposer, pickKey });
 }
 
 export async function openCompareDialog(options = {}) {
@@ -549,7 +745,7 @@ export async function openCompareDialog(options = {}) {
   // A caller's own chat, or `chatId: null` for its new chat (the chat box's model menu, with the box's pick as
   // `selection`); without one, the chat in front.
   const sourceChatId = typeof opts.chatId === 'string' ? opts.chatId : Object.hasOwn(opts, 'chatId') ? null : activeChatId();
-  const project = projectForChat(sourceChatId);
+  const project = opts.project || projectForChat(sourceChatId);
   if (!project) {
     page.ui.toast('Open a project to compare agents.');
     return false;
@@ -561,9 +757,13 @@ export async function openCompareDialog(options = {}) {
   }
 
   // Export draft text + cloned attachments from the owning pane's composer (never DOM-order querySelector, never mutating live attachments).
-  const sourceComposer = composerForChat(sourceChatId);
+  const sourceComposer = opts.box || composerForChat(sourceChatId);
+  // Its model menu's ticks, where it compares (`model-picker.js` `comparePicks`): the dialog's rows; they end when the
+  // dialog starts the comparison, as the menu's Send ends them.
+  const boxPicks = Array.isArray(opts.picks) && opts.picks.length >= 2 ? opts.picks : sourceComposer?.picker?.comparePicks?.() || null;
+  const pickKey = boxPicks ? opts.pickKey || sourceComposer?.picker?.compareKey?.() || null : null;
   const explicitPrompt = typeof opts.prompt === 'string' && opts.prompt.trim() ? opts.prompt.trim() : '';
-  const draftSnapshot = !explicitPrompt && typeof sourceComposer?.exportDraft === 'function' ? sourceComposer.exportDraft() : null;
+  const draftSnapshot = !explicitPrompt ? (opts.draft ?? (typeof sourceComposer?.exportDraft === 'function' ? sourceComposer.exportDraft() : null)) : null;
   const initialPrompt = explicitPrompt || draftSnapshot?.text || '';
   const dialogAttachments = draftSnapshot ? draftSnapshot.attachments.map(item => ({ ...item })) : [];
 
@@ -578,24 +778,13 @@ export async function openCompareDialog(options = {}) {
 
   openingDialog = true;
   try {
-    const [worktreeStart, branchPoints] = await Promise.all([
-      project.standalone
-        ? Promise.resolve({ available: false, repository: null })
-        : page.get(`/api/projects/${enc(project.id)}/worktree`).catch(() => ({ available: false, repository: null })),
-      sourceChatId
-        ? page.post(`/api/chats/${enc(sourceChatId)}/branch-points`, {}).catch(() => [])
-        : Promise.resolve([]),
-    ]);
-
-    const worktreeAvailable = Boolean(!project.standalone && worktreeStart?.available);
-    const hasHistory = Array.isArray(branchPoints) && branchPoints.length > 0;
-    const latestPoint = hasHistory ? branchPoints[branchPoints.length - 1] : null;
-    const pickedPoint = opts.turn && hasHistory ? branchPoints.find(p => p.turn === opts.turn) || latestPoint : latestPoint;
+    const { worktreeAvailable, hasHistory, pickedPoint } = await readStart(project, sourceChatId, opts.turn || null);
 
     // A new chat's first agent is the one picked in its box: the caller's (`selection`), else the box in focus (⌥⌘C,
     // the header button), as the model menu's Compare names it.
     const boxSelection = sourceChatId ? null : opts.selection && typeof opts.selection === 'object' ? opts.selection : sourceComposer?.pick?.() || null;
-    const { targets: initialTargets, orderedAgents, agentDefaults } = defaultTargetsFor(project, sourceChatId, boxSelection);
+    const { targets: defaultTargets, orderedAgents } = defaultTargetsFor(project, sourceChatId, boxSelection);
+    const initialTargets = boxPicks ? slotsFromPicks(project, boxPicks, ownSelectionOf(sourceChatId, boxSelection), sourceComposer?.picker) : defaultTargets;
     const slots = initialTargets.map(target => ({ value: { ...target }, control: null }));
 
     let contextMode = hasHistory ? 'fork' : 'fresh';
@@ -614,20 +803,7 @@ export async function openCompareDialog(options = {}) {
       }
     }
 
-    function imagelessDialogWarning() {
-      if (!dialogAttachments.some(item => typeof item.text !== 'string')) return '';
-      const bad = [];
-      slots.forEach((slot, idx) => {
-        const name = imagelessName(slot.value.agent, project);
-        if (name) bad.push({ name, index: idx + 1 });
-      });
-      if (!bad.length) return '';
-      if (bad.length === 1) {
-        return `${bad[0].name} doesn’t accept images — remove the image or swap agent ${bad[0].index} before comparing.`;
-      }
-      const unique = [...new Set(bad.map(item => item.name))];
-      return `${listed(unique)} ${unique.length === 1 ? 'doesn’t' : 'don’t'} accept images — remove the image or swap those agents before comparing.`;
-    }
+    const imagelessDialogWarning = () => imagelessWarningOf(slots.map(slot => slot.value), dialogAttachments, project);
 
     function syncPromptHint() {
       const counts = new Map();
@@ -727,18 +903,7 @@ export async function openCompareDialog(options = {}) {
       if (slots.length >= 3) return;
       const used = new Set(slots.map(s => s.value.agent));
       const nextAgent = orderedAgents.find(id => !used.has(id)) || orderedAgents[0] || 'claude';
-      const def = agentDefaults?.[nextAgent];
-      const generic = isGenericAcp(nextAgent, project);
-      slots.push({
-        value: withOptions({
-          agent: nextAgent,
-          model: def?.model ?? null,
-          effort: def?.effort ?? null,
-          speed: null,
-          ...(generic ? {} : { approval: 'cli' }),
-        }, defaultOptionsFor(nextAgent, project)),
-        control: null,
-      });
+      slots.push({ value: defaultSlotFor(project, nextAgent), control: null });
       renderSlots();
     }
 
@@ -825,16 +990,9 @@ export async function openCompareDialog(options = {}) {
       modeRadios.push({ value, card, radio, words, desc, tooltip });
       return card;
     };
-    // Shared folder runs each agent read-only, which Poly keeps only where the agent has a read-only mode: Claude Code's
-    // and Codex's own, Antigravity's plan mode (`src/acp.ts` `antigravityModeFor`), another ACP agent's `AgentInfo.modes.read`.
-    // With an agent chosen that has none, the choice is off and names it, so that Shared never promises what an agent would
-    // not keep; an isolated worktree, where there is one, is chosen instead.
-    const readsOnly = id => id === 'claude' || id === 'codex' || id === 'antigravity'
-      || Boolean(agentsForProject(project).find(item => item.id === id)?.modes?.read);
-    const unshared = () => {
-      const lacking = [...new Set(slots.map(slot => slot.value.agent).filter(id => !readsOnly(id)))];
-      return lacking.length ? `${listed(lacking.map(id => agentNameOf(id, project)))} ${lacking.length === 1 ? 'has' : 'have'} no read-only mode` : '';
-    };
+    // With an agent chosen that has no read-only mode (`readsOnly`), Shared is off and names it, so that Shared never
+    // promises what an agent would not keep; an isolated worktree, where there is one, is chosen instead.
+    const unshared = () => unsharedOf(slots.map(slot => slot.value), project);
     function syncShared() {
       const shared = modeRadios.find(item => item.value === 'shared');
       if (!shared) return;
@@ -1116,61 +1274,8 @@ export async function openCompareDialog(options = {}) {
         // No worktree to be had, and an agent chosen that cannot be kept read-only: said, and nothing is made.
         const reason = isolationMode === 'shared' ? unshared() : '';
         if (reason) throw new Error(`${reason}, so this folder can't be shared read-only. Choose another agent.`);
-        const slotLabels = labelsForTargets(slots.map(slot => slot.value), project);
-        const targets = slots.map((slot, idx) => {
-          const genericAcp = isGenericAcp(slot.value.agent, project);
-          let targetOptions = null;
-          if (genericAcp) {
-            const nextOpts = { ...(slot.value.options || {}) };
-            if (isolationMode === 'shared') {
-              delete nextOpts.mode;
-              delete nextOpts.modes;
-            }
-            if (contextMode === 'fork' && sourceChatId && slot.value.agent === sourceAgent && sourceOptions) {
-              for (const key of Object.keys(sourceOptions)) {
-                if (!(key in nextOpts)) nextOpts[key] = null;
-              }
-            }
-            if (Object.keys(nextOpts).length) targetOptions = nextOpts;
-          }
-          const modeFields = isolationMode === 'shared'
-            ? { plan: false }
-            : {
-              approval: slot.value.approval || 'cli',
-              plan: Boolean(slot.value.plan),
-            };
-          return {
-            agent: slot.value.agent,
-            model: slot.value.model ?? null,
-            effort: slot.value.effort ?? null,
-            ...(slot.value.speed ? { speed: slot.value.speed } : {}),
-            access: isolationMode === 'shared' ? 'read' : 'edit',
-            label: slotLabels[idx],
-            // An ACP agent's picks by selector id: its effort, its mode and its other choices.
-            ...(targetOptions ? { options: targetOptions } : {}),
-            ...modeFields,
-          };
-        });
-        const query = connection ? `?connection=${enc(connection)}` : '';
-        const created = await page.post(`/api/compare${query}`, {
-          projectId: project.id,
-          ...(contextMode === 'fork' && sourceChatId ? { sourceChatId, ...(pickedPoint?.turn ? { turn: pickedPoint.turn } : {}) } : {}),
-          targets,
-          mode: isolationMode,
-          ...(prompt ? { prompt } : {}),
-          ...(images.length ? { images } : {}),
-          ...(isolationMode === 'worktree' && contextMode === 'fresh' && carryInput.checked ? { carry: true } : {}),
-        });
-        if (draftSnapshot) sourceComposer?.clearDraftIfMatches?.(draftSnapshot);
-        await openCompareLayout(created.chats.map(c => c.id), { group: created.group, connection });
-        const failed = Object.entries(created.sends || {}).filter(([, info]) => !info?.ok);
-        if (failed.length) {
-          const names = failed.map(([id, info]) => {
-            const c = created.chats.find(item => item.id === id);
-            return `${c?.compare?.label || c?.title || 'Agent'}: ${info.error || 'failed to send'}`;
-          }).join('; ');
-          page.ui.toast(`Compare started with warnings: ${names}`, { error: true });
-        }
+        const targets = targetsOf(slots.map(slot => slot.value), { project, isolationMode, contextMode, sourceChatId, sourceAgent, sourceOptions });
+        await createComparison({ project, sourceChatId, pickedPoint, contextMode, isolationMode, targets, prompt, images, carry: carryInput.checked, draftSnapshot, sourceComposer, pickKey });
         return true;
       },
     }).finally(() => { disposeControls(); });
@@ -1191,15 +1296,15 @@ function installGlobalEntries() {
     run: arg => openCompareDialog(typeof arg === 'object' && arg ? arg : {}),
   });
 
-  // Subtle Compare button in the top-right grid header controls (`.bar-end`), hidden when no project is open.
+  // First-class Compare button in the top tab bar (`.bar-end`), hidden when no project is open.
   const barEnd = document.querySelector('.bar-end');
   if (barEnd && !barEnd.querySelector('.bar-compare')) {
     const compareBtn = el('button', {
       type: 'button',
-      class: 'icon-btn bar-compare',
+      class: 'bar-compare',
       'aria-label': 'Compare agents',
       onclick: () => openCompareDialog().catch(shell.fail),
-    }, compareIcon());
+    }, compareIcon(), el('span', { class: 'bar-compare-label' }, 'Compare'));
     // Its tooltip names the key in force, as the menus do, again when a shortcut changes.
     const tip = () => { const key = page.commands.keyLabel('chat.compare'); compareBtn.title = key ? `Compare agents… (${key})` : 'Compare agents…'; };
     tip();

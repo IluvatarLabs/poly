@@ -5,6 +5,7 @@
 // turns and `.message-rail` ticks across the full session.
 
 import { effortWord } from '../model-picker.js';
+import { MAX_PINS, PIN, PIN_BYTES, pinWithToast, unpinWithUndo } from '../final-compose/pins.js';
 
 if (!document.getElementById('conversation-trace-style')) {
   const sheet = Object.assign(document.createElement('link'), {
@@ -153,6 +154,13 @@ const stepFileTouches = (view, step) => {
   return touches;
 };
 
+// A switch's one name, the badge's, the bar's and the divider's: "Continued with Codex".
+const switchWords = (view, agent) => `Continued with ${view.agentName(agent)}`;
+// The word each related card shows in its header after `#N`, by its role (`buildCausalIndex`); a sub-agent's or
+// reasoning's turn has its bar only, the bar above naming what it is.
+const RELATED_WORDS = { read: 'Read', write: 'Edited', both: 'Read and edited', note: 'In sent note', error: 'Failed', retry: 'Retried' };
+const turnsWord = n => `${n} ${n === 1 ? 'turn' : 'turns'}`;
+
 /**
  * Deterministic O(N) causal index over ALL loaded turns AND full-chat `ConversationNavigation` rows so hover/click
  * linking connects turns across the entire session (even turns outside the bounded DOM window or not yet paged in).
@@ -163,19 +171,23 @@ export function buildCausalIndex(view, entries, records, navRows) {
     if (rec.turn && Number.isSafeInteger(rec.seq)) seqToTurn.set(rec.seq, rec.turn);
   }
   const entities = new Map();
+  // Each related turn's role, as its card names it (`RELATED_WORDS`): a file read, edited, or both in one turn (counted
+  // once, as edited); a turn the sent note quoted; a failure; a retry; a sub-agent's or reasoning's turn. A switch's
+  // entity exists even with no turn (`turnId` null): a note that quoted no turn in this chat has its own bar state.
   const register = (kind, key, label, turnId, role, extra = {}) => {
-    if (!key || !turnId) return;
+    if (!key) return;
     const id = `${kind}:${key}`;
     let entry = entities.get(id);
     if (!entry) {
-      entry = { id, kind, key, label, turns: new Map(), stepIds: new Set(), ...(extra.rawPath ? { rawPath: extra.rawPath } : {}) };
+      entry = { id, kind, key, label, turns: new Map(), stepIds: new Set() };
       entities.set(id, entry);
     }
-    const prev = entry.turns.get(turnId);
-    // Write/error takes precedence over read/match for visual emphasis on the turn and rail.
-    if (!prev || role === 'error' || (role === 'write' && prev !== 'error')) entry.turns.set(turnId, role);
-    if (extra.rawPath && !entry.rawPath) entry.rawPath = extra.rawPath;
+    for (const field of ['rawPath', 'agent', 'subject', 'from', 'ranOn', 'command']) if (extra[field] && !entry[field]) entry[field] = extra[field];
     if (extra.stepIds) for (const sid of extra.stepIds) entry.stepIds.add(sid);
+    if (!turnId) return;
+    const prev = entry.turns.get(turnId);
+    const both = (prev === 'read' && role === 'write') || (prev === 'write' && role === 'read') || (prev === 'both' && (role === 'read' || role === 'write'));
+    entry.turns.set(turnId, !prev ? role : both ? 'both' : prev);
   };
 
   // Seed from server-side full-log navigation rows first so earlier unloaded turns participate.
@@ -191,12 +203,14 @@ export function buildCausalIndex(view, entries, records, navRows) {
     for (const err of row.errors || []) register('error', err, err, row.turn, 'error');
     for (const sub of row.subagents || []) register('agent', sub.id, sub.name || 'Sub-agent', row.turn, 'match');
     if (row.reasoningCount > 0) register('reasoning', 'all', 'Turns with reasoning', row.turn, 'match');
-    if (row.retries > 0) register('retry', 'all', 'Repeated calls', row.turn, 'error');
-    if (row.switched || row.briefTurns?.length) {
+    if (row.retries > 0) register('retry', 'all', 'Retries', row.turn, 'retry');
+    // A switch: the turns its sent note quoted, never the switch's own turn (neither marked nor dimmed, `applyCausal`).
+    if (row.switched) {
+      const extra = { agent: row.agent, subject: row.turn, from: row.switchedFrom };
+      register('switch', row.turn, switchWords(view, row.agent), null, null, extra);
       for (const srcTurn of row.briefTurns || []) {
-        if (srcTurn && srcTurn !== row.turn) register('switch', row.turn, 'Carried into switch brief', srcTurn, 'match');
+        if (srcTurn && srcTurn !== row.turn) register('switch', row.turn, switchWords(view, row.agent), srcTurn, 'note', extra);
       }
-      register('switch', row.turn, 'Switch brief handoff', row.turn, 'write');
     }
   }
 
@@ -241,7 +255,7 @@ export function buildCausalIndex(view, entries, records, navRows) {
       register('error', err, err, entry.id, 'error');
     }
     if (entry.switched) {
-      register('switch', entry.id, `Switch to ${view.agentName(entry.agent)}`, entry.id, 'write');
+      register('switch', entry.id, switchWords(view, entry.agent), null, null, { agent: entry.agent, subject: entry.id, from: entry.switched, ranOn: entry.ranOn });
     }
   }
 
@@ -252,13 +266,14 @@ export function buildCausalIndex(view, entries, records, navRows) {
     if (list.length < 2) continue;
     const { sig, step: sample } = list[0];
     const shown = view.stepView?.(sample);
-    const label = `${shown?.verb || sample.title}${shown?.detail ? ` ${String(shown.detail).slice(0, 50)}` : ''}`;
+    // The call itself, as its step row names it: the command, else the step's own detail.
+    const command = String(shown?.cmd || shown?.detail || sample.title || sample.kind).split('\n')[0].slice(0, 120);
     retryCounts.set(turnCallKey, list.length);
     for (const { turnId, step } of list) {
       retryStepIds.add(step.id);
-      register('retry', sig, `Retry: ${label}`, turnId, 'error', { stepIds: [step.id] });
+      register('retry', sig, command, turnId, 'retry', { stepIds: [step.id], command });
       // Every repeated call at once, for the header's retries count.
-      register('retry', 'all', 'Repeated calls', turnId, 'error', { stepIds: [step.id] });
+      register('retry', 'all', 'Retries', turnId, 'retry', { stepIds: [step.id] });
     }
   }
 
@@ -282,7 +297,7 @@ function syncPinHighlights() {
 }
 const pinBytes = text => new TextEncoder().encode(text).length;
 
-export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBrief, onRevealMessage, onCardsDrawn, onPage, hasEarlier, hasLater, menu, rangeOf }) {
+export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBrief, onRevealMessage, onRevealTurn, onCardsDrawn, onPage, hasEarlier, hasLater, menu, rangeOf }) {
   const { poly, make, button, svg } = view;
   const root = make('div', 'trace-root');
   root.setAttribute('aria-label', 'Trace View');
@@ -311,16 +326,21 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
   let lastNavRows = [];
   let lastNavRowsRef = null;
   let navRev = 0;
+  // Every turn's number (`#N`) and row, from the server's per-turn list: each turn but imports, a usage-limit switch or a
+  // Continue too (`turnOnly` rows, which the rail does not draw).
   const ordinal = new Map();
   const switches = new Map();
+  const navByTurn = new Map();
   function takeNavigation(rows) {
     if (rows !== lastNavRowsRef) {
       lastNavRowsRef = rows;
       navRev += 1;
       ordinal.clear();
       switches.clear();
+      navByTurn.clear();
       for (const row of rows) {
         if (!ordinal.has(row.turn)) ordinal.set(row.turn, ordinal.size + 1);
+        if (!navByTurn.has(row.turn)) navByTurn.set(row.turn, row);
         if (row.switchedFrom) switches.set(row.turn, row.switchedFrom);
       }
     }
@@ -364,13 +384,44 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
   barControls.append(filtersHost, exitBtn);
   barTop.append(barTitle, statsHost, barControls);
 
+  // The related turns' bar, a find bar's shape (⌘F's): what is followed, how many turns it relates, "i of N", up and down
+  // across the whole chat, its one action and Close. Its nodes are made once and updated in place (WebKit drops a click
+  // on a button replaced between its press and release, and a live turn redraws the view on every step).
   const focusBar = make('div', 'trace-focus-bar');
   focusBar.hidden = true;
-  const focusBadge = make('span', 'trace-focus-badge');
-  const focusLabel = make('span', 'trace-focus-label');
-  const focusCount = make('span', 'trace-focus-count');
-  const focusActions = make('div', 'trace-focus-actions');
-  focusBar.append(focusBadge, focusLabel, focusCount, focusActions);
+  focusBar.setAttribute('role', 'search');
+  focusBar.setAttribute('aria-label', 'Related turns');
+  const focusLead = make('span', 'related-lead');
+  const focusName = make('span', 'related-name');
+  const focusWhat = make('span', 'related-what');
+  const focusNote = make('span', 'related-note');
+  const showAll = button('link-btn related-note-action', 'Show all', () => setFilter('all'));
+  showAll.title = 'Show every turn, keeping these marked';
+  const focusFill = make('span', 'related-fill');
+  const focusControls = make('span', 'related-controls');
+  const focusCount = make('span', 'find-count');
+  const iconButton = (name, title, label, run) => {
+    const node = button('icon-btn', '', run);
+    node.append(svg(name));
+    node.title = title;
+    node.setAttribute('aria-label', label);
+    return node;
+  };
+  const stepUp = iconButton('chevron-up', 'Previous turn ⇧⌘G', 'Previous turn', () => stepRelated(-1));
+  const stepDown = iconButton('chevron-down', 'Next turn ⌘G', 'Next turn', () => stepRelated(1));
+  const openFile = button('btn btn-small', 'Open file', () => { if (currentFocus?.rawPath) view.openReference?.(currentFocus.rawPath); });
+  const openNote = button('btn btn-small', 'Open sent note', () => { if (currentFocus?.key) onOpenBrief?.(currentFocus.key); });
+  const closeFocus = iconButton('close', 'Close Esc', 'Close', () => onFocus?.(null));
+  focusControls.append(focusCount, stepUp, stepDown, openFile, openNote, closeFocus);
+  focusBar.append(focusLead, focusName, focusWhat, focusNote, showAll, focusFill, focusControls);
+  // Return and ⇧Return step, as in the find bar, except on the bar's own action buttons.
+  focusBar.addEventListener('keydown', event => {
+    if (event.key !== 'Enter' || event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return;
+    if (event.target instanceof Element && event.target.closest('.btn, .link-btn')) return;
+    if (event.target === closeFocus || (event.target === stepUp && !event.shiftKey)) return;
+    event.preventDefault();
+    stepRelated(event.shiftKey ? -1 : 1);
+  });
   bar.append(barTop, focusBar);
 
   const cardsHost = make('div', 'trace-cards');
@@ -434,64 +485,228 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
 
   root.append(bar, cardsHost, livePanel);
 
-  // ---- Pinning, Trace View's alone: right-click on text selected in a card --------------------------------------------
-  async function pinSelection({ chatId, recordSeq, quote, role }) {
-    try {
-      await poly.post(view.chatPath(chatId, 'brief-pins'), { recordSeq, quote, role });
-      poly.ui.toast('Pinned to switch brief', { action: 'Open Brief', run: () => poly.brief.open() });
-      view.announce('Pinned to switch brief');
-    } catch (error) { view.fail(error); }
-  }
-  async function unpinSelection(chatId, pinId) {
-    try {
-      await poly.post(view.chatPath(chatId, 'brief-unpin'), { id: pinId });
-      poly.ui.toast('Unpinned from switch brief');
-      view.announce('Unpinned from switch brief');
-    } catch (error) { view.fail(error); }
-  }
-  // Copy, Pin to (or Unpin from) the switch brief, and on a reply the chat's own Add to chat and Ask in side chat.
-  root.addEventListener('contextmenu', event => {
-    if (event.defaultPrevented || !menu) return;
-    const targetEl = event.target instanceof Element ? event.target : null;
-    if (!targetEl) return;
+  // ---- Pinning, Trace View's alone: text selected in a card ----------------------------------------------------------
+  // One reading of a selection in a card, for the right-click menu, the floating bar and ⌘K alike: the words, the record
+  // they are in and whether they can be pinned, or why not, in the words every place uses (`PIN`).
+  function pinContext(targetEl, read) {
+    if (!(targetEl instanceof Element)) return null;
     const rawSeqBox = targetEl.closest('[data-seq]');
     const seqBox = rawSeqBox && root.contains(rawSeqBox) ? rawSeqBox : null;
     const rawReply = targetEl.closest('.message-reply');
     const reply = rawReply && root.contains(rawReply) ? rawReply : null;
-    if (!seqBox && !reply) return;
-    const replyText = reply ? menu.selection(event, reply) : '';
-    const seqText = seqBox ? (seqBox === reply ? replyText : menu.selection(event, seqBox)) : '';
+    if (!seqBox && !reply) return null;
+    const replyText = reply ? read(reply) : '';
+    const seqText = seqBox ? (seqBox === reply ? replyText : read(seqBox)) : '';
     const text = seqText || replyText;
-    if (!text.trim()) return;
+    if (!text.trim()) return null;
     const chat = view.chat();
+    const archived = Boolean(chat?.archived);
     const quote = seqText.trim();
-    const quoteBytes = quote ? pinBytes(quote) : 0;
+    const bytes = quote ? pinBytes(quote) : 0;
     const recordSeq = seqBox ? Number(seqBox.dataset.seq) : NaN;
-    const record = seqBox ? menu.record(recordSeq) : null;
+    const record = seqBox ? menu?.record(recordSeq) : null;
     const pinnable = (record?.type === 'message' && !record.displayOnly && (!record.autoReview || record.autoReview.approved))
       || (record?.type === 'step' && record.kind !== 'plan') || (record?.type === 'turn' && typeof record.words === 'string');
-    const canPin = Boolean(chat && !chat.archived && pinnable && quoteBytes > 0);
-    const hasReplyActions = Boolean(replyText.trim());
-    if (!canPin && !hasReplyActions) return;
-    event.preventDefault();
-    const items = [menu.copy(text)];
-    if (canPin) {
-      const role = record.type === 'step' ? 'step' : record.type === 'turn' || record.role === 'user' ? 'user' : 'assistant';
-      const existing = (chat.briefPins || []).find(pin => pin.recordSeq === recordSeq && pin.quote === quote);
-      items.push('-', existing
-        ? { label: 'Unpin from switch brief', run: () => unpinSelection(chat.id, existing.id) }
-        : { label: 'Pin to switch brief', disabled: quoteBytes > 2000, title: quoteBytes > 2000 ? 'Select up to 2 KB of text' : '', run: () => pinSelection({ chatId: chat.id, recordSeq, quote, role }) });
+    const pins = chat?.briefPins || [];
+    const canOfferPin = Boolean(chat && !archived && pinnable && bytes > 0);
+    const existing = canOfferPin ? pins.find(pin => !pin.parent && pin.recordSeq === recordSeq && pin.quote === quote) || null : null;
+    const reason = !canOfferPin || existing ? '' : bytes > PIN_BYTES ? PIN.over2k : pins.length >= MAX_PINS ? PIN.limit24 : '';
+    const role = record?.type === 'step' ? 'step' : record?.type === 'turn' || record?.role === 'user' ? 'user' : 'assistant';
+    // An archived chat's box is hidden and its side chats are refused (`engine.ts`): Copy only, as Orca hides Add to chat
+    // where the box cannot take text.
+    const hasReplyActions = !archived && Boolean(replyText.trim());
+    return { chatId: chat?.id, text, replyText, quote, recordSeq, role, canOfferPin, existing, reason, hasReplyActions, archived, box: seqBox || reply };
+  }
+  const pinRun = ctx => () => (ctx.existing
+    ? unpinWithUndo(view, ctx.chatId, ctx.existing)
+    : pinWithToast(view, ctx.chatId, { recordSeq: ctx.recordSeq, quote: ctx.quote, role: ctx.role }));
+  // The selection's actions, in the card menu's order: Add to chat and Ask in side chat on a reply (the chat's own), then
+  // Pin for agent switch (Unpin where exactly that excerpt is pinned); a pin that cannot be made says why.
+  function pinActions(ctx) {
+    const out = [];
+    if (ctx.hasReplyActions) {
+      out.push({ label: 'Add to chat', icon: 'chat', run: () => menu.addToChat(ctx.replyText) },
+        { label: 'Ask in side chat', icon: 'agent', run: () => menu.askInSide(ctx.replyText) });
     }
-    if (hasReplyActions) items.push('-', { label: 'Add to chat', run: () => menu.addToChat(replyText) }, { label: 'Ask in side chat', run: () => menu.askInSide(replyText) });
+    if (ctx.canOfferPin) {
+      out.push(ctx.existing ? { label: PIN.unpin, icon: 'pin', pin: true, run: pinRun(ctx) }
+        : ctx.reason ? { label: PIN.action, icon: 'pin', pin: true, disabled: true, reason: ctx.reason }
+          : { label: PIN.action, icon: 'pin', pin: true, run: pinRun(ctx) });
+    }
+    return out;
+  }
+  // The selection, where all of it lies inside `node`.
+  function selectionWithin(node) {
+    const selection = getSelection();
+    if (!selection?.rangeCount) return '';
+    for (let at = 0; at < selection.rangeCount; at += 1) {
+      const range = selection.getRangeAt(at);
+      if (range.collapsed) continue;
+      if (!node.contains(range.startContainer) || !node.contains(range.endContainer)) return '';
+    }
+    return selection.toString();
+  }
+  const selectionStart = () => {
+    const selection = getSelection();
+    if (!selection?.rangeCount || selection.isCollapsed) return null;
+    const start = selection.getRangeAt(0).startContainer;
+    return start.nodeType === Node.ELEMENT_NODE ? start : start.parentElement;
+  };
+  // Copy | Add to chat, Ask in side chat (0.3.9's items, where they were) | Pin for agent switch; archived: Copy only.
+  root.addEventListener('contextmenu', event => {
+    if (event.defaultPrevented || !menu) return;
+    const ctx = pinContext(event.target instanceof Element ? event.target : null, node => menu.selection(event, node));
+    if (!ctx) return;
+    event.preventDefault();
+    hideSelectionBar();
+    const items = [menu.copy(ctx.text)];
+    const actions = pinActions(ctx);
+    const reply = actions.filter(item => !item.pin);
+    const pin = actions.find(item => item.pin);
+    if (reply.length) items.push('-', ...reply.map(({ label, run }) => ({ label, run })));
+    if (pin) items.push('-', pin.disabled ? { label: pin.label, disabled: true, reason: pin.reason } : { label: pin.label, run: pin.run });
     poly.ui.menu(event, items);
   });
+
+  // The floating bar over a selection in a card: the card menu's actions as buttons (Claude Code's own convention), placed
+  // as Orca places its own — the start edge at the point the mouse let go, 6 px above that line, kept 8 px inside the
+  // pane. Hidden by a collapsed selection, Esc, a scroll, a press elsewhere, or leaving Trace View; Tab reaches it.
+  let selectionBar = null;
+  let selectionShown = null;
+  let focusingSelectionBar = false;
+  function hideSelectionBar() {
+    if (!selectionBar || selectionBar.hidden) return;
+    selectionBar.hidden = true;
+    selectionShown = null;
+  }
+  function showSelectionBar(ctx, at) {
+    const actions = pinActions(ctx);
+    if (!actions.length) { hideSelectionBar(); return; }
+    if (!selectionBar) {
+      selectionBar = make('div', 'selection-actions');
+      selectionBar.setAttribute('role', 'toolbar');
+      selectionBar.setAttribute('aria-label', 'Selected text');
+      selectionBar.hidden = true;
+      // A press on the bar keeps the selection it acts on.
+      selectionBar.addEventListener('mousedown', event => event.preventDefault());
+      selectionBar.addEventListener('keydown', event => {
+        if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+        const items = [...selectionBar.querySelectorAll('button:not([aria-disabled="true"])')];
+        const at2 = items.indexOf(document.activeElement);
+        if (at2 < 0) return;
+        event.preventDefault();
+        items[(at2 + (event.key === 'ArrowRight' ? 1 : items.length - 1)) % items.length].focus();
+      });
+      // Leaving the toolbar by Tab hides it (WebKit clears the selection when focus enters the bar, so focus keeps it).
+      selectionBar.addEventListener('focusout', event => {
+        const next = event.relatedTarget;
+        if (selectionShown && (!next || !selectionBar.contains(next))) hideSelectionBar();
+      });
+      document.body.append(selectionBar);
+    }
+    const nodes = [];
+    let lastPin = false;
+    for (const item of actions) {
+      if (item.pin && nodes.length && !lastPin) nodes.push(make('span', 'sep'));
+      lastPin = Boolean(item.pin);
+      const node = button(item.reason ? 'is-reason' : '', '', item.disabled ? null : () => { hideSelectionBar(); getSelection()?.removeAllRanges(); item.run(); });
+      if (item.pin) node.append(svg('pin'));
+      node.append(make('span', 'selection-label', item.reason || item.label));
+      if (item.reason) {
+        node.setAttribute('aria-disabled', 'true');
+        node.title = `${item.label}: ${item.reason}`;
+      }
+      nodes.push(node);
+    }
+    selectionBar.replaceChildren(...nodes);
+    selectionBar.hidden = false;
+    selectionShown = ctx;
+    const width = selectionBar.offsetWidth;
+    const height = selectionBar.offsetHeight;
+    const pane = root.closest('.chat-scroll')?.getBoundingClientRect() || { left: 0, right: innerWidth, top: 0 };
+    const left = Math.round(Math.max(pane.left + 8, Math.min(pane.right - width - 8, at.x)));
+    let top = Math.round(at.top - height - 6);
+    if (top < pane.top + 4) top = Math.round(at.bottom + 6);
+    selectionBar.style.left = `${left}px`;
+    selectionBar.style.top = `${top}px`;
+  }
+  root.addEventListener('mouseup', event => {
+    if (event.button !== 0) return;
+    // After the browser settles the selection the press made.
+    setTimeout(() => {
+      if (root.hidden || !root.isConnected) return;
+      const start = selectionStart();
+      const ctx = start && root.contains(start) ? pinContext(start, selectionWithin) : null;
+      if (!ctx || ctx.archived) { hideSelectionBar(); return; }
+      const range = getSelection().getRangeAt(0);
+      const rects = [...range.getClientRects()].filter(rect => rect.width > 1);
+      const line = rects.find(rect => event.clientY >= rect.top && event.clientY <= rect.bottom) || rects.at(-1);
+      if (!line) { hideSelectionBar(); return; }
+      showSelectionBar(ctx, { x: event.clientX, top: line.top, bottom: line.bottom });
+    }, 0);
+  });
+  const onSelectionChange = () => {
+    // WebKit collapses the page selection the instant Tab focuses a button inside the floating bar; keep the bar open
+    // while focus is inside it (its actions already hold the captured selection).
+    if (!selectionShown || focusingSelectionBar || selectionBar?.contains(document.activeElement)) return;
+    const selection = getSelection();
+    if (!selection || selection.isCollapsed || !selectionShown.box.isConnected || !selectionWithin(selectionShown.box).trim()) hideSelectionBar();
+  };
+  const onPress = event => {
+    if (selectionShown && !(event.target instanceof Node && selectionBar.contains(event.target))) hideSelectionBar();
+  };
+  const onScroll = event => {
+    if (!selectionShown) return;
+    const t = event.target;
+    if (t === document || t === window || (t instanceof Node && (t.contains(root) || root.contains(t)))) hideSelectionBar();
+  };
+  // Esc closes the bar and goes no further: never to the page's Esc that denies an approval or stops a turn. Tab, from
+  // outside it, goes to its first action (T3's).
+  const onSelectionKey = event => {
+    if (!selectionShown || event.metaKey || event.ctrlKey || event.altKey) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      const inside = selectionBar.contains(document.activeElement);
+      hideSelectionBar();
+      if (inside) document.activeElement.blur();
+      return;
+    }
+    if (event.key === 'Tab' && !event.shiftKey && !selectionBar.contains(document.activeElement)) {
+      const first = selectionBar.querySelector('button:not([aria-disabled="true"])') || selectionBar.querySelector('button');
+      if (!first) return;
+      event.preventDefault();
+      event.stopPropagation();
+      focusingSelectionBar = true;
+      try { first.focus(); } finally { focusingSelectionBar = false; }
+    }
+  };
+  document.addEventListener('selectionchange', onSelectionChange);
+  document.addEventListener('pointerdown', onPress, true);
+  document.addEventListener('scroll', onScroll, true);
+  window.addEventListener('keydown', onSelectionKey, true);
+  window.addEventListener('resize', hideSelectionBar);
+  // ⌘K's "Selected text": the actions for the selection as it is when the palette opens, read before its field takes the
+  // focus (`final-sidebar/palette.js` `open`), acting on that copy.
+  function selectionActions() {
+    if (root.hidden || !root.isConnected) return null;
+    const start = selectionStart();
+    if (!start || !root.contains(start)) return null;
+    const ctx = pinContext(start, selectionWithin);
+    if (!ctx || ctx.archived) return null;
+    const actions = pinActions(ctx);
+    if (!actions.length) return null;
+    hideSelectionBar();
+    return actions;
+  }
+
   // This view's pinned excerpts as ranges, while it shows on screen.
   function pinRanges() {
     if (root.hidden || !root.isConnected || !rangeOf) return [];
     if (poly.tabs?.isShown && !poly.tabs.isShown('chat')) return [];
     const out = [];
     for (const pin of view.chat()?.briefPins || []) {
-      if (!Number.isSafeInteger(pin.recordSeq)) continue;
+      if (!Number.isSafeInteger(pin.recordSeq) || pin.parent) continue;
       const container = cardsHost.querySelector(`[data-seq="${pin.recordSeq}"]`);
       if (!container) continue;
       const words = container.querySelector('.message-text') || container;
@@ -539,7 +754,9 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
     onFocus?.({ ...entity, locked: false });
   }
 
-  function triggerLock(entityId) {
+  // The related turn the bar is on ("3 of 5"), by its id; set as a lock begins, moved by stepping.
+  let lockCurrent = null;
+  function triggerLock(entityId, origin = null) {
     if (currentFocus?.locked && currentFocus.id === entityId) {
       suppressHoverUntil = Date.now() + 250;
       onFocus?.(null);
@@ -547,16 +764,23 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
     }
     const entity = currentIndex?.entities.get(entityId);
     if (!entity) return;
+    lockCurrent = startAt(entity, origin);
     onFocus?.({ ...entity, locked: true });
   }
 
+  // Hovering a chip can insert a badge into a card's header and wrap it to two lines (around 800 px pane width);
+  // keep the hovered chip motionless under the pointer across hover preview entry/exit (`applyCausal`).
+  let hoverEl = null;
   function bindChip(node, entityId) {
     node.dataset.causalId = entityId;
-    node.addEventListener('mouseenter', () => triggerHover(entityId));
-    node.addEventListener('mouseleave', () => triggerHover(null));
+    node.addEventListener('mouseenter', () => { hoverEl = node; triggerHover(entityId); });
+    node.addEventListener('mouseleave', () => {
+      triggerHover(null);
+      if (hoverEl === node) hoverEl = null;
+    });
     node.addEventListener('click', event => {
       event.stopPropagation();
-      triggerLock(entityId);
+      triggerLock(entityId, node.closest('.trace-card')?.dataset.turn || null);
     });
   }
 
@@ -566,57 +790,213 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
     if (!focus?.locked) return applyCausal(focus);
     const entity = currentIndex.entities.get(focus.id);
     if (entity?.turns === focus.turns) return applyCausal(focus);
-    onFocus(entity ? { ...entity, locked: true } : null);
+    // A lock whose turns were all withdrawn (a rewind) closes; a switch's keeps its bar with no turn.
+    onFocus(entity && (entity.turns.size || entity.kind === 'switch') ? { ...entity, locked: true } : null);
+  }
+
+  // Turns in the chat's order: every turn's place on the server's per-turn list (`navigation`), else this page's order.
+  function turnOrder(turnId) {
+    const at = ordinal.get(turnId);
+    if (at !== undefined) return at;
+    const loaded = lastEntries.findIndex(entry => !entry.loose && entry.id === turnId);
+    return loaded < 0 ? Infinity : 100_000 + loaded;
+  }
+  // Whether the active filter shows a turn: by its card's own facts where it is loaded, else by its navigation row's.
+  function filterShows(turnId) {
+    if (activeFilter === 'all') return true;
+    const entry = lastEntries.find(item => !item.loose && item.id === turnId);
+    if (entry) {
+      const { allReasoning, toolSteps } = turnParts(entry, lastLive);
+      return matchesFilter(entry, toolSteps, allReasoning);
+    }
+    const row = navByTurn.get(turnId);
+    if (!row) return false;
+    if (activeFilter === 'reasoning') return row.reasoningCount > 0;
+    if (activeFilter === 'errors') return Boolean(row.failed || row.errors?.length);
+    if (activeFilter === 'files') return Boolean(row.files?.length || row.reads?.length);
+    if (activeFilter === 'switches') return Boolean(row.switched);
+    return true;
+  }
+  // A focus's related turns in chat order: those the filter shows, which "i of N" and stepping cover, and those it hides.
+  function relatedTurns(focus) {
+    const ids = [...(focus?.turns?.keys() || [])].filter(id => id !== focus.subject).sort((a, b) => turnOrder(a) - turnOrder(b));
+    const shown = [];
+    const hidden = [];
+    for (const id of ids) (filterShows(id) ? shown : hidden).push(id);
+    return { shown, hidden };
+  }
+  // Where a new lock starts: the clicked card when it is related, else the nearest related turn before it (a switch's
+  // quoted turns precede it), else the first after; from the header, the first related card on screen, else the first.
+  function startAt(entity, origin) {
+    const { shown } = relatedTurns(entity);
+    if (!shown.length) return null;
+    if (origin && shown.includes(origin)) return origin;
+    if (origin) {
+      const place = turnOrder(origin);
+      return shown.findLast(id => turnOrder(id) < place) || shown[0];
+    }
+    const top = root.closest('.chat-scroll')?.getBoundingClientRect().top ?? 0;
+    const onScreen = shown.find(id => {
+      const card = cardsHost.querySelector(`.trace-card[data-turn="${CSS.escape(id)}"]`);
+      const box = card?.getBoundingClientRect();
+      return box && box.bottom > top + bar.offsetHeight && box.top < innerHeight;
+    });
+    return onScreen || shown[0];
+  }
+  // Up and down across the whole chat, in its order, loading the turn's page where it is not on this one (as the rail
+  // does), and wrapping at either end as the find bar does.
+  async function stepRelated(direction) {
+    if (!currentFocus?.locked) return false;
+    const { shown } = relatedTurns(currentFocus);
+    if (!shown.length) return true;
+    let at = shown.indexOf(lockCurrent);
+    if (at < 0) {
+      const place = lockCurrent ? turnOrder(lockCurrent) : -Infinity;
+      at = direction > 0 ? shown.findLastIndex(id => turnOrder(id) < place) : shown.findIndex(id => turnOrder(id) > place);
+      if (at < 0) at = direction > 0 ? -1 : shown.length;
+    }
+    const focusId = currentFocus.id;
+    const targetTurn = shown[(at + direction + shown.length) % shown.length];
+    lockCurrent = targetTurn;
+    applyCausal(currentFocus);
+    const card = await onRevealTurn?.(targetTurn);
+    if (card && card.isConnected && currentFocus?.locked && currentFocus.id === focusId && lockCurrent === targetTurn) {
+      applyCausal(currentFocus);
+      card.scrollIntoView({ block: 'start', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
+    }
+    return true;
+  }
+
+  const FILTER_NAMES = { reasoning: 'Reasoning', errors: 'Errors', files: 'Files', switches: 'Switches' };
+  // The bar's words for what is followed: its name, and how the related turns relate (SPEC "Exact words").
+  function focusWords(focus, shown, hidden) {
+    const all = [...shown, ...hidden];
+    const roles = all.map(id => focus.turns.get(id));
+    if (focus.kind === 'file') {
+      const edited = roles.filter(role => role === 'write' || role === 'both').length;
+      const read = roles.filter(role => role === 'read').length;
+      return { lead: svg('file'), name: focus.label, title: focus.rawPath || focus.label, mono: true,
+        what: !edited ? `${turnsWord(read)} read it` : !read ? `${turnsWord(edited)} edited it` : `${turnsWord(edited + read)}: ${edited} edited it, ${read} only read it` };
+    }
+    if (focus.kind === 'switch') {
+      return { lead: view.mark(focus.agent), name: focus.label, title: focus.label, mono: false,
+        what: all.length ? `sent note quoted ${turnsWord(all.length)}` : 'sent note quoted no turn in this chat' };
+    }
+    if (focus.kind === 'retry' && focus.key === 'all') {
+      const loaded = new Map();
+      for (const [k, count] of currentIndex?.retryCounts || []) {
+        const turnId = k.slice(0, k.indexOf('\0'));
+        loaded.set(turnId, (loaded.get(turnId) || 0) + Math.max(0, count - 1));
+      }
+      let retries = 0;
+      for (const id of all) retries += loaded.has(id) ? loaded.get(id) : (navByTurn.get(id)?.retries || 0);
+      return { lead: svg('refresh'), name: 'Retries', title: 'Retries', mono: false, what: `${retries} ${retries === 1 ? 'retry' : 'retries'} in ${turnsWord(all.length)}` };
+    }
+    if (focus.kind === 'retry') {
+      let runs = 0;
+      for (const [key, count] of currentIndex?.retryCounts || []) if (key.endsWith(`\0${focus.key}`)) runs += count;
+      return { lead: svg('refresh'), name: focus.command || focus.label, title: focus.command || focus.label, mono: true, what: `run ${runs} times in ${turnsWord(all.length)}` };
+    }
+    if (focus.kind === 'error') return { lead: svg('failed'), name: focus.label, title: focus.label, mono: true, what: `failed in ${turnsWord(all.length)}` };
+    if (focus.kind === 'agent') return { lead: svg('agent'), name: focus.label, title: focus.label, mono: false, what: `ran in ${turnsWord(all.length)}` };
+    return { lead: svg('sparkle'), name: focus.label, title: focus.label, mono: false, what: turnsWord(all.length) };
+  }
+  let leadKey = '';
+  function drawFocusBar(focus) {
+    const { shown, hidden } = relatedTurns(focus);
+    const words = focusWords(focus, shown, hidden);
+    const key = `${focus.kind}:${focus.kind === 'switch' ? focus.agent : ''}`;
+    if (leadKey !== key) { focusLead.replaceChildren(words.lead); leadKey = key; }
+    setText(focusName, words.name);
+    focusName.title = words.title;
+    focusName.classList.toggle('is-words', !words.mono);
+    // While the filter hides related turns, how many and Show all take the breakdown's place.
+    const filtered = Boolean(hidden.length && activeFilter !== 'all');
+    focusWhat.hidden = filtered;
+    setText(focusWhat, words.what);
+    focusWhat.title = words.what;
+    focusNote.hidden = !filtered;
+    showAll.hidden = !filtered;
+    if (filtered) setText(focusNote, `${hidden.length} hidden by the ${FILTER_NAMES[activeFilter] || activeFilter} filter`);
+    focusFill.hidden = true;
+    // No count and no arrows where nothing is related (a note that quoted no turn) or the filter shows none.
+    const steps = shown.length > 0;
+    focusCount.hidden = !steps;
+    stepUp.hidden = !steps;
+    stepDown.hidden = !steps;
+    if (steps) {
+      if (!shown.includes(lockCurrent)) {
+        const place = lockCurrent ? turnOrder(lockCurrent) : -Infinity;
+        lockCurrent = shown.findLast(id => turnOrder(id) <= place) || shown[0];
+      }
+      setText(focusCount, `${shown.indexOf(lockCurrent) + 1} of ${shown.length}`);
+    }
+    openFile.hidden = !(focus.kind === 'file' && focus.rawPath && view.openReference);
+    openNote.hidden = focus.kind !== 'switch';
+    // Cards below the sticky header land clear of it when stepped to.
+    root.style.setProperty('--trace-sticky', `${bar.offsetHeight}px`);
+  }
+
+  // Each related card: a bar outside its left edge in its role's colour and, in its header after `#N`, its word; the
+  // rest dimmed. A switch's own turn is neither marked nor dimmed; with nothing related, nothing is dimmed.
+  function markCard(card, role, current) {
+    let side = card.querySelector(':scope > .related-mark');
+    let tag = card.querySelector(':scope > .trace-card-head > .related-badge');
+    if (!role) {
+      side?.remove();
+      tag?.remove();
+      return;
+    }
+    if (!side) {
+      side = make('div', 'related-mark');
+      side.setAttribute('aria-hidden', 'true');
+      card.append(side);
+    }
+    if (side.dataset.role !== role) side.dataset.role = role;
+    side.classList.toggle('is-current', current);
+    const word = RELATED_WORDS[role];
+    if (!word) { tag?.remove(); return; }
+    if (!tag) {
+      tag = make('span', 'related-badge');
+      const head = card.querySelector(':scope > .trace-card-head');
+      const id = head?.querySelector('.trace-turn-id');
+      if (id) id.after(tag); else head?.prepend(tag);
+    }
+    if (tag.dataset.role !== role) tag.dataset.role = role;
+    setText(tag, word);
   }
 
   function applyCausal(focus) {
     if (currentFocus?.locked && !focus) suppressHoverUntil = Date.now() + 250;
+    const anchor = !focus?.locked && !currentFocus?.locked && hoverEl?.isConnected ? hoverEl : null;
+    const scroller = anchor ? root.closest('.chat-scroll') : null;
+    const beforeTop = anchor && scroller ? anchor.getBoundingClientRect().top : null;
+    if (!focus?.locked) lockCurrent = null;
     currentFocus = focus || null;
     pillNodes.get('retries')?.setAttribute('aria-pressed', String(Boolean(focus?.locked && focus.id === RETRY_ALL)));
-    const hasFocus = Boolean(focus && focus.turns?.size);
-    // Only reveal the Focus Banner on click-lock so hovering a chip never shifts cards vertically under the pointer.
-    focusBar.hidden = !(hasFocus && focus.locked);
-    if (hasFocus && focus.locked) {
-      const kindNames = { file: 'File', error: 'Error', retry: 'Retry', agent: 'Sub-agent', switch: 'Switch', reasoning: 'Reasoning' };
-      focusBadge.textContent = `${kindNames[focus.kind] || 'Focus'} · Locked`;
-      focusBadge.dataset.kind = focus.kind;
-      focusLabel.textContent = focus.label;
-      focusLabel.title = focus.rawPath || focus.label;
-      const n = focus.turns.size;
-      const writes = [...focus.turns.values()].filter(v => v === 'write').length;
-      const reads = [...focus.turns.values()].filter(v => v === 'read').length;
-      const detail = focus.kind === 'file' ? ` (${[reads ? `${reads} read` : '', writes ? `${writes} edit` : ''].filter(Boolean).join(' · ')})` : '';
-      focusCount.textContent = `${n} connected ${n === 1 ? 'turn' : 'turns'}${detail}`;
-      const actions = [];
-      if (focus.kind === 'file' && focus.rawPath && view.openReference) {
-        actions.push(button('btn btn-small', 'Open file', () => view.openReference(focus.rawPath)));
-      }
-      if (focus.kind === 'switch' && focus.key) {
-        actions.push(button('btn btn-small', 'Inspect Brief', () => onOpenBrief?.(focus.key)));
-      }
-      const clearBtn = button('btn btn-small', 'Clear', () => onFocus?.(null));
-      clearBtn.title = 'Clear lock (Esc)';
-      actions.push(clearBtn);
-      focusActions.replaceChildren(...actions);
-    }
-
+    const hasSet = Boolean(focus && focus.turns?.size);
+    // Only a lock shows the bar, so hovering a chip never shifts cards under the pointer.
+    const barShown = Boolean(focus?.locked && (hasSet || focus.kind === 'switch'));
+    focusBar.hidden = !barShown;
+    if (barShown) drawFocusBar(focus);
     for (const card of cardsHost.querySelectorAll('.trace-card')) {
       const tid = card.dataset.turn;
-      if (!hasFocus) {
-        card.classList.remove('is-causal-hit', 'is-causal-dim');
-        delete card.dataset.causalRole;
-      } else {
-        const role = focus.turns.get(tid);
-        card.classList.toggle('is-causal-hit', Boolean(role));
-        card.classList.toggle('is-causal-dim', !role);
-        if (role) card.dataset.causalRole = role; else delete card.dataset.causalRole;
-      }
+      const role = hasSet && tid !== focus.subject ? focus.turns.get(tid) || null : null;
+      const dim = hasSet && !role && tid !== focus.subject;
+      card.classList.toggle('is-causal-hit', Boolean(role));
+      card.classList.toggle('is-causal-dim', dim);
+      if (role) card.dataset.causalRole = role; else delete card.dataset.causalRole;
+      markCard(card, role, Boolean(focus?.locked && tid === lockCurrent));
+    }
+    if (beforeTop !== null && anchor.isConnected) {
+      const dy = anchor.getBoundingClientRect().top - beforeTop;
+      if (Math.abs(dy) >= 0.5) scroller.scrollTop += dy;
     }
     for (const chip of cardsHost.querySelectorAll('[data-causal-id]')) {
-      chip.classList.toggle('is-active', Boolean(hasFocus && chip.dataset.causalId === focus.id));
+      chip.classList.toggle('is-active', Boolean(focus && chip.dataset.causalId === focus.id));
     }
     for (const stepNode of cardsHost.querySelectorAll('.trace-step[data-step-id]')) {
-      const hit = Boolean(hasFocus && focus.stepIds?.has(stepNode.dataset.stepId));
+      const hit = Boolean(hasSet && focus.stepIds?.has(stepNode.dataset.stepId));
       stepNode.classList.toggle('is-causal-step', hit);
     }
   }
@@ -665,7 +1045,7 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
       const retryChip = button('trace-chip', '', null);
       retryChip.dataset.kind = 'retry';
       retryChip.append(make('span', 'trace-chip-name', `Retry ×${retryCount}`));
-      retryChip.title = 'Repeated tool call in this turn — click to highlight all occurrences';
+      retryChip.title = 'Retried in this turn. Click to highlight each retry.';
       bindChip(retryChip, `retry:${sig}`);
       row.append(retryChip);
     }
@@ -838,9 +1218,9 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
     const badges = [
       ...(errors ? [{ id: 'errors', text: `${errors} ${errors === 1 ? 'error' : 'errors'}`, tone: 'danger', tip: 'Show only turns with errors',
         pressed: activeFilter === 'errors', run: () => flip('errors') }] : []),
-      ...(retries ? [{ id: 'retries', text: `${retries} ${retries === 1 ? 'retry' : 'retries'}`, tone: 'warn', tip: 'Highlight repeated calls',
+      ...(retries ? [{ id: 'retries', text: `${retries} ${retries === 1 ? 'retry' : 'retries'}`, tone: 'warn', tip: 'Highlight retries',
         pressed: Boolean(currentFocus?.locked && currentFocus.id === RETRY_ALL), run: () => triggerLock(RETRY_ALL) }] : []),
-      ...(pins.length ? [{ id: 'pinned', text: `${pins.length} pinned`, tone: 'accent', tip: 'Show pinned excerpts', run: () => poly.brief.open() }] : []),
+      ...(pins.length ? [{ id: 'pinned', text: PIN.count(pins.length), tone: 'accent', tip: 'Show what’s pinned for agent switch (Brief)', run: () => poly.brief.open({ pins: true }) }] : []),
       ...(thoughts ? [{ id: 'thoughts', text: `${thoughts} ${thoughts === 1 ? 'thought' : 'thoughts'}`, tip: 'Show only turns with reasoning',
         pressed: activeFilter === 'reasoning', run: () => flip('reasoning') }] : []),
     ];
@@ -866,7 +1246,7 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
 
   function buildTurnCard(turn, turnNum, chat, live, pins) {
     const { running, allReasoning, toolSteps, reply, timeline } = turnParts(turn, live);
-    const turnPins = pins.filter(pin => currentIndex?.seqToTurn.get(pin.recordSeq) === turn.id);
+    const turnPins = pins.filter(pin => !pin.parent && currentIndex?.seqToTurn.get(pin.recordSeq) === turn.id);
     const failed = turn.end?.status === 'failed' || toolSteps.some(s => s.status === 'failed');
     const card = make('article', `trace-card${running ? ' is-live' : ''}${failed ? ' is-failed' : ''}${turn.switched ? ' is-switched' : ''}`);
     card.dataset.turn = turn.id;
@@ -887,14 +1267,16 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
     head.append(who, ...(modelSpan ? [modelSpan] : []));
 
     if (turn.switched) {
-      const sw = button('trace-switch-badge', `Switched from ${view.agentName(turn.switched)}`, null);
-      sw.title = 'Hover or click to highlight turns carried into this switch brief';
+      // The divider's words; where it came from, and a provider it moved to, in its tooltip.
+      const sw = button('trace-switch-badge', switchWords(view, turn.agent), null);
+      const on = view.providerWords?.(turn.agent, turn.ranOn);
+      sw.title = `From ${view.agentName(turn.switched)}${on ? `, on ${on}` : ''}. Show the turns its sent note quoted.`;
       bindChip(sw, `switch:${turn.id}`);
-      const inspect = button('link-btn trace-switch-brief', 'Brief', event => {
+      const inspect = button('link-btn trace-switch-brief', 'Sent note', event => {
         event.stopPropagation();
         onOpenBrief?.(turn.id);
       });
-      inspect.title = 'Inspect the switch brief sent on this turn';
+      inspect.title = 'Open the note sent at this switch';
       head.append(sw, inspect);
     }
 
@@ -1070,10 +1452,10 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
       const pinRow = make('div', 'trace-turn-pins');
       for (const pin of turnPins) {
         const chip = button('trace-pin-badge', '', () => {
-          poly.brief.open();
+          poly.brief.open({ pins: true });
           onRevealMessage?.(pin.recordSeq, pin.quote.slice(0, 60));
         });
-        chip.title = `Pinned to switch brief:\n${pin.quote}`;
+        chip.title = `${PIN.pinned}:\n${pin.quote}`;
         chip.append(svg('pin'), make('span', '', pin.quote.replace(/\s+/g, ' ').trim()));
         pinRow.append(chip);
       }
@@ -1429,7 +1811,11 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
     switches.clear();
     currentIndex = null;
     currentFocus = null;
+    hoverEl = null;
+    lockCurrent = null;
     focusBar.hidden = true;
+    navByTurn.clear();
+    hideSelectionBar();
     lastRenderSig = '';
     lastLiveStreamSig = '';
     lastLiveCardSig = '';
@@ -1453,15 +1839,28 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
     if (on && root.hidden) drawExitTitle();
     const was = !root.hidden;
     root.hidden = !on;
-    if (!on) clearTimeout(liveTimer);
+    if (!on) { clearTimeout(liveTimer); hideSelectionBar(); }
     else tickLiveClock();
     // Leaving Trace View takes its pinned excerpts' paint with it.
     if (was !== on) syncPinHighlights();
   }
 
+  function syncPins() {
+    if (poly.tabs?.isShown && !poly.tabs.isShown('chat')) hideSelectionBar();
+    syncPinHighlights();
+  }
+
   function dispose() {
     clearTimeout(liveTimer);
     pinViews.delete(pinRanges);
+    selectionBar?.remove();
+    selectionBar = null;
+    selectionShown = null;
+    document.removeEventListener('selectionchange', onSelectionChange);
+    document.removeEventListener('pointerdown', onPress, true);
+    document.removeEventListener('scroll', onScroll, true);
+    window.removeEventListener('keydown', onSelectionKey, true);
+    window.removeEventListener('resize', hideSelectionBar);
     root.remove();
     syncPinHighlights();
   }
@@ -1478,7 +1877,9 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
     ensureSeqVisible,
     resetForChat,
     isShown: () => !root.hidden,
-    syncPins: syncPinHighlights,
+    syncPins,
+    stepRelated,
+    selectionActions,
     dispose,
   };
 }

@@ -235,15 +235,25 @@ export function withdrawnOf(records: LogRecord[], also: string | null = null): S
 export const hidden = (record: LogRecord, withdrawn: Set<string>): boolean =>
   withdrawn.size > 0 && record.type !== 'rewind' && record.type !== 'restore' && 'turn' in record && typeof record.turn === 'string' && withdrawn.has(record.turn);
 
+/** A side chat's parent's pin: one of the parent's records given with the side chat's (`earlier`, `engine.ts` `sideBefore`), or
+ *  one the side chat wrote of a parent's record (`parent`). Its `recordSeq` is the parent log's number. */
+const parentPin = (record: Of<'brief-pin'>): boolean => (record as { earlier?: number }).earlier !== undefined || record.parent === true;
+
 /** Pins have no turn of their own. Hide both events when their source is withdrawn. On the compact
- * index a command or reasoning step may have no fact, so its pin already names the source turn. */
+ * index a command or reasoning step may have no fact, so its pin already names the source turn. A parent's pin names
+ * the parent's record by its number there (`earlier`), never one of the side chat's own of that number. */
 function withdrawnPins(records: LogRecord[], withdrawn: Set<string>): Set<string> {
   const dropped = new Set<string>();
   if (!withdrawn.size || !records.some(r => r.type === 'brief-pin')) return dropped;
   const targets = new Set<number>();
+  const parentTargets = new Set<number>();
   for (const r of records) {
-    if (hidden(r, withdrawn)) targets.add(r.seq);
-    if (r.type === 'brief-pin' && (targets.has(r.recordSeq) || (r.sourceTurn && withdrawn.has(r.sourceTurn)))) dropped.add(r.id);
+    const earlier = (r as { earlier?: number }).earlier;
+    if (hidden(r, withdrawn)) {
+      if (earlier === undefined) targets.add(r.seq);
+      else parentTargets.add(earlier);
+    }
+    if (r.type === 'brief-pin' && ((parentPin(r) ? parentTargets : targets).has(r.recordSeq) || (r.sourceTurn && withdrawn.has(r.sourceTurn)))) dropped.add(r.id);
   }
   return dropped;
 }
@@ -253,8 +263,12 @@ export function pinsOf(records: LogRecord[], withdrawn: Set<string>): BriefPin[]
   const dropped = withdrawnPins(records, withdrawn);
   for (const r of records) {
     if (r.type === 'brief-pin' && !dropped.has(r.id)) {
-      const { id, recordSeq, quote, role, at } = r;
-      active.set(id, { id, recordSeq, quote, role, at });
+      const { id, recordSeq, quote, role, at, sourceAgent, sourceAt, sourceFrom } = r;
+      active.set(id, {
+        id, recordSeq, quote, role, at,
+        ...(sourceAgent !== undefined ? { sourceAgent } : {}), ...(typeof sourceAt === 'string' ? { sourceAt } : {}),
+        ...(typeof sourceFrom === 'string' ? { sourceFrom } : {}), ...(parentPin(r) ? { parent: true as const } : {}),
+      });
     } else if (r.type === 'brief-unpin') active.delete(r.id);
   }
   return [...active.values()];

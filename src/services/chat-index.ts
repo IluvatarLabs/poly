@@ -195,8 +195,9 @@ function fact(record: LogRecord): Fact | null {
     }
     case 'brief': case 'notes': return { ...record, text: '' };
     case 'turn': return record.words === undefined ? record : { ...record, words: preview(record.words) };
+    // `note-edit`: whose edit stands, for `ChatState.pinState` (`edited`) and Remote Control's held note (`lackedSince`).
     case 'chat': case 'checkout': case 'turn-end': case 'selection': case 'session': case 'sessions-deleted':
-    case 'brief-unpin': case 'remote-fork': case 'rewind': case 'rewind-undo': case 'restore': return record;
+    case 'brief-unpin': case 'remote-fork': case 'rewind': case 'rewind-undo': case 'restore': case 'note-edit': return record;
     default: return null;
   }
 }
@@ -327,7 +328,8 @@ export class ChatIndex {
       if (record.type === 'step' || record.type === 'message' || record.type === 'turn') this.sources[record.seq] = trace;
       if (this.traced) this.traceRecord(entry, trace, record);
     }
-    const kept = record.type === 'brief-pin' ? { ...record, sourceTurn: this.sources[record.recordSeq]?.turn } : fact(record);
+    // A side chat's pin of its parent's record names no record of this log (`parent`).
+    const kept = record.type === 'brief-pin' ? { ...record, sourceTurn: record.parent ? undefined : this.sources[record.recordSeq]?.turn } : fact(record);
     if (kept) this.facts.push(kept);
   }
 
@@ -488,6 +490,8 @@ export class ChatIndex {
     const traced = trace && !all;
     if (traced) this.traceAll(entry);
     const switches = new Map<string, Agent>();
+    // Trace View's rows of turns with no typed message whose `turn-end` has come (`turnOnly`).
+    const ended = new Set<string>();
     let previous: Agent | undefined;
     let keyed = false;
     for (const r of this.facts) {
@@ -498,8 +502,21 @@ export class ChatIndex {
       if (traced && r.type === 'turn') {
         if (previous && r.cause !== 'import' && (previous !== r.agent || r.why === 'provider')) switches.set(r.turn, previous);
         previous = r.agent;
+        // Trace View counts every turn but an import: one with no message typed (a switch at a limit, a plain Continue)
+        // has a row of its own, which its first user message, if one comes, makes that message's row.
+        if (r.cause !== 'import' && !byTurn.has(r.turn)) {
+          const row: ConversationNavigation = { turn: r.turn, message: '', text: '', files: [], images: [], seq: r.seq, turnOnly: true };
+          byTurn.set(r.turn, row);
+          rows.push(row);
+        }
       }
-      if ((r.type === 'message' && r.role === 'user' && (!byTurn.has(r.turn) || (window && all))) || continued) {
+      const held = byTurn.get(r.turn);
+      if (held?.turnOnly && r.type === 'message' && r.role === 'user') {
+        held.message = r.id;
+        held.text = r.preview!;
+        held.seq = r.seq;
+        delete held.turnOnly;
+      } else if ((r.type === 'message' && r.role === 'user' && (!held || (window && all))) || continued) {
         const message = r.type === 'message' ? r.id : `continue-${r.turn}`;
         const text = r.type === 'turn' ? r.words! : r.preview!;
         const row = { turn: r.turn, message, text, files: [], images: [], seq: r.seq };
@@ -508,13 +525,19 @@ export class ChatIndex {
       }
       const row = byTurn.get(r.turn);
       if (!row) continue;
+      // A row of no message is found by its turn's end (`public/conversation.js` `entryHasSeq`), or, while it runs, its last record.
+      if (row.turnOnly && !ended.has(r.turn)) {
+        row.seq = r.seq;
+        if (r.type === 'turn-end') ended.add(r.turn);
+      }
       if (r.type === 'step' && (r.status === 'ok' || r.kind === 'agent')) for (const file of r.files ?? []) {
         if (!row.files.includes(file.to || file.path)) row.files.push(file.to || file.path);
       }
       if (r.type === 'message' && (r.role === 'assistant' || r.generated)) row.images.push(...(r.images || []));
       if (r.type === 'message' && r.role === 'assistant' && r.preview) row.reply = r.preview;
     }
-    const pinned = traced ? new Set(pinsOf(this.facts, withdrawn).map(pin => this.sources[pin.recordSeq]?.turn)) : null;
+    // A side chat's pin of its parent's record marks none of its own turns (`parent`).
+    const pinned = traced ? new Set(pinsOf(this.facts, withdrawn).flatMap(pin => (pin.parent ? [] : [this.sources[pin.recordSeq]?.turn]))) : null;
     if (pinned) for (const row of rows) {
       const t = this.traces.get(row.turn);
       if (!t) continue;
@@ -540,6 +563,7 @@ export class ChatIndex {
     }
     if (window || !rows.length) return rows;
     return this.read(get => rows.map(({ seq, ...row }) => {
+      if (row.turnOnly) return row;
       const prompt = get(seq!) as Of<'message'>;
       return { ...row, text: prompt.from?.text ?? prompt.text };
     }));

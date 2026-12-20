@@ -86,7 +86,7 @@ STATIC['/final-files/files.css'] = ['final-files/files.css', TYPES['.css']];
 STATIC['/final-review/pane.js'] = ['final-review/pane.js', TYPES['.js']];
 STATIC['/final-files/terminal-find.js'] = ['final-files/terminal-find.js', TYPES['.js']];
 STATIC['/final-projects/dialogs.js'] = ['final-projects/dialogs.js', TYPES['.js']];
-for (const file of ['final-compose/mention.js', 'final-compose/dialogs.js', 'final-compose/picker.js']) STATIC[`/${file}`] = [file, TYPES[path.extname(file)]];
+for (const file of ['final-compose/mention.js', 'final-compose/dialogs.js', 'final-compose/picker.js', 'final-compose/pins.js', 'final-compose/pins.css']) STATIC[`/${file}`] = [file, TYPES[path.extname(file)]];
 STATIC['/final-compose/permissions.js'] = ['final-compose/permissions.js', TYPES['.js']];
 const THEMES = path.join(PUBLIC, 'final-settings', 'themes');
 for (const name of fs.existsSync(THEMES) ? fs.readdirSync(THEMES) : []) {
@@ -1825,7 +1825,7 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
     const id = segment(engineChat[1]);
     switch (engineChat[2]) {
       case 'brief': return json(200, await poly.editBrief(id, body.agent as Agent, (body.text ?? null) as string | null));
-      case 'brief-pins': return json(201, poly.pinBrief(id, pick(body, ['recordSeq', 'quote', 'role']) as unknown as Parameters<Engine['pinBrief']>[1]));
+      case 'brief-pins': return json(201, poly.pinBrief(id, pick(body, ['recordSeq', 'quote', 'role', 'parent']) as unknown as Parameters<Engine['pinBrief']>[1]));
       case 'brief-unpin': poly.unpinBrief(id, body.id as string); return json(200, {});
       case 'notes': return json(200, poly.chatNotes(id, body.text as string));
       case 'rewind': return json(200, await poly.rewind(id, pick(body, ['turn', 'code', 'conversation', 'preview']) as Parameters<Engine['rewind']>[1]));

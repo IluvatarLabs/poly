@@ -3,11 +3,24 @@
 import { poly, shell } from '../core.js';
 const { el, toast } = poly.ui;
 const native = () => window.webkit?.messageHandlers?.media;
-const available = () => Boolean(poly.state.project && document.querySelector('.tab-chat:not(.chat-away) .composer-input:not(:disabled)') && poly.tabs.isShown('chat'));
+const mainTarget = {
+  actions: () => document.querySelector('.tab-chat:not(.chat-away) .composer-actions'),
+  containsFocus: () => Boolean(document.querySelector('.tab-chat:not(.chat-away)')?.contains(document.activeElement)),
+  available: () => {
+    const actions = mainTarget.actions();
+    const input = document.querySelector('.tab-chat:not(.chat-away) .composer-input:not(:disabled)');
+    return Boolean(poly.state.project && actions && input && !actions.closest('[hidden], [inert]') && poly.tabs.isShown('chat'));
+  },
+  origin: () => ({ kind: 'main', target: mainTarget, chat: poly.state.chatId, project: poly.state.project?.id }),
+  same: source => source.kind === 'main' && source.chat === poly.state.chatId && source.project === poly.state.project?.id,
+  insert: text => poly.composer.insert(text),
+};
+const sessionTargets = new Set();
 let capabilities = { audio: false, dictation: false };
 let busy = false, mounted = false, feature;
-// Current dictation state rendered on the button: 'idle', 'starting', 'recording', or 'transcribing' (`media.js`).
+// Current dictation state rendered on the active target's button: 'idle', 'starting', 'recording', or 'transcribing' (`media.js`).
 let dictation = 'idle';
+let recordingTarget = null;
 let activeMicName = '';
 let menuGen = 0;
 let ready = Promise.resolve();
@@ -27,7 +40,44 @@ export const mediaCapabilities = () => ({ ...capabilities });
 // Settings' lists, the app's alone (`Media.swift`): its microphones, or the languages it recognizes on-device.
 export const mediaList = action => native()?.postMessage({ action }) ?? null;
 export function setMediaBusy(value) { busy = value; sync(); }
+export function setDictationTarget(target) { recordingTarget = target || null; sync(); }
 export function setDictationState(value) { dictation = value; if (value !== 'recording') levels = []; sync(); }
+export function resolveDictationTarget() {
+  const all = [mainTarget, ...sessionTargets];
+  const focused = all.find(target => target.available() && target.containsFocus());
+  if (focused) return focused;
+  const activeId = poly.tabs.active?.();
+  const activeBody = activeId ? poly.tabs.body?.(activeId) : null;
+  if (activeBody) {
+    const inActiveTab = all.find(target => target.available() && activeBody.contains(target.actions()));
+    if (inActiveTab) return inActiveTab;
+  }
+  if (mainTarget.available()) return mainTarget;
+  return [...sessionTargets].find(target => target.available()) || null;
+}
+export function registerDictationTarget({ actions, root, input, insert }) {
+  const target = {
+    actions: () => actions,
+    containsFocus: () => Boolean((root?.closest?.('.agent-session') || root || actions.closest('.agent-session') || actions.closest('.composer-place'))?.contains(document.activeElement)),
+    available: () => Boolean(actions.isConnected && input.isConnected && !input.disabled && !actions.closest('[hidden], [inert]') && actions.getClientRects().length > 0),
+    origin: () => ({ kind: 'session', target }),
+    same: source => source.kind === 'session' && source.target === target,
+    insert: text => insert(text),
+  };
+  sessionTargets.add(target);
+  sync();
+  queueMicrotask(sync);
+  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(sync);
+  return () => {
+    sessionTargets.delete(target);
+    for (const node of actions.querySelectorAll('.media-dictate, .media-level')) node.remove();
+    if (recordingTarget === target) {
+      if (dictation === 'starting' || dictation === 'recording') execute('finish', 'long-press');
+      else if (dictation === 'idle') recordingTarget = null;
+    }
+    sync();
+  };
+}
 // The input level while it records: a strip of bars left of the button, the newest at the right, one a read (OpenWhispr's
 // `PillWaveform`, MIT: 2 px bars 2 px apart; its `normalizeWaveformLevel`: RMS above a 0.0018 floor, against 0.055,
 // curved by 0.68).
@@ -128,32 +178,34 @@ async function openMicMenu(event) {
   poly.ui.menu(at, menuItems);
 }
 
-function sync() {
-  const actions = document.querySelector('.tab-chat:not(.chat-away) .composer-actions');
-  if (actions && capabilities.dictation && !actions.querySelector('.media-dictate')) {
+function syncTarget(target, key) {
+  const actions = target.actions();
+  if (!actions) return;
+  if (capabilities.dictation && !actions.querySelector('.media-dictate')) {
     actions.insertBefore(el('button', {
       type: 'button',
       class: 'icon-btn media-dictate',
-      onclick: () => execute('toggle'),
+      onclick: () => execute('toggle', target),
       oncontextmenu: openMicMenu,
     }), actions.querySelector('.round-btn'));
   }
-  const key = poly.commands.keyLabel?.('media.dictation') || '';
-  for (const control of actions?.querySelectorAll('.media-dictate') || []) {
-    const recording = dictation === 'recording';
-    const words = recording ? 'Stop dictation' : dictation === 'transcribing' ? 'Transcribing…' : 'Dictate';
-    if (control.dataset.state !== dictation || !control.firstChild) {
-      control.dataset.state = dictation;
+  const isOwner = recordingTarget === target;
+  const state = isOwner ? dictation : 'idle';
+  const recording = state === 'recording';
+  for (const control of actions.querySelectorAll('.media-dictate')) {
+    const words = recording ? 'Stop dictation' : state === 'transcribing' ? 'Transcribing…' : 'Dictate';
+    if (control.dataset.state !== state || !control.firstChild) {
+      control.dataset.state = state;
       control.replaceChildren(recording ? poly.ui.icon('stop') : micIcon());
     }
-    const micSuffix = dictation === 'idle' && activeMicName ? ` · ${activeMicName}` : '';
-    const hint = dictation === 'idle' ? ' (Right-click to switch mic)' : '';
-    control.title = `${words}${key && dictation === 'idle' ? ` ${key}` : ''}${micSuffix}${hint}`;
+    const micSuffix = state === 'idle' && activeMicName ? ` · ${activeMicName}` : '';
+    const hint = state === 'idle' ? ' (Right-click to switch mic)' : '';
+    control.title = `${words}${key && state === 'idle' ? ` ${key}` : ''}${micSuffix}${hint}`;
     control.setAttribute('aria-label', words);
     control.setAttribute('aria-pressed', String(recording));
-    control.setAttribute('aria-busy', String(dictation === 'starting' || dictation === 'transcribing'));
+    control.setAttribute('aria-busy', String(state === 'starting' || state === 'transcribing'));
     // While it records it stays a button: a click finishes it.
-    control.disabled = !recording && (busy || !available());
+    control.disabled = !recording && (busy || !target.available());
     let meter = control.previousElementSibling?.classList.contains('media-level') ? control.previousElementSibling : null;
     if (recording && !meter) control.before(meter = el('span', { class: 'media-level', 'aria-hidden': 'true' }, ...Array.from({ length: BARS }, () => el('i'))));
     else if (!recording && meter) { meter.remove(); meter = null; }
@@ -162,6 +214,12 @@ function sync() {
       bar.style.height = `${level === undefined ? 2 : barHeight(level)}px`;
     });
   }
+}
+
+function sync() {
+  const key = poly.commands.keyLabel?.('media.dictation') || '';
+  syncTarget(mainTarget, key);
+  for (const target of sessionTargets) syncTarget(target, key);
 }
 
 export function mount() {
@@ -175,6 +233,7 @@ export function mount() {
     const speech = Speech ? new Speech() : null;
     capabilities = { audio: Boolean(navigator.mediaDevices?.getUserMedia && window.MediaRecorder), dictation: Boolean(speech && 'processLocally' in speech && navigator.mediaDevices?.getUserMedia) };
     registerDictation();
+    sync();
   }
   ready.catch(() => {});
   // The page's own shortcut, held: its release is heard here, so that it follows the press however soon the dictation
@@ -185,5 +244,5 @@ export function mount() {
     if (shell.parseKey(command?.key).some(key => !key.hold && (key.code ? key.code === event.code : key.key === event.key))) execute('finish');
   });
   poly.on('prefs', ({ key } = {}) => { if (key === 'media-microphone') refreshMicName(); });
-  for (const event of ['route', 'chat', 'tabs', 'connection']) poly.on(event, () => queueMicrotask(sync));
+  for (const event of ['route', 'chat', 'tabs', 'layout', 'connection']) poly.on(event, () => queueMicrotask(sync));
 }

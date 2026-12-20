@@ -11,6 +11,13 @@ Poly follows [Semantic Versioning](https://semver.org/).
 - Shortcuts are grouped into categories (Chats, Composer & Dictation, Tabs & Panes, Navigation & Panels, Files & Editor, Terminal, Projects, and App & Workspace).
 - Clicking a shortcut opens a live **Shortcut Recorder** dialog that highlights keys as you press them, lets you clear or reassign conflicts, and suspends Mac menu shortcuts during recording.
 - Bind **Long press** shortcuts (0.35 s hold), including standalone modifier keys like Right ⌥.
+- **Sidebar tags** now live on their own dedicated row per session with **Off**, **Compact** (default: single-row `+N` tag bar + one row of rounded color squares with hover tooltips), and **Full** (all tags wrapped at top + full pill tags per session) modes.
+- **Compare** is now a first-class labeled button in the top tab bar and in the `+` New Tab menu.
+- Side chats, History sessions and sub-agent chats now have the Dictate button and support keyboard dictation in place.
+- Compare agents from the model menu: turn on **Compare agents**, tick 2 or 3 models, and send to run them side by side.
+- In Trace View, hover over a file, retry or agent switch to mark related turns, or click to step through them across the chat.
+- In Trace View, select text on a card to add it to the chat, ask in a side chat, or pin it for agent switch from the selection bar, right-click menu or Command Menu.
+- Chats with pinned excerpts show a chip under the message box to review, jump to or unpin them; side chats carry their parent chat's pins.
 
 ## [0.3.11] - 2026-12-20
 - Remote Access now binds to this Mac and Tailscale only; plain-HTTP Wi-Fi access is removed.

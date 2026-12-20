@@ -52,16 +52,19 @@ export type EngineWorkerConfig = WorkerConfig & { claudeChrome?: boolean; ranOn?
 /**
  * The note a turn would carry in a process of its own (`brief`, '' for none) and its notices; and what it is given in the
  * process that holds the chat's note (`taken`): its prompt and, apart, its note, where its session lacks anything since
- * that note (`since`, '' for nothing), or null where that process cannot take it (`engine.ts` `lackedSince`).
+ * that note (`since`, '' for nothing), or null where that process cannot take it (`engine.ts` `lackedSince`). `pins`: the
+ * ids of the pins `brief` carries, for its record (absent where it carries none).
  */
-export type DeferredNote = { brief: string; notices: string[]; taken: { prompt: string; note?: string; since: string } | null };
+export type DeferredNote = { brief: string; notices: string[]; taken: { prompt: string; note?: string; since: string } | null; pins?: string[] };
 /**
  * The switch's note given to a process started for Remote Control as it started (`startBare`), until a turn of that process
  * records it: with the last record of the chat's log it was written from (`upTo`), and the turns withdrawn, active pinned
  * excerpt ids, and the person's edit of the next note then, by which what its session lacks later is read (`engine.ts` `lackedSince`).
+ * `sent`: the ids of the pins its text carries, for its record (none for an edited note).
  */
 export type HeldNote = {
   text: string; session: 'new' | 'resume'; why: string; brief: 'full' | 'delta'; upTo: number; withdrawn: string[]; edit: string | null; pins: string[];
+  sent: string[];
 };
 
 export type Meta = {
