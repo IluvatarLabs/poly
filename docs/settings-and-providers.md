@@ -21,9 +21,9 @@ Open Settings anytime with `⌘,` (**Poly › Settings…**). Use the search fie
 A paired browser can use your chats, files and terminal. Only pair devices you trust. Keep Poly running on the Mac.
 
 1. Open **Settings › Remote Access** on your Mac and turn on **Enable Remote Access**.
-2. Choose **Tailscale** for HTTPS with both devices on your tailnet, or configure your own HTTPS tunnel. **Local Wi-Fi (LAN)** uses unencrypted HTTP.
+2. Choose **Tailscale** for HTTPS with both devices on your tailnet, or configure your own HTTPS tunnel pointing to `127.0.0.1`.
 3. Click **Show QR code** and scan it, or open the pairing address and enter the fallback code. Each code works once and expires after ten minutes.
-4. For optional alerts, enable **Phone push notifications** on the Mac and allow notifications on the paired device. On iPhone, use HTTPS and open Poly from the Home Screen.
+4. For optional lock-screen alerts (requires HTTPS on every device), turn on **Phone push notifications** in **Settings › Remote Access** on your Mac, then open **Settings › Remote Access** on the paired device and turn on **Phone notifications**. On iPhone, also add Poly to the Home Screen and open it from there.
 
 Use **Revoke** under **Paired devices** to disconnect a device. Turning off Remote Access stops the listener for everyone.
 
@@ -96,7 +96,7 @@ Open **Settings › Extensions** to manage each CLI's native extensions across *
 
 - **MCP servers:** inspect configured `STDIO` and `HTTP` servers (filtered by project or user scope), add or edit servers, toggle them where supported, and remove them via each CLI's native config.
 - **Plugins:** browse marketplaces, add/update/remove marketplaces, and install, enable/disable, share, or uninstall plugins per CLI.
-- **Customize** (also available from `⌘K`) lets you search skills, commands, sub-agents, hooks and instructions. Click a name to open its file in the editor.
+- **Customize** (also available from `⌘K`) lets you search skills, commands, sub-agents, hooks and instructions, create new ones, switch items on and off, and click any name to open its file in the editor.
   - When a Codex plugin changes, open **Review hooks** in the chat. Check the plugin and command, then choose **Allow selected**. For local projects you can also open **Customize → Hooks**, select the project and click **Trust**. Each approval applies to the version you reviewed.
 - **Prompts:** toggle or customize the text of Poly's built-in action prompts — **Continue**, **Fix worktree setup**, **Review a pull request**, **Fix failing checks**, and opt-in **Scheduled task updates**. Custom prompts are stored natively as user-invoked skills (`/poly-<id>` in Claude Code and `$poly-<id>` in Codex).
 

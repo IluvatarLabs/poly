@@ -2,12 +2,10 @@
 // (`remote-devices.json`, hashed tokens only), single-use QR/code pairing tickets, Tailscale Serve
 // integration, authenticated HTTP+SSE server lifecycle, sleep-prevention signal, and content-free
 // Web Push notifications for waiting/completed turns.
-import { execFile } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import { findCommand } from '../binaries.ts';
 import {
   PolyError,
@@ -29,8 +27,6 @@ import type { Body } from '../../server/routes.ts';
 import type { SummarySnapshot } from './unread-service.ts';
 import { WebPushService, type PushKind, type PushSubscriptionInput } from './web-push.ts';
 
-const execFileAsync = promisify(execFile);
-
 const DEFAULT_SETTINGS: RemoteAccessSettings = {
   enabled: false,
   port: 4681,
@@ -42,13 +38,23 @@ const DEFAULT_SETTINGS: RemoteAccessSettings = {
 };
 
 const PAIRING_TTL_MS = 10 * 60_000;
-const PAIRING_MAX_FAILURES = 5;
-const CLAIM_RATE_LIMIT = 10;
-const CLAIM_RATE_WINDOW_MS = 60_000;
-const MAX_RATE_KEYS = 500;
+const PAIRING_FAILURE_THRESHOLD = 5;
+const PAIRING_BACKOFF_MS = [5_000, 15_000, 60_000, 300_000];
+const PAIRING_STATE_TTL_MS = 15 * 60_000;
+const MAX_PAIRING_CLIENT_KEYS = 256;
+const GLOBAL_CODE_FAILURE_LIMIT = 25;
+const GLOBAL_CODE_FAILURE_WINDOW_MS = 60_000;
 const LAST_SEEN_SAVE_INTERVAL_MS = 60_000;
 const TAILSCALE_REFRESH_COOLDOWN_MS = 15_000;
+const QUIT_TAILSCALE_TIMEOUT_MS = 3_000;
+const TAILSCALE_SIGKILL_GRACE_MS = 250;
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // 32 unambiguous chars (power of 2 -> zero modulo bias)
+
+interface ClientClaimState {
+  failures: number;
+  lockedUntil: number;
+  lastAttemptAt: number;
+}
 
 interface StoredRemoteAccessSettings extends RemoteAccessSettings {
   lastTailscaleDns?: string | null;
@@ -71,7 +77,6 @@ interface ActivePairingTicket {
   url: string;
   expiresAtMs: number;
   expiresAt: string;
-  failedAttempts: number;
   timer: NodeJS.Timeout;
 }
 
@@ -129,38 +134,6 @@ export function normalizeTunnelHost(raw: string): string {
   return trimmed.replace(/^https?:\/\//i, '').replace(/\/+$/, '').replace(/\.+$/, '').toLowerCase();
 }
 
-function isLinkLocalOrCgnatIpv4(ip: string): boolean {
-  const parts = ip.split('.').map(Number);
-  if (parts.length !== 4 || parts.some(n => !Number.isInteger(n))) return false;
-  if (parts[0] === 169 && parts[1] === 254) return true;
-  if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
-  return false;
-}
-
-/** Lists non-internal local IPv4 addresses; when `includeAll` is false, filters out CGNAT/Tailscale and link-local IPs. */
-export function localLanIpv4s(includeAll = false): string[] {
-  const ifaces = os.networkInterfaces();
-  const preferred: string[] = [];
-  const other: string[] = [];
-  const seen = new Set<string>();
-  for (const [name, entries] of Object.entries(ifaces)) {
-    for (const entry of entries ?? []) {
-      if (entry.family !== 'IPv4' || entry.internal || seen.has(entry.address)) continue;
-      if (!includeAll && isLinkLocalOrCgnatIpv4(entry.address)) continue;
-      seen.add(entry.address);
-      if (/^(?:en|eth|wlan|wi-fi)/i.test(name)) preferred.push(entry.address);
-      else other.push(entry.address);
-    }
-  }
-  return [...preferred, ...other];
-}
-
-function localMdnsHostname(): string {
-  const raw = os.hostname().trim().toLowerCase().replace(/\.+$/, '');
-  if (!raw) return '';
-  return raw.endsWith('.local') ? raw : `${raw}.local`;
-}
-
 export function matchesConfiguredHost(parsed: ParsedHost, configured: string | null): boolean {
   if (!configured) return false;
   const clean = normalizeTunnelHost(configured);
@@ -173,25 +146,21 @@ export function matchesConfiguredHost(parsed: ParsedHost, configured: string | n
   return parsedPort === targetPort;
 }
 
-/** Validates an incoming HTTP `Host` header against Remote Access's strict allowlist. */
+/** Validates an incoming HTTP `Host` header against Remote Access's strict loopback/HTTPS allowlist. */
 export function isAllowedRemoteHost(
   parsed: ParsedHost,
   allowed: RemoteAllowedHosts,
   options: { isLoopback?: boolean } = {},
 ): boolean {
   const isLoopback = options.isLoopback !== false;
+  if (!isLoopback) return false;
   const expectedPort = String(allowed.port);
   const portMatches = parsed.port === expectedPort || (allowed.port === 80 && parsed.port === '');
-  if (isLoopback && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost') && portMatches) {
+  if ((parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost') && portMatches) {
     return true;
   }
-  if (isLoopback && matchesConfiguredHost(parsed, allowed.tailscaleDns)) return true;
-  if (isLoopback && matchesConfiguredHost(parsed, allowed.tunnelHost)) return true;
-  if (allowed.lan && portMatches) {
-    const mdns = localMdnsHostname();
-    if (mdns && parsed.hostname === mdns) return true;
-    if (localLanIpv4s(true).includes(parsed.hostname)) return true;
-  }
+  if (matchesConfiguredHost(parsed, allowed.tailscaleDns)) return true;
+  if (matchesConfiguredHost(parsed, allowed.tunnelHost)) return true;
   return false;
 }
 
@@ -319,6 +288,7 @@ export class RemoteAccessService {
   private settings: RemoteAccessSettings;
   private storedDevices: StoredRemoteDevice[] | null = null;
   private server: PolyHttpServer | null = null;
+  private closingServer: Promise<void> | null = null;
   private running = false;
   private bindHost: string | null = null;
   private runningPort: number | null = null;
@@ -327,12 +297,24 @@ export class RemoteAccessService {
   private lastTailscaleDns: string | null = null;
   private persistedTailscaleDns: string | null = null;
   private lastTailscaleError: string | null = null;
+  private lastTailscaleStatus: RemoteAccessTailscaleStatus | null = null;
   private tailscaleRefreshAt = 0;
   private tailscaleRefreshInFlight = false;
+  private managedTailscalePort: number | null = null;
+  private tailscalePendingPort: number | null = null;
+  private pendingTeardownPort: number | null = null;
+  private readonly ownedTailscalePorts = new Set<number>();
+  private readonly tailscaleProcs = new Set<ChildProcess>();
   private activeTicket: ActivePairingTicket | null = null;
-  private readonly claimAttempts = new Map<string, number[]>();
+  private readonly claimClients = new Map<string, ClientClaimState>();
+  private globalCodeFailures: number[] = [];
   private readonly lastSeenSavedAt = new Map<string, number>();
   private opQueue: Promise<void> = Promise.resolve();
+  private tailscaleQueue: Promise<void> = Promise.resolve();
+  private lifecycleGen = 0;
+  private tailscaleGen = 0;
+  private desiredEnabled = false;
+  private desiredTailscale = false;
   private closed = false;
 
   constructor(host: RemoteAccessHost) {
@@ -343,6 +325,9 @@ export class RemoteAccessService {
     this.webPush = new WebPushService(host.dataDir);
     const loaded = this.loadSettings();
     this.settings = loaded.settings;
+    this.desiredEnabled = loaded.settings.enabled;
+    this.desiredTailscale = loaded.settings.enabled && loaded.settings.tailscale;
+    if (this.desiredTailscale) this.ownedTailscalePorts.add(loaded.settings.port);
     this.persistedTailscaleDns = loaded.lastTailscaleDns;
     // Staged paths are part of active prompts and drafts and must survive listener restarts.
     try { fs.rmSync(this.stagedDir, { recursive: true, force: true }); }
@@ -369,7 +354,7 @@ export class RemoteAccessService {
         settings: {
           enabled: rec.enabled === true,
           port,
-          lan: rec.lan === true,
+          lan: false,
           tailscale,
           tunnelHost,
           pushEnabled: rec.pushEnabled === true,
@@ -385,11 +370,12 @@ export class RemoteAccessService {
   }
 
   private saveSettings(next: RemoteAccessSettings, dnsName: string | null): void {
-    const lastTailscaleDns = next.tailscale ? dnsName : null;
-    writeJson(this.settingsFile, { ...next, lastTailscaleDns } satisfies StoredRemoteAccessSettings);
-    this.settings = next;
+    const normalized: RemoteAccessSettings = { ...next, lan: false };
+    const lastTailscaleDns = normalized.tailscale ? dnsName : null;
+    writeJson(this.settingsFile, { ...normalized, lastTailscaleDns } satisfies StoredRemoteAccessSettings);
+    this.settings = normalized;
     this.persistedTailscaleDns = lastTailscaleDns;
-    if (!next.tailscale) this.lastTailscaleDns = null;
+    if (!normalized.tailscale) this.lastTailscaleDns = null;
   }
 
   private get devices(): StoredRemoteDevice[] {
@@ -417,10 +403,16 @@ export class RemoteAccessService {
     return run;
   }
 
+  private enqueueTailscale<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.tailscaleQueue.then(work, work);
+    this.tailscaleQueue = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
   private allowedHosts(): RemoteAllowedHosts {
     return {
       port: this.runningPort ?? this.settings.port,
-      lan: this.settings.lan,
+      lan: false,
       tailscaleDns: this.settings.tailscale ? (this.lastTailscaleDns || this.persistedTailscaleDns || null) : null,
       tunnelHost: this.settings.tunnelHost || null,
     };
@@ -432,9 +424,12 @@ export class RemoteAccessService {
     if (now - this.tailscaleRefreshAt < TAILSCALE_REFRESH_COOLDOWN_MS) return;
     this.tailscaleRefreshAt = now;
     this.tailscaleRefreshInFlight = true;
-    void this.enqueue(() => this.refreshTailscaleDns())
+    const expectedTsGen = this.tailscaleGen;
+    void this.enqueueTailscale(() => this.refreshTailscaleDns(expectedTsGen))
       .then(() => {
-        if (!this.closed && this.lastTailscaleDns) this.host.emit({ type: 'remote-access' });
+        if (!this.closed && this.tailscaleGen === expectedTsGen && this.lastTailscaleDns) {
+          this.host.emit({ type: 'remote-access' });
+        }
       })
       .catch(error => console.error('Poly could not refresh Tailscale DNS:', extractCommandError(error)))
       .finally(() => {
@@ -454,13 +449,16 @@ export class RemoteAccessService {
     return !this.closed && this.running && this.settings.pushEnabled;
   }
 
-  private async startServer(): Promise<void> {
-    if (this.closed) return;
+  private async startServer(expectedGen: number): Promise<void> {
+    if (this.closed || this.lifecycleGen !== expectedGen) return;
+    if (this.closingServer) await this.closingServer;
+    if (this.closed || this.lifecycleGen !== expectedGen) return;
     await this.stopServer();
+    if (this.closed || this.lifecycleGen !== expectedGen) return;
 
     const { createPolyHttpServer } = await import('../../server/http-server.ts');
-    if (this.closed) return;
-    const host = this.settings.lan ? '0.0.0.0' : '127.0.0.1';
+    if (this.closed || this.lifecycleGen !== expectedGen) return;
+    const host = '127.0.0.1';
     const port = this.settings.port;
     const server = createPolyHttpServer({
       mode: 'remote',
@@ -480,6 +478,7 @@ export class RemoteAccessService {
       await server.listen(port, host);
     } catch (error) {
       await server.close();
+      if (this.closed || this.lifecycleGen !== expectedGen) return;
       this.server = null;
       this.running = false;
       this.bindHost = null;
@@ -492,7 +491,7 @@ export class RemoteAccessService {
       return;
     }
 
-    if (this.closed) {
+    if (this.closed || this.lifecycleGen !== expectedGen) {
       await server.close();
       return;
     }
@@ -506,6 +505,9 @@ export class RemoteAccessService {
   }
 
   private async stopServer(): Promise<void> {
+    if (this.closingServer) {
+      await this.closingServer;
+    }
     const current = this.server;
     this.server = null;
     this.running = false;
@@ -513,7 +515,11 @@ export class RemoteAccessService {
     this.runningPort = null;
     if (current) {
       this.host.onDisconnect();
-      await current.close();
+      const closing = current.close().finally(() => {
+        if (this.closingServer === closing) this.closingServer = null;
+      });
+      this.closingServer = closing;
+      await closing;
     }
     this.host.onAwake();
   }
@@ -538,39 +544,155 @@ export class RemoteAccessService {
     };
   }
 
+  private runTailscale(
+    bin: string,
+    args: string[],
+    timeoutMs: number,
+  ): Promise<{ stdout: string; stderr: string }> {
+    return new Promise((resolve, reject) => {
+      const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+      this.tailscaleProcs.add(child);
+
+      let settled = false;
+      let stdout = '';
+      let stderr = '';
+      const maxBytes = 1024 * 1024;
+      let killTimer: NodeJS.Timeout | null = null;
+
+      const clearTimers = () => {
+        clearTimeout(timeoutTimer);
+        if (killTimer) clearTimeout(killTimer);
+      };
+
+      const terminateChild = () => {
+        try { child.kill('SIGTERM'); } catch { /* ignore */ }
+        killTimer = setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) {
+            try { child.kill('SIGKILL'); } catch { /* ignore */ }
+          }
+        }, TAILSCALE_SIGKILL_GRACE_MS);
+        killTimer.unref();
+      };
+
+      const finishResolve = () => {
+        if (settled) return;
+        settled = true;
+        clearTimers();
+        this.tailscaleProcs.delete(child);
+        resolve({ stdout, stderr });
+      };
+
+      const finishReject = (error: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeoutTimer);
+        this.tailscaleProcs.delete(child);
+        reject(error);
+      };
+
+      const timeoutTimer = setTimeout(() => {
+        terminateChild();
+        finishReject(new Error(`Tailscale command timed out after ${timeoutMs}ms.`));
+      }, Math.max(1, timeoutMs));
+      timeoutTimer.unref();
+
+      child.stdout?.setEncoding('utf8');
+      child.stdout?.on('data', (chunk: string) => {
+        if (stdout.length < maxBytes) stdout += chunk.slice(0, maxBytes - stdout.length);
+      });
+      child.stderr?.setEncoding('utf8');
+      child.stderr?.on('data', (chunk: string) => {
+        if (stderr.length < maxBytes) stderr += chunk.slice(0, maxBytes - stderr.length);
+      });
+      child.once('error', error => {
+        clearTimers();
+        finishReject(error);
+      });
+      child.once('close', (code, signal) => {
+        clearTimers();
+        this.tailscaleProcs.delete(child);
+        if (code === 0) finishResolve();
+        else {
+          finishReject(Object.assign(
+            new Error(stderr.trim() || stdout.trim() || `Tailscale exited with ${signal ?? code}.`),
+            { stdout, stderr, code, signal },
+          ));
+        }
+      });
+    });
+  }
+
+  private terminateTailscaleProcs(): void {
+    for (const child of [...this.tailscaleProcs]) {
+      this.tailscaleProcs.delete(child);
+      try { child.kill('SIGTERM'); } catch { /* ignore */ }
+      const timer = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) {
+          try { child.kill('SIGKILL'); } catch { /* ignore */ }
+        }
+      }, TAILSCALE_SIGKILL_GRACE_MS);
+      timer.unref();
+    }
+  }
+
+  private collectOwnedTailscalePorts(): Set<number> {
+    const ports = new Set<number>(this.ownedTailscalePorts);
+    if (this.managedTailscalePort !== null) ports.add(this.managedTailscalePort);
+    if (this.pendingTeardownPort !== null) ports.add(this.pendingTeardownPort);
+    if (this.tailscalePendingPort !== null) ports.add(this.tailscalePendingPort);
+    if (this.settings.tailscale) ports.add(this.settings.port);
+    return ports;
+  }
+
   // Read only. A status refresh may race a settings change and must never change the allowed hosts.
   private async detectTailscale(
-    managedPort: number = this.settings.port,
+    managedPorts: number | Set<number> = this.settings.port,
     bin = findTailscaleBin(),
+    timeoutMs = 3_000,
   ): Promise<RemoteAccessTailscaleStatus> {
     const result: RemoteAccessTailscaleStatus = {
       installed: Boolean(bin), running: false, dnsName: null, serving: false, serveTarget: null, error: null,
     };
-    if (!bin) return result;
+    if (!bin) {
+      this.lastTailscaleStatus = result;
+      return result;
+    }
+    const targetPorts = managedPorts instanceof Set ? managedPorts : new Set([managedPorts]);
+    const deadline = Date.now() + Math.max(1, timeoutMs);
+    const remaining = () => Math.max(0, deadline - Date.now());
     try {
-      const status = await execFileAsync(bin, ['status', '--json'], { timeout: 3000 });
-      const parsed = JSON.parse(status.stdout) as { BackendState?: unknown; Self?: { DNSName?: unknown } };
+      const statusBudget = remaining();
+      if (statusBudget <= 0) return result;
+      const status = await this.runTailscale(bin, ['status', '--json'], statusBudget);
+      const rawStatus = status.stdout.trim();
+      const parsed = (rawStatus ? JSON.parse(rawStatus) : null) as { BackendState?: unknown; Self?: { DNSName?: unknown } } | null;
       result.running = parsed?.BackendState === 'Running';
       result.dnsName = normalizeTailscaleDns(parsed?.Self?.DNSName);
-      if (!result.running || !result.dnsName) return result;
+      if (!result.running || !result.dnsName) {
+        this.lastTailscaleStatus = result;
+        return result;
+      }
 
-      const serve = await execFileAsync(bin, ['serve', 'status', '--json'], { timeout: 3000 });
-      const config = JSON.parse(serve.stdout) as {
+      const serveBudget = remaining();
+      if (serveBudget <= 0) return result;
+      const serve = await this.runTailscale(bin, ['serve', 'status', '--json'], serveBudget);
+      const rawServe = serve.stdout.trim();
+      const config = (rawServe ? JSON.parse(rawServe) : null) as {
         TCP?: Record<string, { HTTPS?: boolean }>;
         Web?: Record<string, { Handlers?: Record<string, { Proxy?: unknown }> }>;
         AllowFunnel?: Record<string, boolean>;
-        Foreground?: Record<string, { TCP?: Record<string, unknown> }>;
+        Foreground?: Record<string, { TCP?: Record<string, unknown> } | null>;
       } | null;
       // Tailscale may return null for an empty configuration. Never take over another app's root,
-      // share its origin or change a public Funnel. Match Poly's own saved target before changing it.
+      // share its origin or change a public Funnel. Match Poly's own saved target(s) before changing it.
       const key = `${result.dnsName}:443`;
       const handlers = config?.Web?.[key]?.Handlers;
       const proxy = handlers?.['/']?.Proxy;
       const target = typeof proxy === 'string' ? normalizeProxyTarget(proxy) : null;
-      const ours = target === `http://127.0.0.1:${managedPort}`;
+      const ours = target !== null && [...targetPorts].some(port => target === `http://127.0.0.1:${port}`);
       const web443 = Object.keys(config?.Web ?? {}).filter(host => host.endsWith(':443'));
       const tcp = config?.TCP?.['443'];
-      const other = Object.values(config?.Foreground ?? {}).some(entry => entry.TCP?.['443'])
+      const other = Object.values(config?.Foreground ?? {}).some(entry => Boolean(entry?.TCP?.['443']))
         || Object.entries(config?.AllowFunnel ?? {}).some(([host, on]) => on && host.endsWith(':443'))
         || web443.some(host => host !== key)
         || (tcp && !tcp.HTTPS)
@@ -581,54 +703,158 @@ export class RemoteAccessService {
     } catch (error) {
       result.error = extractCommandError(error);
     }
+    this.lastTailscaleStatus = result;
     return result;
   }
 
-  private async refreshTailscaleDns(): Promise<void> {
+  private async refreshTailscaleDns(expectedTsGen = this.tailscaleGen): Promise<void> {
     const status = await this.detectTailscale();
-    if (this.closed || !this.settings.tailscale || this.unsavedDisable) return;
+    if (this.closed || this.tailscaleGen !== expectedTsGen || !this.settings.tailscale || this.unsavedDisable) return;
     const dnsName = status.serving ? status.dnsName : null;
+    if (status.serving) {
+      this.managedTailscalePort = this.settings.port;
+      this.ownedTailscalePorts.add(this.settings.port);
+    }
     if (status.running && this.persistedTailscaleDns !== dnsName) this.saveSettings(this.settings, dnsName);
     this.lastTailscaleDns = dnsName;
   }
 
-  private async configureTailscale(prev: RemoteAccessSettings, on: boolean): Promise<string | null> {
-    if (!on && !prev.tailscale) return null;
-    const bin = findTailscaleBin();
-    if (!bin) throw new Error('Tailscale CLI was not found. Install Tailscale first.');
-    // An earlier --bg route can survive a failed "off". An explicit enable can adopt the
-    // exact loopback target again, never another port, mount, or public Funnel.
-    const port = prev.tailscale ? prev.port : this.settings.port;
-    const current = await this.detectTailscale(port, bin);
-    if (this.closed) return null;
-    if (current.error) throw new Error(current.error);
-    if (!current.running || !current.dnsName) throw new Error('Start Tailscale and check its DNS name.');
-    if (on) {
-      if (!current.serving || port !== this.settings.port) {
-        await execFileAsync(bin, ['serve', '--bg', '--https=443', `http://127.0.0.1:${this.settings.port}`], { timeout: 10_000 });
+  /**
+   * Removes ONLY the exact `tailscale serve` route Poly created for any port in `ports`.
+   * Never runs `tailscale serve reset` and never modifies routes owned by another service.
+   */
+  private async removeOwnTailscaleRoute(
+    ports: Set<number>,
+    timeoutMs = 10_000,
+    guardTsGen?: number,
+  ): Promise<void> {
+    if (ports.size === 0) return;
+    if (guardTsGen !== undefined && this.tailscaleGen !== guardTsGen) return;
+    const clearPorts = () => {
+      for (const port of ports) {
+        this.ownedTailscalePorts.delete(port);
+        if (this.pendingTeardownPort === port) this.pendingTeardownPort = null;
+        if (this.managedTailscalePort === port) this.managedTailscalePort = null;
       }
-      return current.dnsName;
-    } else if (current.serving) {
-      // Without --set-path, Tailscale removes every handler on the port.
-      await execFileAsync(bin, ['serve', '--https=443', '--set-path=/', 'off'], { timeout: 10_000 });
+    };
+    const bin = findTailscaleBin();
+    if (!bin) {
+      clearPorts();
+      return;
     }
-    return null;
+    const deadline = Date.now() + Math.max(1, timeoutMs);
+    const detectBudget = Math.min(3_000, Math.max(1, deadline - Date.now()));
+    const current = await this.detectTailscale(ports, bin, detectBudget);
+    if (guardTsGen !== undefined && this.tailscaleGen !== guardTsGen) return;
+    if (current.error || !current.running || !current.serving) {
+      if (!current.error) clearPorts();
+      return;
+    }
+    const offBudget = deadline - Date.now();
+    if (offBudget <= 0) return;
+    // Without --set-path, Tailscale removes every handler on the port.
+    await this.runTailscale(bin, ['serve', '--https=443', '--set-path=/', 'off'], offBudget);
+    clearPorts();
+    if (this.lastTailscaleStatus && (guardTsGen === undefined || this.tailscaleGen === guardTsGen)) {
+      this.lastTailscaleStatus = { ...this.lastTailscaleStatus, serving: false, serveTarget: null, error: null };
+    }
+  }
+
+  private scheduleTailscaleTeardown(ports: Set<number>, expectedTsGen: number): void {
+    if (ports.size === 0) return;
+    for (const port of ports) {
+      this.ownedTailscalePorts.add(port);
+      this.pendingTeardownPort = port;
+    }
+    void this.enqueueTailscale(async () => {
+      if (this.closed || this.tailscaleGen !== expectedTsGen) return;
+      try {
+        await this.removeOwnTailscaleRoute(ports, 10_000, expectedTsGen);
+      } catch (error) {
+        if (!this.closed && this.tailscaleGen === expectedTsGen) {
+          this.lastTailscaleError = extractCommandError(error);
+          this.host.emit({ type: 'remote-access' });
+        }
+      }
+    });
+  }
+
+  private async configureTailscale(
+    prevPort: number,
+    wasTailscale: boolean,
+    targetPort: number,
+    on: boolean,
+    expectedTsGen: number,
+  ): Promise<string | null> {
+    const owned = this.collectOwnedTailscalePorts();
+    if (wasTailscale) owned.add(prevPort);
+    if (!on && owned.size === 0) return null;
+    return this.enqueueTailscale(async () => {
+      if (this.closed || this.tailscaleGen !== expectedTsGen) return null;
+      const bin = findTailscaleBin();
+      if (!bin) throw new Error('Tailscale CLI was not found. Install Tailscale first.');
+      // An earlier --bg route can survive a failed "off". An explicit enable can adopt any
+      // Poly-owned loopback target again, never another app's port, mount, or public Funnel.
+      const checkPorts = new Set<number>(owned);
+      checkPorts.add(targetPort);
+      const current = await this.detectTailscale(checkPorts, bin);
+      if (this.closed || this.tailscaleGen !== expectedTsGen) return null;
+      if (current.error) throw new Error(current.error);
+      if (!current.running || !current.dnsName) throw new Error('Start Tailscale and check its DNS name.');
+      if (on) {
+        const expectedTarget = `http://127.0.0.1:${targetPort}`;
+        if (!current.serving || current.serveTarget !== expectedTarget) {
+          this.tailscalePendingPort = targetPort;
+          this.ownedTailscalePorts.add(targetPort);
+          try {
+            await this.runTailscale(bin, ['serve', '--bg', '--https=443', expectedTarget], 10_000);
+          } finally {
+            if (this.tailscalePendingPort === targetPort) this.tailscalePendingPort = null;
+          }
+          if (this.closed || this.tailscaleGen !== expectedTsGen) {
+            this.managedTailscalePort = targetPort;
+            this.ownedTailscalePorts.add(targetPort);
+            return null;
+          }
+        }
+        this.managedTailscalePort = targetPort;
+        this.ownedTailscalePorts.clear();
+        this.ownedTailscalePorts.add(targetPort);
+        this.pendingTeardownPort = null;
+        this.lastTailscaleStatus = {
+          ...current,
+          serving: true,
+          serveTarget: expectedTarget,
+          error: null,
+        };
+        return current.dnsName;
+      } else if (current.serving) {
+        // Without --set-path, Tailscale removes every handler on the port.
+        await this.runTailscale(bin, ['serve', '--https=443', '--set-path=/', 'off'], 10_000);
+        this.managedTailscalePort = null;
+        this.pendingTeardownPort = null;
+        this.ownedTailscalePorts.clear();
+        this.lastTailscaleStatus = { ...current, serving: false, serveTarget: null, error: null };
+      } else {
+        this.managedTailscalePort = null;
+        this.pendingTeardownPort = null;
+        this.ownedTailscalePorts.clear();
+      }
+      return null;
+    });
   }
 
   private computeUrls(tailscale: RemoteAccessTailscaleStatus): RemoteAccessUrls {
     const port = this.runningPort ?? this.settings.port;
     const loopback = this.running ? `http://127.0.0.1:${port}` : null;
-    const lan = this.running && this.settings.lan
-      ? localLanIpv4s(false).map(ip => `http://${ip}:${port}`)
-      : [];
     const tailscaleUrl = this.running && this.settings.tailscale && tailscale.running && tailscale.serving && tailscale.dnsName
       ? `https://${tailscale.dnsName}`
       : null;
     const tunnel = this.running && this.settings.tunnelHost
       ? `https://${this.settings.tunnelHost}`
       : null;
-    const recommended = tailscaleUrl ?? tunnel ?? lan[0] ?? loopback;
-    return { loopback, lan, tailscale: tailscaleUrl, tunnel, recommended };
+    const recommended = tailscaleUrl ?? tunnel ?? loopback;
+    return { loopback, lan: [], tailscale: tailscaleUrl, tunnel, recommended };
   }
 
   private buildStatus(tailscale: RemoteAccessTailscaleStatus): RemoteAccessStatus {
@@ -671,19 +897,37 @@ export class RemoteAccessService {
   /** Starts the listener at engine boot only when previously enabled (default is false -> zero open ports). */
   startIfEnabled(): void {
     if (!this.settings.enabled || this.closed) return;
+    const startGen = this.lifecycleGen;
+    const startTsGen = this.tailscaleGen;
     void this.enqueue(async () => {
-      if (!this.settings.enabled || this.closed || this.unsavedDisable) return;
+      if (!this.settings.enabled || this.closed || this.unsavedDisable || this.lifecycleGen !== startGen) return;
       this.prepareAccess(this.settings.pushEnabled);
-      if (this.settings.tailscale) {
-        await this.refreshTailscaleDns();
+      await this.startServer(startGen);
+      if (!this.settings.enabled || !this.running || this.closed || this.lifecycleGen !== startGen) return;
+      this.host.emit({ type: 'remote-access' });
+      if (this.settings.tailscale && this.tailscaleGen === startTsGen) {
+        try {
+          const dnsName = await this.configureTailscale(this.settings.port, true, this.settings.port, true, startTsGen);
+          if (!this.closed && this.lifecycleGen === startGen && this.tailscaleGen === startTsGen && dnsName) {
+            this.lastTailscaleDns = dnsName;
+            if (this.persistedTailscaleDns !== dnsName) this.saveSettings(this.settings, dnsName);
+            this.lastTailscaleError = null;
+          }
+        } catch (error) {
+          if (!this.closed && this.lifecycleGen === startGen && this.tailscaleGen === startTsGen) {
+            this.lastTailscaleError = extractCommandError(error);
+          }
+        }
+        if (!this.closed && this.lifecycleGen === startGen) {
+          this.host.emit({ type: 'remote-access' });
+        }
       }
-      if (!this.settings.enabled || this.closed) return;
-      await this.startServer();
-      this.host.emit({ type: 'remote-access' });
     }).catch(error => {
-      this.lastError = extractCommandError(error);
-      console.error('Poly could not start Remote Access:', this.lastError);
-      this.host.emit({ type: 'remote-access' });
+      if (!this.closed && this.lifecycleGen === startGen) {
+        this.lastError = extractCommandError(error);
+        console.error('Poly could not start Remote Access:', this.lastError);
+        this.host.emit({ type: 'remote-access' });
+      }
     });
   }
 
@@ -720,6 +964,74 @@ export class RemoteAccessService {
     return this.buildStatus(tailscale);
   }
 
+  private cachedOfflineTailscaleStatus(): RemoteAccessTailscaleStatus {
+    return {
+      installed: this.lastTailscaleStatus?.installed ?? Boolean(findTailscaleBin()),
+      running: this.lastTailscaleStatus?.running ?? false,
+      dnsName: this.lastTailscaleStatus?.dnsName ?? null,
+      serving: false,
+      serveTarget: null,
+      error: null,
+    };
+  }
+
+  /**
+   * Turns Remote Access off immediately without waiting behind any queued Tailscale commands.
+   * Closes the HTTP listener, destroys all active remote connections/SSE streams, clears pairing state,
+   * persists `enabled: false`, and removes Poly's own Tailscale Serve route asynchronously.
+   */
+  private async turnOffNow(validated: Partial<RemoteAccessSettings>): Promise<RemoteAccessStatus> {
+    if (this.closed) throw new PolyError('unavailable', 'Poly is shutting down.');
+    const cleanupPorts = this.collectOwnedTailscalePorts();
+    const hadTailscale = this.desiredTailscale || this.settings.tailscale || cleanupPorts.size > 0;
+    const wasActive = this.desiredEnabled || this.settings.enabled || this.running || hadTailscale;
+    this.desiredEnabled = false;
+    this.desiredTailscale = false;
+    const offGen = wasActive ? ++this.lifecycleGen : this.lifecycleGen;
+    const offTsGen = hadTailscale ? ++this.tailscaleGen : this.tailscaleGen;
+    this.managedTailscalePort = null;
+    this.tailscalePendingPort = null;
+    this.clearPairing();
+    this.claimClients.clear();
+    this.globalCodeFailures = [];
+
+    if (cleanupPorts.size > 0) {
+      this.scheduleTailscaleTeardown(cleanupPorts, offTsGen);
+    }
+
+    await this.stopServer();
+    if (this.closed) throw new PolyError('unavailable', 'Poly is shutting down.');
+    // If a newer On superseded this Off while the previous listener was closing, do not overwrite
+    // the new On state or emit a stale Off transition.
+    if (this.lifecycleGen !== offGen) {
+      return this.buildStatus(this.cachedOfflineTailscaleStatus());
+    }
+
+    const prevEnabled = this.settings.enabled;
+    const next: RemoteAccessSettings = {
+      ...this.settings,
+      ...validated,
+      enabled: false,
+      lan: false,
+      tailscale: false,
+    };
+    try {
+      this.saveSettings(next, null);
+    } catch (error) {
+      if (!prevEnabled) throw error;
+      this.unsavedDisable = `Remote Access stopped, but turning it off was not saved. It can restart with Poly. Retry turning it off before quitting. ${extractCommandError(error)}`;
+      this.host.emit({ type: 'remote-access' });
+      throw new PolyError('unavailable', this.unsavedDisable);
+    }
+    this.unsavedDisable = null;
+    this.lastError = null;
+    this.lastTailscaleError = null;
+    this.lastTailscaleDns = null;
+    this.host.onAwake();
+    this.host.emit({ type: 'remote-access' });
+    return this.buildStatus(this.cachedOfflineTailscaleStatus());
+  }
+
   async updateSettings(patch: Partial<RemoteAccessSettings>): Promise<RemoteAccessStatus> {
     if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
       throw new PolyError('invalid', 'Send an object of Remote Access settings.');
@@ -735,9 +1047,10 @@ export class RemoteAccessService {
       }
       validated.port = patch.port;
     }
+    // LAN mode is disabled; always force loopback-only binding even if an API caller passes `lan: true`.
     if (patch.lan !== undefined) {
       if (typeof patch.lan !== 'boolean') throw new PolyError('invalid', 'LAN mode must be a boolean.');
-      validated.lan = patch.lan;
+      validated.lan = false;
     }
     if (patch.tailscale !== undefined) {
       if (typeof patch.tailscale !== 'boolean') throw new PolyError('invalid', 'Tailscale setting must be a boolean.');
@@ -755,50 +1068,61 @@ export class RemoteAccessService {
       validated.keepAwake = patch.keepAwake;
     }
 
+    const effectiveEnabled = validated.enabled !== undefined
+      ? validated.enabled
+      : (this.unsavedDisable ? false : this.desiredEnabled);
+    if (!effectiveEnabled) {
+      return this.turnOffNow(validated);
+    }
+
+    const effectiveTailscale = validated.tailscale !== undefined ? validated.tailscale : this.desiredTailscale;
+    const turningOn = !this.desiredEnabled || !this.settings.enabled || !this.running || validated.tailscale === true;
+    const changingTailscale = effectiveTailscale !== this.desiredTailscale
+      || validated.tailscale === true
+      || (effectiveTailscale && validated.port !== undefined && validated.port !== this.settings.port);
+    this.desiredEnabled = true;
+    this.desiredTailscale = effectiveTailscale;
+    const opGen = turningOn ? ++this.lifecycleGen : this.lifecycleGen;
+    // Only bump `tailscaleGen` when Tailscale itself is being enabled/disabled/reconfigured, so
+    // Off -> immediate On (with tailscale: false) never cancels an in-flight Tailscale teardown.
+    const tsGen = changingTailscale ? ++this.tailscaleGen : this.tailscaleGen;
+
     return this.enqueue(async () => {
       if (this.closed) throw new PolyError('unavailable', 'Poly is shutting down.');
-      const prev = { ...this.settings };
-      const next: RemoteAccessSettings = { ...this.settings, ...validated };
-      // A failed off write leaves the last saved toggle on for retry. A later unrelated
-      // settings edit must never silently reactivate the stopped listener.
-      if (this.unsavedDisable && validated.enabled !== true) next.enabled = false;
-      if (next.enabled) {
-        this.prepareAccess(next.pushEnabled);
-      } else {
-        next.tailscale = false;
-        this.clearPairing();
-        await this.stopServer();
-      }
+      if (this.lifecycleGen !== opGen) return this.buildStatus(this.cachedOfflineTailscaleStatus());
 
-      // Enabling must commit before binding. Disabling always stops first, even on a full disk.
-      // Trust no Tailscale host while changing a Serve target.
+      const prev = { ...this.settings };
+      const next: RemoteAccessSettings = { ...this.settings, ...validated, lan: false };
+      if (this.unsavedDisable && validated.enabled !== true) return this.turnOffNow(validated);
+      this.prepareAccess(next.pushEnabled);
+
+      // Enabling must commit before binding. Trust no Tailscale host while changing a Serve target.
       const changeServe = prev.tailscale !== next.tailscale
         || (next.tailscale && (prev.port !== next.port || validated.tailscale === true));
-      try {
-        this.saveSettings(changeServe ? { ...next, tailscale: false } : next, this.persistedTailscaleDns);
-      } catch (error) {
-        if (next.enabled || !prev.enabled) throw error;
-        this.unsavedDisable = `Remote Access stopped, but turning it off was not saved. It can restart with Poly. Retry turning it off before quitting. ${extractCommandError(error)}`;
-        this.host.emit({ type: 'remote-access' });
-        throw new PolyError('unavailable', this.unsavedDisable);
-      }
+      this.saveSettings(changeServe ? { ...next, tailscale: false } : next, this.persistedTailscaleDns);
       this.unsavedDisable = null;
-      if (prev.port !== next.port || prev.lan !== next.lan || prev.tunnelHost !== next.tunnelHost
-        || prev.tailscale !== next.tailscale) this.clearPairing();
+      if (prev.port !== next.port || prev.tunnelHost !== next.tunnelHost || prev.tailscale !== next.tailscale) {
+        this.clearPairing();
+      }
 
-      if (!next.enabled) this.lastError = null;
-      else if (!this.running || prev.port !== next.port || prev.lan !== next.lan) await this.startServer();
+      if (!this.running || prev.port !== next.port) await this.startServer(opGen);
       if (this.closed) throw new PolyError('unavailable', 'Poly is shutting down.');
+      if (this.lifecycleGen !== opGen) return this.buildStatus(this.cachedOfflineTailscaleStatus());
 
       if (changeServe) {
         this.lastTailscaleError = null;
         let dnsName: string | null = null;
         try {
-          dnsName = await this.configureTailscale(prev, next.tailscale && this.running);
+          dnsName = await this.configureTailscale(prev.port, prev.tailscale, next.port, next.tailscale && this.running, tsGen);
         } catch (error) {
-          this.lastTailscaleError = extractCommandError(error);
+          if (this.lifecycleGen === opGen && this.tailscaleGen === tsGen) {
+            this.lastTailscaleError = extractCommandError(error);
+          }
         }
         if (this.closed) throw new PolyError('unavailable', 'Poly is shutting down.');
+        if (this.lifecycleGen !== opGen || this.tailscaleGen !== tsGen) {
+          return this.buildStatus(this.cachedOfflineTailscaleStatus());
+        }
         if (dnsName) {
           this.saveSettings(next, dnsName);
           this.lastTailscaleDns = dnsName;
@@ -875,7 +1199,6 @@ export class RemoteAccessService {
         url,
         expiresAtMs,
         expiresAt,
-        failedAttempts: 0,
         timer,
       };
       this.host.emit({ type: 'remote-access' });
@@ -896,40 +1219,131 @@ export class RemoteAccessService {
     });
   }
 
-  private checkClaimRateLimit(ip: string): void {
-    const now = Date.now();
-    const key = ip || 'unknown';
-    for (const [entryKey, times] of this.claimAttempts) {
-      const fresh = times.filter(ts => now - ts < CLAIM_RATE_WINDOW_MS);
-      if (fresh.length === 0) this.claimAttempts.delete(entryKey);
-      else this.claimAttempts.set(entryKey, fresh);
+  private pruneClaimClients(now: number): void {
+    for (const [entryKey, state] of this.claimClients) {
+      if (now >= state.lockedUntil && now - state.lastAttemptAt > PAIRING_STATE_TTL_MS) {
+        this.claimClients.delete(entryKey);
+      }
     }
-    const recent = this.claimAttempts.get(key) ?? [];
-    if (recent.length >= CLAIM_RATE_LIMIT) {
-      throw Object.assign(new Error('Too many pairing attempts. Wait a minute and try again.'), { status: 429 });
+  }
+
+  private pruneGlobalCodeFailures(now: number): void {
+    if (!this.globalCodeFailures.length) return;
+    const cutoff = now - GLOBAL_CODE_FAILURE_WINDOW_MS;
+    if (this.globalCodeFailures[0] > cutoff) return;
+    this.globalCodeFailures = this.globalCodeFailures.filter(ts => ts > cutoff);
+  }
+
+  private globalCodeRetryAfter(now: number): number | null {
+    this.pruneGlobalCodeFailures(now);
+    if (this.globalCodeFailures.length < GLOBAL_CODE_FAILURE_LIMIT) return null;
+    const oldest = this.globalCodeFailures[0];
+    return Math.max(1, Math.ceil((oldest + GLOBAL_CODE_FAILURE_WINDOW_MS - now) / 1000));
+  }
+
+  private recordGlobalCodeFailure(now: number): number | null {
+    this.pruneGlobalCodeFailures(now);
+    this.globalCodeFailures.push(now);
+    if (this.globalCodeFailures.length > GLOBAL_CODE_FAILURE_LIMIT) {
+      this.globalCodeFailures = this.globalCodeFailures.slice(-GLOBAL_CODE_FAILURE_LIMIT);
     }
-    if (!this.claimAttempts.has(key) && this.claimAttempts.size >= MAX_RATE_KEYS) {
-      const firstKey = this.claimAttempts.keys().next().value;
-      if (firstKey !== undefined) this.claimAttempts.delete(firstKey);
+    if (this.globalCodeFailures.length >= GLOBAL_CODE_FAILURE_LIMIT) {
+      const oldest = this.globalCodeFailures[0];
+      return Math.max(1, Math.ceil((oldest + GLOBAL_CODE_FAILURE_WINDOW_MS - now) / 1000));
     }
-    recent.push(now);
-    this.claimAttempts.set(key, recent);
+    return null;
+  }
+
+  private assertClaimNotLocked(key: string, now: number): void {
+    this.pruneClaimClients(now);
+    const state = this.claimClients.get(key);
+    if (!state || now >= state.lockedUntil) return;
+    // Touch LRU order.
+    this.claimClients.delete(key);
+    this.claimClients.set(key, state);
+    const retryAfter = Math.max(1, Math.ceil((state.lockedUntil - now) / 1000));
+    throw Object.assign(new Error(`Too many invalid pairing attempts. Try again in ${retryAfter}s.`), {
+      status: 429,
+      retryAfter,
+    });
+  }
+
+  private recordClaimFailure(key: string, now: number): number | null {
+    this.pruneClaimClients(now);
+    let state = this.claimClients.get(key);
+    if (state) {
+      this.claimClients.delete(key);
+    } else {
+      if (this.claimClients.size >= MAX_PAIRING_CLIENT_KEYS) {
+        // Evict only unlocked entries so rotating client keys can never flush active lockouts.
+        let evictedKey: string | undefined;
+        for (const [entryKey, entry] of this.claimClients) {
+          if (now >= entry.lockedUntil) {
+            evictedKey = entryKey;
+            break;
+          }
+        }
+        if (evictedKey !== undefined) {
+          this.claimClients.delete(evictedKey);
+        } else {
+          // All slots hold actively locked clients: rate-limit without evicting any active lockout.
+          return Math.ceil(PAIRING_BACKOFF_MS[0] / 1000);
+        }
+      }
+      state = { failures: 0, lockedUntil: 0, lastAttemptAt: now };
+    }
+    state.failures += 1;
+    state.lastAttemptAt = now;
+    let retryAfter: number | null = null;
+    if (state.failures >= PAIRING_FAILURE_THRESHOLD) {
+      const step = Math.min(state.failures - PAIRING_FAILURE_THRESHOLD, PAIRING_BACKOFF_MS.length - 1);
+      const backoffMs = PAIRING_BACKOFF_MS[step];
+      state.lockedUntil = now + backoffMs;
+      retryAfter = Math.ceil(backoffMs / 1000);
+    }
+    this.claimClients.set(key, state);
+    return retryAfter;
   }
 
   claimPairing(input: Body, meta: { ip: string; userAgent: string }): { rawToken: string; device: { id: string; name: string } } {
-    this.checkClaimRateLimit(meta.ip);
+    const now = Date.now();
+    const clientKey = (meta.ip || 'unknown').slice(0, 128);
+    this.assertClaimNotLocked(clientKey, now);
+
+    const rawSecret = typeof input.secret === 'string' ? input.secret.trim() : '';
+    const rawCode = typeof input.code === 'string' ? input.code.trim() : '';
+    const isManualAttempt = !rawSecret;
+
+    // Global cap protects short manual codes against distributed brute force while never blocking
+    // a valid 256-bit QR #secret claim and never cancelling the active pairing ticket.
+    if (isManualAttempt) {
+      const globalRetry = this.globalCodeRetryAfter(now);
+      if (globalRetry !== null) {
+        throw Object.assign(new Error(`Too many invalid pairing attempts. Try again in ${globalRetry}s.`), {
+          status: 429,
+          retryAfter: globalRetry,
+        });
+      }
+    }
 
     const ticket = this.activeTicket;
-    if (!ticket || Date.now() >= ticket.expiresAtMs) {
+    if (!ticket || now >= ticket.expiresAtMs) {
       if (ticket) {
         this.clearPairing();
         this.host.emit({ type: 'remote-access' });
       }
+      const clientRetry = this.recordClaimFailure(clientKey, now);
+      const globalRetry = this.recordGlobalCodeFailure(now);
+      const retryAfter = Math.max(clientRetry ?? 0, globalRetry ?? 0);
+      if (retryAfter > 0) {
+        throw Object.assign(new Error(`Too many invalid pairing attempts. Try again in ${retryAfter}s.`), {
+          status: 429,
+          retryAfter,
+        });
+      }
       throw Object.assign(new Error('No active pairing code. Generate a new one in Poly on your Mac.'), { status: 401 });
     }
 
-    const rawSecret = typeof input.secret === 'string' ? input.secret.trim() : '';
-    const rawCode = typeof input.code === 'string' ? input.code.trim() : '';
     if (!rawSecret && !rawCode) {
       throw new PolyError('invalid', 'Enter the pairing code or scan the QR code.');
     }
@@ -943,11 +1357,16 @@ export class RemoteAccessService {
     }
 
     if (!matched) {
-      ticket.failedAttempts += 1;
-      if (ticket.failedAttempts >= PAIRING_MAX_FAILURES) {
-        this.clearPairing();
-        this.host.emit({ type: 'remote-access' });
-        throw Object.assign(new Error('Too many invalid pairing attempts. Generate a new pairing code on your Mac.'), { status: 401 });
+      // Never globally cancel the active pairing code on failed guesses; apply per-client backoff
+      // plus the global invalid-attempt cap instead.
+      const clientRetry = this.recordClaimFailure(clientKey, now);
+      const globalRetry = this.recordGlobalCodeFailure(now);
+      const retryAfter = Math.max(clientRetry ?? 0, globalRetry ?? 0);
+      if (retryAfter > 0) {
+        throw Object.assign(new Error(`Too many invalid pairing attempts. Try again in ${retryAfter}s.`), {
+          status: 429,
+          retryAfter,
+        });
       }
       throw Object.assign(new Error('Pairing code is invalid or expired.'), { status: 401 });
     }
@@ -970,6 +1389,7 @@ export class RemoteAccessService {
     // Both steps are synchronous. A failed save leaves the ticket available for retry.
     this.saveDevices([...this.devices, record]);
     this.clearPairing();
+    this.claimClients.delete(clientKey);
     this.host.emit({ type: 'remote-access' });
 
     return { rawToken, device: { id: record.id, name: record.name } };
@@ -1060,11 +1480,11 @@ export class RemoteAccessService {
   notifySummary(
     prev: SummarySnapshot | undefined,
     next: ChatSummary,
-    isChatLookedAt: (chatId: string) => boolean,
+    viewingDevices: (chatId: string) => { local: boolean; devices: Set<string> },
   ): void {
     if (!this.pushActive) return;
-    const send = (kind: PushKind) => {
-      void this.webPush.sendNotification({ chat: next.id, kind }).then(
+    const send = (kind: PushKind, excludeDeviceIds?: ReadonlySet<string>) => {
+      void this.webPush.sendNotification({ chat: next.id, kind }, excludeDeviceIds?.size ? { excludeDeviceIds } : undefined).then(
         res => {
           if (!this.closed && res.pruned > 0) this.host.emit({ type: 'remote-access' });
         },
@@ -1074,18 +1494,38 @@ export class RemoteAccessService {
       );
     };
     if (next.waitingFor && next.waitingFor !== (prev?.waitingFor ?? null)) {
-      send(next.waitingFor);
+      const viewers = viewingDevices(next.id);
+      if (viewers.local) return;
+      send(next.waitingFor, viewers.devices);
       return;
     }
-    if (prev?.status === 'running' && next.status !== 'running' && !next.waitingFor && !next.archived && !isChatLookedAt(next.id)) {
-      send('done');
+    if (prev?.status === 'running' && next.status !== 'running' && !next.waitingFor && !next.archived) {
+      const viewers = viewingDevices(next.id);
+      if (!viewers.local && viewers.devices.size === 0) send('done');
     }
   }
 
   async close(): Promise<void> {
     this.closed = true;
+    this.desiredEnabled = false;
+    this.desiredTailscale = false;
+    this.lifecycleGen += 1;
+    this.tailscaleGen += 1;
+    const cleanupPorts = this.collectOwnedTailscalePorts();
+    this.managedTailscalePort = null;
+    this.pendingTeardownPort = null;
+    this.tailscalePendingPort = null;
     this.clearPairing();
+    this.claimClients.clear();
+    this.globalCodeFailures = [];
+    // Terminate any in-flight tailscale child process (e.g. a slow `serve --bg`) before teardown
+    // so it cannot recreate a route after Quit finishes.
+    this.terminateTailscaleProcs();
     await this.stopServer();
-    await this.opQueue;
+    if (cleanupPorts.size > 0) {
+      await this.removeOwnTailscaleRoute(cleanupPorts, QUIT_TAILSCALE_TIMEOUT_MS).catch(error => {
+        console.error('Poly could not remove Tailscale Serve route on quit:', extractCommandError(error));
+      });
+    }
   }
 }

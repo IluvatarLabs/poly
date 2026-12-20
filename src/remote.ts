@@ -266,7 +266,7 @@ interface Machine {
 // Answers that can name a chat or a terminal this engine has not heard of: the project list, a project's chats and a
 // new one, History's chats and a continue, search, and a chat's terminals (for `machineOf`). A chat's own records are
 // not read for it: the chat was routed there by its machine already.
-const NAMING = /^\/api\/(projects|compare|history\/(chats|continue|open)|search|chats\/[^/]+\/terminals)(\/|$)/;
+const NAMING = /^\/api\/(projects|compare|history\/(chats|continue|open)|search|chats\/[^/]+\/terminals|terminals)(\/|$)/;
 
 /**
  * This engine's remote machines (`Remotes`, `src/contract.ts`). `dataDir` names the control sockets (`CONTROL_BASE`).
@@ -1079,7 +1079,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
     if (typeof item.id === 'string' && typeof item.chat === 'string' && typeof item.cols === 'number') {
       terminals.set(item.id, id);
       terminalChats.set(item.id, item.chat);
-      chats.set(item.chat, id);
+      if (item.chat) chats.set(item.chat, id);
     } else if (typeof item.id === 'string' && typeof item.project === 'string') {
       chats.set(item.id, id);
       if (item.status === 'running') m.running.add(item.id);
@@ -1101,11 +1101,11 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
   function passOn(m: Machine, event: EngineEvent): void {
     if (!event || typeof event !== 'object' || typeof event.type !== 'string') return;
     const id = m.conn.id;
-    if (event.type === 'chat' || event.type === 'terminals' || event.type === 'terminal-wait') chats.set(event.chat, id);
+    if ((event.type === 'chat' || event.type === 'terminals' || event.type === 'terminal-wait') && event.chat) chats.set(event.chat, id);
     else if (event.type === 'terminal' || event.type === 'terminal-reset') {
       terminals.set(event.id, id);
       terminalChats.set(event.id, event.chat);
-      chats.set(event.chat, id);
+      if (event.chat) chats.set(event.chat, id);
     } else if (event.type === 'summary') learn(m, event.summary, 0);
     emit(event.type === 'usage' || event.type === 'agent-lists' ? { ...event, connection: id } : event);
   }

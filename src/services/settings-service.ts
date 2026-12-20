@@ -273,7 +273,12 @@ function heardOf(info: AgentInfo, memory: RememberedSettings | undefined): Parti
   const program = own ? (own.command && !runtime && !othersProgram(info.id, own.command) ? own.command : info.command) : null;
   if (own && program) {
     const env = Object.entries(own.env).map(([name, value]) => `${name}=${shellWord(value)}`);
-    signIn = { command: [...env, shellWord(program), ...(own.command ? [] : info.args).map(shellWord), ...own.args.map(shellWord)].join(' '), label: own.label };
+    signIn = {
+      command: [...env, shellWord(program), ...(own.command ? [] : info.args).map(shellWord), ...own.args.map(shellWord)].join(' '),
+      ...(fallback?.remoteCommand ? { remoteCommand: fallback.remoteCommand } : {}),
+      ...(fallback?.logout ? { logout: fallback.logout } : {}),
+      label: own.label,
+    };
   }
   return {
     ...(modes ? { modes } : {}), ...(fullModes ? { fullModes } : {}),

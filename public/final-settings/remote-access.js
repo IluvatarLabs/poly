@@ -1,4 +1,4 @@
-// Settings › Remote Access: Mac host controls (server toggle, Tailscale/LAN/custom tunnel, QR + code pairing,
+// Settings › Remote Access: Mac host controls (server toggle, Tailscale/custom tunnel, QR + code pairing,
 // Web Push, paired device management) and the paired phone / remote browser view (push subscription & sign-out).
 import { poly, readRemoteSession } from '../core.js';
 import { button } from '../settings.js';
@@ -141,9 +141,6 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
     };
     if (urls.tailscale) pushChoice(urls.tailscale, `Tailscale HTTPS (${hostFromUrl(urls.tailscale)})`);
     if (urls.tunnel) pushChoice(urls.tunnel, `Custom tunnel (${hostFromUrl(urls.tunnel)})`);
-    for (const lanUrl of Array.isArray(urls.lan) ? urls.lan : []) {
-      pushChoice(lanUrl, `Local Wi-Fi (${hostFromUrl(lanUrl)})`);
-    }
     if (!list.length && urls.recommended) pushChoice(urls.recommended, hostFromUrl(urls.recommended));
     if (!list.length && urls.loopback) pushChoice(urls.loopback, `This Mac only (${hostFromUrl(urls.loopback)})`);
     return list;
@@ -555,13 +552,6 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
             ? `${ts.dnsName} ready`
             : 'Tailscale running';
 
-    const lanUrls = Array.isArray(urls.lan) ? urls.lan : [];
-    const lanHint = settings.lan
-      ? (lanUrls.length
-        ? el('span', { class: 'ra-url-list' }, ...lanUrls.map((u, idx) => el('span', { class: 'ra-url-mono' }, idx > 0 ? ` · ${u}` : u)))
-        : 'Enabled — no local Wi-Fi IPv4 address detected')
-      : 'Off — loopback only';
-
     const connectionSection = {
       heading: 'Connection',
       rows: [
@@ -585,20 +575,6 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
             }));
             return controls;
           },
-        },
-        {
-          id: 'remote-access-lan',
-          title: 'Local Wi-Fi (LAN)',
-          tip: 'Expose HTTP on your local network so devices on the same Wi-Fi can connect.',
-          hint: lanHint,
-          keywords: 'remote access local wifi lan http network ip',
-          controls: () => [
-            settings.lan && lanUrls.length ? button('Copy', () => copy(lanUrls[0], 'LAN URL copied')) : null,
-            toggle(Boolean(settings.lan), 'Local Wi-Fi (LAN)', (checked, node) => {
-              node.disabled = true;
-              void updateSettings('remote-access-lan', { lan: checked });
-            }),
-          ],
         },
         {
           id: 'remote-access-tunnel',
@@ -662,7 +638,7 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
           id: 'remote-access-pair',
           title: 'Pair a phone or browser',
           hint: loopbackOnly
-            ? 'Turn on Tailscale, Local Wi-Fi, or a Custom tunnel above to connect from a phone.'
+            ? 'Turn on Tailscale or configure a Custom HTTPS tunnel above to connect from a phone.'
             : 'Scan the QR code with your phone camera, or enter the code on /pair.',
           keywords: 'remote access pair qr code scan phone link',
           controls: () => {
@@ -741,8 +717,8 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
     const hasHttps = Boolean(urls.tailscale || urls.tunnel);
     const subCount = Number(push.subscriptionCount || 0);
     const pushHint = push.enabled
-      ? `Content-free lock-screen alerts via Apple/Google/Mozilla push · ${subCount} subscribed${hasHttps ? '' : ' · HTTPS via Tailscale or Custom Tunnel required for iOS Home Screen push'}`
-      : 'Content-free lock-screen alerts via Apple/Google/Mozilla push · HTTPS via Tailscale or Custom Tunnel required for iOS Home Screen push';
+      ? `Content-free lock-screen alerts via Apple/Google/Mozilla push · ${subCount} subscribed${hasHttps ? '' : ' · Requires HTTPS via Tailscale or Custom Tunnel'}`
+      : 'Content-free lock-screen alerts via Apple/Google/Mozilla push · Requires HTTPS via Tailscale or Custom Tunnel';
 
     sectionsOut.push({
       heading: 'Phone notifications',
@@ -814,7 +790,7 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
         title: 'Remote Access',
         hint: loadError ? '' : 'Checking connection…',
         ...(loadError ? { warning: loadError, controls: () => button('Retry', () => read()) } : {}),
-        keywords: 'remote access mobile phone notifications enable push web ios home screen port keep awake lan local wi-fi custom https tunnel tailscale pair device qr code revoke sign out',
+        keywords: 'remote access mobile phone notifications enable push web ios home screen port keep awake custom https tunnel tailscale pair device qr code revoke sign out',
       }],
     }];
   }

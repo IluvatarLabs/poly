@@ -959,6 +959,7 @@
 @media (max-width: 600px) {
   .shell:not(.native) :where(.conversation) .chat-scroll { padding: 12px 12px 16px; }
   .shell:not(.native) :where(.composer-place) .composer { padding: 0 12px 12px; }
+  .shell:not(.native) :where(.composer-place) .usage-figure { display: none; }
   .shell:not(.native) :where(.conversation, .composer-place) :is(.card-actions .btn, .approval-actions .btn, .limit-actions .btn, .card-choice, .question-option) { min-height: 44px; }
   .shell:not(.native) :where(.composer-place) .round-btn { min-width: 44px; min-height: 44px; width: 44px; height: 44px; }
 }

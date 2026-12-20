@@ -524,25 +524,17 @@ const colour = token => {
   return value;
 };
 
-/** Whether a terminal can open for Settings now: a project on this Mac is open (its chat's shells run there). */
-export const terminalHere = () => Boolean(poly.state.project && !poly.state.project.connection);
+/** Whether a host-level terminal can open for Settings now: always locally, or on any connected remote host. */
+export const terminalHere = (host = '') => (!host || (poly.state.connections || []).some(item => item.id === host && item.state === 'connected'));
 
 /**
- * Runs `command` in a terminal window titled `title`, `words` said above it and `under` below it. Resolves once the person
- * closes it (Done), the shell ended then. Throws where no project on this Mac is open, or the shell could not start.
+ * Runs `command` in an ephemeral host-level terminal window titled `title`, `words` said above it and `under` below it,
+ * on `host` ('' for this Mac, or a connected SSH host id). Resolves once the person closes it (Done), ending the shell.
  */
-export async function terminalDialog({ title, command, words = '', under = '' }) {
-  if (!terminalHere()) throw new Error('Open a project on this Mac first.');
-  const project = poly.state.project;
-  const current = poly.state.chat && poly.state.chat.id === poly.state.chatId && poly.state.chat.project === project.id ? poly.state.chatId : null;
-  let chat = current;
-  let made = false;
-  if (!chat) {
-    chat = (await poly.post(`/api/projects/${encoded(project.id)}/chats`, {})).id;
-    made = true;
-  }
+export async function terminalDialog({ title, command, words = '', under = '', host = '' }) {
+  if (!terminalHere(host)) throw new Error(host ? 'That remote host is not connected.' : 'Terminal is unavailable.');
   const xterm = await load();
-  const host = el('div', { class: 'settings-terminal' });
+  const container = el('div', { class: 'settings-terminal' });
   const status = el('p', { class: 'setting-hint settings-terminal-state', role: 'status' });
   const term = new xterm.Terminal({
     fontFamily: getComputedStyle(document.documentElement).getPropertyValue('--mono').trim() || 'ui-monospace, "SF Mono", Menlo, monospace',
@@ -553,58 +545,95 @@ export async function terminalDialog({ title, command, words = '', under = '' })
   term.loadAddon(fit);
   let info = null;
   let base = 0;
+  let ready = false;
+  let closed = false;
+  let syncing = false;
   const early = [];
   const offOutput = poly.on('terminal', event => {
-    if (!info || event?.id !== info.id || typeof event.data !== 'string') { if (!info && typeof event?.data === 'string') early.push(event); return; }
+    if (closed || typeof event?.data !== 'string') return;
+    if (!ready || !info) { early.push(event); return; }
+    if (event.id !== info.id) return;
     const skip = base - event.seq;
     if (skip < event.data.length) term.write(skip > 0 ? event.data.slice(skip) : event.data);
   });
+  const resync = async () => {
+    if (closed || !info || syncing) return;
+    syncing = true;
+    try {
+      const shot = await poly.get(`/api/terminals/${encoded(info.id)}`);
+      if (closed) return;
+      term.reset();
+      term.write(shot.data || '');
+      base = shot.seq || 0;
+    } catch { /* Handled if user writes or closes. */ }
+    finally { syncing = false; }
+  };
+  const offReset = poly.on('terminal-reset', event => {
+    if (!closed && info && event?.id === info.id) void resync();
+  });
+  const offConn = host ? poly.on('connection', event => {
+    if (closed || event?.status?.id !== host) return;
+    if (event.status.state !== 'connected') status.textContent = 'Connection lost. Choose Done and try again once reconnected.';
+  }) : null;
   // The shell's end said under it: the agent's command finished, its words left above.
   const offList = poly.on('terminals', event => {
-    if (!info || event?.chat !== chat) return;
-    poly.get(`/api/chats/${encoded(chat)}/terminals`).then(list => {
-      const now = list.find(item => item.id === info.id);
+    if (closed || !info || event?.chat !== info.chat) return;
+    poly.get(`/api/terminals/${encoded(info.id)}`).then(snap => {
+      if (closed) return;
+      const now = snap?.info;
       if (now && now.exited !== null && now.exited !== undefined) status.textContent = now.exited === 0 ? 'Finished. Choose Done.' : `Ended with status ${now.exited}. Choose Done.`;
     }, () => {});
   });
   let queue = '';
   let sending = false;
   const send = async () => {
-    if (sending || !queue || !info) return;
+    if (closed || sending || !queue || !info) return;
     sending = true;
     const data = queue;
     queue = '';
-    try { await poly.post(`/api/terminals/${encoded(info.id)}/write`, { data }); } catch (error) { status.textContent = error.message; }
-    finally { sending = false; if (queue) send(); }
+    try { await poly.post(`/api/terminals/${encoded(info.id)}/write`, { data }); } catch (error) { if (!closed) status.textContent = error.message; }
+    finally { sending = false; if (queue && !closed) send(); }
   };
   term.onData(data => { queue += data; send(); });
-  term.onResize(({ cols, rows }) => { if (info) poly.post(`/api/terminals/${encoded(info.id)}/resize`, { cols, rows }).catch(() => {}); });
+  term.onResize(({ cols, rows }) => { if (!closed && info) poly.post(`/api/terminals/${encoded(info.id)}/resize`, { cols, rows }).catch(() => {}); });
   const start = async () => {
-    term.open(host);
+    if (closed) return;
+    term.open(container);
     fit.fit();
     try {
-      info = await poly.post(`/api/chats/${encoded(chat)}/terminals`, { cols: term.cols, rows: term.rows, command, shell: poly.store.get('terminal-shell', '') });
+      const target = host ? `/api/terminals?connection=${encoded(host)}` : '/api/terminals';
+      const payload = { cols: term.cols, rows: term.rows, command, title, ...(host ? {} : { shell: poly.store.get('terminal-shell', '') }) };
+      const opened = await poly.post(target, payload);
+      if (closed) {
+        if (opened?.id) poly.post(`/api/terminals/${encoded(opened.id)}/close`, {}).catch(() => {});
+        return;
+      }
+      info = opened;
       const shot = await poly.get(`/api/terminals/${encoded(info.id)}`);
+      if (closed) return;
       term.write(shot.data || '');
       base = shot.seq || 0;
+      ready = true;
       for (const event of early.splice(0)) if (event.id === info.id && event.seq + event.data.length > base) term.write(event.data.slice(Math.max(0, base - event.seq)));
       term.focus();
-    } catch (error) { status.textContent = error.message; }
+    } catch (error) { if (!closed) status.textContent = error.message; }
   };
-  const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(() => { try { fit.fit(); } catch { /* Closing. */ } }) : null;
-  observer?.observe(host);
+  const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(() => { if (!closed) try { fit.fit(); } catch { /* Closing. */ } }) : null;
+  observer?.observe(container);
   try {
     await shell.dialog({
       title, className: 'dialog-wide settings-dialog settings-terminal-dialog', submit: 'Done', cancel: null,
-      body: [words ? el('p', { class: 'setting-hint' }, words) : null, host, status, under ? el('p', { class: 'setting-hint' }, under) : null].filter(Boolean),
+      body: [words ? el('p', { class: 'setting-hint' }, words) : null, container, status, under ? el('p', { class: 'setting-hint' }, under) : null].filter(Boolean),
       onOpen: () => { requestAnimationFrame(start); },
     });
   } finally {
+    closed = true;
     observer?.disconnect();
     offOutput?.();
+    offReset?.();
+    offConn?.();
     offList?.();
-    if (info) await poly.post(`/api/terminals/${encoded(info.id)}/close`, made ? { removeChat: true } : {}).catch(() => {});
-    else if (made) poly.post(`/api/chats/${encoded(chat)}/delete`, {}).catch(() => {});
+    if (info) await poly.post(`/api/terminals/${encoded(info.id)}/close`, {}).catch(() => {});
     term.dispose();
   }
 }

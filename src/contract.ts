@@ -52,12 +52,12 @@ export interface AgentInfo {
   /** The `promptCapabilities` of the agent's last `initialize` on this machine. */
   prompt?: { image?: boolean; embeddedContext?: boolean };
   /**
-   * The agent's own sign-in command, one shell line for a terminal tab: from its last `initialize`'s `authMethods`
-   * (`_meta["terminal-auth"]`, else a `terminal` method's `args`), else its `HARNESSES` sign-in or connect line (with
-   * `fixed` entries overriding broken `authMethods`), with what to type once that runs (`then`); null where none. Absent
-   * for Claude and Codex.
+   * The agent's own sign-in command, one shell line for a terminal sheet: from its last `initialize`'s `authMethods`
+   * (`_meta["terminal-auth"]`, else a `terminal` method's `args`), else its `HARNESSES` / native sign-in or connect line
+   * (with `fixed` entries overriding broken `authMethods`), with optional headless `remoteCommand` for SSH hosts, `logout`
+   * command for signing out / swapping accounts, and what to type once that runs (`then`); null where none.
    */
-  signIn?: { command: string; label: string; then?: string } | null;
+  signIn?: { command: string; remoteCommand?: string; logout?: string; label: string; then?: string } | null;
   /** The `agentInfo.version` of its last `initialize` on this machine (Grok: its `_meta.agentVersion`). */
   version?: string;
   /**
@@ -1641,6 +1641,12 @@ export interface Terminals {
    * environment and `title` its name; a Restart runs it again.
    */
   open(chatId: string, options: { cwd: string; cols: number; rows: number; command?: string; script?: string; env?: Record<string, string>; title?: string; shell?: string }): TerminalInfo;
+  /**
+   * Opens an ephemeral host-level shell in the user's home directory (not tied to a chat or project and never persisted
+   * across restarts), used by Settings for interactive sign-in, logout, provider setup, and CLI installation on this Mac
+   * or any connected SSH host.
+   */
+  openHost(options: { cols: number; rows: number; command?: string; title?: string; shell?: string }): TerminalInfo;
   write(id: string, data: string): void;
   resize(id: string, cols: number, rows: number): void;
   /**

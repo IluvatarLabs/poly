@@ -5,6 +5,16 @@ Poly follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.11] - 2026-12-20
+
+- Remote Access now binds to this Mac and Tailscale only; plain-HTTP Wi-Fi access is removed.
+- Turning Remote Access off is instant, and quitting Poly removes its Tailscale route.
+- Revoking a paired device immediately stops its active transfers, and stalled remote connections are dropped before they use up memory.
+- Wrong pairing codes slow down retries instead of canceling the active QR code.
+- Phone notifications pause while you are viewing that chat, and narrow phone screens keep the model name readable.
+- Sign in, swap accounts, set up providers and install agent CLIs on SSH hosts directly from **Settings › Agents**, without opening a project.
+- Remote SSH headings in **Settings › Agents** show the active account and plan.
+
 ## [0.3.10] - 2026-12-19
 
 - **Trace View** (`⌥⌘T` or **View › Toggle Trace View**) shows tool calls, errors, agent switches, messages sent while the agent works and any reasoning it shares; click its counts to filter.

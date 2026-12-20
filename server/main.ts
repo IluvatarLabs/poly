@@ -2,7 +2,8 @@
 // `server/routes.ts` and turns the engine's events into Server-Sent Events. It holds no chat state. It binds 127.0.0.1
 // only; remote use is a same-port `ssh -L`. Every request carries the token it prints at start. Start it
 // as `node server/main.ts`; the agents inherit its environment. The Mac app does not use it: it reaches the
-// same table over a pipe (`server/stdio.ts`), and needs no token, since it opens no port.
+// same table over a pipe (`server/stdio.ts`) and opens no port by default (only an opt-in authenticated
+// loopback listener on `127.0.0.1` while Settings › Remote Access is enabled).
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';

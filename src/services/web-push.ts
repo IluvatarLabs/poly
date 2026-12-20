@@ -562,22 +562,36 @@ export class WebPushService {
     if (this.loadSubscriptions().length) this.saveSubscriptions([]);
   }
 
-  async sendNotification(payload: PushPayload): Promise<PushSendResult> {
+  async sendNotification(
+    payload: PushPayload,
+    options?: { excludeDeviceIds?: ReadonlySet<string> },
+  ): Promise<PushSendResult> {
     const encoded = encodeContentFreePayload(payload);
-    const subs = [...this.loadSubscriptions()];
+    const exclude = options?.excludeDeviceIds;
+    const subs = this.loadSubscriptions().filter(sub => !exclude?.has(sub.deviceId ?? 'local'));
     if (subs.length === 0) return { sent: 0, failed: 0, pruned: 0, total: 0, results: [] };
 
+    let dueSubs = subs;
     if (payload.kind !== 'test') {
       const now = Date.now();
       for (const [k, ts] of this.dedupe) {
         if (now - ts >= DEDUPE_WINDOW_MS) this.dedupe.delete(k);
       }
-      const key = `${payload.chat ?? ''}:${payload.kind}`;
-      const last = this.dedupe.get(key);
-      if (last !== undefined && now - last < DEDUPE_WINDOW_MS) {
+      dueSubs = subs.filter(sub => {
+        const key = `${sub.deviceId ?? 'local'}:${payload.chat ?? ''}:${payload.kind}`;
+        const last = this.dedupe.get(key);
+        return last === undefined || now - last >= DEDUPE_WINDOW_MS;
+      });
+      if (dueSubs.length === 0) {
         return { sent: 0, failed: 0, pruned: 0, total: subs.length, results: [] };
       }
-      this.dedupe.set(key, now);
+      const marked = new Set<string>();
+      for (const sub of dueSubs) {
+        const owner = sub.deviceId ?? 'local';
+        if (marked.has(owner)) continue;
+        marked.add(owner);
+        this.dedupe.set(`${owner}:${payload.chat ?? ''}:${payload.kind}`, now);
+      }
     }
 
     const { publicKey, privateKey } = this.ensureVapid();
@@ -586,7 +600,7 @@ export class WebPushService {
     let sent = 0;
     let failed = 0;
 
-    const results = await Promise.all(subs.map(async (sub): Promise<PushSendEntry> => {
+    const results = await Promise.all(dueSubs.map(async (sub): Promise<PushSendEntry> => {
       const deviceId = sub.deviceId ?? 'local';
       try {
         const parsed = validatePushEndpoint(sub.endpoint);
@@ -617,6 +631,6 @@ export class WebPushService {
       if (pruned) this.saveSubscriptions(next);
     }
 
-    return { sent, failed, pruned, total: subs.length, results };
+    return { sent, failed, pruned, total: dueSubs.length, results };
   }
 }

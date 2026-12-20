@@ -754,7 +754,11 @@ class PolyEngine implements Engine {
     const prev = this.lastSummaries.get(next.id);
     this.lastSummaries.set(next.id, { status: next.status, waitingFor: next.waitingFor });
     this.unreadService?.observeSummary(prev, next);
-    this.remoteAccess?.notifySummary(prev, next, chatId => this.unreadService?.isLookedAt(chatId) ?? false);
+    this.remoteAccess?.notifySummary(
+      prev,
+      next,
+      chatId => this.unreadService?.viewingDevices(chatId) ?? { local: false, devices: new Set<string>() },
+    );
   }
 
   /** What changed goes out once per step: each chat's `chat`, its `summary` where its row changed, and `index`. */

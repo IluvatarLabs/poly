@@ -262,7 +262,8 @@ function terminalWaitWords(wait) {
 export const waitWords = chat => (chat.waitingFor ? WAIT_WORDS[chat.waitingFor] || 'Needs input'
   : chat.terminalWaiting ? terminalWaitWords(chat.terminalWaiting) : '');
 const isOpen = project => unfolded.has(project.id);
-const onScreen = id => poly.onScreen(id) && !shell.chatsCovered() && document.visibilityState === 'visible';
+const inFront = () => document.visibilityState === 'visible' && document.hasFocus();
+const onScreen = id => poly.onScreen(id) && !shell.chatsCovered() && inFront();
 // Hide empty chats with no messages unless currently open or holding open terminals.
 const listed = chat => !chat.empty || chat.id === poly.state.chatId || (chat.terminals || 0) > 0;
 // Active non-archived side chats of a main chat, used to roll up live waiting/running status onto parent rows, folded
@@ -1074,7 +1075,7 @@ const sideOf = id => {
 const rowChat = id => shell.chatSummary(id) || sideOf(id);
 const isSide = chat => Boolean(chat?.sideParent);
 const sideTab = side => `side:${side.sideParent}:${side.id}`;
-const sideShown = side => document.visibilityState === 'visible' && Boolean(poly.tabs?.isShown?.(sideTab(side)));
+const sideShown = side => inFront() && Boolean(poly.tabs?.isShown?.(sideTab(side)));
 // A pinned side chat renders in Pinned (`pinnedChats`), so show it nested under its parent only when pinned chats also
 // appear inside project folders — never nested inside Pinned itself (avoiding duplicates in Pinned's manual order).
 const standingSides = (chat, inPinned = false) => {
@@ -3504,14 +3505,16 @@ export function mount() {
   // A chat on screen (`poly.onScreen`: its tab in front of a shown pane) is read as the window comes back, every one of
   // them, and as its tab comes back to the front (core.js `on-screen`), but for one marked unread while open (`markedOpen`).
   const readShown = ids => {
-    if (document.visibilityState !== 'visible' || shell.chatsCovered()) return;
+    if (!inFront() || shell.chatsCovered()) return;
     const read = ids.filter(id => id !== markedOpen && unread.delete(id));
     if (!read.length) return;
     keep('unread', unread);
     for (const chatId of read) poly.post('/api/unread/read', { chatId }).catch(shell.fail);
     render();
   };
-  document.addEventListener('visibilitychange', () => readShown([...unread].filter(id => poly.onScreen(id) || (sideOf(id) && sideShown(sideOf(id))))));
+  const readVisibleUnreads = () => readShown([...unread].filter(id => poly.onScreen(id) || (sideOf(id) && sideShown(sideOf(id)))));
+  document.addEventListener('visibilitychange', readVisibleUnreads);
+  window.addEventListener('focus', readVisibleUnreads);
   poly.on('on-screen', id => readShown([id]));
   // A side chat is read as its tab comes to the front of a shown pane, as a chat is (`on-screen`).
   const readSides = () => readShown([...unread].filter(id => { const side = sideOf(id); return Boolean(side && sideShown(side)); }));

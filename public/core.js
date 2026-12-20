@@ -2039,7 +2039,9 @@ async function readAll() {
   if (firstRead) { firstRead = false; await firstRoute(); keptColumns(); markReady(); sendPresence(); }
   else {
     if (state.chat) scheduleRefresh();
+    else if (state.chatId) openChat(state.chatId, { reveal: false });
     for (const scope of scopes) if (scope.enabled && scope !== activeScope) refreshOther(scope);
+    if (state.chatId) emit('terminals', { type: 'terminals', chat: state.chatId });
     sendPresence();
   }
 }
@@ -2183,9 +2185,10 @@ function visibleChatIds() {
 // Coalesce tab + layout notifications in the same task, without delaying the next visibility change.
 let presenceQueued = false;
 let lastPresence = '';
+const isWindowLooking = () => document.visibilityState === 'visible' && document.hasFocus();
 function sendPresence(force = true) {
   if (!state.connected) return;
-  const presence = { clientId, chatIds: visibleChatIds(), visible: !document.hidden };
+  const presence = { clientId, chatIds: visibleChatIds(), visible: isWindowLooking() };
   const key = JSON.stringify(presence);
   if (!force && lastPresence === key) return;
   lastPresence = key;
@@ -2249,6 +2252,7 @@ let lastEventAt = Date.now();
 let sseWatchdog = 0;
 let presenceTimer = 0;
 let lastAuthProbeAt = 0;
+let explained = false;
 function probeRemoteAuth() {
   if (app.native || token || redirectingToPair || location.pathname === '/pair') return;
   const now = Date.now();
@@ -2257,10 +2261,12 @@ function probeRemoteAuth() {
   call('/api/remote-access/session').catch(() => {});
 }
 function reconnect() {
+  if (redirectingToPair) return;
   if (eventSource) {
     try { eventSource.close(); } catch { /* ignore close errors */ }
     eventSource = null;
   }
+  setConnected(false);
   lastEventAt = Date.now();
   connect();
 }
@@ -2269,10 +2275,9 @@ function connect() {
   eventSource = events;
   lastEventAt = Date.now();
   let opened = false;
-  let explained = false;
   const live = () => eventSource === events;
   const touch = () => { lastEventAt = Date.now(); };
-  events.addEventListener('ready', () => { if (!live()) return; touch(); opened = true; setConnected(true); readAll(); });
+  events.addEventListener('ready', () => { if (!live()) return; touch(); opened = true; explained = false; setConnected(true); readAll(); });
   events.addEventListener('ping', () => { if (!live()) return; touch(); });
   events.addEventListener('error', () => {
     if (!live()) return;
@@ -2313,7 +2318,7 @@ function connect() {
   });
 }
 function checkStreamHealth(staleMs = 35_000) {
-  if (document.hidden) return;
+  if (document.hidden || redirectingToPair) return;
   const stale = !state.connected || (!app.native && Date.now() - lastEventAt > staleMs) || !eventSource || eventSource.readyState === EventSource.CLOSED;
   if (stale) {
     reconnect();
@@ -2326,7 +2331,11 @@ function checkStreamHealth(staleMs = 35_000) {
 }
 function start() {
   connect();
-  window.addEventListener('focus', () => { if (!firstRead) readProjects().catch(fail); });
+  window.addEventListener('focus', () => {
+    sendPresence();
+    if (!firstRead) readProjects().catch(fail);
+  });
+  window.addEventListener('blur', () => sendPresence(false));
   on('route', syncWakeLock);
   on('layout', schedulePresence); // changed() emits layout after a route or tab change.
   on('sidebar-view', schedulePresence);
@@ -2346,15 +2355,15 @@ function start() {
 
   if (!presenceTimer) {
     presenceTimer = setInterval(() => {
-      if (document.visibilityState === 'visible') sendPresence();
+      if (isWindowLooking()) sendPresence();
     }, 45_000);
   }
 
   if (!app.native) {
     if (!sseWatchdog) {
       sseWatchdog = setInterval(() => {
-        if (document.hidden) return;
-        if (!state.connected || Date.now() - lastEventAt > 40_000 || !eventSource || eventSource.readyState === EventSource.CLOSED) {
+        if (document.hidden || redirectingToPair) return;
+        if (!eventSource || eventSource.readyState === EventSource.CLOSED || Date.now() - lastEventAt > 40_000) {
           reconnect();
         }
       }, 15_000);

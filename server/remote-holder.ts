@@ -249,6 +249,8 @@ async function main(): Promise<void> {
     if (activeBridge === bridge) {
       activeBridge = null;
       rejectAllMailbox('Connection to the primary machine is detached.');
+      // Ephemeral Settings host shells (`chat: ''`) have no tab to reattach to; end them so they never pin the holder.
+      void engine.terminals.endFor('');
     }
     // Cancel in-flight GET/stream replies for this bridge. In-flight POSTs with `cmdId` continue in the background.
     for (const entry of bridge.inflight.values()) {

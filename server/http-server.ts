@@ -29,6 +29,8 @@ export { isAllowedRemoteHost, parseHostHeader, type ParsedHost, type RemoteAllow
 export const BODY_LIMIT = buffer.constants.MAX_STRING_LENGTH;
 /** Tighter JSON body cap for unauthenticated pairing claim & sign-out requests. */
 const AUTH_BODY_LIMIT = 16 * 1024;
+/** Maximum unsent bytes buffered on a single SSE stream before dropping it to cap engine memory. */
+const SSE_BUFFER_LIMIT = 2 * 1024 * 1024;
 const KEEPALIVE_MS = 15_000;
 const COOKIE_NAME = 'poly_device';
 const COOKIE_MAX_AGE = 31_536_000; // 1 year
@@ -71,14 +73,29 @@ interface TrackedStream {
   deviceId: string | null;
 }
 
+interface TrackedConnection {
+  req: IncomingMessage;
+  res: ServerResponse;
+  deviceId: string;
+  controller: AbortController;
+}
+
 /**
  * Writes a transport-agnostic `Reply` to an HTTP `ServerResponse`.
  * Reply headers override default `SECURITY_HEADERS` (e.g. per-load CSP nonce on HTML or `Service-Worker-Allowed` on `sw.js`).
  */
 export function sendReply(res: ServerResponse, reply: Reply): void {
+  if (res.destroyed || res.writableEnded) {
+    if (reply.body instanceof Readable) reply.body.destroy();
+    return;
+  }
   res.writeHead(reply.status, { ...reply.headers, ...(reply.type ? { 'Content-Type': reply.type } : {}) });
   if (reply.body instanceof Readable) {
-    pipeline(reply.body, res).catch(() => res.destroy());
+    const stream = reply.body;
+    pipeline(stream, res).catch(() => {
+      stream.destroy();
+      res.destroy();
+    });
     return;
   }
   res.end(reply.body);
@@ -86,6 +103,7 @@ export function sendReply(res: ServerResponse, reply: Reply): void {
 
 /** Sends a structured error reply if headers have not been written; otherwise cuts the response cleanly. */
 export function sendError(res: ServerResponse, error: unknown): void {
+  if (res.destroyed) return;
   const reply = errorReply(error);
   if (res.headersSent) { res.destroy(); return; }
   sendReply(res, reply);
@@ -108,7 +126,14 @@ export async function readJsonBody(req: IncomingMessage, limit: number = BODY_LI
 }
 
 /** Stages an uploaded dropped file from a browser into `<stagedDir>/<uuid>/<basename>`. */
-export async function handleFileStage(req: IncomingMessage, res: ServerResponse, url: URL, stagedDir: string): Promise<void> {
+export async function handleFileStage(
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  stagedDir: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal?.aborted || res.destroyed) return;
   const name = path.basename(url.searchParams.get('name') || '');
   if (!name || name === '.' || name === '..' || name.includes('\0')) {
     return sendReply(res, json(400, { error: 'Name the dropped file.' }));
@@ -117,10 +142,15 @@ export async function handleFileStage(req: IncomingMessage, res: ServerResponse,
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const file = path.join(dir, name);
   try {
-    await pipeline(req, fs.createWriteStream(file, { flags: 'wx', mode: 0o600 }));
+    await pipeline(req, fs.createWriteStream(file, { flags: 'wx', mode: 0o600 }), signal ? { signal } : {});
   } catch (error) {
     try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* best-effort cleanup */ }
+    if (signal?.aborted || res.destroyed) return;
     throw error;
+  }
+  if (signal?.aborted || res.destroyed) {
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* best-effort cleanup */ }
+    return;
   }
   return sendReply(res, json(200, { path: file }));
 }
@@ -199,15 +229,20 @@ function buildDeviceCookie(value: string, maxAge: number, secure: boolean): stri
 function clientIpOf(req: IncomingMessage, parsedHost: ParsedHost, allowed: RemoteAllowedHosts): string {
   const remoteAddr = req.socket.remoteAddress || '';
   if (isLoopbackAddress(remoteAddr) && isConfiguredHttpsHost(parsedHost, allowed)) {
+    if (matchesConfiguredHost(parsedHost, allowed.tunnelHost) && req.headers['cf-ray']) {
+      const cfIp = req.headers['cf-connecting-ip'];
+      const cfValue = (Array.isArray(cfIp) ? cfIp[0] : cfIp)?.trim();
+      if (cfValue) return cfValue.slice(0, 128);
+    }
     const rawXff = req.headers['x-forwarded-for'];
     const headerValue = Array.isArray(rawXff) ? rawXff.join(',') : (typeof rawXff === 'string' ? rawXff : '');
     if (headerValue) {
       const parts = headerValue.split(',').map(part => part.trim()).filter(Boolean);
       const rightmost = parts.at(-1);
-      if (rightmost) return rightmost;
+      if (rightmost) return rightmost.slice(0, 128);
     }
   }
-  return remoteAddr || 'unknown';
+  return (remoteAddr || 'unknown').slice(0, 128);
 }
 
 export function createPolyHttpServer(options: PolyHttpServerOptions): PolyHttpServer {
@@ -217,19 +252,69 @@ export function createPolyHttpServer(options: PolyHttpServerOptions): PolyHttpSe
   let started = false;
   let closePromise: Promise<void> | null = null;
   const streams = new Set<TrackedStream>();
+  const deviceConnections = new Map<string, Set<TrackedConnection>>();
+
+  const sseBufferedBytes = (res: ServerResponse): number =>
+    Math.max(res.writableLength, res.socket?.writableLength ?? 0);
+
+  const destroyStream = (entry: TrackedStream) => {
+    streams.delete(entry);
+    try { entry.res.socket?.destroy(); } catch { /* ignore */ }
+    try { entry.res.destroy(); } catch { /* ignore */ }
+  };
+
+  const trackDeviceConnection = (deviceId: string, req: IncomingMessage, res: ServerResponse): TrackedConnection => {
+    const conn: TrackedConnection = { req, res, deviceId, controller: new AbortController() };
+    let bucket = deviceConnections.get(deviceId);
+    if (!bucket) {
+      bucket = new Set();
+      deviceConnections.set(deviceId, bucket);
+    }
+    bucket.add(conn);
+    const untrack = () => {
+      const set = deviceConnections.get(deviceId);
+      if (!set) return;
+      set.delete(conn);
+      if (set.size === 0) deviceConnections.delete(deviceId);
+    };
+    res.once('close', untrack);
+    res.once('error', untrack);
+    return conn;
+  };
+
+  const destroyConnection = (conn: TrackedConnection) => {
+    const set = deviceConnections.get(conn.deviceId);
+    if (set) {
+      set.delete(conn);
+      if (set.size === 0) deviceConnections.delete(conn.deviceId);
+    }
+    if (!conn.controller.signal.aborted) {
+      try { conn.controller.abort(); } catch { /* ignore */ }
+    }
+    try { conn.res.socket?.destroy(); } catch { /* ignore */ }
+    try { conn.req.socket?.destroy(); } catch { /* ignore */ }
+    try { conn.req.destroy(); } catch { /* ignore */ }
+    try { conn.res.destroy(); } catch { /* ignore */ }
+  };
 
   const broadcastRaw = (text: string) => {
     for (const entry of [...streams]) {
       const { res } = entry;
-      if (res.writableEnded || res.destroyed) {
+      if (res.writableEnded || res.destroyed || res.socket?.destroyed) {
         streams.delete(entry);
+        continue;
+      }
+      if (sseBufferedBytes(res) > SSE_BUFFER_LIMIT) {
+        destroyStream(entry);
         continue;
       }
       try {
         res.write(text);
+        if (sseBufferedBytes(res) > SSE_BUFFER_LIMIT) {
+          destroyStream(entry);
+        }
       } catch {
-        streams.delete(entry);
-        res.destroy();
+        destroyStream(entry);
       }
     }
   };
@@ -257,13 +342,20 @@ export function createPolyHttpServer(options: PolyHttpServerOptions): PolyHttpSe
       Connection: 'keep-alive',
       'X-Accel-Buffering': 'no',
     });
-    res.write('event: ready\ndata: {}\n\n');
     const tracked: TrackedStream = { res, deviceId };
     streams.add(tracked);
     const drop = () => { streams.delete(tracked); };
     req.on('close', drop);
     res.on('close', drop);
     res.on('error', drop);
+    try {
+      res.write('event: ready\ndata: {}\n\n');
+      if (sseBufferedBytes(res) > SSE_BUFFER_LIMIT) {
+        destroyStream(tracked);
+      }
+    } catch {
+      destroyStream(tracked);
+    }
   }
 
   async function routeBackup(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -315,7 +407,7 @@ export function createPolyHttpServer(options: PolyHttpServerOptions): PolyHttpSe
       options.remoteAuth.maybeRefreshTailscale?.();
     }
     const allowed = options.remoteAuth.allowedHosts();
-    if (!parsedHost || !isAllowedRemoteHost(parsedHost, allowed, { isLoopback })) {
+    if (!isLoopback || !parsedHost || !isAllowedRemoteHost(parsedHost, allowed, { isLoopback })) {
       return sendReply(res, json(403, { error: 'Host not allowed.' }));
     }
     if (!isOriginValidForRemote(req, parsedHost, allowed)) {
@@ -379,23 +471,35 @@ export function createPolyHttpServer(options: PolyHttpServerOptions): PolyHttpSe
       });
     }
 
+    const conn = trackDeviceConnection(device.id, req, res);
     const context: RequestContext = { remoteClient: { deviceId: device.id } };
     if (req.method === 'GET') {
       if (pathname === '/api/events') {
         openSse(req, res, device.id);
         return;
       }
-      return sendReply(res, await get(poly, url, asked, context));
+      const reply = await get(poly, url, asked, context);
+      if (conn.controller.signal.aborted || res.destroyed) {
+        if (reply.body instanceof Readable) reply.body.destroy();
+        return;
+      }
+      return sendReply(res, reply);
     }
 
-    if (pathname === '/api/files/stage') return handleFileStage(req, res, url, options.stagedDir);
+    if (pathname === '/api/files/stage') return handleFileStage(req, res, url, options.stagedDir, conn.controller.signal);
     const body = await readJsonBody(req, BODY_LIMIT);
+    if (conn.controller.signal.aborted || res.destroyed) return;
     if (closing) return sendReply(res, json(503, { error: 'Poly is stopping.' }));
     // A device may be revoked while the request body streams in. Dispatch only while it is still paired.
     if (!rawToken || !options.remoteAuth.authenticateCookie(rawToken)) {
       return sendReply(res, json(401, { error: 'Pair this device from Poly on your Mac.' }));
     }
-    return sendReply(res, await post(poly, url, body, context));
+    const reply = await post(poly, url, body, context);
+    if (conn.controller.signal.aborted || res.destroyed) {
+      if (reply.body instanceof Readable) reply.body.destroy();
+      return;
+    }
+    return sendReply(res, reply);
   }
 
   const server = http.createServer((req, res) => {
@@ -404,43 +508,28 @@ export function createPolyHttpServer(options: PolyHttpServerOptions): PolyHttpSe
     run.catch(error => sendError(res, error));
   });
 
-  const endStream = (entry: TrackedStream) => {
-    streams.delete(entry);
-    const destroyNow = () => {
-      try { entry.res.socket?.destroy(); } catch { /* ignore */ }
-      try { entry.res.destroy(); } catch { /* ignore */ }
-    };
-    try {
-      if (!entry.res.writableEnded && !entry.res.destroyed) {
-        const fallback = setTimeout(destroyNow, 200);
-        fallback.unref();
-        const clear = () => { clearTimeout(fallback); };
-        entry.res.once('close', clear);
-        entry.res.once('error', clear);
-        entry.res.end(() => {
-          clear();
-          destroyNow();
-        });
-      } else {
-        destroyNow();
-      }
-    } catch {
-      destroyNow();
-    }
-  };
-
   const disconnectDevice = (deviceId: string) => {
     for (const entry of [...streams]) {
       if (entry.deviceId !== deviceId) continue;
-      endStream(entry);
+      destroyStream(entry);
+    }
+    const active = deviceConnections.get(deviceId);
+    if (active) {
+      for (const conn of [...active]) destroyConnection(conn);
+      deviceConnections.delete(deviceId);
     }
   };
 
   const disconnectAll = () => {
-    for (const entry of [...streams]) endStream(entry);
+    for (const entry of [...streams]) destroyStream(entry);
+    for (const bucket of [...deviceConnections.values()]) {
+      for (const conn of [...bucket]) destroyConnection(conn);
+    }
+    deviceConnections.clear();
   };
 
   const listen = (port: number, host: string): Promise<void> => new Promise((resolve, reject) => {
+    const bindHost = options.mode === 'remote' ? '127.0.0.1' : host;
     const onError = (error: Error) => {
       server.off('listening', onListening);
       reject(error);
@@ -452,7 +541,7 @@ export function createPolyHttpServer(options: PolyHttpServerOptions): PolyHttpSe
     };
     server.once('error', onError);
     server.once('listening', onListening);
-    server.listen(port, host);
+    server.listen(port, bindHost);
   });
 
   const close = (): Promise<void> => {

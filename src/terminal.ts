@@ -564,7 +564,7 @@ class ShellTerminals implements Terminals {
    *  its stop ends are the ones the next start opens. */
   private keep(): void {
     if (!this.file || this.closing) return;
-    const open = [...this.shells.values()].filter(shell => !shell.script).map((shell): KeptTab => ({
+    const open = [...this.shells.values()].filter(shell => !shell.script && shell.chat).map((shell): KeptTab => ({
       id: shell.id,
       chat: shell.chat,
       title: shell.title,
@@ -688,6 +688,34 @@ class ShellTerminals implements Terminals {
     return this.view(shell);
   }
 
+  openHost({ cols, rows, command, title, shell: chosen }: { cols: number; rows: number; command?: string; title?: string; shell?: string }): TerminalInfo {
+    if (this.closing) throw new PolyError('unavailable', 'Poly is stopping.');
+    if (command !== undefined && typeof command !== 'string') throw new PolyError('invalid', 'A command is text.');
+    if (chosen !== undefined && (typeof chosen !== 'string' || (chosen !== '' && !terminalShells().includes(chosen)))) throw new PolyError('invalid', 'Choose an installed shell on this machine.');
+    let folder: string;
+    const home = os.homedir();
+    try { folder = fs.realpathSync(home); } catch { folder = home; }
+    const program = chosen || loginShell();
+    const shell = this.makeShell({
+      id: randomUUID(),
+      chat: '',
+      title: title?.trim() || 'Sign in',
+      cwd: folder,
+      lastCwd: folder,
+      ...this.size(cols, rows),
+      program,
+      args: loginShellArgs(program),
+      env: {},
+      chosen: chosen ? chosen : null,
+      script: false,
+    });
+    this.start(shell);
+    this.shells.set(shell.id, shell);
+    if (command) shell.pty?.write(`${command}\r`);
+    this.changed('');
+    return this.view(shell);
+  }
+
   write(id: string, data: string): void {
     const shell = this.get(id);
     if (typeof data !== 'string') throw new PolyError('invalid', 'Send what to type, as text.');
@@ -721,7 +749,7 @@ class ShellTerminals implements Terminals {
   close(id: string, removeChat = false): void {
     const chat = this.get(id).chat;
     this.end(id);
-    if (removeChat && !this.closing && ![...this.shells.values()].some(shell => shell.chat === chat)) this.lastClosed(chat);
+    if (removeChat && chat && !this.closing && ![...this.shells.values()].some(shell => shell.chat === chat)) this.lastClosed(chat);
   }
 
   // Stopping a turn held by its setup script ends the script as closing its tab would, while keeping the tab, its output
@@ -911,6 +939,7 @@ class ShellTerminals implements Terminals {
   }
 
   private syncWait(chat: string): void {
+    if (!chat) return;
     const waiting = this.waitingFor(chat);
     const key = waiting ? JSON.stringify([waiting.id, waiting.kind, waiting.app, waiting.detail]) : '';
     if ((this.lastWait.get(chat) ?? '') === key) return;

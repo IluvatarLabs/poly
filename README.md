@@ -45,7 +45,7 @@ xcodebuild -project macos/Poly.xcodeproj -scheme Poly -destination 'platform=mac
 open macos/.build/Build/Products/Debug/Poly.app
 ```
 
-A source build runs the engine from its checkout using the `node` on your login shell's `PATH`. The Mac app talks to its engine over pipes. OpenCode and Kilo briefly run password-protected servers on `127.0.0.1` for settings and key management. Poly stores its data in `~/.poly` (set `POLY_DATA` to use another folder).
+A source build runs the engine from its checkout using the `node` on your login shell's `PATH`. The Mac app talks to its engine over pipes and opens no network ports by default; when **Settings › Remote Access** is turned on, the engine opens an authenticated loopback HTTP+SSE listener on `127.0.0.1` for paired devices. OpenCode and Kilo briefly run password-protected servers on `127.0.0.1` for settings and key management. Poly stores its data in `~/.poly` (set `POLY_DATA` to use another folder).
 
 To run the browser backup instead of the Mac app (after `npm ci`):
 

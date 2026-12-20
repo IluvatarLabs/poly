@@ -385,7 +385,6 @@
 .settings-page .ra-badge-rec { background: var(--success-bg); color: var(--success); font-weight: var(--weight-medium); }
 .settings-page .ra-port-input { width: 92px; font-variant-numeric: tabular-nums; }
 .settings-page .ra-url-mono { font-family: var(--mono); font-size: var(--text-sm); color: var(--fg); user-select: text; -webkit-user-select: text; word-break: break-all; }
-.settings-page .ra-url-list { display: inline; }
 .settings-page .ra-pair-box { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-5); padding: var(--space-4); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--bg); }
 .settings-page .ra-qr-frame { flex: none; width: 196px; height: 196px; padding: var(--space-2); border-radius: var(--radius-md); background: #ffffff; box-shadow: var(--shadow-sm); display: grid; place-items: center; }
 .settings-page .ra-qr-frame svg { display: block; width: 100%; height: 100%; }

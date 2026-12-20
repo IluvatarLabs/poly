@@ -118,6 +118,7 @@ export class WorktreeService {
     terminals.open = (chat, options) => { this.checkCheckout(chat, options.cwd); return open(chat, options); };
     const check = (id: string) => {
       const terminal = terminals.info(id);
+      if (!terminal.chat) return;
       this.checkCheckout(terminal.chat, terminal.cwd);
       if (terminal.lastCwd) this.checkCheckout(terminal.chat, terminal.lastCwd);
       this.checkCheckout(terminal.chat);

@@ -259,7 +259,12 @@ export function errorReply(error: unknown, includeStatus = false): Reply {
   if (includeStatus) answer.status = status;
   if (error instanceof PolyError) answer.code = error.code;
   if (error instanceof PolyError && error.code === 'conflict') answer.mtime = (error as PolyError & { mtime?: unknown }).mtime;
-  return json(status, answer);
+  const reply = json(status, answer);
+  const retryAfter = (error as { retryAfter?: unknown } | null)?.retryAfter;
+  if (typeof retryAfter === 'number' && Number.isFinite(retryAfter) && retryAfter > 0) {
+    reply.headers = { 'Retry-After': String(Math.ceil(retryAfter)) };
+  }
+  return reply;
 }
 
 function pick(body: Body, names: string[]): Body {
@@ -1472,7 +1477,7 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
   const where = url.pathname;
   if (where === '/api/remote-access/settings') {
     return requireLocalAdmin(context) ?? json(200, await poly.updateRemoteAccessSettings(
-      pick(body, ['enabled', 'port', 'lan', 'tailscale', 'tunnelHost', 'pushEnabled', 'keepAwake']) as Partial<RemoteAccessSettings>,
+      pick(body, ['enabled', 'port', 'tailscale', 'tunnelHost', 'pushEnabled', 'keepAwake']) as Partial<RemoteAccessSettings>,
     ));
   }
   if (where === '/api/remote-access/tailscale') {
@@ -1970,6 +1975,10 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
   if (task) {
     await poly.stopTask(segment(task[1]), segment(task[2]));
     return json(200, {});
+  }
+  if (where === '/api/terminals') {
+    const host = url.searchParams.get('connection');
+    return host ? carried(poly, host, url, body) : json(201, poly.terminals.openHost(pick(body, ['cols', 'rows', 'command', 'shell', 'title']) as Parameters<Terminals['openHost']>[0]));
   }
   const terminal = /^\/api\/terminals\/([^/]+)\/(write|resize|close|restart|rename)$/.exec(where);
   if (terminal) {

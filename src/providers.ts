@@ -126,13 +126,14 @@ export interface HarnessAcp {
  */
 interface Harness extends HarnessAcp {
   id: string; name: string; commands: string[]; args: string[]; install: string; connect?: { line: string; then?: string };
-  signIn?: { line: string; then?: string; fixed?: true }; freeAllowance?: true; freeModels?: true; settings?: HarnessSettings;
+  signIn?: { line: string; remoteLine?: string; logout?: string; then?: string; fixed?: true }; freeAllowance?: true; freeModels?: true; settings?: HarnessSettings;
   cycle?: 'thought_level'; modesBefore?: ModeTable[]; archived?: { below: number; name: string }; needs?: string;
 }
 const HARNESSES: Harness[] = [
   // Its modes `default`, `accept-edits`, `auto` and `plan` (agy's `mode` option); Full access is its own launch flag,
   // `--dangerously-skip-permissions` (`acp.ts` `wantsFull`), not a mode.
   { id: 'antigravity', name: 'Antigravity', commands: ['agy'], args: ['acp'], install: 'curl -fsSL https://antigravity.google/cli/install.sh | bash', freeAllowance: true,
+    signIn: { line: 'agy login', remoteLine: 'agy login --no-browser', logout: 'agy logout' },
     modes: { read: 'plan', plan: 'plan', manual: 'default', edits: 'accept-edits', auto: 'auto' }, resume: 'agy --resume {session}' },
   { id: 'opencode', name: 'OpenCode', commands: ['opencode', 'opencode2'], args: ['acp'], install: 'curl -fsSL https://opencode.ai/install | bash', freeAllowance: true, freeModels: true,
     connect: { line: 'opencode auth login' }, // https://opencode.ai/docs/cli/providers/
@@ -145,6 +146,7 @@ const HARNESSES: Harness[] = [
     // Its package's `engines` `{ node: '>=24.9.0' }` (0.2.2-rc.5); on Node 22 or 20 it ends at once, saying nothing.
     needs: 'Node.js 24.9 or later' },
   { id: 'github-copilot-cli', name: 'GitHub Copilot CLI', commands: ['copilot'], args: ['--acp'], install: 'curl -fsSL https://gh.io/copilot-install | bash', freeAllowance: true,
+    signIn: { line: 'copilot login' },
     // Its ACP sessions are in its session history (`github/copilot-cli` changelog 1.0.107), which `--resume` opens
     // (docs.github.com, "Work with multiple sessions").
     resume: 'copilot --resume {session}' },
@@ -179,9 +181,11 @@ const HARNESSES: Harness[] = [
     // Its ACP session is one of `~/.hermes/state.db` under the same id (`acp_adapter/session.py`), which `--resume` opens.
     resume: 'hermes --resume {session}' },
   { id: 'kiro', name: 'Kiro CLI', commands: ['kiro-cli'], args: ['acp', '--agent-engine=v3'], install: 'curl -fsSL https://cli.kiro.dev/install | bash', freeAllowance: true,
+    signIn: { line: 'kiro-cli login', remoteLine: 'kiro-cli login --use-device-flow', logout: 'kiro-cli logout' },
     // `kiro-cli chat --list-models --format json` (https://kiro.dev/docs/reference/cli-commands/; Orca `kiro-model-listing.ts`).
     settings: { list: 'kiro' } },
-  { id: 'junie', name: 'Junie', commands: ['junie'], args: ['--acp=true'], install: 'curl -fsSL https://junie.jetbrains.com/install.sh | bash', freeAllowance: true },
+  { id: 'junie', name: 'Junie', commands: ['junie'], args: ['--acp=true'], install: 'curl -fsSL https://junie.jetbrains.com/install.sh | bash', freeAllowance: true,
+    signIn: { line: 'junie', then: '/account' } },
   { id: 'kilo', name: 'Kilo', commands: ['kilo'], args: ['acp'], install: 'curl -fsSL https://kilo.ai/cli/install | bash', freeAllowance: true, freeModels: true,
     connect: { line: 'kilo auth login' }, // https://kilo.ai/docs/code-with-ai/platforms/cli-reference ("kilo auth login [url] log in to a provider")
     settings: { list: 'kilo' }, // `kilo models --verbose`, `kilo agent list` and its server (an OpenCode 1.x fork's same, `acp-settings.ts` `openCodeLike`)
@@ -190,13 +194,15 @@ const HARNESSES: Harness[] = [
     modes: { read: 'ask', plan: 'plan' }, compact: true, todos: 'todowrite', resume: 'kilo --session {session}',
     fullEnv: { KILO_PERMISSION: '{"*":"allow"}' } },
   { id: 'devin', name: 'Devin', commands: ['devin'], args: ['acp'], install: 'curl -fsSL https://cli.devin.ai/install.sh | bash', freeAllowance: true,
+    signIn: { line: 'devin auth login', remoteLine: 'devin auth login --force-manual-token-flow' },
     // One sessions database for the CLI, its ACP side and Devin Desktop (docs.devin.ai/cli/changelog), opened by `--resume`.
     resume: 'devin --resume {session}' },
   { id: 'autohand', name: 'Autohand Code', commands: ['autohand'], args: ['--acp'], install: 'curl -fsSL https://autohand.ai/install.sh | bash', freeAllowance: true,
     connect: { line: 'autohand --setup' }, // https://github.com/autohandai/code-cli/blob/main/docs/guides/ACP.md
     // Its ACP session id is the saved session's own (`src/modes/acp/adapter.ts`), which `--resume` finds (`src/startup/resumeCommand.ts`).
     resume: 'autohand --resume {session}' },
-  { id: 'sigit', name: 'siGit Code', commands: ['sigit'], args: [], install: 'npm install -g @getsigit/sigit', freeAllowance: true },
+  { id: 'sigit', name: 'siGit Code', commands: ['sigit'], args: [], install: 'npm install -g @getsigit/sigit', freeAllowance: true,
+    signIn: { line: 'sigit', then: '/login' } },
   // Each of the agents below answered ACP `initialize` with these arguments (probes 2026-12-09). Multi-provider agents
   // carry `connect`; single-vendor agents carry `signIn`; a resume line only where its own docs or source show that its
   // ACP session is the CLI's own.
@@ -339,10 +345,14 @@ export function othersProgram(id: string, command: string): boolean {
 export function fixedSignIn(id: string): boolean {
   return HARNESSES.find(harness => harness.id === id)?.signIn?.fixed === true;
 }
-/** Claude Code's and Codex's own installers. */
+/** Claude Code's and Codex's own installers and native account sign-in/out commands. */
 const NATIVE_INSTALL: Record<string, string> = {
   claude: 'curl -fsSL https://claude.ai/install.sh | bash',
   codex: 'curl -fsSL https://chatgpt.com/codex/install.sh | sh',
+};
+const NATIVE_SIGN_IN: Record<string, { line: string; remoteLine?: string; logout: string }> = {
+  claude: { line: 'claude auth login', logout: 'claude auth logout' },
+  codex: { line: 'codex login', remoteLine: 'codex login --device-auth', logout: 'codex logout' },
 };
 
 /** Two paths to one program: the same, or the same file once links are followed. */
@@ -377,7 +387,14 @@ export function connectLine(line: string, commands: string[], program: string | 
 export function agentInfos(custom: CustomAgent[]): AgentInfo[] {
   const natives = AGENTS.map((id): AgentInfo => {
     const command = resolveBinary(id);
-    return { id, name: NATIVE_NAMES[id], kind: 'native', installed: command !== null, command, args: [], custom: false, install: NATIVE_INSTALL[id] ?? null, connect: null, freeAllowance: false, freeModels: false, found: searchBinary(id), cycle: 'mode' };
+    const auth = NATIVE_SIGN_IN[id];
+    const signIn = auth ? {
+      command: connectLine(auth.line, [id], command),
+      ...(auth.remoteLine ? { remoteCommand: connectLine(auth.remoteLine, [id], command) } : {}),
+      logout: connectLine(auth.logout, [id], command),
+      label: 'Sign in',
+    } : null;
+    return { id, name: NATIVE_NAMES[id], kind: 'native', installed: command !== null, command, args: [], custom: false, install: NATIVE_INSTALL[id] ?? null, connect: null, ...(signIn ? { signIn } : {}), freeAllowance: false, freeModels: false, found: searchBinary(id), cycle: 'mode' };
   });
   const offered = HARNESSES.map((harness): AgentInfo => {
     const found = harness.commands.map(name => findCommand(name)).find(program => program !== null) ?? null;
@@ -387,7 +404,13 @@ export function agentInfos(custom: CustomAgent[]): AgentInfo[] {
     return {
       id: harness.id, name: harness.name, kind: 'acp', installed: command !== null, command, args: [...harness.args], custom: false,
       install: harness.install, connect: harness.connect ? { line: connectLine(harness.connect.line, harness.commands, command), then: harness.connect.then ?? null } : null,
-      ...(fallback ? { signIn: { command: connectLine(fallback.line, harness.commands, command), label: 'Sign in', ...(fallback.then ? { then: fallback.then } : {}) } } : {}),
+      ...(fallback ? { signIn: {
+        command: connectLine(fallback.line, harness.commands, command),
+        ...(harness.signIn?.remoteLine ? { remoteCommand: connectLine(harness.signIn.remoteLine, harness.commands, command) } : {}),
+        ...(harness.signIn?.logout ? { logout: connectLine(harness.signIn.logout, harness.commands, command) } : {}),
+        label: 'Sign in',
+        ...(fallback.then ? { then: fallback.then } : {}),
+      } } : {}),
       freeAllowance: harness.freeAllowance === true, freeModels: harness.freeModels === true, found, cycle: harness.cycle ?? 'mode',
       ...(modes ? { modes } : {}), ...(fullModes ? { fullModes } : {}),
       // Its resume line runs the program Poly runs for it, as its connect line does.

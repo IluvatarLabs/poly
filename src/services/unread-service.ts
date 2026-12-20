@@ -103,7 +103,6 @@ export class UnreadService {
     for (const [clientId, state] of this.presence) {
       if (now - state.updatedAt >= PRESENCE_TTL_MS) {
         this.presence.delete(clientId);
-        this.removeClientFromPinned(clientId);
       }
     }
   }
@@ -120,6 +119,18 @@ export class UnreadService {
       }
     }
     return false;
+  }
+
+  viewingDevices(chatId: string, now: number = Date.now()): { local: boolean; devices: Set<string> } {
+    this.prunePresence(now);
+    let local = false;
+    const devices = new Set<string>();
+    for (const state of this.presence.values()) {
+      if (!state.visible || !state.chatIds.has(chatId) || now - state.updatedAt >= PRESENCE_TTL_MS) continue;
+      if (state.deviceId) devices.add(state.deviceId);
+      else local = true;
+    }
+    return { local, devices };
   }
 
   observeSummary(prev: SummarySnapshot | undefined, next: ChatSummary): void {
@@ -158,16 +169,10 @@ export class UnreadService {
     const now = Date.now();
     this.prunePresence(now);
 
-    const prev = this.presence.get(cleanClient);
-    if (prev) {
-      for (const prevChat of prev.chatIds) {
-        if (!nextChats.has(prevChat)) {
-          const pinned = this.pinnedUnread.get(prevChat);
-          if (pinned) {
-            pinned.delete(cleanClient);
-            if (pinned.size === 0) this.pinnedUnread.delete(prevChat);
-          }
-        }
+    for (const [pinnedChat, viewers] of this.pinnedUnread) {
+      if (!nextChats.has(pinnedChat)) {
+        viewers.delete(cleanClient);
+        if (viewers.size === 0) this.pinnedUnread.delete(pinnedChat);
       }
     }
 

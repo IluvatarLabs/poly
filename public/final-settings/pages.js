@@ -751,7 +751,7 @@ const nameOf = row => row.displayName || row.name || idOf(row);
 const runsOnNodes = new Map();
 function runsOn(agent) {
   const node = el('span', { class: 'settings-runs-on' });
-  const words = (agent.kind === 'native' || agent.id === 'antigravity') && !settingsHost ? poly.usage.runsOn(agent.id) : null;
+  const words = (agent.kind === 'native' || agent.id === 'antigravity') ? poly.usage.runsOn(agent.id, settingsHost || null) : null;
   node.textContent = words || '';
   runsOnNodes.set(agent.id, node);
   return node;
@@ -1594,19 +1594,27 @@ function archivedWords(agent) {
   return old ? `This is ${old.name} ${old.version}, which its maker has archived and no longer supports. Install ${agent.name} to replace it.` : '';
 }
 
-// Run an agent's official installer (`AgentInfo.install`) in a visible terminal tab (`poly.workbench.terminal`) after
-// showing the exact command, then turn the button into "Check again" to re-detect agents. Requires an open local project.
+// Run an agent's official installer (`AgentInfo.install`) in a terminal sheet (`terminalDialog`) on the target host
+// (this Mac or a connected remote SSH host) after showing the exact command, then refresh agents automatically on Done.
 const installing = new Set();
 function installButton(agent) {
-  if (!agent.install || settingsHost) return null;
-  if (installing.has(agent.id)) {
+  if (!agent.install) return null;
+  const host = settingsHost;
+  const key = `${host}:${agent.id}`;
+  if (installing.has(key)) {
     const check = button('Check again', async () => {
       check.disabled = true;
       try {
-        await poly.post('/api/agents/refresh', { agent: agent.id }).catch(() => {});
-        await shell.readAgents();
-        const fresh = hostAgentsList('').find(item => item.id === agent.id);
-        if (fresh?.installed && !fresh.archived) installing.delete(agent.id);
+        if (host) await refreshHostAgents(host);
+        else await shell.readAgents();
+        const fresh = hostAgentsList(host).find(item => item.id === agent.id);
+        if (fresh?.installed) {
+          await poly.post(hostAddress('/api/agents/refresh', host), { agent: agent.id }).catch(() => {});
+          if (host) await refreshHostAgents(host).catch(() => {});
+          else await shell.readAgents().catch(() => {});
+        }
+        const latest = hostAgentsList(host).find(item => item.id === agent.id);
+        if (latest?.installed && !latest.archived) installing.delete(key);
         draw('agents');
       } catch (error) {
         shell.fail(error);
@@ -1616,24 +1624,42 @@ function installButton(agent) {
     });
     return check;
   }
-  const here = poly.state.project && !poly.state.project.connection;
-  return button('Install', () => installAgent(agent), { disabled: !here, title: here ? `Runs ${agent.install}` : 'Open a project on this Mac first' });
+  const here = terminalHere(host);
+  return button('Install', () => installAgent(agent, host), { disabled: !here, title: here ? `Runs ${agent.install}` : 'Host is not connected' });
 }
-/** Install's click: the line shown, then run in a terminal tab once the person says Install; true once it runs. Also the
- *  new chat's Install for a person with no agent installed (`poly.settings.install`, `final-conversation/no-agent.js`). */
-export async function installAgent(agent) {
-  const ok = await shell.dialog({ title: `Install ${agent.name}?`, submit: 'Install', className: 'settings-dialog',
+/** Install's click: previews the command and runs it in a host-scoped terminal sheet on `host`, then refreshes agents. */
+export async function installAgent(agent, host = '') {
+  const ok = await shell.dialog({ title: `Install ${agent.name}${onHost(host)}?`, submit: 'Install', className: 'settings-dialog',
     body: [el('pre', { class: 'settings-command' }, el('code', null, agent.install)),
-      el('p', { class: 'setting-hint' }, `Runs in a terminal tab, where you can follow it.${agent.needs ? ` ${agent.name} needs ${agent.needs}.` : ''}`)] });
+      el('p', { class: 'setting-hint' }, `Runs in a terminal window${onHost(host)}, where you can follow it.${agent.needs ? ` ${agent.name} needs ${agent.needs}.` : ''}`)] });
   if (!ok) return false;
-  installing.add(agent.id);
+  const key = `${host}:${agent.id}`;
+  installing.add(key);
   draw('agents');
-  close();
-  try { await poly.workbench.terminal({ command: agent.install }); return true; } catch (error) { installing.delete(agent.id); tell(error.message); draw('agents'); return false; }
+  try {
+    await terminalDialog({ title: `Install ${agent.name}${onHost(host)}`, command: agent.install, host, under: 'Done checks for the installed CLI.' });
+    if (host) await refreshHostAgents(host).catch(() => {});
+    else await shell.readAgents().catch(() => {});
+    const fresh = hostAgentsList(host).find(item => item.id === agent.id);
+    if (fresh?.installed) {
+      await poly.post(hostAddress('/api/agents/refresh', host), { agent: agent.id }).catch(() => {});
+      if (host) await refreshHostAgents(host).catch(() => {});
+      else await shell.readAgents().catch(() => {});
+    }
+    const latest = hostAgentsList(host).find(item => item.id === agent.id);
+    if (latest?.installed && !latest.archived) installing.delete(key);
+    draw('agents');
+    return true;
+  } catch (error) {
+    installing.delete(key);
+    tell(error.message);
+    draw('agents');
+    return false;
+  }
 }
 
 // Provider setup for agents that manage their own providers via a CLI connect command (`AgentInfo.connect`): previews
-// the command and runs it in a terminal tab (local from Settings, or on the chat's remote machine via `setUpProvider`).
+// the command and runs it in a host-scoped terminal sheet (this Mac or any connected SSH host).
 // Lists documented providers (`agentMakers`) with links to their key pages so the user can paste a key directly into
 // the agent's prompt; Poly writes no config and stores no key for these agents.
 // The command a multi-provider agent's Set up… runs: its reported ACP terminal sign-in (e.g. OMP's `omp acp
@@ -1643,60 +1669,88 @@ function connectCommand(agent) {
   return own ? { line: own.command, then: own.then || null } : agent.connect;
 }
 function connectRow(agent) {
-  if (!agent.connect || !agent.installed || agent.custom || settingsHost) return null;
-  const here = poly.state.project && !poly.state.project.connection;
+  if (!agent.connect || !agent.installed || agent.custom) return null;
+  const host = settingsHost;
+  const here = terminalHere(host);
   const { line } = connectCommand(agent);
   return {
     id: `connect:${agent.id}`, title: 'Provider',
     keywords: `provider connect key api login ${agent.name} ${line} ${agentMakers(agent.id).map(maker => maker.name).join(' ')}`,
-    controls: () => [refreshButton(agent), button('Set up…', () => connectAgent(agent), { disabled: !here, title: here ? `Runs ${line}` : 'Open a project on this Mac first' })],
+    controls: () => [refreshButton(agent), button('Set up…', () => connectAgent(agent, host), { disabled: !here, title: here ? `Runs ${line}` : 'Host is not connected' })],
   };
 }
-async function connectAgent(agent, host = '') {
-  await readCatalogue().catch(() => {});
+async function connectAgent(agent, host = settingsHost) {
+  await readCatalogue(host || null).catch(() => {});
   const { line, then } = connectCommand(agent);
   const makers = agentMakers(agent.id);
   const key = makers.length ? `paste your key when ${then ? 'it' : agent.name} asks for it.` : '';
-  const hint = then ? ['Runs in a terminal window, where you type ', el('code', null, then), ` in ${agent.name}${key ? ` and ${key}` : '.'}`]
-    : [`Runs in a terminal window, where you ${key || 'can follow it.'}`];
+  const hint = then ? ['Runs in a terminal window', onHost(host), ', where you type ', el('code', null, then), ` in ${agent.name}${key ? ` and ${key}` : '.'}`]
+    : [`Runs in a terminal window${onHost(host)}, where you ${key || 'can follow it.'}`];
   const list = makers.length ? el('div', { class: 'field' }, el('span', null, 'Providers'), el('ul', { class: 'connect-makers' },
     ...makers.map(maker => el('li', null, el('span', null, maker.name), el('a', { class: 'settings-link', href: maker.keyPage }, 'Get a key'))))) : null;
   const ok = await shell.dialog({ title: `${agent.name} provider${onHost(host)}`, submit: 'Run', className: 'settings-dialog',
     body: [el('pre', { class: 'settings-command' }, el('code', null, line)), el('p', { class: 'setting-hint' }, ...hint), list].filter(Boolean) });
-  if (ok) await runSignIn(agent, line, host);
+  if (ok) await runSignIn(agent, line, host, `${agent.name} provider`);
 }
-// The agent's own command in a terminal window over Settings (`terminalDialog`), so that Settings stays where it was; its
-// providers and models read again once the window closes (`refreshAgent`).
+// The agent's own command in a terminal window over Settings (`terminalDialog`) on `host`, so that Settings stays where
+// it was; its providers, models, and account/usage summary read again once the window closes.
 async function runSignIn(agent, line, host = '', title = `${agent.name} sign-in`) {
   try {
-    await terminalDialog({ title, command: line });
-    if (agent.kind === 'acp' || agent.id === 'antigravity') await refreshAgent(agent, host, true, { watch: true });
+    await terminalDialog({ title: `${title}${onHost(host)}`, command: line, host });
+    await refreshAgent(agent, host, true, { watch: agent.kind === 'acp' || agent.id === 'antigravity', force: true });
+    if (agent.kind === 'native' || agent.id === 'antigravity') {
+      poly.usage.refresh?.(agent.id, host || null);
+      if (host === settingsHost) {
+        if (agent.id === 'claude') readClaudeProvider(host);
+        if (agent.id === 'codex') readCodexConfig(host);
+      }
+    }
   } catch (error) { tell(error.message); }
 }
-// An agent's own sign-in (`AgentInfo.signIn`: the terminal sign-in its `initialize` lists in `authMethods`, else its
-// connect line), previewed and run in a terminal tab as Set up… runs its line, with the same needs. Where both run the
-// same line, Set up… alone stays: its dialog also lists the agent's providers and what to type once it runs. The button
-// says the agent's own label where that is a short name, as Zed's terminal sign-in button does (pi-acp
-// `src/acp/auth.ts`, `_meta["terminal-auth"].label`), else "Sign in…".
+// An agent's own sign-in (`AgentInfo.signIn`: native auth commands for Claude/Codex, ACP `authMethods` terminal sign-in,
+// or verified `HARNESSES` login/connect commands). Where both `connectRow` and `signInRow` run the same line with no
+// separate logout, `connectRow` alone stays. The button says the agent's own short label, else "Sign in…".
 const BUTTON_WORDS = /^[\p{L}\p{N}][\p{L}\p{N} ’'&+-]{0,23}$/u;
-// Antigravity lists no sign-in: not signed in, `agy models` says to launch the CLI with no arguments, so that is its line,
-// offered while its list says it is not signed in (`signedIn: false`).
 const quoted = text => (/^[A-Za-z0-9@%_+=:,./-]+$/.test(text) ? text : `'${text.replace(/'/g, `'\\''`)}'`);
 function signInOf(agent) {
   if (agent.signIn?.command) return agent.signIn;
-  return agent.id === 'antigravity' && agent.installed && agent.command && models.get(agent.id).signedIn ? { command: quoted(agent.command), label: 'Sign in' } : null;
+  // Fallback for remote engines still running an older build before `AgentInfo.signIn` carried native/Antigravity auth.
+  if (!agent.installed || !agent.command) return null;
+  const bin = quoted(agent.command);
+  if (agent.id === 'antigravity') return { command: `${bin} login`, remoteCommand: `${bin} login --no-browser`, logout: `${bin} logout`, label: 'Sign in' };
+  if (agent.id === 'claude') return { command: `${bin} auth login`, logout: `${bin} auth logout`, label: 'Sign in' };
+  if (agent.id === 'codex') return { command: `${bin} login`, remoteCommand: `${bin} login --device-auth`, logout: `${bin} logout`, label: 'Sign in' };
+  return null;
 }
-// The model menu's "Sign in…" (`poly.settings.signIn`): the agent's own sign-in, as its Account row runs it; on another
-// machine, or with none, Settings › Agents there.
+const signInCommand = (signIn, host) => (host && signIn.remoteCommand ? signIn.remoteCommand : signIn.command);
+// The model menu's "Sign in…" (`poly.settings.signIn`): runs the agent's own sign-in directly on the chat's machine
+// (local or remote SSH); falls back to Settings › Agents only when the agent has no sign-in command.
 export async function signInAgent(id, connection = null) {
-  const agent = hostAgentsList('').find(item => item.id === id);
-  const signIn = !connection && agent ? signInOf(agent) : null;
+  const host = connection || '';
+  if (host && !hostAgentsList(host).length) await refreshHostAgents(host).catch(() => {});
+  const agent = hostAgentsList(host).find(item => item.id === id);
+  const signIn = agent && terminalHere(host) ? signInOf(agent) : null;
   if (!signIn) return manageModels(id, connection, false);
-  if (await signInDialog(agent, signIn)) await runSignIn(agent, signIn.command);
+  const cmd = signInCommand(signIn, host);
+  if (await signInDialog(agent, signIn, host)) await runSignIn(agent, cmd, host);
 }
-const signInDialog = (agent, signIn) => shell.dialog({ title: `Sign in to ${agent.name}`, submit: 'Run', className: 'settings-dialog',
-  body: [el('pre', { class: 'settings-command' }, el('code', null, signIn.command)), el('p', { class: 'setting-hint' },
-    ...(signIn.then ? ['Runs in a terminal window, where you type ', el('code', null, signIn.then), ` in ${agent.name}.`] : ['Runs in a terminal window, where you can follow it.']))] });
+const signInDialog = (agent, signIn, host = '') => {
+  const cmd = signInCommand(signIn, host);
+  const headless = Boolean(host && signIn.remoteCommand);
+  return shell.dialog({ title: `Sign in to ${agent.name}${onHost(host)}`, submit: 'Run', className: 'settings-dialog',
+    body: [el('pre', { class: 'settings-command' }, el('code', null, cmd)), el('p', { class: 'setting-hint' },
+      ...(signIn.then ? ['Runs in a terminal window', onHost(host), ', where you type ', el('code', null, signIn.then), ` in ${agent.name}.`]
+        : headless ? [`Runs in a terminal window${onHost(host)} using headless sign-in: open the link it prints in your browser and paste the code back.`]
+          : [`Runs in a terminal window${onHost(host)}, where you can follow it.`]))] });
+};
+async function signOutAgent(agent, logoutCmd, host = settingsHost) {
+  const ok = await shell.dialog({
+    title: `Sign out of ${agent.name}${onHost(host)}?`, submit: 'Sign out', danger: true, focusCancel: true, className: 'settings-dialog',
+    body: [el('pre', { class: 'settings-command' }, el('code', null, logoutCmd)),
+      el('p', { class: 'setting-hint' }, `Runs in a terminal window${onHost(host)} so ${agent.name} clears its own credentials. Use Sign in… afterwards to switch accounts.`)],
+  });
+  if (ok) await runSignIn(agent, logoutCmd, host, `Sign out of ${agent.name}`);
+}
 // Unquotes POSIX shell words (single/double quotes and backslash escapes) so paths with spaces compare cleanly.
 function shellWords(line) {
   const out = [];
@@ -1739,16 +1793,24 @@ const sameLine = (a, b) => {
 };
 function signInRow(agent) {
   const signIn = signInOf(agent);
-  if (!signIn?.command || !agent.installed || settingsHost) return null;
-  if (agent.connect && !agent.custom && sameLine(agent.connect.line, signIn.command)) return null;
-  const here = poly.state.project && !poly.state.project.connection;
+  if (!signIn?.command || !agent.installed) return null;
+  const host = settingsHost;
+  const cmd = signInCommand(signIn, host);
+  if (agent.connect && !agent.custom && sameLine(agent.connect.line, cmd) && !signIn.logout) return null;
+  const here = terminalHere(host);
   const label = BUTTON_WORDS.test(String(signIn.label || '').trim()) ? `${signIn.label.trim()}…` : 'Sign in…';
+  const signedOut = models.get(agent.id)?.signedIn === false;
   return {
     id: `sign-in:${agent.id}`, title: 'Account',
-    keywords: `account sign in signin log in login auth authenticate ${agent.name} ${signIn.command} ${signIn.label || ''}`,
-    controls: () => [refreshButton(agent), button(label, async () => {
-      if (await signInDialog(agent, signIn)) await runSignIn(agent, signIn.command);
-    }, { disabled: !here, title: here ? `Runs ${signIn.command}` : 'Open a project on this Mac first' })],
+    hint: signedOut ? 'Not signed in' : '',
+    keywords: `account sign in signin sign out signout switch swap log in login logout auth authenticate ${agent.name} ${cmd} ${signIn.logout || ''} ${signIn.label || ''}`,
+    controls: () => [
+      refreshButton(agent),
+      signIn.logout ? button('Sign out', () => signOutAgent(agent, signIn.logout, host), { disabled: !here, title: here ? `Runs ${signIn.logout}` : 'Host is not connected' }) : null,
+      button(label, async () => {
+        if (await signInDialog(agent, signIn, host)) await runSignIn(agent, cmd, host);
+      }, { disabled: !here, title: here ? `Runs ${cmd}` : 'Host is not connected' }),
+    ],
   };
 }
 
@@ -1867,11 +1929,15 @@ export async function editKey(agent, provider = '', connection = null) {
   return setUpProvider(agent, maker, connection);
 }
 function refreshButton(agent) {
-  const node = el('button', { type: 'button', class: 'icon-btn', title: `Refresh ${agent.name}’s providers and models`, 'aria-label': `Refresh ${agent.name}’s providers and models`,
+  const node = el('button', { type: 'button', class: 'icon-btn', title: `Refresh ${agent.name}’s account, providers and models`, 'aria-label': `Refresh ${agent.name}’s account, providers and models`,
     onclick: () => {
       node.disabled = true;
       node.setAttribute('aria-busy', 'true');
-      refreshAgent(agent, settingsHost, false, { force: true }).catch(error => tell(error.message)).finally(() => { node.disabled = false; node.setAttribute('aria-busy', 'false'); });
+      const host = settingsHost;
+      Promise.all([
+        refreshAgent(agent, host, false, { force: true }),
+        agent.kind === 'native' || agent.id === 'antigravity' ? Promise.resolve(poly.usage.refresh?.(agent.id, host || null)).catch(() => {}) : null,
+      ]).catch(error => tell(error.message)).finally(() => { node.disabled = false; node.setAttribute('aria-busy', 'false'); });
     } }, icon('refresh'));
   return node;
 }
@@ -1927,9 +1993,8 @@ async function removeProvider(agent, item, name, host = settingsHost) {
 async function connectProvider(agent, item, host = settingsHost) {
   const line = agent.connect?.line;
   if (item.login && line) {
-    if (host) { tell(`Run ${line} ${quoted(item.id)} on that machine.`); return; }
     try {
-      await terminalDialog({ title: `${item.name} for ${agent.name}${onHost(host)}`, command: `${line} ${quoted(item.id)}`, under: `${agent.name}’s own sign-in. Done reads its providers again.` });
+      await terminalDialog({ title: `${item.name} for ${agent.name}${onHost(host)}`, command: `${line} ${quoted(item.id)}`, host, under: `${agent.name}’s own sign-in. Done reads its providers again.` });
     } catch (error) { tell(error.message); }
     await refreshAgent(agent, host, true, { watch: true });
     return;
@@ -1989,7 +2054,6 @@ async function addProviderDialog(agent, host = settingsHost) {
     return;
   }
   const line = agent.connect?.line;
-  if (host) { tell(`Run ${line} on that machine.`); return; }
   await runSignIn(agent, line, host, `Add a provider to ${agent.name}`);
 }
 
@@ -3881,14 +3945,15 @@ function buildIntegrationPanel(kind, connection) {
   const ownPrimary = () => {
     const add = kind === 'mcp' ? data?.add : null;
     if (add) {
-      const here = Boolean(terminalHere() && !connection);
+      const host = connection || '';
+      const here = terminalHere(host);
       primaryBtn.replaceChildren(icon('plus'), 'Add server');
       primaryBtn.disabled = !here;
-      primaryBtn.title = here ? `Runs ${add}` : 'Open a project on this Mac first';
+      primaryBtn.title = here ? `Runs ${add}` : 'Host is not connected';
       // Its own questions in a terminal window over Settings (`terminalDialog`), the list read again once it closes.
       primaryBtn.onclick = async () => {
         const cli = harnessCliName(selectedAgent);
-        try { await terminalDialog({ title: `Add a ${cli} MCP server`, command: add, words: `${cli} asks for the server here.` }); }
+        try { await terminalDialog({ title: `Add a ${cli} MCP server${onHost(host)}`, command: add, host, words: `${cli} asks for the server here.` }); }
         catch (error) { setError(error.message); }
         await read({ fresh: true });
       };
@@ -5478,8 +5543,8 @@ poly.on('agent-lists', event => {
 });
 poly.on('usage', event => {
   const node = runsOnNodes.get(event?.agent);
-  if (!node || event?.connection) return;
-  node.textContent = poly.usage.runsOn(event.agent) || '';
+  if (!node || (event?.connection || '') !== settingsHost) return;
+  node.textContent = poly.usage.runsOn(event.agent, settingsHost || null) || '';
 });
 poly.on('cua', event => {
   const status = event?.status || event;
