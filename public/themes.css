@@ -50,3 +50,89 @@
   -webkit-backdrop-filter: blur(18px); backdrop-filter: blur(18px);
 }
 .markdown { font-family: var(--content-font); }
+
+/* Shared surface, border, and accent derivations for catalog themes (specificity lower than `:root:root[data-palette]`,
+ * so per-theme sheets override them cleanly regardless of link order). */
+:root[data-palette="andromeeda"],
+:root[data-palette="catppuccin-frappe"],
+:root[data-palette="catppuccin-macchiato"],
+:root[data-palette="dark-plus"],
+:root[data-palette="dracula-soft"],
+:root[data-palette="github-dark-default"],
+:root[data-palette="github-dark-dimmed"],
+:root[data-palette="github-dark-high-contrast"],
+:root[data-palette="github-dark"],
+:root[data-palette="github-light-default"],
+:root[data-palette="github-light-high-contrast"],
+:root[data-palette="github-light"],
+:root[data-palette="gruvbox-dark-hard"],
+:root[data-palette="gruvbox-dark-medium"],
+:root[data-palette="gruvbox-dark-soft"],
+:root[data-palette="gruvbox-light-hard"],
+:root[data-palette="gruvbox-light-medium"],
+:root[data-palette="gruvbox-light-soft"],
+:root[data-palette="horizon-bright"],
+:root[data-palette="horizon"],
+:root[data-palette="houston"],
+:root[data-palette="kanagawa-dragon"],
+:root[data-palette="kanagawa-wave"],
+:root[data-palette="laserwave"],
+:root[data-palette="light-plus"],
+:root[data-palette="material-theme-darker"],
+:root[data-palette="material-theme-lighter"],
+:root[data-palette="material-theme-ocean"],
+:root[data-palette="material-theme-palenight"],
+:root[data-palette="material-theme"],
+:root[data-palette="min-dark"],
+:root[data-palette="min-light"],
+:root[data-palette="monokai"],
+:root[data-palette="night-owl-light"],
+:root[data-palette="night-owl"],
+:root[data-palette="one-dark-pro"],
+:root[data-palette="pierre-dark-protanopia-deuteranopia"],
+:root[data-palette="pierre-dark-soft"],
+:root[data-palette="pierre-dark-tritanopia"],
+:root[data-palette="pierre-dark-vibrant"],
+:root[data-palette="pierre-dark"],
+:root[data-palette="pierre-light-protanopia-deuteranopia"],
+:root[data-palette="pierre-light-soft"],
+:root[data-palette="pierre-light-tritanopia"],
+:root[data-palette="pierre-light-vibrant"],
+:root[data-palette="pierre-light"],
+:root[data-palette="plastic"],
+:root[data-palette="poimandres"],
+:root[data-palette="red"],
+:root[data-palette="rose-pine-moon"],
+:root[data-palette="slack-dark"],
+:root[data-palette="slack-ochin"],
+:root[data-palette="snazzy-light"],
+:root[data-palette="synthwave-84"],
+:root[data-palette="vesper"],
+:root[data-palette="vitesse-black"],
+:root[data-palette="vitesse-dark"],
+:root[data-palette="vitesse-light"] {
+  --bg: var(--catalog-bg);
+  --sidebar: var(--catalog-sidebar);
+  --panel-bg: var(--catalog-sidebar);
+  --text: var(--catalog-fg);
+  --text-strong: var(--catalog-fg);
+  --syntax-text: var(--catalog-fg);
+  --overlay-bg: color-mix(in srgb, var(--bg), var(--text) 5%);
+  --surface-raised: var(--overlay-bg);
+  --surface-input: var(--overlay-bg);
+  --surface-strong: color-mix(in srgb, var(--bg), var(--text) 16%);
+  --bubble-bg: var(--surface-strong);
+  --code-bg: var(--bg);
+  --code-inline-bg: color-mix(in srgb, var(--text) 8%, transparent);
+  --hover: color-mix(in srgb, var(--text) 7%, transparent);
+  --list-active: var(--surface-strong);
+  --chip-bg: var(--hover);
+  --input-border: var(--border-strong);
+  --faint: var(--muted);
+  --accent: var(--catalog-accent);
+  --accent-strong: var(--accent);
+  --on-accent: var(--catalog-on);
+  --focus: var(--catalog-fg);
+  --link: var(--catalog-fg);
+  --selection: var(--surface-strong);
+}

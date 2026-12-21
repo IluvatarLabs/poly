@@ -11,13 +11,13 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { readAcpSettings, selectorsIn } from './acp.ts';
+import { readAcpSettings } from './acp.ts';
 import { startOf } from './agent-server.ts';
 import { listIn, loaded, majorVersion, SERVERS, textOf, withServer, type ServerKind } from './cli-server.ts';
 import { findCommand } from './binaries.ts';
 import type { AgentCommand, AgentInfo, AgentSelector } from './contract.ts';
 import type { AcpFacts } from './acp.ts';
-import { childProcesses } from './platform/index.ts';
+import { killProcessTree } from './platform/index.ts';
 import { providerName, providerTitle } from './final-machines/agent-keys.ts';
 import { harnessSettings, type HarnessSettings } from './providers.ts';
 
@@ -328,8 +328,7 @@ function output(bin: string, args: string[], env: NodeJS.ProcessEnv, timeout: nu
     // Ended with what runs under it, and settled at once: a descendant that left its tree may hold the pipes open.
     const end = async (why: string) => {
       settle(new Error(why));
-      const below = child.pid ? await childProcesses(child.pid).catch(() => [] as number[]) : [];
-      for (const pid of [...below, child.pid]) if (pid) { try { process.kill(pid, 'SIGKILL'); } catch { /* Already gone. */ } }
+      await killProcessTree(child.pid);
     };
     const named = `\`${path.basename(bin)} ${args.join(' ')}\``;
     const timer = setTimeout(() => { void end(`${named} did not finish in ${Math.round(timeout / 1000)} s.`); }, timeout);
@@ -549,8 +548,7 @@ function rpc(bin: string, args: string[], env: NodeJS.ProcessEnv, commands: stri
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      const below = child.pid ? await childProcesses(child.pid).catch(() => [] as number[]) : [];
-      for (const pid of [...below, child.pid]) if (pid) { try { process.kill(pid, 'SIGKILL'); } catch { /* Already gone. */ } }
+      await killProcessTree(child.pid);
       if (error) reject(error); else resolve({ answers, stderr: said });
     };
     const timer = setTimeout(() => { void finish(new Error(said.trim() || `\`${path.basename(bin)}\` did not answer in ${Math.round(timeout / 1000)} s.`)); }, timeout);
@@ -597,36 +595,8 @@ async function kiro(bin: string, env: NodeJS.ProcessEnv): Promise<AcpSettings> {
   return { from: 'list', models, effort: null, selectors: [] };
 }
 
-/**
- * Cursor's `cursor/list_available_models` answer (asked before any session, `acp.ts` `readAcpSettings`), as Orca reads it
- * (`cursor-model-catalog.ts`): `{ models: [{ value, name, configOptions }] }`, each model's own options its effort (its
- * longest thought level, Orca's `acpEffortOption`), whose `currentValue` is that model's own default.
- */
-function cursorModels(answer: unknown): AcpSettings {
-  const listed = (answer as { models?: unknown } | null)?.models;
-  const labels: Record<string, string> = {};
-  const effort: { id?: string; name?: string } = {};
-  const models = (Array.isArray(listed) ? listed : []).flatMap((raw): AcpModel[] => {
-    const item = raw as { value?: unknown; name?: unknown; configOptions?: unknown };
-    if (typeof item?.value !== 'string' || !item.value) return [];
-    const thought = selectorsIn(item.configOptions).filter(selector => selector.category === 'thought_level')
-      .sort((a, b) => b.options.length - a.options.length)[0];
-    if (thought) {
-      effort.id ??= thought.id;
-      effort.name ??= thought.name;
-      for (const option of thought.options) labels[option.value] = option.name;
-    }
-    return [{
-      id: item.value, value: item.value, model: item.value, displayName: typeof item.name === 'string' && item.name ? item.name : item.value,
-      supportedEffortLevels: thought ? thought.options.map(option => option.value) : [],
-      ...(thought?.current ? { defaultReasoningEffort: thought.current } : {}),
-    }];
-  });
-  return { from: 'list', models, effort: effort.id ? { id: effort.id, name: effort.name ?? 'Effort', labels } : null, selectors: [] };
-}
-
-/** Each list command or RPC by its name (`HarnessSettings.list`); Cursor's is a method of its ACP process (`readSources`). */
-const LISTS: Record<Exclude<NonNullable<HarnessSettings['list']>, 'cursor'>, (bin: string, env: NodeJS.ProcessEnv, folder: string) => Promise<AcpSettings>> = {
+/** Each list command or RPC by its name (`HarnessSettings.list`). */
+const LISTS: Record<NonNullable<HarnessSettings['list']>, (bin: string, env: NodeJS.ProcessEnv, folder: string) => Promise<AcpSettings>> = {
   // OpenCode 2.x has no `models --verbose` ("Unrecognized flag"); its own server answers instead (`openCode2`).
   opencode: async (bin, env, folder) => ((await majorVersion(bin, env) ?? 0) >= 2
     ? openCode2(bin, env, folder) : openCodeLike(bin, env, true, 'build', folder, SERVERS.opencode1, 'opencode')),
@@ -644,21 +614,19 @@ async function readSources(info: AgentInfo, folder: string): Promise<{ value: Ac
   const bin = info.command!;
   const own = info.custom ? null : harnessSettings(info.id);
   const home = folder;
-  const list = own?.list && own.list !== 'cursor' ? LISTS[own.list] : null;
-  const extension = own?.list === 'cursor' ? 'cursor/list_available_models' : undefined;
+  const list = own?.list ? LISTS[own.list] : null;
   const probe = Boolean(own?.probe) && !list;
   const failed: string[] = [];
   const said = (error: unknown) => { failed.push((error as Error)?.message || String(error)); return null; };
   // Its ACP process is started where it may offer `session/options`, as its `initialize` last said this run, or where it
-  // is asked for its list or probed; otherwise not, every 5 minutes, only to ask again.
+  // is probed; otherwise not, every 5 minutes, only to ask again.
   const program = `${info.id}\0${bin}\0${info.args.join('\0')}`;
-  const ask = !noOptions.has(program) || Boolean(extension) || probe;
+  const ask = !noOptions.has(program) || probe;
   // In turn, not at once: an agent's processes share its own database (OpenCode's and Kilo's found it locked).
-  const first = ask ? await readAcpSettings(info.id, bin, info.args, home, { probe, extension }).catch(said) : null;
+  const first = ask ? await readAcpSettings(info.id, bin, info.args, home, { probe }).catch(said) : null;
   if (first && first.from !== 'options') noOptions.add(program);
   if (first?.from === 'options') return { value: fromSelectors(first.selectors, 'options', null), error: null };
-  let listed = first?.from === 'extension' ? cursorModels(first.answer) : null;
-  if (!listed?.models.length && list) listed = await list(bin, startOf(info.id, bin, info.args).env, folder).catch(said);
+  let listed = list ? await list(bin, startOf(info.id, bin, info.args).env, folder).catch(said) : null;
   if (listed?.models.length) return { value: listed, error: null };
   if (first?.from === 'probe') return { value: fromSelectors(first.selectors, 'probe', null), error: null };
   if (list && own?.probe) {

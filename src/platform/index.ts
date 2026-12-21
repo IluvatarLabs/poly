@@ -1,12 +1,10 @@
-// Cross-platform OS abstraction seam for Poly's engine and server.
-// Keeps macOS 1:1 behavior intact while providing Linux and Windows implementations (with graceful fallbacks where OS
-// tools vary) for file opening, revealing, trashing, port discovery, process-tree inspection, sleep prevention, shell
-// discovery, and OpenSSH control socket support.
+// OS abstraction seam for Poly's engine and server (macOS host + headless Linux SSH remote hosts).
+// Covers file opening, revealing, trashing, port discovery, process-tree inspection, sleep prevention,
+// shell discovery, and OpenSSH control socket support.
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -57,15 +55,15 @@ export interface CleanupShellSpec {
 
 /** Whether the host filesystem is conventionally case-insensitive for path comparisons. */
 export function isCaseInsensitivePathPlatform(platform: NodeJS.Platform = process.platform): boolean {
-  return platform === 'darwin' || platform === 'win32';
+  return platform === 'darwin';
 }
 
 /** Whether Node's recursive `fs.watch` is safe without exhausting per-directory inotify limits. */
 export function supportsRecursiveWatch(platform: NodeJS.Platform = process.platform): boolean {
-  return platform === 'darwin' || platform === 'win32';
+  return platform === 'darwin';
 }
 
-function isExecutableFile(file: string): boolean {
+export function isExecutableFile(file: string): boolean {
   try {
     if (!fs.statSync(file).isFile()) return false;
     fs.accessSync(file, fs.constants.X_OK);
@@ -75,10 +73,8 @@ function isExecutableFile(file: string): boolean {
   }
 }
 
-function findInPath(names: string[], env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string | null {
-  const raw = env.PATH || env.Path || '';
-  const delimiter = platform === 'win32' ? ';' : path.delimiter;
-  const dirs = raw.split(delimiter).map(entry => (platform === 'win32' ? entry.replace(/^"(.*)"$/, '$1') : entry)).filter(entry => path.isAbsolute(entry));
+function findInPath(names: string[], env: NodeJS.ProcessEnv = process.env): string | null {
+  const dirs = (env.PATH || '').split(path.delimiter).filter(entry => path.isAbsolute(entry));
   for (const dir of dirs) {
     for (const name of names) {
       const candidate = path.join(dir, name);
@@ -88,147 +84,50 @@ function findInPath(names: string[], env: NodeJS.ProcessEnv = process.env, platf
   return null;
 }
 
-// ---- External open & reveal in file manager -------------------------------------------------------------------------
+// ---- External open & reveal in file manager (macOS) -----------------------------------------------------------------
 
-/** Spawns a GUI app or terminal emulator detached, resolving once spawned (or rejecting on launch error) without killing it. */
-function spawnDetached(bin: string, args: string[]): Promise<void> {
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    let child: ChildProcess;
-    try {
-      child = spawn(bin, args, { detached: true, stdio: 'ignore', shell: false });
-    } catch (error) {
-      reject(error);
-      return;
-    }
-    child.once('error', error => {
-      if (settled) return;
-      settled = true;
-      reject(error);
-    });
-    child.once('spawn', () => {
-      if (settled) return;
-      settled = true;
-      child.unref();
-      resolve();
-    });
-  });
-}
-
-/**
- * Opens a URL, file, or folder in the default handler or a named application.
- * On macOS uses `/usr/bin/open`; on Linux uses `xdg-open` (or the requested binary spawned detached); on Windows uses
- * `rundll32 url.dll,FileProtocolHandler` / `explorer.exe` (or the requested binary spawned detached; never `cmd /c start`,
- * avoiding shell metacharacters).
- */
+/** Opens a URL, file, or folder in the default handler or a named application on macOS (`/usr/bin/open`). */
 export async function openExternal(target: string, options: OpenExternalOptions = {}): Promise<void> {
+  if (process.platform !== 'darwin') {
+    throw new Error(`Opening external items is not supported on ${process.platform}.`);
+  }
   const timeout = options.timeoutMs ?? 10_000;
   const app = options.app?.trim() || null;
   const extraArgs = options.args ?? [];
-
-  if (process.platform === 'darwin') {
-    let args: string[];
-    if (options.textEditor) {
-      args = ['-t', target];
-    } else if (app && extraArgs.length) {
-      args = ['-a', app, '--args', ...extraArgs, ...(target ? [target] : [])];
-    } else if (app) {
-      args = ['-a', app, target];
-    } else {
-      args = [target];
-    }
-    try {
-      await execFileAsync('/usr/bin/open', args, { timeout });
-    } catch (error) {
-      const stderr = String((error as { stderr?: unknown }).stderr ?? '').trim();
-      throw new Error(stderr || (error as Error).message);
-    }
-    return;
+  let args: string[];
+  if (options.textEditor) {
+    args = ['-t', target];
+  } else if (app && extraArgs.length) {
+    args = ['-a', app, '--args', ...extraArgs, ...(target ? [target] : [])];
+  } else if (app) {
+    args = ['-a', app, target];
+  } else {
+    args = [target];
   }
-
-  if (process.platform === 'linux') {
-    if (app) {
-      await spawnDetached(app, [...extraArgs, ...(target ? [target] : [])]);
-      return;
-    }
-    const opener = findInPath(['xdg-open', 'gio']);
-    if (!opener) throw new Error('Neither xdg-open nor gio was found on PATH.');
-    const args = path.basename(opener) === 'gio' ? ['open', target] : [target];
-    await spawnDetached(opener, args);
-    return;
+  try {
+    await execFileAsync('/usr/bin/open', args, { timeout });
+  } catch (error) {
+    const stderr = String((error as { stderr?: unknown }).stderr ?? '').trim();
+    throw new Error(stderr || (error as Error).message);
   }
-
-  if (process.platform === 'win32') {
-    if (app) {
-      await spawnDetached(app, [...extraArgs, ...(target ? [target] : [])]);
-      return;
-    }
-    if (/^https?:\/\//i.test(target)) {
-      await spawnDetached('rundll32.exe', ['url.dll,FileProtocolHandler', target]);
-      return;
-    }
-    await spawnDetached('explorer.exe', [target]);
-    return;
-  }
-
-  throw new Error(`Opening external items is not supported on ${process.platform}.`);
 }
 
-/**
- * Reveals a file or folder in the system file manager, selecting the item where the OS supports it.
- * macOS: `/usr/bin/open -R`; Linux: FreeDesktop FileManager1 D-Bus `ShowItems` falling back to `xdg-open` on the
- * containing directory; Windows: `explorer.exe /select,<path>`.
- */
+/** Reveals a file or folder in Finder on macOS (`/usr/bin/open -R`). */
 export async function revealInFileManager(targetPath: string, options: { timeoutMs?: number } = {}): Promise<void> {
+  if (process.platform !== 'darwin') {
+    throw new Error(`Revealing files in a file manager is not supported on ${process.platform}.`);
+  }
   const timeout = options.timeoutMs ?? 10_000;
   const resolved = path.resolve(targetPath);
-
-  if (process.platform === 'darwin') {
-    try {
-      await execFileAsync('/usr/bin/open', ['-R', resolved], { timeout });
-    } catch (error) {
-      const stderr = String((error as { stderr?: unknown }).stderr ?? '').trim();
-      throw new Error(stderr || (error as Error).message);
-    }
-    return;
+  try {
+    await execFileAsync('/usr/bin/open', ['-R', resolved], { timeout });
+  } catch (error) {
+    const stderr = String((error as { stderr?: unknown }).stderr ?? '').trim();
+    throw new Error(stderr || (error as Error).message);
   }
-
-  if (process.platform === 'linux') {
-    const gdbus = findInPath(['gdbus']);
-    if (gdbus) {
-      const uri = pathToFileURL(resolved).href;
-      try {
-        await execFileAsync(gdbus, [
-          'call', '--session',
-          '--dest', 'org.freedesktop.FileManager1',
-          '--object-path', '/org/freedesktop/FileManager1',
-          '--method', 'org.freedesktop.FileManager1.ShowItems',
-          `[${JSON.stringify(uri)}]`, '',
-        ], { timeout: Math.min(timeout, 5_000) });
-        return;
-      } catch {
-        // Fall through to opening the parent directory with xdg-open.
-      }
-    }
-    const dir = fs.existsSync(resolved) && fs.statSync(resolved).isDirectory() ? resolved : path.dirname(resolved);
-    await openExternal(dir, { timeoutMs: timeout });
-    return;
-  }
-
-  if (process.platform === 'win32') {
-    await new Promise<void>((resolve, reject) => {
-      execFile('explorer.exe', [`/select,${resolved}`], { timeout }, error => {
-        if (error && typeof error.code !== 'number') reject(error);
-        else resolve();
-      });
-    });
-    return;
-  }
-
-  throw new Error(`Revealing files in a file manager is not supported on ${process.platform}.`);
 }
 
-// ---- Move to Trash / Recycle Bin ------------------------------------------------------------------------------------
+// ---- Move to Trash --------------------------------------------------------------------------------------------------
 
 const DARWIN_TRASH = '/usr/bin/trash';
 
@@ -261,10 +160,9 @@ function homeTrashDirs(target: string): { files: string; info: string | null } |
 }
 
 /**
- * Moves a file or folder to the OS Trash / Recycle Bin without deleting permanently.
+ * Moves a file or folder to the OS Trash without deleting permanently.
  * macOS: `/usr/bin/trash -s` (preserving Put Back metadata) with `~/.Trash` fallback.
  * Linux: XDG Trash specification (`files/` + `.trashinfo`) on the same filesystem, falling back to `gio trash`.
- * Windows: PowerShell `Microsoft.VisualBasic.FileIO.FileSystem` sending to the Recycle Bin.
  */
 export async function moveToTrash(target: string, options: { trackChild?: (child: ChildProcess) => void } = {}): Promise<TrashResult> {
   if (process.platform === 'darwin' && fs.existsSync(DARWIN_TRASH)) {
@@ -276,31 +174,6 @@ export async function moveToTrash(target: string, options: { trackChild?: (child
     } catch (error) {
       const said = (error as { stderr?: string }).stderr?.trim();
       return { trashed: false, reason: /NSCocoaErrorDomain Code=\d+ "([^"]+)"/.exec(said ?? '')?.[1] ?? (said || (error as Error).message) };
-    }
-  }
-
-  if (process.platform === 'win32') {
-    const script = [
-      'Add-Type -AssemblyName Microsoft.VisualBasic',
-      '$p = $env:POLY_TRASH_TARGET',
-      'if (Test-Path -LiteralPath $p -PathType Container) {',
-      '  [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($p, "OnlyErrorDialogs", "SendToRecycleBin")',
-      '} else {',
-      '  [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($p, "OnlyErrorDialogs", "SendToRecycleBin")',
-      '}',
-    ].join('; ');
-    const call = execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-      timeout: 60_000,
-      encoding: 'utf8',
-      env: { ...process.env, POLY_TRASH_TARGET: path.resolve(target) },
-    });
-    options.trackChild?.(call.child);
-    try {
-      await call;
-      return { trashed: true };
-    } catch (error) {
-      const said = (error as { stderr?: string }).stderr?.trim();
-      return { trashed: false, reason: said || (error as Error).message };
     }
   }
 
@@ -333,21 +206,60 @@ export async function moveToTrash(target: string, options: { trackChild?: (child
   return { trashed: false, reason: 'It is on a disk with no Trash Poly can move it to.' };
 }
 
-// ---- Listening TCP ports per workspace folder -----------------------------------------------------------------------
+// ---- Listening TCP ports & process working directories --------------------------------------------------------------
 
 const DARWIN_LSOF = '/usr/sbin/lsof';
 
-function runLsof(args: string[], trackChild?: (child: ChildProcess) => void): Promise<{ stdout: string; failed: string | null }> {
+function runLsof(
+  args: string[],
+  options: { timeoutMs?: number; maxBuffer?: number; trackChild?: (child: ChildProcess) => void } = {},
+): Promise<{ stdout: string; failed: string | null }> {
   return new Promise(resolve => {
-    const child = execFile(DARWIN_LSOF, ['-O', '-b', '-w', ...args], { timeout: 10_000, maxBuffer: 8 * 1024 * 1024, encoding: 'utf8' }, (error, stdout) => {
-      // lsof exits 1 when it finds no matching descriptors, which is not a failure.
-      resolve({
-        stdout: String(stdout ?? ''),
-        failed: error && typeof error.code !== 'number' ? error.message : error && error.code !== 1 ? `lsof ended with ${error.code}.` : null,
-      });
-    });
-    trackChild?.(child);
+    const child = execFile(
+      DARWIN_LSOF,
+      ['-O', '-b', '-w', ...args],
+      { timeout: options.timeoutMs ?? 10_000, maxBuffer: options.maxBuffer ?? 8 * 1024 * 1024, encoding: 'utf8' },
+      (error, stdout) => {
+        // lsof exits 1 when it finds no matching descriptors, which is not a failure.
+        resolve({
+          stdout: String(stdout ?? ''),
+          failed: error && typeof error.code !== 'number' ? error.message : error && error.code !== 1 ? `lsof ended with ${error.code}.` : null,
+        });
+      },
+    );
+    options.trackChild?.(child);
   });
+}
+
+/** Reads current working directories for live process PIDs (`/usr/sbin/lsof` on macOS, `/proc/<pid>/cwd` on Linux). */
+export async function readProcessCwds(pids: number[], options: { timeoutMs?: number; trackChild?: (child: ChildProcess) => void } = {}): Promise<{ cwds: Map<number, string>; failed: string | null }> {
+  const cwds = new Map<number, string>();
+  const valid = [...new Set(pids.filter(pid => Number.isInteger(pid) && pid > 0))];
+  if (!valid.length) return { cwds, failed: null };
+
+  if (process.platform === 'darwin') {
+    const found = await runLsof(['-a', '-p', valid.join(','), '-d', 'cwd', '-Fn'], {
+      timeoutMs: options.timeoutMs,
+      trackChild: options.trackChild,
+    });
+    let at = 0;
+    for (const line of found.stdout.split('\n')) {
+      if (line[0] === 'p') at = Number(line.slice(1));
+      else if (line[0] === 'n' && at) cwds.set(at, line.slice(1));
+    }
+    return { cwds, failed: found.failed };
+  }
+
+  if (process.platform === 'linux') {
+    await Promise.all(valid.map(async pid => {
+      try {
+        const folder = await fs.promises.readlink(`/proc/${pid}/cwd`);
+        if (folder && path.isAbsolute(folder)) cwds.set(pid, folder);
+      } catch { /* process exited or unreadable */ }
+    }));
+  }
+
+  return { cwds, failed: null };
 }
 
 function parseAddressAndPort(name: string): { address: string; port: number } | null {
@@ -359,7 +271,7 @@ function parseAddressAndPort(name: string): { address: string; port: number } | 
 
 async function darwinListeningPorts(root: string, workers: ReadonlySet<number>, trackChild?: (child: ChildProcess) => void): Promise<PlatformPortsResult> {
   const warnings = new Set<string>();
-  const listening = await runLsof(['-nP', '-iTCP', '-sTCP:LISTEN', '-F', 'pcnR'], trackChild);
+  const listening = await runLsof(['-nP', '-iTCP', '-sTCP:LISTEN', '-F', 'pcnR'], { trackChild });
   if (listening.failed) warnings.add(`Some listening ports could not be read (${listening.failed}). The list may be incomplete.`);
   const sockets: { pid: number; process: string; address: string; port: number }[] = [];
   let pid = 0;
@@ -378,16 +290,8 @@ async function darwinListeningPorts(root: string, workers: ReadonlySet<number>, 
     }
   }
   const pids = [...new Set(sockets.map(item => item.pid))];
-  const cwds = new Map<number, string>();
-  if (pids.length) {
-    const found = await runLsof(['-a', '-p', pids.join(','), '-d', 'cwd', '-Fn'], trackChild);
-    if (found.failed) warnings.add(`Some processes' folders could not be read (${found.failed}). The list may be incomplete.`);
-    let at = 0;
-    for (const line of found.stdout.split('\n')) {
-      if (line[0] === 'p') at = Number(line.slice(1));
-      else if (line[0] === 'n' && at) cwds.set(at, line.slice(1));
-    }
-  }
+  const { cwds, failed } = await readProcessCwds(pids, { trackChild });
+  if (failed) warnings.add(`Some processes' folders could not be read (${failed}). The list may be incomplete.`);
   const ports: ListeningPort[] = [];
   for (const socket of sockets) {
     const cwd = cwds.get(socket.pid);
@@ -456,59 +360,6 @@ async function linuxListeningPorts(root: string, workers: ReadonlySet<number>): 
   return { ports: ports.sort((a, b) => a.port - b.port || a.pid - b.pid), warnings: [...warnings], readAt: new Date().toISOString() };
 }
 
-async function windowsListeningPorts(root: string, workers: ReadonlySet<number>, trackChild?: (child: ChildProcess) => void): Promise<PlatformPortsResult> {
-  const warnings = new Set<string>();
-  const call = execFileAsync('netstat.exe', ['-ano', '-p', 'TCP'], { timeout: 10_000, maxBuffer: 8 * 1024 * 1024, encoding: 'utf8' });
-  trackChild?.(call.child);
-  let stdout = '';
-  try {
-    ({ stdout } = await call);
-  } catch (error) {
-    return { ports: [], warnings: [`Listening ports could not be read (${(error as Error).message}).`], readAt: new Date().toISOString() };
-  }
-  const sockets: { address: string; port: number; pid: number }[] = [];
-  for (const line of stdout.split(/\r?\n/)) {
-    const parts = line.trim().split(/\s+/);
-    if (parts.length < 5 || parts[0].toUpperCase() !== 'TCP' || parts[3].toUpperCase() !== 'LISTENING') continue;
-    const at = parseAddressAndPort(parts[1]);
-    const pid = Number(parts[4]);
-    if (at && Number.isInteger(pid) && pid > 0) sockets.push({ ...at, pid });
-  }
-  if (!sockets.length) return { ports: [], warnings: [], readAt: new Date().toISOString() };
-
-  // Windows does not expose arbitrary process working directories without reading remote PEB memory;
-  // match processes whose executable path or command line references the workspace root and report that limitation.
-  const pids = [...new Set(sockets.map(item => item.pid))];
-  const meta = new Map<number, { name: string; parent: number; hint: string }>();
-  try {
-    const ps = execFileAsync('powershell.exe', [
-      '-NoProfile', '-NonInteractive', '-Command',
-      `Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -in @(${pids.join(',')}) } | ForEach-Object { "$($_.ProcessId)\t$($_.ParentProcessId)\t$($_.Name)\t$($_.ExecutablePath)\t$($_.CommandLine)" }`,
-    ], { timeout: 10_000, maxBuffer: 8 * 1024 * 1024, encoding: 'utf8' });
-    trackChild?.(ps.child);
-    const { stdout: psOut } = await ps;
-    for (const line of psOut.split(/\r?\n/)) {
-      const [rawPid, rawPpid, name, exe, cmd] = line.split('\t');
-      const pid = Number(rawPid);
-      if (Number.isInteger(pid) && pid > 0) {
-        meta.set(pid, { name: (name ?? '').trim(), parent: Number(rawPpid) || 0, hint: `${exe ?? ''} ${cmd ?? ''}` });
-      }
-    }
-  } catch (error) {
-    warnings.add(`Process metadata could not be read (${(error as Error).message}).`);
-  }
-  warnings.add('Windows port discovery matches processes by executable path and command line rather than process working directory.');
-  const lowerRoot = root.toLowerCase();
-  const ports: ListeningPort[] = [];
-  for (const socket of sockets) {
-    const info = meta.get(socket.pid);
-    if (!info || workers.has(info.parent)) continue;
-    if (!info.hint.toLowerCase().includes(lowerRoot)) continue;
-    ports.push({ address: socket.address, port: socket.port, pid: socket.pid, process: info.name, cwd: root });
-  }
-  return { ports: ports.sort((a, b) => a.port - b.port || a.pid - b.pid), warnings: [...warnings], readAt: new Date().toISOString() };
-}
-
 /**
  * Discovers listening TCP sockets whose process belongs to `rootFolder` (excluding direct children of `workers`).
  * Expects `rootFolder` to already be resolved via `fs.realpath`.
@@ -520,22 +371,23 @@ export async function listeningPorts(
 ): Promise<PlatformPortsResult> {
   if (process.platform === 'darwin') return darwinListeningPorts(rootFolder, workers, options.trackChild);
   if (process.platform === 'linux') return linuxListeningPorts(rootFolder, workers);
-  if (process.platform === 'win32') return windowsListeningPorts(rootFolder, workers, options.trackChild);
   throw new Error(`Port discovery is not supported on ${process.platform}.`);
 }
 
 // ---- Process tree inspection & teardown -----------------------------------------------------------------------------
 
 function bfsDescendants(children: Map<number, number[]>, root: number): number[] {
-  const found = new Set<number>();
+  const found = new Set<number>([root]);
+  const ordered: number[] = [];
   const queue = [...(children.get(root) ?? [])];
   for (let next = 0; next < queue.length; next++) {
     const pid = queue[next];
     if (found.has(pid)) continue;
     found.add(pid);
+    ordered.push(pid);
     queue.push(...(children.get(pid) ?? []));
   }
-  return [...found];
+  return ordered;
 }
 
 async function linuxProcDescendants(root: number): Promise<number[]> {
@@ -554,29 +406,13 @@ async function linuxProcDescendants(root: number): Promise<number[]> {
   return bfsDescendants(children, root);
 }
 
+const psBinary = (): string => (fs.existsSync('/bin/ps') ? '/bin/ps' : (findInPath(['ps']) ?? 'ps'));
+
 /** Returns all descendant PIDs of `rootPid` via BFS before terminating a shell or process tree. */
 export async function childProcesses(rootPid: number, options: { timeoutMs?: number } = {}): Promise<number[]> {
   const timeout = options.timeoutMs ?? 2_000;
-  if (process.platform === 'win32') {
-    return new Promise(resolve => {
-      execFile('powershell.exe', [
-        '-NoProfile', '-NonInteractive', '-Command',
-        'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId)" }',
-      ], { maxBuffer: 4 * 1024 * 1024, timeout, encoding: 'utf8' }, (error, stdout) => {
-        if (error) return resolve([]);
-        const children = new Map<number, number[]>();
-        for (const line of String(stdout).trim().split(/\r?\n/)) {
-          const [pid, ppid] = line.trim().split(/\s+/).map(Number);
-          if (pid && ppid) children.set(ppid, [...(children.get(ppid) ?? []), pid]);
-        }
-        resolve(bfsDescendants(children, rootPid));
-      });
-    });
-  }
-
-  const psBin = fs.existsSync('/bin/ps') ? '/bin/ps' : (findInPath(['ps']) ?? 'ps');
   const fromPs = await new Promise<number[] | null>(resolve => {
-    execFile(psBin, ['-axo', 'pid=,ppid='], { maxBuffer: 4 * 1024 * 1024, timeout, encoding: 'utf8' }, (error, stdout) => {
+    execFile(psBinary(), ['-axo', 'pid=,ppid='], { maxBuffer: 4 * 1024 * 1024, timeout, encoding: 'utf8' }, (error, stdout) => {
       if (error) return resolve(null);
       const children = new Map<number, number[]>();
       for (const line of String(stdout).trim().split('\n')) {
@@ -590,17 +426,40 @@ export async function childProcesses(rootPid: number, options: { timeoutMs?: num
   return process.platform === 'linux' ? linuxProcDescendants(rootPid) : [];
 }
 
-/** Sends a termination signal to a process and (on POSIX) its process group; uses `taskkill /T /F` on Windows for SIGKILL. */
+/** Returns command lines of all descendant processes of `rootPid` in BFS order (shallowest to deepest) via `ps`. */
+export async function descendantCommands(rootPid: number, timeoutMs = 1_500): Promise<string[]> {
+  if (!Number.isInteger(rootPid) || rootPid <= 0) return [];
+  return new Promise(resolve => {
+    execFile(psBinary(), ['-axo', 'pid=,ppid=,args='], { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, encoding: 'utf8' }, (error, stdout) => {
+      if (error) return resolve([]);
+      const children = new Map<number, number[]>();
+      const argsByPid = new Map<number, string>();
+      for (const line of String(stdout ?? '').split('\n')) {
+        const match = /^\s*(\d+)\s+(\d+)\s+(.+)$/.exec(line);
+        if (!match) continue;
+        const pid = Number(match[1]);
+        const ppid = Number(match[2]);
+        if (!pid || !ppid) continue;
+        argsByPid.set(pid, match[3]);
+        children.set(ppid, [...(children.get(ppid) ?? []), pid]);
+      }
+      resolve(bfsDescendants(children, rootPid).map(pid => argsByPid.get(pid) ?? ''));
+    });
+  });
+}
+
+/** Ends `pid` and every descendant process under it with SIGKILL (listing descendants before signalling). */
+export async function killProcessTree(pid: number | undefined): Promise<void> {
+  if (!pid) return;
+  const below = await childProcesses(pid).catch(() => [] as number[]);
+  for (const one of [...below, pid]) {
+    try { process.kill(one, 'SIGKILL'); } catch { /* Already gone. */ }
+  }
+}
+
+/** Sends a termination signal to a POSIX process and its process group. */
 export function killProcessGroup(pid: number, kind: NodeJS.Signals = 'SIGTERM'): void {
   if (!pid || pid <= 0) return;
-  if (process.platform === 'win32') {
-    if (kind === 'SIGKILL') {
-      execFile('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { timeout: 5_000 }, () => {});
-    } else {
-      try { process.kill(pid); } catch { /* Already exited. */ }
-    }
-    return;
-  }
   try { process.kill(-pid, kind); } catch { /* Process group already gone. */ }
   try { process.kill(pid, kind); } catch { /* Process already gone. */ }
 }
@@ -612,7 +471,6 @@ export function killProcessGroup(pid: number, kind: NodeJS.Signals = 'SIGTERM'):
  * an engine crash or SIGKILL never orphans the inhibitor.
  * macOS: `/usr/bin/caffeinate -i -w <pid>`.
  * Linux: `systemd-inhibit --what=idle --who=Poly --why=... --mode=block cat` with piped stdin (EOF on engine exit).
- * Windows: PowerShell `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)` loop gated on `POLY_ENGINE_PID`.
  */
 export function keepAwake(reason = 'Agent turn running'): AwakeGuard {
   let child: ChildProcess | null = null;
@@ -627,22 +485,6 @@ export function keepAwake(reason = 'Agent turn running'): AwakeGuard {
       supported = true;
       child = spawn(inhibit, ['--what=idle', '--who=Poly', `--why=${reason}`, '--mode=block', 'cat'], { stdio: ['pipe', 'ignore', 'ignore'] });
       child.stdin?.on('error', () => {});
-    }
-  } else if (process.platform === 'win32') {
-    const powershell = findInPath(['powershell.exe', 'pwsh.exe']);
-    if (powershell) {
-      supported = true;
-      const script = [
-        '$sig = "[DllImport(\\"kernel32.dll\\")] public static extern uint SetThreadExecutionState(uint esFlags);"',
-        '$t = Add-Type -MemberDefinition $sig -Name PolyAwake -Namespace Win32 -PassThru',
-        'while (Get-Process -Id $env:POLY_ENGINE_PID -ErrorAction SilentlyContinue) { [void]$t::SetThreadExecutionState(0x80000001); Start-Sleep -Seconds 30 }',
-        '[void]$t::SetThreadExecutionState(0x80000000)',
-      ].join('; ');
-      child = spawn(powershell, ['-NoProfile', '-NonInteractive', '-Command', script], {
-        stdio: 'ignore',
-        windowsHide: true,
-        env: { ...process.env, POLY_ENGINE_PID: String(process.pid) },
-      });
     }
   }
 
@@ -665,15 +507,10 @@ export function keepAwake(reason = 'Agent turn running'): AwakeGuard {
   };
 }
 
-// ---- Shells, login-shell environment, external terminal launch ------------------------------------------------------
+// ---- Shells, external terminal launch (macOS) -----------------------------------------------------------------------
 
 /** Default interactive login shell for the host OS. */
-export function defaultLoginShell(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string {
-  if (platform === 'win32') {
-    return findInPath(['pwsh.exe', 'powershell.exe'], env, platform)
-      || env.COMSPEC
-      || 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
-  }
+export function defaultLoginShell(env: NodeJS.ProcessEnv = process.env, _platform: NodeJS.Platform = process.platform): string {
   const shell = env.SHELL;
   if (shell && path.isAbsolute(shell) && fs.existsSync(shell)) return shell;
   if (fs.existsSync('/bin/zsh')) return '/bin/zsh';
@@ -681,25 +518,13 @@ export function defaultLoginShell(env: NodeJS.ProcessEnv = process.env, platform
   return '/bin/sh';
 }
 
-/** Arguments passed to start an interactive login shell (omits `-l` for Windows PowerShell/cmd). */
-export function loginShellArgs(program: string, platform: NodeJS.Platform = process.platform): string[] {
-  if (platform !== 'win32') return ['-l'];
-  return /bash(?:\.exe)?$/i.test(path.basename(program)) ? ['-l'] : [];
+/** Arguments passed to start an interactive login shell. */
+export function loginShellArgs(_program: string, _platform: NodeJS.Platform = process.platform): string[] {
+  return ['-l'];
 }
 
 /** Installed shells offered to the user, validated on disk rather than accepting arbitrary paths. */
 export function registeredShells(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string[] {
-  if (platform === 'win32') {
-    const candidates = [
-      defaultLoginShell(env, platform),
-      findInPath(['pwsh.exe'], env, platform),
-      findInPath(['powershell.exe'], env, platform),
-      env.COMSPEC || 'C:\\Windows\\System32\\cmd.exe',
-      env.ProgramFiles ? path.join(env.ProgramFiles, 'Git', 'bin', 'bash.exe') : null,
-      findInPath(['wsl.exe'], env, platform),
-    ].filter((value): value is string => Boolean(value));
-    return [...new Set(candidates)].filter(file => isExecutableFile(file));
-  }
   let registered: string[] = [];
   try {
     registered = fs.readFileSync('/etc/shells', 'utf8')
@@ -714,80 +539,40 @@ export function registeredShells(env: NodeJS.ProcessEnv = process.env, platform:
 }
 
 /** Shell command specification for running project cleanup scripts. */
-export function cleanupShell(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): CleanupShellSpec {
-  if (platform === 'win32') {
-    const gitBash = env.ProgramFiles ? path.join(env.ProgramFiles, 'Git', 'bin', 'bash.exe') : null;
-    if (gitBash && isExecutableFile(gitBash)) {
-      return { program: gitBash, argsFor: script => ['-lc', script] };
-    }
-    const ps = findInPath(['pwsh.exe', 'powershell.exe'], env, platform) || 'powershell.exe';
-    return { program: ps, argsFor: script => ['-NoProfile', '-NonInteractive', '-Command', script] };
-  }
-  const bash = fs.existsSync('/bin/bash') ? '/bin/bash' : (findInPath(['bash'], env, platform) || '/bin/sh');
+export function cleanupShell(env: NodeJS.ProcessEnv = process.env, _platform: NodeJS.Platform = process.platform): CleanupShellSpec {
+  const bash = fs.existsSync('/bin/bash') ? '/bin/bash' : (findInPath(['bash'], env) || '/bin/sh');
   return { program: bash, argsFor: script => ['-lc', script] };
 }
 
-
-/** Opens a temporary shell script in an external terminal emulator (macOS Terminal.app / iTerm2, Linux terminals). */
+/** Opens a temporary shell script in macOS Terminal.app or iTerm2. */
 export async function openInTerminalApp(script: string, app: string): Promise<void> {
-  if (process.platform === 'darwin') {
-    const paths: Record<string, string[]> = {
-      Terminal: ['/System/Applications/Utilities/Terminal.app'],
-      iTerm: ['/Applications/iTerm.app', '/Applications/iTerm2.app', path.join(os.homedir(), 'Applications/iTerm.app')],
-    };
-    if (!paths[app]?.some(file => fs.existsSync(file))) {
-      throw new Error('Choose an installed Terminal or iTerm2 on this Mac.');
-    }
-    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'poly-editor-'));
-    const file = path.join(directory, 'Open.command');
-    try {
-      fs.writeFileSync(file, '#!/bin/sh\nrm -f -- "$0"\nrmdir -- "$(dirname -- "$0")"\n' + script + '\n', { mode: 0o700 });
-      await execFileAsync('/usr/bin/open', ['-a', app, file], { timeout: 10_000 });
-    } catch (error) {
-      fs.rmSync(directory, { recursive: true, force: true });
-      throw error;
-    }
-    return;
+  if (process.platform !== 'darwin') {
+    throw new Error(`Opening an external terminal editor is not supported on ${process.platform}.`);
   }
-
-  if (process.platform === 'linux') {
-    const linuxLaunchers: Record<string, (cmd: string) => string[]> = {
-      kitty: cmd => ['--', 'sh', '-c', cmd],
-      alacritty: cmd => ['-e', 'sh', '-c', cmd],
-      ghostty: cmd => ['-e', 'sh', '-c', cmd],
-      'gnome-terminal': cmd => ['--', 'sh', '-c', cmd],
-      konsole: cmd => ['-e', 'sh', '-c', cmd],
-      'xfce4-terminal': cmd => ['-x', 'sh', '-c', cmd],
-      'x-terminal-emulator': cmd => ['-e', 'sh', '-c', cmd],
-    };
-    const key = app.toLowerCase();
-    const bin = linuxLaunchers[key] ? findInPath([key]) : null;
-    if (!bin) throw new Error(`Terminal emulator "${app}" was not found on PATH.`);
-    await spawnDetached(bin, linuxLaunchers[key](script));
-    return;
+  const paths: Record<string, string[]> = {
+    Terminal: ['/System/Applications/Utilities/Terminal.app'],
+    iTerm: ['/Applications/iTerm.app', '/Applications/iTerm2.app', path.join(os.homedir(), 'Applications/iTerm.app')],
+  };
+  if (!paths[app]?.some(file => fs.existsSync(file))) {
+    throw new Error('Choose an installed Terminal or iTerm2 on this Mac.');
   }
-
-  throw new Error(`Opening an external terminal editor is not supported on ${process.platform}.`);
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'poly-editor-'));
+  const file = path.join(directory, 'Open.command');
+  try {
+    fs.writeFileSync(file, '#!/bin/sh\nrm -f -- "$0"\nrmdir -- "$(dirname -- "$0")"\n' + script + '\n', { mode: 0o700 });
+    await execFileAsync('/usr/bin/open', ['-a', app, file], { timeout: 10_000 });
+  } catch (error) {
+    fs.rmSync(directory, { recursive: true, force: true });
+    throw error;
+  }
 }
 
 // ---- OpenSSH ControlMaster / ControlPath support --------------------------------------------------------------------
 
 const POSIX_CONTROL_BASE = '/tmp';
 
-/**
- * OpenSSH multiplexed control socket capability for the host OS.
- * macOS & Linux: validates sticky-bit `/tmp` and mode-0700 user-owned socket directory.
- * Windows: Win32 OpenSSH does not support Unix `ControlMaster` multiplexing, so returns `supported: false`.
- */
-export function sshControlSocketSupport(platform: NodeJS.Platform = process.platform): SshControlSupport {
-  if (platform === 'win32') {
-    return {
-      supported: false,
-      baseDir: null,
-      validateDir() {},
-      controlOptions() { return []; },
-    };
-  }
+/** OpenSSH multiplexed control socket capability for macOS & Linux: validates sticky-bit `/tmp` and mode-0700 socket dir. */
+export function sshControlSocketSupport(_platform: NodeJS.Platform = process.platform): SshControlSupport {
   return {
     supported: true,
     baseDir: POSIX_CONTROL_BASE,

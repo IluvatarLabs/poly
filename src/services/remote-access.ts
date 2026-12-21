@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { findCommand } from '../binaries.ts';
+import { isExecutableFile } from '../platform/index.ts';
 import {
   PolyError,
   type ChatSummary,
@@ -32,7 +33,6 @@ import { WebPushService, type PushKind, type PushSubscriptionInput } from './web
 const DEFAULT_SETTINGS: RemoteAccessSettings = {
   enabled: false,
   port: 4681,
-  lan: false,
   tailscale: false,
   tunnelHost: '',
   pushEnabled: false,
@@ -108,7 +108,6 @@ export interface ParsedHost {
 
 export interface RemoteAllowedHosts {
   port: number;
-  lan: boolean;
   tailscaleDns: string | null;
   tunnelHost: string | null;
 }
@@ -273,16 +272,6 @@ function inferDeviceName(userAgent: string): string {
   return browser ? `${browser} device` : 'Remote device';
 }
 
-function isExecutableFile(file: string): boolean {
-  try {
-    if (!fs.statSync(file).isFile()) return false;
-    fs.accessSync(file, fs.constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 function findTailscaleBin(): string | null {
   const candidates = [
     findCommand('tailscale'),
@@ -388,7 +377,6 @@ export class RemoteAccessService {
         settings: {
           enabled: rec.enabled === true,
           port,
-          lan: false,
           tailscale,
           tunnelHost,
           pushEnabled: rec.pushEnabled === true,
@@ -404,7 +392,7 @@ export class RemoteAccessService {
   }
 
   private saveSettings(next: RemoteAccessSettings, dnsName: string | null): void {
-    const normalized: RemoteAccessSettings = { ...next, lan: false };
+    const normalized: RemoteAccessSettings = { ...next };
     const lastTailscaleDns = normalized.tailscale ? dnsName : null;
     writeJson(this.settingsFile, { ...normalized, lastTailscaleDns } satisfies StoredRemoteAccessSettings);
     this.settings = normalized;
@@ -446,7 +434,6 @@ export class RemoteAccessService {
   private allowedHosts(): RemoteAllowedHosts {
     return {
       port: this.runningPort ?? this.settings.port,
-      lan: false,
       tailscaleDns: this.settings.tailscale ? (this.lastTailscaleDns || this.persistedTailscaleDns || null) : null,
       tunnelHost: this.settings.tunnelHost || null,
     };
@@ -926,7 +913,7 @@ export class RemoteAccessService {
       ? `https://${this.settings.tunnelHost}`
       : null;
     const recommended = tailscaleUrl ?? tunnel ?? loopback;
-    return { loopback, lan: [], tailscale: tailscaleUrl, tunnel, recommended };
+    return { loopback, tailscale: tailscaleUrl, tunnel, recommended };
   }
 
   private buildStatus(tailscale: RemoteAccessTailscaleStatus): RemoteAccessStatus {
@@ -1093,7 +1080,6 @@ export class RemoteAccessService {
       ...this.settings,
       ...validated,
       enabled: false,
-      lan: false,
       tailscale: false,
     };
     try {
@@ -1127,11 +1113,6 @@ export class RemoteAccessService {
         throw new PolyError('invalid', 'Port must be a whole number between 1 and 65535.');
       }
       validated.port = patch.port;
-    }
-    // LAN mode is disabled; always force loopback-only binding even if an API caller passes `lan: true`.
-    if (patch.lan !== undefined) {
-      if (typeof patch.lan !== 'boolean') throw new PolyError('invalid', 'LAN mode must be a boolean.');
-      validated.lan = false;
     }
     if (patch.tailscale !== undefined) {
       if (typeof patch.tailscale !== 'boolean') throw new PolyError('invalid', 'Tailscale setting must be a boolean.');
@@ -1173,7 +1154,7 @@ export class RemoteAccessService {
       if (this.lifecycleGen !== opGen) return this.buildStatus(this.cachedOfflineTailscaleStatus());
 
       const prev = { ...this.settings };
-      const next: RemoteAccessSettings = { ...this.settings, ...validated, lan: false };
+      const next: RemoteAccessSettings = { ...this.settings, ...validated };
       if (this.unsavedDisable && validated.enabled !== true) return this.turnOffNow(validated);
       this.prepareAccess(next.pushEnabled);
 

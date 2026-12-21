@@ -2,7 +2,7 @@
 // lock, attachments, and running-source notice), split-pane layout placement via Poly's unified `placeTab`
 // (`shell.chatTabs.openToSide`), per-pane compare banner with live status/diff summary, group-synced broadcast
 // follow-ups in `.composer-footer`, and safe "Keep this one" resolution.
-import { closeByOwner, el, icon, poly as page, settingsForHost, shell, tabRecords } from '../core.js';
+import { baseName as coreBaseName, closeByOwner, el, icon, isGenericAcp as coreIsGenericAcp, plural, poly as page, quotePathForPrompt, settingsForHost, shell, tabRecords } from '../core.js';
 import { agentMark } from '../marks.js';
 
 const enc = encodeURIComponent;
@@ -33,19 +33,7 @@ function compareIcon() {
   return svg;
 }
 
-function baseName(path) {
-  return String(path || '').replace(/\\/g, '/').split('/').pop() || 'file';
-}
-
-function quotePathForPrompt(path) {
-  let value = String(path || '');
-  if (!/[\s()[\]<>]/.test(value)) return value;
-  if (/\s/.test(value) && !value.includes('/') && !value.startsWith('~')) value = `./${value}`;
-  const longest = Math.max(0, ...(value.match(/`+/g) || []).map(run => run.length));
-  const ticks = '`'.repeat(longest + 1);
-  const pad = value.startsWith('`') || value.endsWith('`') || (value.startsWith(' ') && value.endsWith(' ')) ? ' ' : '';
-  return `${ticks}${pad}${value}${pad}${ticks}`;
-}
+const baseName = path => coreBaseName(String(path || '').replace(/\\/g, '/')) || 'file';
 
 function readAsDataUrl(file) {
   return new Promise((resolve, reject) => {
@@ -92,9 +80,7 @@ function hostNameOf(project) {
 
 // An ACP agent other than Antigravity (whose effort and mode are Poly's own fields): its effort, mode and other choices
 // are its picks by selector id (`Selection.options`).
-function isGenericAcp(id, project = null) {
-  return id !== 'antigravity' && agentsForProject(project).find(item => item.id === id)?.kind === 'acp';
-}
+const isGenericAcp = (id, project = null) => coreIsGenericAcp(id, agentsForProject(project));
 
 // Such an agent's Settings defaults for its picks (Settings › Agents, `agentDefaults[agent].options`, over New chats start
 // with's where that names it), as a side chat takes them (`side.js` `settingsDefaultFor`); null for none or another agent.
@@ -232,10 +218,6 @@ async function toCompareImages(items) {
     }
   }
   return out;
-}
-
-function plural(n, singular, many = `${singular}s`) {
-  return `${n} ${n === 1 ? singular : many}`;
 }
 
 function describeLoserRisk(peer) {

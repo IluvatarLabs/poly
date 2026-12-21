@@ -2554,7 +2554,6 @@ export interface UpdateFromBaseResult {
 export interface RemoteAccessSettings {
   enabled: boolean;
   port: number;
-  lan: boolean;
   tailscale: boolean;
   tunnelHost: string;
   pushEnabled: boolean;
@@ -2596,7 +2595,6 @@ export interface RemoteAccessPendingApproval {
 
 export interface RemoteAccessUrls {
   loopback: string | null;
-  lan: string[];
   tailscale: string | null;
   tunnel: string | null;
   recommended: string | null;

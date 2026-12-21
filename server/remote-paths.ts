@@ -13,6 +13,11 @@ export const MAX_REPLAY_BYTES = 4 * 1024 * 1024;
 export const MAX_IDEMPOTENCY = 500;
 export const IDEMPOTENCY_TTL_MS = 600_000;
 
+export function argValue(flag: string, argv: readonly string[] = process.argv): string | undefined {
+  const index = argv.indexOf(flag);
+  return index >= 0 ? argv[index + 1] : undefined;
+}
+
 export interface RemoteSocketPaths {
   dir: string;
   sock: string;

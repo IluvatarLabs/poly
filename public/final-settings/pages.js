@@ -1,9 +1,9 @@
 // Settings pages, loaded lazily on first use: 8 pages with aliases preserving legacy deep links.
-import { poly, shell } from '../core.js';
+import { HARNESS_KEYS, poly, readSettingsForHost, rememberHostSettings, settingsForHost, shell, withHarnessSettings } from '../core.js';
 import { setMenuKeysCapturing, sendMenuKeys } from '../keys.js';
 import { THEMES, resolveTheme, button, prefer, mac, macNative, splitChoices, splitOpens } from '../settings.js';
 import { mediaCapabilities, mediaList, chooseMicrophone } from '../final-media/controls.js';
-import { SOUNDS, test as testNotification, notificationRefusal } from '../notify.js';
+import { SOUNDS, notificationRefusal, notificationStatus, openNotificationSettings, sound as chosenSound, taskNative, test as testNotification } from '../notify.js';
 import { agentMark } from '../projects.js';
 import { autoSaveOn } from '../files.js';
 import { connectionMark, connectionLabel, machineState } from '../final-sidebar/shared.js';
@@ -12,7 +12,7 @@ import { buildCustomizePanel } from './customize.js';
 import { mountSchedules } from '../schedules.js';
 import { agentMakers, gatewayGroup, keyGroup, keysField, makerFields, makerLabel, makersOf, makerWords, menuSelect, namedWords, planName, providerSaved, readCatalogue, readKeys, groupName, terminalDialog, terminalHere } from './provider-catalogue.js';
 import { readItems as readStatusBarItems } from '../status-bar.js';
-import { GATEWAY_ROWS, byMaker, byProviderRank, modelMaker, optionName, providerRank, rereadAfterConnect } from '../model-picker.js';
+import { EFFORT_WORD, GATEWAY_ROWS, byMaker, byProviderRank, effortWord, modelEfforts, modelMaker, optionName, providerRank, rereadAfterConnect } from '../model-picker.js';
 import { createRemoteAccess } from './remote-access.js';
 
 const { el, icon } = poly.ui;
@@ -141,7 +141,6 @@ const disposers = new Map();
 // A row is `{ id, title, hint?, keywords, controls?(), body?() }`: `id` is used by `poly.settings.open(page, row)` and
 // `poly.settings.rows()`; `hint` is an optional single line of state; `body` renders full-width below the row (such as
 // theme cards or connection details). A page is a list of sections `{ heading?, rows, note? }`.
-import { EFFORT_WORD, effortWord, modelEfforts } from '../model-picker.js';
 // An ACP agent's own effort values, from its settings list as the message box's effort control reads them
 // (`model-picker.js` `acpEffort`): its effort selector's name and each value's own label, the values every model of its
 // list offers, merged in their own order. None where its list names no effort selector or is not read yet.
@@ -265,8 +264,6 @@ const cutPath = path => {
   return el('span', { class: 'settings-midpath', title: path },
     el('span', null, at > 0 ? path.slice(0, at) : ''), el('span', null, at > 0 ? path.slice(at) : path));
 };
-// Client-side preference helper that broadcasts immediately via `prefs`.
-import { notificationStatus, openNotificationSettings, taskNative, sound as chosenSound } from '../notify.js';
 function notificationSoundRow() {
   if (!poly.app.native) return null;
   return { id: 'notify-sound', title: 'Notification sound', keywords: 'notifications sound custom classic test', controls: () => {
@@ -3496,6 +3493,7 @@ function stateWords(status) {
 // A machine's acts are `machines.js`'s, one set for this page, the sidebar and the status bar; here a failure is said on
 // the host's row, and the page is drawn again after a change.
 const machineOptions = status => ({ fail: message => rowOf(`connection:${status.id}`)?.showError(message), after: () => draw('connections'), tell });
+// ---- Appearance helpers: Status bar, Sidebar, Font picker, Snippets, Colors -----------------------------------------
 function themeCardSheet() {
   if (!document.getElementById('theme-cards-sheet')) document.head.append(el('link', { id: 'theme-cards-sheet', rel: 'stylesheet', href: './final-settings/theme-cards.css' }));
 }
@@ -4064,7 +4062,8 @@ async function updateConnection(status, patch) {
   return updateMachine(status, patch, machineOptions(status));
 }
 const turnOff = status => disconnectMachine(status, machineOptions(status));
-import { HARNESS_KEYS, readSettingsForHost, rememberHostSettings, settingsForHost, withHarnessSettings } from '../core.js';
+
+// ---- Extensions: MCP servers, Plugins, Customize ---------------------------------------------------------------------
 // MCP servers & Plugins panels built directly in Settings: `Claude | Codex | Antigravity` always (computer use's agents too,
 // `cuaRows`), then each other agent with MCP servers and plugins of its own, where it is installed (`OWN_TABS`), read from
 // its own configuration as it reads it (`src/final-machines/integrations.ts`, `ownMcp`, `ownPlugins`).
@@ -4599,6 +4598,7 @@ function extensionsPage() {
 // host's connection id. `settingsHost` stays '' for both 'all' and 'local', and equals the remote id for a specific host.
 let settingsScope = 'all';
 let settingsHost = '';
+// ---- Machine scope & remote host settings ----------------------------------------------------------------------------
 const hostSettings = new Map(), hostLoading = new Map();
 const isHostLoading = (host = settingsHost) => Boolean(host && (hostLoading.get(host) || 0) > 0);
 const hostAddress = (address, host = settingsHost) => host ? `${address}${address.includes('?') ? '&' : '?'}connection=${enc(host)}` : address;
@@ -4824,6 +4824,7 @@ function hostSections(name, parts) {
 function hostModelControl(host, options) {
   return poly.models.control(host, { ...options, ...(settingsHost ? { connection: settingsHost } : {}), cliDefaults: id => starts.get(id) || null });
 }
+// ---- Connections: dialogs & host actions -----------------------------------------------------------------------------
 async function connectionDialog(saved, initialHost = '', existing = null) { return (await import('../machines.js')).connectionDialog(saved, initialHost, existing); }
 async function discoverConnections(saved) { return (await import('../machines.js')).discoverConnections(saved); }
 async function connectNow(status) {
@@ -4841,6 +4842,7 @@ function addConnection() {
     afterConnect(connections().find(item => item.id === status.id));
   });
 }
+// ---- Mac app preferences & updates -----------------------------------------------------------------------------------
 function formatUpdateCheckedAt(iso) {
   if (!iso || typeof iso !== 'string') return '';
   const date = new Date(iso);
@@ -4987,6 +4989,7 @@ function nativeChoice(read, key, options, states = {}, saysFailure = false, swit
   });
   return host;
 }
+// ---- Connections page ------------------------------------------------------------------------------------------------
 function afterConnect(status) {
   if (status?.id !== awaitingFolder || status.state !== 'connected') return;
   awaitingFolder = null;

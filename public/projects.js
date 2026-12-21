@@ -3,9 +3,12 @@
 // saved actions. Called by the sidebar, History, header, and command menu; the engine performs mutations and returns
 // user-facing refusal messages. Also exports shared sidebar formatting helpers (ages, tag chips, machine labels) so
 // `sidebar.js` and `history.js` share them without circular imports.
-import { poly, shell } from './core.js';
+import { baseName, plural, poly, shell } from './core.js';
 // Agent logos (`marks.js` `agentLogo(id, size)`), imported as a namespace so a missing export falls back cleanly.
 import * as marks from './marks.js';
+import { chatCopyItems, connectionLabel } from './final-sidebar/shared.js';
+export { baseName, plural };
+export { connectionMark, connectionLabel, STATE_WORDS, machineState } from './final-sidebar/shared.js';
 
 const { el, icon, menu, toast } = poly.ui;
 const enc = encodeURIComponent;
@@ -13,7 +16,6 @@ const enc = encodeURIComponent;
 export const agentName = id => poly.state.agents.find(agent => agent.id === id)?.name || String(id || '').replace(/^./, c => c.toUpperCase());
 // CLI display name for session listings.
 export const cliName = agentName;
-export const baseName = path => String(path || '').replace(/\/+$/, '').split('/').pop() || String(path || '');
 export function projectMark(project) {
   // Eight project icon colors; yellow, purple, and pink use mid-tone shades readable on both light and dark themes.
   const colors = { default: 'var(--muted)', blue: 'var(--gemini)', green: 'var(--success)', orange: 'var(--warning)', red: 'var(--danger)', yellow: '#e0ac00', purple: '#8046d9', pink: '#e04c91' };
@@ -26,7 +28,6 @@ export function projectMark(project) {
   if (appearance.color !== 'default') node.style.color = colors[appearance.color] || colors.default;
   return node;
 }
-export const plural = (count, one, many) => `${count} ${count === 1 ? one : many}`;
 export const sameFolder = (a, b) => String(a || '').replace(/\/+$/, '') === String(b || '').replace(/\/+$/, '');
 // Active shortcut label for a command, queried when drawing menus or tooltips rather than at load.
 export const keyOf = id => poly.commands.keyLabel(id) || '';
@@ -103,8 +104,6 @@ export const tagDot = (tag, { title = true } = {}) => el('span', {
 // Remote host lookup, display name, and disconnected check; connection state labels live in `final-sidebar/shared.js`.
 export const connectionOf = id => (id ? (poly.state.connections || []).find(connection => connection.id === id) || null : null);
 export const machineName = id => connectionOf(id)?.name || String(id || '');
-import { chatCopyItems, connectionLabel } from './final-sidebar/shared.js';
-export { connectionMark, connectionLabel, STATE_WORDS, machineState } from './final-sidebar/shared.js';
 export const notConnected = project => Boolean(project?.connection) && connectionOf(project.connection)?.state !== 'connected';
 // Format a project folder path, prefixing remote paths as "{machine}:{path}".
 export const folderWords = (project, path) => (project?.connection ? `${machineName(project.connection)}:${path}` : path);

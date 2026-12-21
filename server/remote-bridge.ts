@@ -9,7 +9,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { eachLine } from '../src/final-machines/lines.ts';
 import { spawnDetachedHolder } from './remote-linger.ts';
-import { BRIDGE_IDLE_MS, PROTOCOL_VERSION, remoteSocketPaths } from './remote-paths.ts';
+import { argValue, BRIDGE_IDLE_MS, PROTOCOL_VERSION, remoteSocketPaths } from './remote-paths.ts';
 
 // stdout carries protocol lines only; redirect all diagnostic writes to stderr.
 const stdout = process.stdout;
@@ -25,11 +25,6 @@ const REPLACE_WAIT_MS = 5_000;
 interface ClientHello {
   lastBootId: string | null;
   lastEventId: number | null;
-}
-
-function argValue(flag: string): string | undefined {
-  const index = process.argv.indexOf(flag);
-  return index >= 0 ? process.argv[index + 1] : undefined;
 }
 
 const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));

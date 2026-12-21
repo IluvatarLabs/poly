@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Single-command SemVer bumper syncing package.json, lockfiles, ui/, and Xcode MARKETING_VERSION + CURRENT_PROJECT_VERSION.
+// Single-command SemVer bumper syncing package.json, lockfiles, and Xcode MARKETING_VERSION + CURRENT_PROJECT_VERSION.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -66,8 +66,6 @@ function updatePbxproj(relPath) {
 const updates = [
   updateJsonVersion('package.json', false),
   updateJsonVersion('package-lock.json', true),
-  updateJsonVersion('ui/package.json', false),
-  updateJsonVersion('ui/package-lock.json', true),
   updatePbxproj('macos/Poly.xcodeproj/project.pbxproj'),
 ].filter(Boolean);
 

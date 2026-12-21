@@ -6,9 +6,51 @@
 // folders of the data folder, so a copy of Poly on another data folder never reaches the
 // primary instance's chats. The boundary is the macOS user account: the folders are this user's alone (0700), and any process of
 // this user could read a chat's process's environment, as it could read the chats' logs themselves.
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { modeFor } from '../acp.ts';
+import { drawnOrder } from '../brief.ts';
+import {
+  PolyError,
+  type Agent,
+  type AgentInfo,
+  type ConnectionStatus,
+  type ErrorCode,
+  type FollowUp,
+  type FollowUpInput,
+  type LogRecord,
+  type MailboxDeliverResult,
+  type MailboxSenderMeta,
+  type PendingRequest,
+  type RecordBody,
+  type RelayReply,
+  type RemoteMailboxBridge,
+  type RemoteMailboxRequest,
+  type Remotes,
+  type Selection,
+} from '../contract.ts';
+import { chatsOn } from '../final-machines/chats.ts';
 import { MAILBOX_TEXT_LIMIT } from '../final-machines/chats-mcp.ts';
+import type { IntegrationInput } from '../final-machines/integrations.ts';
+import { profileOf, settled } from '../permission-modes.ts';
+import { ownPlanPicked } from '../providers.ts';
+import type { Turn } from '../turn.ts';
+import { refusedPaths } from '../../server/explorer.ts';
+import {
+  foldersOf,
+  invalid,
+  isDirectory,
+  isNative,
+  ofSession,
+  type ChatEntry,
+  type Meta,
+  type Proc,
+  type Run,
+  type StoredProject,
+} from './engine-types.ts';
+import { checkSelection, derive, shown, storedFollowUp, withdrawnOf, type Derived } from './log-derive.ts';
 
 /** Orca's bounds on reading another agent's transcript: 40 messages unless asked, at most 50, at most 512 KB in all. */
 const READ_DEFAULT = 40;
@@ -533,5 +575,637 @@ export class MailboxService {
       return answer;
     }
     throw new Error('The request could not be read.');
+  }
+}
+
+// ---- Engine-side Mailbox & A2A Coordinator --------------------------------------------------------------------------
+
+/** At most this many messages from other chats wait in one chat (`deliver`). */
+const MAILBOX_WAITING = 10;
+/** At most this many serialized queue bytes of other chats' messages wait in one chat. */
+const MAILBOX_BYTES = 131_072;
+/** Per-remote timeout when fanning out `list_chats` so a sluggish remote never stalls local chat listing. */
+const REMOTE_MAILBOX_LIST_MS = 3_000;
+/** Timeout for a cross-machine `read_chat` or `send_to_chat` request over SSH stdio. */
+const REMOTE_MAILBOX_OP_MS = 12_000;
+
+export interface MailboxCoordinatorHost {
+  root: string;
+  remote: string | null;
+  entries: Map<string, ChatEntry>;
+  procs: Set<Proc>;
+  remotes: () => Remotes;
+  isClosed: () => boolean;
+  holds: (entry: ChatEntry) => boolean;
+  entry: (chatId: string) => ChatEntry;
+  load: (entry: ChatEntry) => LogRecord[];
+  cwd: (entry: ChatEntry) => string;
+  ownFolder: (entry: ChatEntry) => string;
+  title: (entry: ChatEntry) => string;
+  name: (agent: Agent) => string;
+  known: (agent: Agent) => boolean;
+  agents: () => AgentInfo[];
+  resolve: (entry: ChatEntry, asked: Partial<Selection>) => Selection;
+  pick: (derived: Derived, asked: Partial<Selection>) => Selection;
+  projectOf: (entry: ChatEntry) => string;
+  project: (id: string) => StoredProject;
+  projectIdOf: (project: StoredProject) => string;
+  listedEntry: (entry: ChatEntry) => boolean;
+  holderFor: (folder: string) => StoredProject | undefined;
+  sidesEntries: (chatId: string) => ChatEntry[];
+  requests: (entry: ChatEntry) => PendingRequest[];
+  integrations: (input: IntegrationInput, project: string) => Promise<unknown>;
+  newChat: (project: string, worktree: ChatEntry['worktree']) => ChatEntry;
+  discardChat: (chatId: string) => Promise<void>;
+  setMeta: (entry: ChatEntry, patch: Partial<Meta>) => void;
+  append: (entry: ChatEntry, record: RecordBody) => void;
+  touched: (entry: ChatEntry) => void;
+  onIndex: () => void;
+  addFollowUp: (
+    chatId: string,
+    input: FollowUpInput,
+    from: NonNullable<FollowUp['from']>,
+    options: { later?: boolean; made?: (id: string) => void },
+  ) => Promise<FollowUp>;
+  moveAsked: (chatId: string, folder: string) => Promise<string>;
+}
+
+/**
+ * Coordinates Poly's A2A mailbox across local chats and connected remote machines, owning `MailboxService`,
+ * hop tracking (`mailboxHops`), reverse remote bridge (`remoteMailboxBridge`), and remote chat ownership cache.
+ */
+export class MailboxCoordinator {
+  readonly dir: string;
+  private readonly host: MailboxCoordinatorHost;
+  private readonly mailbox: MailboxService;
+  private readonly mailboxHops = new Map<string, { chat: string; hop: number }>();
+  private remoteMailboxBridge: RemoteMailboxBridge | null = null;
+  private readonly remoteChatOwners = new Map<string, string>();
+
+  constructor(host: MailboxCoordinatorHost) {
+    this.host = host;
+    this.mailbox = new MailboxService(host.root, {
+      chats: () => this.mailboxChats(),
+      messages: chatId => this.mailboxMessages(chatId),
+      speaker: (chatId, token) => this.speaker(chatId, token),
+      deliver: (sender, target, text, hop) => this.deliver(sender, target, text, hop),
+      move: (chatId, folder) => host.moveAsked(chatId, folder),
+      start: (sender, input, hop, onCreated) => this.startWorkerChat(sender, input, hop, onCreated),
+      active: chatId => this.isActive(chatId),
+      canReach: chatId => { const entry = host.entries.get(chatId); return Boolean(entry && this.reachable(entry)); },
+      title: chatId => this.mailboxTitle(chatId),
+      agentName: chatId => { const entry = host.entries.get(chatId); return entry ? this.agentOf(entry) : 'Agent'; },
+    });
+    this.dir = this.mailbox.dir;
+  }
+
+  start(): void { this.mailbox.start(); }
+
+  close(): void {
+    this.remoteMailboxBridge = null;
+    this.mailbox.close();
+  }
+
+  heard(chatId: string): void { this.mailbox.heard(chatId); }
+  began(chatId: string, hop: number): void { this.mailbox.began(chatId, hop); }
+  forget(chatId: string): void { this.mailbox.forget(chatId); }
+
+  clearChatHops(chatId: string): void {
+    for (const [id, kept] of this.mailboxHops) if (kept.chat === chatId) this.mailboxHops.delete(id);
+  }
+
+  /** A queued message of another chat's place in its chain, taken as its turn begins; none after a restart. */
+  hopFor(requestId: string | null): number {
+    const id = requestId?.startsWith('follow-up:') ? requestId.slice('follow-up:'.length) : null;
+    const kept = id ? this.mailboxHops.get(id) : undefined;
+    if (id) this.mailboxHops.delete(id);
+    return kept?.hop ?? 0;
+  }
+
+  setRemoteBridge(bridge: RemoteMailboxBridge | null): void {
+    this.remoteMailboxBridge = bridge;
+  }
+
+  /**
+   * Whether another chat can reach this one (`list_chats`, `read_chat`, `send_to_chat`): a chat the sidebar lists, or a
+   * side chat of one, not archived; never a sub-agent's session or a History session's tab (`ofSession`).
+   */
+  private reachable(entry: ChatEntry): boolean {
+    if (entry.meta.archived || entry.meta.subagent || ofSession(entry)) return false;
+    const parent = entry.meta.sideParent ? this.host.entries.get(entry.meta.sideParent) : entry;
+    return Boolean(parent && !parent.meta.archived && this.host.listedEntry(parent));
+  }
+
+  private reachableEntry(chatId: string): ChatEntry {
+    const entry = typeof chatId === 'string' ? this.host.entries.get(chatId) : undefined;
+    if (!entry || !this.reachable(entry)) throw new PolyError('not-found', `There is no chat ${chatId}. list_chats names them.`);
+    return entry;
+  }
+
+  private agentOf(entry: ChatEntry): string {
+    return this.host.name(entry.run?.agent ?? entry.agent ?? this.host.resolve(entry, {}).agent);
+  }
+
+  private localMachineLabel(): string {
+    return process.platform === 'darwin' ? 'This Mac' : (os.hostname() || 'This machine');
+  }
+
+  private connectedRemotes(exclude?: string): ConnectionStatus[] {
+    if (this.host.remote !== null) return [];
+    return this.host.remotes().list().filter(conn => conn.state === 'connected' && conn.id !== exclude);
+  }
+
+  private async remoteMailboxRequest<T>(
+    connectionId: string,
+    request: { method: 'GET' | 'POST'; path: string; body?: string },
+    timeoutMs: number,
+  ): Promise<T> {
+    let timer: NodeJS.Timeout | null = null;
+    const timed = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new PolyError('unavailable', 'Remote machine did not answer in time.')), timeoutMs);
+      timer.unref();
+    });
+    let reply: RelayReply;
+    try {
+      reply = await Promise.race([this.host.remotes().request(connectionId, request), timed]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    const raw = typeof reply.body === 'string' ? reply.body : Buffer.isBuffer(reply.body) ? reply.body.toString('utf8') : '';
+    let parsed: unknown = null;
+    try { parsed = raw ? JSON.parse(raw) : null; } catch { /* handled below */ }
+    if (reply.status >= 300) {
+      const err = (parsed && typeof parsed === 'object' ? parsed : {}) as { error?: unknown; code?: unknown };
+      const message = typeof err.error === 'string' ? err.error : `Remote machine answered ${reply.status}.`;
+      if (typeof err.code === 'string') throw new PolyError(err.code as ErrorCode, message);
+      throw new Error(message);
+    }
+    return parsed as T;
+  }
+
+  private async fetchRemoteMailboxChats(conn: ConnectionStatus): Promise<MailboxChat[]> {
+    try {
+      const listed = await this.remoteMailboxRequest<MailboxChat[]>(
+        conn.id,
+        { method: 'GET', path: '/api/mailbox/chats' },
+        REMOTE_MAILBOX_LIST_MS,
+      );
+      if (!Array.isArray(listed)) return [];
+      const seen = new Set<string>();
+      const tagged = listed.map(chat => {
+        seen.add(chat.id);
+        this.remoteChatOwners.set(chat.id, conn.id);
+        return { ...chat, machine: conn.name };
+      });
+      for (const [chatId, owner] of this.remoteChatOwners) {
+        if (owner === conn.id && !seen.has(chatId)) this.remoteChatOwners.delete(chatId);
+      }
+      return tagged;
+    } catch {
+      return [];
+    }
+  }
+
+  private async findRemoteForChat(chatId: string, exclude?: string): Promise<ConnectionStatus | null> {
+    if (this.host.remote !== null) return null;
+    const remotes = this.host.remotes();
+    const hinted = remotes.machineOf({ chat: chatId }) ?? this.remoteChatOwners.get(chatId) ?? null;
+    if (hinted && hinted !== exclude) {
+      const conn = remotes.list().find(item => item.id === hinted);
+      if (conn) {
+        if (conn.state !== 'connected') throw new PolyError('unavailable', `${conn.name} is not connected.`);
+        return conn;
+      }
+      this.remoteChatOwners.delete(chatId);
+    }
+    const others = this.connectedRemotes(exclude);
+    if (!others.length) return null;
+    await Promise.all(others.map(conn => this.fetchRemoteMailboxChats(conn)));
+    const found = this.remoteChatOwners.get(chatId);
+    if (!found || found === exclude) return null;
+    return others.find(conn => conn.id === found) ?? null;
+  }
+
+  /** Local-only reachable chats, without querying remotes (`GET /api/mailbox/chats`). */
+  localChats(): MailboxChat[] {
+    return [...this.host.entries.values()]
+      .filter(entry => this.reachable(entry))
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .map(entry => {
+        let project: string | null = null;
+        try { project = this.host.project(this.host.projectOf(entry)).name || null; } catch { project = null; }
+        return {
+          id: entry.id, title: this.host.title(entry) || 'New chat', agent: this.agentOf(entry), project,
+          working: Boolean(entry.run), sideOf: entry.meta.sideParent ?? null,
+        };
+      });
+  }
+
+  private async mailboxChats(): Promise<MailboxChat[]> {
+    const local = this.localChats();
+    if (this.host.remote === null) {
+      const remotes = this.connectedRemotes();
+      if (!remotes.length) return local;
+      const remoteLists = await Promise.all(remotes.map(conn => this.fetchRemoteMailboxChats(conn)));
+      return [...local, ...remoteLists.flat()];
+    }
+    if (!this.remoteMailboxBridge) return local;
+    try {
+      const peers = await this.remoteMailboxBridge.call<MailboxChat[]>({ op: 'list' });
+      return [...local, ...(Array.isArray(peers) ? peers : [])];
+    } catch {
+      return local;
+    }
+  }
+
+  /** Local-only chat messages (`GET /api/mailbox/messages`). */
+  localMessages(chatId: string): { title: string; messages: MailboxMessage[] } {
+    const entry = this.reachableEntry(chatId);
+    const records = this.host.load(entry);
+    const messages = drawnOrder(shown(records, withdrawnOf(records))).flatMap((record): MailboxMessage[] => (
+      record.type === 'message' && (record.role === 'user' || record.role === 'assistant') && !record.displayOnly
+        ? [{ role: record.role, from: record.from?.name ?? null, agent: record.agent ? this.host.name(record.agent) : null, text: record.from?.text ?? record.text }]
+        : []));
+    return { title: this.host.title(entry) || 'New chat', messages };
+  }
+
+  private async mailboxMessages(chatId: string): Promise<{ title: string; messages: MailboxMessage[] }> {
+    if (typeof chatId === 'string' && this.host.entries.has(chatId)) return this.localMessages(chatId);
+    if (this.host.remote === null) {
+      const conn = await this.findRemoteForChat(chatId);
+      if (!conn) throw new PolyError('not-found', `There is no chat ${chatId}. list_chats names them.`);
+      return this.remoteMailboxRequest<{ title: string; messages: MailboxMessage[] }>(
+        conn.id,
+        { method: 'GET', path: `/api/mailbox/messages?chat=${encodeURIComponent(chatId)}` },
+        REMOTE_MAILBOX_OP_MS,
+      );
+    }
+    if (!this.remoteMailboxBridge) throw new PolyError('not-found', `There is no chat ${chatId}. list_chats names them.`);
+    return this.remoteMailboxBridge.call<{ title: string; messages: MailboxMessage[] }>({ op: 'read', target: chatId });
+  }
+
+  private async mailboxTitle(chatId: string): Promise<string> {
+    const entry = this.host.entries.get(chatId);
+    if (entry) return this.host.title(entry);
+    try {
+      if (this.host.remote === null) {
+        const conn = await this.findRemoteForChat(chatId);
+        if (!conn) return '';
+        const listed = await this.fetchRemoteMailboxChats(conn);
+        return listed.find(chat => chat.id === chatId)?.title ?? '';
+      }
+      if (!this.remoteMailboxBridge) return '';
+      const title = await this.remoteMailboxBridge.call<string>({ op: 'title', target: chatId });
+      return typeof title === 'string' ? title : '';
+    } catch {
+      return '';
+    }
+  }
+
+  private async accessOf(entry: ChatEntry): Promise<{ level: number | null; key: string }> {
+    const selection = this.host.resolve(entry, {});
+    const barred = ownPlanPicked(selection.agent, selection.options);
+    const machineScope = this.host.remote !== null ? `remote:${this.host.remote}` : 'local';
+    const key = JSON.stringify([machineScope, selection.agent, selection.access, selection.plan === true, selection.approval,
+      selection.approval === 'cli' ? this.host.projectOf(entry) : null, barred]);
+    const chosenLevel: Record<string, number> = selection.agent === 'codex' ? { manual: 0, edits: 1, auto: 2, full: 3 } : { manual: 1, edits: 2, auto: 2, full: 3 };
+    if (!isNative(selection.agent) && selection.agent !== 'antigravity') {
+      const info = this.host.agents().find(item => item.id === selection.agent);
+      const mapped = info ? modeFor(info.modes, { mode: selection.access, approvalPolicy: selection.approval, plan: selection.plan === true }) : null;
+      if (selection.access === 'read' || selection.plan) return { level: mapped ? 0 : null, key };
+      if (selection.approval === 'full' && barred) return { level: 0, key };
+      if (selection.approval === 'full' && (info?.fullLaunch || mapped)) return { level: 3, key };
+      const levelKey = profileOf(selection.approval) ? 'manual' : selection.approval;
+      return { level: mapped ? chosenLevel[levelKey] ?? null : null, key };
+    }
+    if (selection.access === 'read' || (selection.plan && selection.agent !== 'codex')) return { level: 0, key };
+    if (selection.approval !== 'cli') return { level: chosenLevel[selection.approval] ?? null, key };
+    const ladder: Record<string, number> = { ask: 1, auto: 2, full: 3 };
+    let mode: string | null;
+    try {
+      const read = await this.host.integrations({ kind: 'permissions', agent: selection.agent, action: 'list' } as IntegrationInput, this.host.projectOf(entry)) as { mode?: string | null };
+      mode = read?.mode ?? null;
+    } catch {
+      return { level: null, key };
+    }
+    const levels: Record<string, number> = selection.agent === 'claude'
+      ? { default: 1, dontAsk: 1, acceptEdits: 2, auto: 2, plan: 0, bypassPermissions: 3 }
+      : { 'read-only': 0, ...ladder };
+    const level = selection.agent === 'claude' ? levels[mode ?? 'default'] : mode === null ? undefined : levels[mode];
+    return { level: level ?? null, key };
+  }
+
+  private speaker(chatId: string, token: string): 'ok' | 'unknown' | { off: string } | 'unreachable' {
+    const entry = typeof chatId === 'string' ? this.host.entries.get(chatId) : undefined;
+    const given = Buffer.from(String(token));
+    const proc = entry ? [...this.host.procs].find(each => each.chat === chatId && each.token !== undefined
+      && Buffer.byteLength(each.token) === given.length && timingSafeEqual(Buffer.from(each.token), given)) : undefined;
+    if (!entry || !proc) return 'unknown';
+    if (!chatsOn(proc.agent, this.host.cwd(entry))) return { off: this.host.name(proc.agent) };
+    return this.reachable(entry) ? 'ok' : 'unreachable';
+  }
+
+  /** Queues an incoming chat-to-chat message on a local reachable target (same-machine or cross-machine). */
+  async deliverIncoming(sender: MailboxSenderMeta, targetId: string, text: string, hop: number): Promise<MailboxDeliverResult> {
+    if (
+      !sender || typeof sender !== 'object'
+      || typeof sender.id !== 'string' || !sender.id.trim()
+      || typeof sender.title !== 'string'
+      || typeof sender.agent !== 'string' || !sender.agent.trim()
+      || typeof targetId !== 'string' || !targetId.trim()
+    ) {
+      throw new PolyError('invalid', 'Malformed mailbox delivery request.');
+    }
+    if (typeof text !== 'string' || !text.trim()) throw new PolyError('invalid', 'Write the message.');
+    if (typeof hop !== 'number' || !Number.isInteger(hop) || hop < 1) {
+      throw new PolyError('invalid', 'Malformed mailbox delivery request.');
+    }
+    if (sender.id === targetId) throw new Error('That is this chat.');
+    if (text.length > MAILBOX_TEXT_LIMIT) {
+      throw new Error(`The message is over the ${MAILBOX_TEXT_LIMIT.toLocaleString('en-US')} characters a message may hold. Put the bulk in a file the other chat can read, and send its path.`);
+    }
+    if (hop > CHAIN_LIMIT) {
+      throw new Error(`Not sent: this would be message ${hop} in a chain of chats messaging each other with no person writing in between, past the ${CHAIN_LIMIT} a chain may hold. Tell the person the chain reached its limit and what is left, and stop.`);
+    }
+    const target = this.reachableEntry(targetId);
+    const rawFrom = sender.access;
+    const validFromLevel = rawFrom && (rawFrom.level === null
+      || (typeof rawFrom.level === 'number' && Number.isInteger(rawFrom.level) && rawFrom.level >= 0 && rawFrom.level <= 3));
+    const fromLevel = validFromLevel ? rawFrom.level : null;
+    const title = this.host.title(target) || 'New chat';
+    const waiting = target.meta.followUps.filter(each => each.from).length;
+    if (waiting >= MAILBOX_WAITING) {
+      throw new Error(`Not sent: "${title}" has ${waiting} messages from other chats waiting, so its queue is full. Tell the person.`);
+    }
+    const mode = fromLevel === null ? undefined : fromLevel >= 3 ? 'bypass' as const : 'prompting' as const;
+    const senderTitle = sender.title || 'New chat';
+    const fromWhere = sender.machine ? `${sender.agent} on ${sender.machine}` : sender.agent;
+    const words = `[Message to this chat "${title}" (id ${targetId}) from the chat "${senderTitle}" (${fromWhere}), id ${sender.id}]\n\n${text}`;
+    const sent = { name: `${senderTitle} (${fromWhere})`, text, chat: sender.id, ...(mode ? { mode } : {}) };
+    const stored = (each: FollowUp) => Buffer.byteLength(JSON.stringify(storedFollowUp(each))) + 1;
+    const own = stored({ id: randomUUID(), text: words, from: sent, state: 'queued' });
+    if (own > MAILBOX_BYTES) {
+      throw new Error(`Not sent: this message is too large to send whole: as stored it takes ${own.toLocaleString('en-US')} bytes, more than the ${MAILBOX_BYTES.toLocaleString('en-US')} a chat may hold. Put the bulk of it in a file and send that file's path.`);
+    }
+    const bytes = target.meta.followUps.reduce((sum, each) => sum + (each.from ? stored(each) : 0), 0) + own;
+    if (bytes > MAILBOX_BYTES) {
+      throw new Error(`Not sent: with this one, the messages from other chats waiting in "${title}" would pass the ${MAILBOX_BYTES.toLocaleString('en-US')} bytes they may hold, so its queue is full. Tell the person.`);
+    }
+    for (const [id, kept] of this.mailboxHops) if (kept.chat === targetId && !target.meta.followUps.some(each => each.id === id)) this.mailboxHops.delete(id);
+    const item = await this.host.addFollowUp(targetId, { text: words }, sent, {
+      later: true, made: id => { this.mailboxHops.set(id, { chat: targetId, hop }); },
+    });
+    const now = this.host.entries.get(targetId);
+    const queued = now?.meta.followUps.find(each => each.id === item.id);
+    let answer: string;
+    if (!now || !queued) answer = `Sent to "${title}": its agent has it now.`;
+    else if (queued.state === 'failed') answer = `Queued in "${title}", but it could not start there: ${queued.error ?? 'no reason given'}. Its person can send it again.`;
+    else if (now.run) answer = `Queued in "${title}": its agent is working, and gets it when its turn ends.`;
+    else if (now.meta.followUpsPaused) answer = `Queued in "${title}": its queue is paused, so it waits for its person.`;
+    else {
+      answer = now.meta.followUps.find(each => !each.held)?.id === item.id
+        ? `Sent to "${title}": its agent gets it now.`
+        : `Queued in "${title}": its agent gets it after the messages queued before it.`;
+    }
+    return { answer, targetTitle: title };
+  }
+
+  /** Handles a reverse mailbox RPC sent by a connected `--remote` engine over its existing SSH stdio pipe. */
+  async handleRemoteRpc(connectionId: string, request: RemoteMailboxRequest): Promise<unknown> {
+    const source = this.host.remotes().list().find(conn => conn.id === connectionId);
+    const sourceName = source?.name ?? connectionId;
+    if (request.op === 'list') {
+      const localLabel = this.localMachineLabel();
+      const local = this.localChats().map(chat => ({ ...chat, machine: localLabel }));
+      const others = this.connectedRemotes(connectionId);
+      if (!others.length) return local;
+      const peerLists = await Promise.all(others.map(conn => this.fetchRemoteMailboxChats(conn)));
+      return [...local, ...peerLists.flat()];
+    }
+    if (request.op === 'read') {
+      if (this.host.entries.has(request.target)) return this.localMessages(request.target);
+      const conn = await this.findRemoteForChat(request.target, connectionId);
+      if (!conn) throw new PolyError('not-found', `There is no chat ${request.target}. list_chats names them.`);
+      return this.remoteMailboxRequest<{ title: string; messages: MailboxMessage[] }>(
+        conn.id,
+        { method: 'GET', path: `/api/mailbox/messages?chat=${encodeURIComponent(request.target)}` },
+        REMOTE_MAILBOX_OP_MS,
+      );
+    }
+    if (request.op === 'title') {
+      const entry = this.host.entries.get(request.target);
+      if (entry) return this.host.title(entry);
+      const conn = await this.findRemoteForChat(request.target, connectionId);
+      if (!conn) return '';
+      const listed = await this.fetchRemoteMailboxChats(conn);
+      return listed.find(chat => chat.id === request.target)?.title ?? '';
+    }
+    if (request.op === 'send') {
+      const rawSender = request.sender;
+      const rawAccess = rawSender?.access;
+      const validLevel = rawAccess && (rawAccess.level === null
+        || (typeof rawAccess.level === 'number' && Number.isInteger(rawAccess.level) && rawAccess.level >= 0 && rawAccess.level <= 3));
+      if (
+        !rawSender || typeof rawSender !== 'object'
+        || typeof rawSender.id !== 'string' || !rawSender.id.trim()
+        || typeof rawSender.title !== 'string'
+        || typeof rawSender.agent !== 'string' || !rawSender.agent.trim()
+        || !rawAccess || typeof rawAccess !== 'object' || !validLevel || typeof rawAccess.key !== 'string'
+        || typeof request.target !== 'string' || !request.target.trim()
+        || typeof request.text !== 'string' || !request.text.trim()
+        || typeof request.hop !== 'number' || !Number.isInteger(request.hop) || request.hop < 1 || request.hop > CHAIN_LIMIT
+      ) {
+        throw new PolyError('invalid', 'Malformed mailbox request.');
+      }
+      const sender: MailboxSenderMeta = {
+        id: rawSender.id,
+        title: rawSender.title || 'New chat',
+        agent: rawSender.agent,
+        machine: sourceName,
+        access: { level: rawAccess.level, key: JSON.stringify([`remote:${connectionId}`, rawAccess.key]) },
+      };
+      if (this.host.entries.has(request.target)) {
+        const delivered = await this.deliverIncoming(sender, request.target, request.text, request.hop);
+        return { ...delivered, targetMachine: this.localMachineLabel() };
+      }
+      const conn = await this.findRemoteForChat(request.target, connectionId);
+      if (!conn) throw new PolyError('not-found', `There is no chat ${request.target}. list_chats names them.`);
+      const delivered = await this.remoteMailboxRequest<MailboxDeliverResult>(
+        conn.id,
+        {
+          method: 'POST',
+          path: '/api/mailbox/deliver',
+          body: JSON.stringify({ sender, target: request.target, text: request.text, hop: request.hop }),
+        },
+        REMOTE_MAILBOX_OP_MS,
+      );
+      return { ...delivered, targetMachine: conn.name };
+    }
+    throw new Error('Malformed mailbox request.');
+  }
+
+  private async deliver(senderId: string, targetId: string, text: string, hop: number): Promise<string> {
+    const sender = this.host.entry(senderId);
+    const senderTitle = this.host.title(sender) || 'New chat';
+    const senderAgent = this.agentOf(sender);
+    const access = await this.accessOf(sender);
+
+    let delivered: MailboxDeliverResult;
+    if (this.host.entries.has(targetId)) {
+      delivered = await this.deliverIncoming({ id: senderId, title: senderTitle, agent: senderAgent, access }, targetId, text, hop);
+    } else if (this.host.remote === null) {
+      const conn = await this.findRemoteForChat(targetId);
+      if (!conn) throw new PolyError('not-found', `There is no chat ${targetId}. list_chats names them.`);
+      const result = await this.remoteMailboxRequest<MailboxDeliverResult>(
+        conn.id,
+        {
+          method: 'POST',
+          path: '/api/mailbox/deliver',
+          body: JSON.stringify({
+            sender: { id: senderId, title: senderTitle, agent: senderAgent, machine: this.localMachineLabel(), access },
+            target: targetId,
+            text,
+            hop,
+          }),
+        },
+        REMOTE_MAILBOX_OP_MS,
+      );
+      delivered = { ...result, targetMachine: conn.name };
+    } else {
+      if (!this.remoteMailboxBridge) throw new PolyError('not-found', `There is no chat ${targetId}. list_chats names them.`);
+      delivered = await this.remoteMailboxBridge.call<MailboxDeliverResult>({
+        op: 'send',
+        sender: { id: senderId, title: senderTitle, agent: senderAgent, access },
+        target: targetId,
+        text,
+        hop,
+      });
+    }
+
+    if (this.host.holds(sender)) {
+      const label = delivered.targetMachine ? `${delivered.targetTitle} (${delivered.targetMachine})` : delivered.targetTitle;
+      this.host.append(sender, {
+        type: 'message', id: randomUUID(), turn: sender.run?.id ?? null, role: 'notice', agent: null,
+        text: `To ${label}: ${text}`, to: { chat: targetId, name: label, text },
+      });
+    }
+    return delivered.answer;
+  }
+
+  private waitingKind(entry: ChatEntry): MailboxWaitKind | null {
+    const requests = this.host.requests(entry);
+    if (requests.some(request => request.kind !== 'question')) return 'approval';
+    if (requests.length) return 'question';
+    if (entry.setup?.held?.failed === true) return 'setup';
+    return null;
+  }
+
+  syncChildWaiting(entry: ChatEntry): void {
+    if (this.host.isClosed() || !this.host.holds(entry)) return;
+    void this.mailbox.onWaitingChanged(entry.id, this.waitingKind(entry), entry.run?.id ?? entry.lastTurn ?? null);
+  }
+
+  notifySpawnedTurnEnd(entry: ChatEntry, run: Run, outcome: ReturnType<Turn['end']> | null, reply: string | null): void {
+    let status: MailboxTurnOutcome | null = null;
+    if (outcome?.status === 'completed') status = 'completed';
+    else if (outcome?.status === 'failed') status = outcome.error?.category === 'limit' ? 'limit' : 'failed';
+    else if (outcome?.status === 'interrupted' && (!run.turn.stopped || outcome.error?.category === 'restart')) status = 'cut';
+    if (!status) {
+      this.syncChildWaiting(entry);
+      return;
+    }
+    void this.mailbox.onTurnFinished(entry.id, run.id, status, reply, outcome?.error?.message ?? null);
+  }
+
+  private isActive(chatId: string): boolean {
+    const entry = this.host.entries.get(chatId);
+    if (!entry || entry.meta.archived) return false;
+    if (entry.run) return true;
+    if (entry.meta.followUps.some(each => each.state === 'queued')) return true;
+    return this.waitingKind(entry) !== null;
+  }
+
+  private async startWorkerChat(
+    senderId: string,
+    input: MailboxStartInput,
+    hop: number,
+    onCreated?: (childId: string) => void,
+  ): Promise<MailboxStartResult> {
+    const caller = this.reachableEntry(senderId);
+    const available = this.host.agents();
+    const installedIds = available.filter(info => info.installed).map(info => info.id);
+    const callerAgent = caller.run?.agent ?? caller.agent ?? this.host.resolve(caller, {}).agent;
+    const agentId = (input.agent ?? callerAgent) as Agent;
+    const info = available.find(item => item.id === agentId);
+    if (!info) {
+      throw new Error(`Unknown agent "${agentId}". Installed agents: ${installedIds.join(', ') || 'none'}.`);
+    }
+    if (!info.installed) {
+      throw new Error(`Agent "${info.name}" (${info.id}) is not installed on this machine. Installed agents: ${installedIds.join(', ') || 'none'}.`);
+    }
+    const project = this.host.project(this.host.projectOf(caller));
+    const callerCwd = this.host.cwd(caller);
+    let targetFolder = callerCwd;
+    let customFolder = false;
+    if (input.folder !== undefined) {
+      const raw = input.folder.trim();
+      const expanded = raw === '~' ? os.homedir() : raw.startsWith('~/') ? path.join(os.homedir(), raw.slice(2)) : raw;
+      if (!path.isAbsolute(expanded)) throw invalid('Give the folder as an absolute path.');
+      let real: string;
+      try { real = fs.realpathSync(expanded); } catch { throw new PolyError('unavailable', `There is no folder at ${raw}.`); }
+      if (!isDirectory(real)) throw new PolyError('unavailable', `${raw} is not a folder.`);
+      if (refusedPaths([expanded, real]).length) throw invalid(`${raw} is in a CLI’s own session store, which Poly leaves to its CLI.`);
+      if (this.host.holderFor(real) !== project && !foldersOf(project).includes(real) && !(project.standalone && real === callerCwd)) {
+        throw invalid("That folder is not one of this project's folders or working trees.");
+      }
+      targetFolder = real;
+      customFolder = real !== callerCwd;
+    }
+    const selection = settled(this.host.pick(derive([]), { agent: info.id, access: 'edit', approval: 'cli' }));
+    checkSelection(selection, agent => this.host.known(agent));
+
+    const uiParent = caller.meta.sideParent && !ofSession(caller) && this.host.entries.has(caller.meta.sideParent)
+      ? this.host.entries.get(caller.meta.sideParent)!
+      : caller;
+    const sides = this.host.sidesEntries(uiParent.id);
+    const sideNumber = Math.max(sides.length, ...sides.map(side => side.meta.sideNumber ?? 0)) + 1;
+    const callerProjectId = caller.meta.projectId !== undefined
+      ? caller.meta.projectId
+      : project.standalone ? null : this.host.projectIdOf(project);
+    const inheritWorktree = !customFolder && caller.worktree && callerCwd === caller.worktree.path
+      ? { ...caller.worktree, owner: caller.worktree.owner ?? caller.id }
+      : null;
+    const child = this.host.newChat(inheritWorktree ? caller.project : targetFolder, inheritWorktree);
+    try {
+      const callerTitle = this.host.title(caller) || 'New chat';
+      const callerAgentName = this.agentOf(caller);
+      this.host.append(child, {
+        type: 'message', id: randomUUID(), turn: null, role: 'notice', agent: null, displayOnly: true,
+        text: `Started by "${callerTitle}" (${callerAgentName}).`,
+      });
+      this.host.append(child, { type: 'selection', ...selection });
+      const cleanTitle = input.title ? input.title.trim().slice(0, 200) : '';
+      this.host.setMeta(child, {
+        projectId: callerProjectId,
+        sideParent: uiParent.id,
+        sideNumber,
+        ...(cleanTitle ? { title: { text: cleanTitle, by: 'agent' } } : {}),
+        ...(customFolder || (!inheritWorktree && targetFolder !== this.host.ownFolder(caller)) ? { followed: null } : {}),
+      });
+      this.host.touched(uiParent);
+      this.host.touched(child);
+      this.host.onIndex();
+      onCreated?.(child.id);
+      const delivered = await this.deliver(senderId, child.id, input.text, hop);
+      const childTitle = this.host.title(child) || 'New chat';
+      const notifyNote = input.notify ? ' You will be notified when it finishes or waits on the user.' : '';
+      return {
+        chatId: child.id,
+        reply: `Started chat ${child.id} ("${childTitle}", ${info.name})${customFolder ? ` in ${targetFolder}` : ''}. ${delivered}${notifyNote}`,
+      };
+    } catch (error) {
+      await this.host.discardChat(child.id);
+      throw error;
+    }
   }
 }

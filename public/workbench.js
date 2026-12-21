@@ -63,7 +63,7 @@ const tabZoom = {
 // The tabs zoomed on their body (`poly.tabs.body`), by the class that says how (`styles.css`): an agent's conversation (a
 // side chat, a History session, a sub-agent) as a chat is, its reading text; a diff, an output (a command's, a check's
 // log, Projects) and the computer-use viewer whole, as the window's zoom drew them, their rows, gutters and line heights
-// being set in pixels (and the viewer's text: `ui/src/index.css`).
+// being set in pixels (and the viewer's text: `public/final-machines/cua-viewer.css`).
 const BODY_ZOOM = { agent: 'tab-zoomed', diff: 'tab-scaled', output: 'tab-scaled', cua: 'tab-scaled' };
 // Shows `pct` on `body` by `--tab-zoom` and the class `how`. `keep`: the reader's place is put back as when the tab moves
 // to a pane of another width (`tab-moved`, `conversation.js` `placeAsLeft`, `side.js` `sessionLog`): the message at the

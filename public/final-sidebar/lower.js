@@ -1,6 +1,6 @@
 // Lazy-loaded Sources popover for the sidebar's lower card (`lower.js`): renders attached files, file activity, MCP
 // servers, and web searches on first use.
-const plural = (count, one, many) => `${count} ${count === 1 ? one : many}`;
+import { plural } from '../core.js';
 
 export function drawPop({ pop, openChat, paint, sourcesOf, servers, popChat, popAnchor, line, reconnect, manage, el, icon, poly }, force = false) {
   if (!pop.matches(':popover-open')) return;

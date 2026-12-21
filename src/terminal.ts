@@ -4,7 +4,6 @@
 // anew shows it as it was; output goes out in small batches; and a closed tab's shell ends with every
 // process it started. The shells are the user's own, so no agent setting applies to them, and a chat
 // keeps as many terminals as the user opens.
-import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
@@ -13,7 +12,16 @@ import path from 'node:path';
 import type * as Pty from 'node-pty';
 import { PolyError, type EngineEvent, type TerminalInfo, type TerminalProgramStatus, type TerminalWait, type Terminals } from './contract.ts';
 import { readJson, writeJson } from './log.ts';
-import { childProcesses, defaultLoginShell, killProcessGroup, loginShellArgs, openInTerminalApp, registeredShells } from './platform/index.ts';
+import {
+  childProcesses,
+  defaultLoginShell,
+  descendantCommands,
+  killProcessGroup,
+  loginShellArgs,
+  openInTerminalApp,
+  readProcessCwds as platformReadProcessCwds,
+  registeredShells,
+} from './platform/index.ts';
 
 export type { TerminalProgramStatus, TerminalWait };
 
@@ -381,76 +389,15 @@ function parseOsc7Cwd(body: string): string | null {
   }
 }
 
-/** Reads current working directories for live process PIDs using the same OS mechanism as `src/platform/index.ts`. */
-async function readProcessCwds(pids: number[], timeoutMs = 1500): Promise<Map<number, string>> {
-  const cwds = new Map<number, string>();
-  const valid = [...new Set(pids.filter(pid => Number.isInteger(pid) && pid > 0))];
-  if (!valid.length) return cwds;
-
-  if (process.platform === 'darwin') {
-    await new Promise<void>(resolve => {
-      execFile('/usr/sbin/lsof', ['-O', '-b', '-w', '-a', '-p', valid.join(','), '-d', 'cwd', '-Fn'], {
-        timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024, encoding: 'utf8',
-      }, (_error, stdout) => {
-        let current = 0;
-        for (const line of String(stdout ?? '').split('\n')) {
-          if (line[0] === 'p') current = Number(line.slice(1));
-          else if (line[0] === 'n' && current) cwds.set(current, line.slice(1));
-        }
-        resolve();
-      });
-    });
-    return cwds;
-  }
-
-  if (process.platform === 'linux') {
-    await Promise.all(valid.map(async pid => {
-      try {
-        const folder = await fs.promises.readlink(`/proc/${pid}/cwd`);
-        if (folder && path.isAbsolute(folder)) cwds.set(pid, folder);
-      } catch { /* process exited or unreadable */ }
-    }));
-  }
-
-  return cwds;
-}
-
-/** Detects a known AI agent running under an interpreter descendant of `rootPid` via `/bin/ps`. */
+/** Detects a known AI agent running under an interpreter descendant of `rootPid` via `src/platform/index.ts`. */
 async function detectDescendantAgent(rootPid: number): Promise<string | null> {
-  if (process.platform === 'win32' || !Number.isInteger(rootPid) || rootPid <= 0) return null;
-  const psBin = fs.existsSync('/bin/ps') ? '/bin/ps' : 'ps';
-  return new Promise(resolve => {
-    execFile(psBin, ['-axo', 'pid=,ppid=,args='], { timeout: 1500, maxBuffer: 4 * 1024 * 1024, encoding: 'utf8' }, (error, stdout) => {
-      if (error) return resolve(null);
-      const children = new Map<number, number[]>();
-      const argsByPid = new Map<number, string>();
-      for (const line of String(stdout ?? '').split('\n')) {
-        const match = /^\s*(\d+)\s+(\d+)\s+(.+)$/.exec(line);
-        if (!match) continue;
-        const pid = Number(match[1]);
-        const ppid = Number(match[2]);
-        if (!pid || !ppid) continue;
-        argsByPid.set(pid, match[3]);
-        children.set(ppid, [...(children.get(ppid) ?? []), pid]);
-      }
-      const visited = new Set<number>([rootPid]);
-      const queue = [...(children.get(rootPid) ?? [])];
-      const ordered: number[] = [];
-      for (let i = 0; i < queue.length; i++) {
-        const pid = queue[i];
-        if (visited.has(pid)) continue;
-        visited.add(pid);
-        ordered.push(pid);
-        queue.push(...(children.get(pid) ?? []));
-      }
-      // Check deepest descendants first (the actual foreground agent under a shell/wrapper).
-      for (let i = ordered.length - 1; i >= 0; i--) {
-        const found = resolveAgentFromArgs(argsByPid.get(ordered[i]) ?? '');
-        if (found) return resolve(found);
-      }
-      resolve(null);
-    });
-  });
+  const commands = await descendantCommands(rootPid, 1_500);
+  // Check deepest descendants first (the actual foreground agent under a shell/wrapper).
+  for (let i = commands.length - 1; i >= 0; i--) {
+    const found = resolveAgentFromArgs(commands[i]);
+    if (found) return found;
+  }
+  return null;
 }
 
 /** Output written at one size, as VS Code's `TerminalRecorder` keeps each entry's `cols`, `rows` and `data`. */
@@ -912,7 +859,7 @@ class ShellTerminals implements Terminals {
   private async refreshCwds(shells: Shell[]): Promise<boolean> {
     const live = shells.filter(shell => shell.pty && shell.exited === null);
     if (!live.length) return false;
-    const cwds = await readProcessCwds(live.map(shell => shell.pty!.pid));
+    const { cwds } = await platformReadProcessCwds(live.map(shell => shell.pty!.pid), { timeoutMs: 1_500 });
     let changed = false;
     for (const shell of live) {
       if (!shell.pty || shell.exited !== null) continue;

@@ -2,6 +2,8 @@
 // Pure DOM construction (no `innerHTML`, no external dependencies) with lazy child rendering,
 // debounced key/value filtering, bounded BFS expansion, and jq-style path / value copy actions.
 
+import { poly } from '../core.js';
+
 const SIMPLE_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const MAX_EXPAND = 400;
 const CHUNK_SIZE = 200;
@@ -10,20 +12,8 @@ const JSONL_PREVIEW_MAX = 84;
 const FILTER_DEBOUNCE_MS = 120;
 
 const isContainer = value => value !== null && typeof value === 'object';
-
-function el(tag, className = '', text = null) {
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (text !== null) node.textContent = text;
-  return node;
-}
-
-function btn(text, className, onClick) {
-  const node = el('button', className, text);
-  node.type = 'button';
-  node.addEventListener('click', onClick);
-  return node;
-}
+const el = (tag, className = '', text = null) => poly.ui.el(tag, className ? { class: className } : null, text);
+const btn = (text, className, onclick) => poly.ui.el('button', { type: 'button', class: className, onclick }, text);
 
 /**
  * Formats an array of object keys (strings) and array indices (numbers) into a jq-style path:

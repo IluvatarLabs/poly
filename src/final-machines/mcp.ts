@@ -17,6 +17,25 @@ export interface McpServerRow {
   enabled?: boolean;
   toggleable?: boolean;
 }
+export type CodexRunner = <T>(cwd: string, fn: (client: CodexClient) => Promise<T>) => Promise<T | null>;
+
+export async function runWithCodex<T>(
+  bin: string | null,
+  cwd: string,
+  withCodex: CodexRunner | undefined,
+  fn: (client: CodexClient) => Promise<T>,
+): Promise<T> {
+  if (!bin) throw new PolyError('not-installed', 'Codex is not installed.');
+  if (withCodex) {
+    const wrapped = await withCodex(cwd, async client => ({ value: await fn(client) }));
+    if (wrapped === null) throw new PolyError('not-installed', 'Codex is not installed.');
+    return wrapped.value;
+  }
+  const client = new CodexClient({ bin, cwd, isolated: true });
+  try { await client.initialize(); return await fn(client); }
+  finally { client.close(); }
+}
+
 export type NativeConfig = { config: ObjectValue; layers?: { name: { type: string; file?: string; profile?: string | null }; version: string; config: ObjectValue }[] };
 export const readConfig = (client: CodexClient, cwd: string) => client.request<NativeConfig>('config/read', { cwd, includeLayers: true });
 export const userLayer = (config: NativeConfig) => config.layers?.find(layer => layer.name.type === 'user' && !layer.name.profile);

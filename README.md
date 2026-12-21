@@ -58,8 +58,7 @@ Open the tokenized localhost URL printed at startup (`http://127.0.0.1:4680/?tok
 To run the repository checks before opening a pull request:
 
 ```sh
-npm ci --prefix ui
-npm run typecheck && npm run typecheck:ui && npm run build:ui && npm run check:tokens
+npm run typecheck && npm run check:tokens
 find public -name '*.js' -print0 | xargs -0 -n 1 node --check
 xcrun swift-format lint --strict --recursive macos/Poly macos/PolyCUA
 ```

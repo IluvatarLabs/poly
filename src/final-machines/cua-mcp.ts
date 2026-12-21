@@ -8,9 +8,8 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import readline from 'node:readline';
-import { fileURLToPath } from 'node:url';
 import { POLY_VERSION } from '../version.ts';
+import { isMainModule, serveMcpStdio, textResult } from './mcp-stdio.ts';
 
 /**
  * The helper app the Mac app names (`POLY_CUA_APP`, `macos/Poly/Engine.swift`), on this Mac alone; null in the browser
@@ -157,13 +156,6 @@ export function callCuaSocket<T = Record<string, unknown>>(
 
 // ---- MCP stdio JSON-RPC 2.0 server ----------------------------------------------------------------------------------
 
-interface JsonRpcRequest {
-  jsonrpc?: string;
-  id?: string | number | null;
-  method?: string;
-  params?: Record<string, unknown>;
-}
-
 /** The tools, word for word those of PolyCUA's own MCP server (`macos/PolyCUA/CuaMcp.swift`); change both together. */
 const MCP_TOOLS = [
   {
@@ -240,20 +232,16 @@ const MCP_TOOLS = [
   },
 ] as const;
 
-function writeJsonRpc(payload: Record<string, unknown>): void {
-  process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...payload })}\n`);
-}
-
 async function callMcpTool(name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
   try {
     if (name === 'cua_apps') {
       const result = await callCuaSocket('apps', {}, 5_000);
-      return { content: [{ type: 'text', text: JSON.stringify(result) }] };
+      return textResult(JSON.stringify(result));
     }
     if (name === 'cua_status') {
       // `driver`, the processes that last acted (the engine's, to name the chat acting, `cua-stream.ts`), is not the agent's.
       const { driver: _driver, ...result } = await callCuaSocket('state', {}, 3_000);
-      return { content: [{ type: 'text', text: JSON.stringify(result) }] };
+      return textResult(JSON.stringify(result));
     }
     if (name === 'cua_snapshot') {
       const params: Record<string, unknown> = {
@@ -281,81 +269,12 @@ async function callMcpTool(name: string, args: Record<string, unknown>): Promise
         ? Math.max(15_000, Math.min(35_000, (Number(args.timeoutMs) || 5_000) + 5_000))
         : 15_000;
       const result = await callCuaSocket('act', args, timeoutMs);
-      return { content: [{ type: 'text', text: JSON.stringify(result) }] };
+      return textResult(JSON.stringify(result));
     }
-    return { isError: true, content: [{ type: 'text', text: `Unknown tool: ${name}` }] };
+    return textResult(`Unknown tool: ${name}`, true);
   } catch (error) {
-    return {
-      isError: true,
-      content: [{ type: 'text', text: error instanceof Error ? error.message : String(error) }],
-    };
+    return textResult(error instanceof Error ? error.message : String(error), true);
   }
-}
-
-async function handleMcpRequest(msg: JsonRpcRequest): Promise<void> {
-  const id = msg.id;
-  const method = msg.method;
-  if (!method) return;
-  // Notifications carry no id and expect no response.
-  if (id === undefined) return;
-
-  if (method === 'initialize') {
-    const requestedVersion =
-      typeof msg.params?.protocolVersion === 'string' && msg.params.protocolVersion
-        ? msg.params.protocolVersion
-        : '2024-11-05';
-    writeJsonRpc({
-      id,
-      result: {
-        protocolVersion: requestedVersion,
-        capabilities: { tools: {} },
-        serverInfo: { name: 'poly-cua', version: POLY_VERSION },
-      },
-    });
-    return;
-  }
-  if (method === 'ping') {
-    writeJsonRpc({ id, result: {} });
-    return;
-  }
-  if (method === 'tools/list') {
-    writeJsonRpc({ id, result: { tools: MCP_TOOLS } });
-    return;
-  }
-  if (method === 'tools/call') {
-    const name = typeof msg.params?.name === 'string' ? msg.params.name : '';
-    const args =
-      msg.params?.arguments && typeof msg.params.arguments === 'object' && !Array.isArray(msg.params.arguments)
-        ? (msg.params.arguments as Record<string, unknown>)
-        : {};
-    const result = await callMcpTool(name, args);
-    writeJsonRpc({ id, result });
-    return;
-  }
-  writeJsonRpc({ id, error: { code: -32601, message: `Method not found: ${method}` } });
-}
-
-function runMcpServer(): void {
-  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-  rl.on('line', (line: string) => {
-    const trimmed = line.trim();
-    if (!trimmed) return;
-    let parsed: JsonRpcRequest;
-    try {
-      parsed = JSON.parse(trimmed) as JsonRpcRequest;
-    } catch {
-      writeJsonRpc({ id: null, error: { code: -32700, message: 'Parse error' } });
-      return;
-    }
-    void handleMcpRequest(parsed).catch(err => {
-      if (parsed.id !== undefined) {
-        writeJsonRpc({
-          id: parsed.id,
-          error: { code: -32603, message: err instanceof Error ? err.message : String(err) },
-        });
-      }
-    });
-  });
 }
 
 async function runCli(args: string[]): Promise<void> {
@@ -392,15 +311,11 @@ async function runCli(args: string[]): Promise<void> {
   }
 }
 
-// Node names the main module by its real path, and the script is given through the snapshot's `current` link (`cua.ts`).
-const isMain = Boolean(process.argv[1]) && (() => {
-  try { return fs.realpathSync(path.resolve(process.argv[1])) === fs.realpathSync(fileURLToPath(import.meta.url)); } catch { return false; }
-})();
-if (isMain) {
+if (isMainModule(import.meta.url)) {
   const cliIdx = process.argv.indexOf('--cli');
   if (cliIdx >= 0) {
     void runCli(process.argv.slice(cliIdx + 1));
   } else {
-    runMcpServer();
+    serveMcpStdio({ name: 'poly-cua', version: POLY_VERSION, tools: MCP_TOOLS, callTool: callMcpTool });
   }
 }

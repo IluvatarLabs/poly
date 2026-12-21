@@ -77,7 +77,7 @@ const { eachLine } = await import('../src/final-machines/lines.ts');
 const { FolderInUse, closing: closingHolder, endStaleHolder, heard: heardHolder, isLiveHolder } = await import('../src/lock.ts');
 const { LineWriter, answerRequest, errorFrame, removeOtherVersions, smallReplyFrame, writeReply } = await import('./protocol.ts');
 const {
-  HOLDER_IDLE_MS, IDEMPOTENCY_TTL_MS, MAX_IDEMPOTENCY, MAX_REPLAY_BYTES, MAX_REPLAY_EVENTS, PROTOCOL_VERSION,
+  argValue, HOLDER_IDLE_MS, IDEMPOTENCY_TTL_MS, MAX_IDEMPOTENCY, MAX_REPLAY_BYTES, MAX_REPLAY_EVENTS, PROTOCOL_VERSION,
   remoteSocketPaths,
 } = await import('./remote-paths.ts');
 const { startLingerMonitor } = await import('./remote-linger.ts');
@@ -106,11 +106,6 @@ interface BridgeClient {
   lastHeardAt: number;
   inflight: Map<unknown, InflightEntry>;
   writer: Writer;
-}
-
-function argValue(flag: string): string | undefined {
-  const index = process.argv.indexOf(flag);
-  return index >= 0 ? process.argv[index + 1] : undefined;
 }
 
 async function main(): Promise<void> {

@@ -24,7 +24,7 @@ import { startOf } from '../agent-server.ts';
 import { listIn, loaded, majorVersion, SERVERS, textOf, withServer } from '../cli-server.ts';
 import { findCommand } from '../binaries.ts';
 import { PolyError } from '../contract.ts';
-import { childProcesses } from '../platform/index.ts';
+import { killProcessTree } from '../platform/index.ts';
 import { ptys } from '../terminal.ts';
 
 export const KEY_AGENTS = ['opencode', 'kilo', 'pi-acp'] as const;
@@ -111,13 +111,6 @@ const plainWords = (text: string, key?: string): string => {
 const lastWords = (text: string, key: string): string => (plainWords(text, key).split('\n')
   .map(line => line.replace(/^[\s│┌└◇◆▲●■▪_]+/u, '').trim()).filter(line => line && !/^▪+_?$/u.test(line)).at(-1) ?? '').replace(/^Error:\s*/, '');
 
-/** Ends a program and everything under it. */
-async function endTree(pid: number | undefined): Promise<void> {
-  if (!pid) return;
-  const below = await childProcesses(pid).catch(() => [] as number[]);
-  for (const one of [...below, pid]) { try { process.kill(one, 'SIGKILL'); } catch { /* Already gone. */ } }
-}
-
 /** A program run in the home folder with the agent's own environment: what it printed, and its exit code. */
 function run(bin: string, args: string[], env: NodeJS.ProcessEnv, input: string | null, timeout: number): Promise<{ code: number | null; out: string }> {
   return new Promise((resolve, reject) => {
@@ -130,7 +123,7 @@ function run(bin: string, args: string[], env: NodeJS.ProcessEnv, input: string 
       clearTimeout(timer);
       if (value instanceof Error) reject(value); else resolve(value);
     };
-    const timer = setTimeout(() => { void endTree(child.pid); done({ code: null, out }); }, timeout);
+    const timer = setTimeout(() => { void killProcessTree(child.pid); done({ code: null, out }); }, timeout);
     child.stdout.on('data', (chunk: Buffer) => { out = (out + chunk.toString('utf8')).slice(-16_000); });
     child.stderr.on('data', (chunk: Buffer) => { out = (out + chunk.toString('utf8')).slice(-16_000); });
     child.on('error', error => done(error));

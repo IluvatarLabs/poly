@@ -5,7 +5,7 @@ import { createBackground } from './background.js';
 import { createBrief } from './brief.js';
 import { createCards } from './cards.js';
 import { createComposer, phoneIcon, taskCount, taskSteps } from './composer.js';
-import { poly as page, settingsForHost, shell, trimChatRecords } from './core.js';
+import { plural, poly as page, settingsForHost, shell, trimChatRecords } from './core.js';
 import { fileIcon } from './files.js';
 import { createFind } from './find.js';
 import { subagentName } from './final-frame/agents.js';
@@ -318,6 +318,54 @@ export function stickToEnd(scroller, bodyKeys = null) {
     // Put back at a message rather than the end: following waits until the reader reaches the end.
     leave: () => { released = 'away'; },
   };
+}
+export const SCROLL_KEYS = new Set(['PageUp', 'PageDown', 'Home', 'End', 'ArrowUp', 'ArrowDown', ' ']);
+export function anchorInLog(log, domId) {
+  if (!domId) return null;
+  if (domId.startsWith('record:')) return log.querySelector(`[data-seq="${CSS.escape(domId.slice(7))}"]`);
+  const found = document.getElementById(domId);
+  return found && log.contains(found) ? found : log.querySelector(`#${CSS.escape(domId)}`);
+}
+export function anchorScrollOffset(scroller, node, place) {
+  const max = scroller.scrollHeight - scroller.clientHeight;
+  return Math.max(0, Math.min(max, scroller.scrollTop + placeTop(node, place) - scroller.getBoundingClientRect().top));
+}
+export function createScrollSettler(scroller, { maxFrames = 60, onScroll = null, onEnd = null, onState = null } = {}) {
+  let active = null;
+  const setActive = run => { active = run; onState?.(run); };
+  function settle(target, hold = false) {
+    active?.cancel();
+    const run = { hold, cancelled: false, frame: 0 };
+    run.cancel = () => { run.cancelled = true; cancelAnimationFrame(run.frame); if (active === run) setActive(null); };
+    setActive(run);
+    let frames = 0;
+    let stable = 0;
+    const ended = () => { run.cancel(); onEnd?.(); };
+    const reconcile = () => {
+      if (run.cancelled) return;
+      const offset = scroller.clientHeight ? target() : undefined;
+      frames += 1;
+      if (offset === undefined || frames > maxFrames) return ended();
+      if (Math.abs(scroller.scrollTop - offset) > 1) { stable = 0; scroller.scrollTop = offset; onScroll?.(scroller.scrollTop); }
+      else if (++stable >= 2) return ended();
+      run.frame = requestAnimationFrame(reconcile);
+    };
+    if (target) reconcile();
+    return run;
+  }
+  return { settle, cancel: () => active?.cancel(), current: () => active };
+}
+export function bindScrollNav(scroller, onNav, { keyTarget = scroller, onWheel = null, onKey = null } = {}) {
+  scroller.addEventListener('wheel', event => {
+    if (event.ctrlKey) return;
+    if (onWheel) onWheel(event, onNav); else onNav();
+  }, { passive: true });
+  scroller.addEventListener('touchmove', onNav, { passive: true });
+  scroller.addEventListener('pointerdown', onNav, { passive: true });
+  keyTarget.addEventListener('keydown', event => {
+    if (!SCROLL_KEYS.has(event.key)) return;
+    if (onKey) onKey(event, onNav); else onNav();
+  });
 }
 let markedLoad;
 const loadMarked = () => {
@@ -3723,7 +3771,6 @@ export function createRail(view, { scroller, log, rows, reveal }) {
   // A mark's card (`railHover`): the message, the reply, then what its turn made: its images as one ("Image", "3 images")
   // and its files by name, each with its kind's mark, the first two in all, then "+N"; a file's name with its folder
   // where another shown has the same one.
-  const plural = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`;
   const cut = (words, most) => (words.length > most ? `${words.slice(0, most - 1)}…` : words);
   function cardOf(words, reply, files, images, row) {
     return box => {
@@ -4474,11 +4521,7 @@ export function mount(poly) {
   let lastTop = 0;
   let goingUp = false;
   // Scoped message lookup so forked Compare panes sharing identical `message-<uuid>` DOM ids always target this log.
-  const messageInLog = domId => {
-    if (domId?.startsWith('record:')) return log.querySelector(`[data-seq="${CSS.escape(domId.slice(7))}"]`);
-    const n = domId && document.getElementById(domId);
-    return n && log.contains(n) ? n : domId ? log.querySelector(`#${CSS.escape(domId)}`) : null;
-  };
+  const messageInLog = domId => anchorInLog(log, domId);
   const traceCardInHost = turnId => (turnId ? traceHost.querySelector(`.trace-card[data-turn="${CSS.escape(turnId)}"]`) : null);
   const anchorTarget = ({ id, seq, node }) => {
     if (!traceView?.isShown()) return messageInLog(id);
@@ -4487,35 +4530,19 @@ export function mount(poly) {
     return at ? traceHost.querySelector(`[data-seq="${CSS.escape(String(at))}"]`)
       : id ? traceHost.querySelector(`[data-trace-msg="${CSS.escape(id.replace(/^message-/, ''))}"]`) : null;
   };
-  const SETTLE_MAX_FRAMES = 60;
   let settling = null;
   const endOffset = () => scroller.scrollHeight - scroller.clientHeight;
-  function settle(target, hold = false) {
-    settling?.cancel();
-    const run = { hold, cancelled: false, frame: 0 };
-    run.cancel = () => { run.cancelled = true; cancelAnimationFrame(run.frame); if (settling === run) settling = null; };
-    settling = run;
-    let frames = 0;
-    let stable = 0;
-    // A settle that ends leaves the reader where a scroll would have: at the top, earlier records are read.
-    const ended = () => { run.cancel(); readEarlierAtTop(); };
-    const reconcile = () => {
-      if (run.cancelled) return;
-      const offset = scroller.clientHeight ? target() : undefined;
-      frames += 1;
-      if (offset === undefined || frames > SETTLE_MAX_FRAMES) return ended();
-      if (Math.abs(scroller.scrollTop - offset) > 1) { stable = 0; scroller.scrollTop = offset; lastTop = scroller.scrollTop; }
-      else if (++stable >= 2) return ended();
-      run.frame = requestAnimationFrame(reconcile);
-    };
-    if (target) reconcile();
-    return run;
-  }
+  const settler = createScrollSettler(scroller, {
+    onScroll: top => { lastTop = top; },
+    onEnd: () => readEarlierAtTop(),
+    onState: run => { settling = run; },
+  });
+  const settle = (target, hold = false) => settler.settle(target, hold);
   // T3's list keeps the visible content's place as content changes size after its restore (`MessagesTimeline.tsx`,
   // `maintainVisibleContentPosition`): here the message a chat was put back at is held, the same settle run again
   // whenever the log changes size (a diagram or maths drawn after the settle ended), until the person navigates.
   let holding = null;
-  const stopSettling = () => { holding = null; settling?.cancel(); };
+  const stopSettling = () => { holding = null; settler.cancel(); };
   // Another part of the page moving the view (find's jump to a match) is the person's navigation, as T3's `navigate`.
   view.navigate = () => { stopSettling(); stick.letGo(); };
   function toEnd() {
@@ -4533,19 +4560,16 @@ export function mount(poly) {
     }
     settle(endOffset);
   }
-  const SCROLL_KEYS = new Set(['PageUp', 'PageDown', 'Home', 'End', 'ArrowUp', 'ArrowDown', ' ']);
-  scroller.addEventListener('wheel', event => {
-    if (event.ctrlKey) return;
-    stopSettling();
-    // A collapsed turn or a page containing only bookkeeping can be shorter than the viewport.
-    // A wheel at that edge must still make progress even when the browser fires no scroll event.
-    if (event.deltaY < 0 && scroller.scrollTop <= 1) { goingUp = true; loadEarlier(); }
-    if (event.deltaY > 0 && fromEnd() <= 1) { goingUp = false; loadLater(); }
-  }, { passive: true });
-  scroller.addEventListener('touchmove', stopSettling, { passive: true });
-  scroller.addEventListener('pointerdown', stopSettling, { passive: true });
-  document.addEventListener('keydown', event => {
-    if (SCROLL_KEYS.has(event.key) && (scroller.contains(event.target) || event.target === document.body)) stopSettling();
+  bindScrollNav(scroller, stopSettling, {
+    keyTarget: document,
+    onWheel: (event, nav) => {
+      nav();
+      // A collapsed turn or a page containing only bookkeeping can be shorter than the viewport.
+      // A wheel at that edge must still make progress even when the browser fires no scroll event.
+      if (event.deltaY < 0 && scroller.scrollTop <= 1) { goingUp = true; loadEarlier(); }
+      if (event.deltaY > 0 && fromEnd() <= 1) { goingUp = false; loadLater(); }
+    },
+    onKey: (event, nav) => { if (scroller.contains(event.target) || event.target === document.body) nav(); },
   });
   // Restore scroll position on open (or open at the latest message for new / end-positioned chats), anchored by top
   // visible message id, pixel offset, and wrapped text line (`placeIn`) so resizes and incoming text stay stable.
@@ -4569,7 +4593,7 @@ export function mount(poly) {
     }
     // The message is found again at each frame, as T3 finds its row: a redraw can replace its node. Its text at the top is
     // put where it was, as the text wraps now (`placeTop`).
-    const at = node => node ? Math.max(0, Math.min(endOffset(), scroller.scrollTop + placeTop(node, saved) - scroller.getBoundingClientRect().top)) : undefined;
+    const at = node => (node ? anchorScrollOffset(scroller, node, saved) : undefined);
     // The end is held by following new text (`follow`), which puts a long reply's first line at the stop line.
     holding = target() ? () => at(target()) : null;
     if (holding) stick.leave(); else stick.take();

@@ -1,8 +1,7 @@
 /*
- * The Live CUA tab's own rules, built to public/ui/poly-ui.css (`npm run build:ui`). It is one tab in Preact; its
- * buttons reuse `.btn` (`public/styles.css`), and its colours and sizes use the shared page tokens with no external
- * CSS framework. Text stays at or above 13 px (matching Poly's secondary text and status bar), using 12 px only for
- * key caps.
+ * The Live CUA tab's own rules, loaded on demand by `public/shell.js`. Its buttons reuse `.btn` (`public/styles.css`),
+ * and its colours and sizes use the shared page tokens with no external CSS framework. Text stays at or above 13 px
+ * (matching Poly's secondary text and status bar), using 12 px only for key caps.
  */
 .poly-cua {
   display: flex;

@@ -588,22 +588,22 @@ welcome.addEventListener('drop', async event => {
   if (paths.length) await addFolders(paths);
 });
 
-// ---- Live CUA Viewer tab (compiled Preact bundle in public/ui/poly-ui.{js,css}) --------------------------------------
-let uiBundle = null;
-let uiStyle = null;
-function loadPolyUi() {
-  uiStyle ||= new Promise((resolve, reject) => {
-    const existing = document.getElementById('poly-ui-style');
+// ---- Live CUA Viewer tab (public/final-machines/cua-viewer.{js,css}) -------------------------------------------------
+let cuaModule = null;
+let cuaStyle = null;
+function loadCuaViewer() {
+  cuaStyle ||= new Promise((resolve, reject) => {
+    const existing = document.getElementById('poly-cua-style');
     if (existing) { resolve(); return; }
     const link = el('link', {
-      id: 'poly-ui-style', rel: 'stylesheet', href: './ui/poly-ui.css',
+      id: 'poly-cua-style', rel: 'stylesheet', href: './final-machines/cua-viewer.css',
       onload: resolve,
-      onerror: () => { link.remove(); uiStyle = null; reject(new Error('Live CUA Viewer styles could not be loaded.')); },
+      onerror: () => { link.remove(); cuaStyle = null; reject(new Error('Live CUA Viewer styles could not be loaded.')); },
     });
     document.head.append(link);
   });
-  uiBundle ||= import('./ui/poly-ui.js').catch(error => { uiBundle = null; throw error; });
-  return Promise.all([uiBundle, uiStyle]).then(([mod]) => mod);
+  cuaModule ||= import('./final-machines/cua-viewer.js').catch(error => { cuaModule = null; throw error; });
+  return Promise.all([cuaModule, cuaStyle]).then(([mod]) => mod);
 }
 // One viewer of the one helper, shown as Codex shows a chat's computer use (its preview `shown` for the chat whose step
 // uses it, held for that chat while the person is on another, never taking the focus): by itself only for a chat Poly
@@ -629,7 +629,7 @@ async function openCuaViewer({ chat, itself = false } = {}) {
     cuaStatus ??= read;
   }
   if (chat === undefined) chat = cuaStatus?.active ? cuaStatus.chat || null : null;
-  const mod = await loadPolyUi();
+  const mod = await loadCuaViewer();
   const cuaApi = { get: poly.get, post: poly.post, on: poly.on, toast: poly.ui.toast };
   const home = cuaHome(chat);
   let tabs = home ? shell.chatTabs.tabsOf(home) : null;

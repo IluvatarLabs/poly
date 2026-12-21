@@ -1,11 +1,9 @@
 // One saved-task page, using the same model picker, dialogs, chat launcher and notifications as the rest of Poly.
-import { poly, shell } from './core.js';
+import { isGenericAcp, poly, shell } from './core.js';
 import { refreshSchedules } from './notify.js';
 import { age, agentName, nextRunLabel } from './projects.js';
-export { refreshSchedules };
 const { el, icon } = poly.ui;
 const enc = encodeURIComponent;
-export function openSchedules() { poly.settings.open('scheduled'); }
 // A new task for this chat each time: a chat holds as many scheduled tasks as the user sets, as a Claude session
 // holds as many jobs as `CronCreate` makes (`CronList` lists them), each edited from Scheduled tasks by its own row.
 export async function scheduleThisChat() {
@@ -107,22 +105,21 @@ export async function editSchedule(task = null, chat = null) {
     model: task?.model ?? chat?.selection?.model ?? null, effort: task?.effort ?? chat?.selection?.effort ?? null };
   // An ACP agent's (not Antigravity's) own effort, mode and other picks by selector id (`Selection.options`), as a chat
   // keeps them: the task's, else the chat's, else Settings' defaults for it (Settings › Agents, over New chats start with's).
-  const isGenericAcp = id => id !== 'antigravity' && (poly.state.agents || []).find(item => item.id === id)?.kind === 'acp';
   const defaultsFor = id => {
-    if (!isGenericAcp(id)) return null;
+    if (!isGenericAcp(id, poly.state.agents)) return null;
     const settings = poly.state.settings;
     const options = { ...(settings?.start?.agent === id ? settings.start.options : null), ...settings?.agentDefaults?.[id]?.options };
     return Object.keys(options).length ? options : null;
   };
   const firstOptions = task ? task.options : chat?.selection?.agent === selection.agent ? chat.selection.options : null;
   const seeded = firstOptions && Object.keys(firstOptions).length ? firstOptions : defaultsFor(selection.agent);
-  if (isGenericAcp(selection.agent) && seeded) selection.options = { ...seeded };
+  if (isGenericAcp(selection.agent, poly.state.agents) && seeded) selection.options = { ...seeded };
   // Full access where it is the agent's launch setting (OpenCode's, Kilo's: `AgentInfo.fullLaunch`), in the mode control's
   // menu as in a chat's. A task holds it once the person picks it here (`picked`); until then, as for a task saved before
   // tasks held it, each run keeps the chat's own (`engine.ts` `pick`), and the control shows that: the chat the task is
   // made from, or the chat its runs go to, read now (`readChatFull`); a new chat each run starts without. Nothing the
   // person did not choose is saved, so an edit of anything else leaves the chat's own setting as it was.
-  const launchFull = id => isGenericAcp(id) && (poly.state.agents || []).find(item => item.id === id)?.fullLaunch === true;
+  const launchFull = id => isGenericAcp(id, poly.state.agents) && (poly.state.agents || []).find(item => item.id === id)?.fullLaunch === true;
   let picked = task?.approval ?? null;
   let chatFull = !task && chat?.selection?.approval === 'full';
   const withFull = value => {

@@ -8,8 +8,9 @@ import { execFile, type ChildProcess, type ExecFileException } from 'node:child_
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { gitExecutable } from './binaries.ts';
+import { gitExecutable, onPath } from './binaries.ts';
 import type { CloneRepoInput, FileChange, GitCommit, GitContents, GitPatch, GitPatchSource, GitReadingAdded, GitView, GithubRepository, HunkInput, PrInput, TurnTree, UpdateFromBaseResult } from './contract.ts';
+import { imageMime as imageType } from './final-files/images.ts';
 import { checkRelative, confirmAbove, refusedPaths, veryLarge } from '../server/explorer.ts';
 
 // An error with the HTTP status the server returns for it.
@@ -596,13 +597,6 @@ export async function gitBranches(folder: GitFolder): Promise<{ current: string 
 // one (`server/explorer.ts`, `readRaw`), and is said unreadable only where its bytes are no image.
 const IMAGE_NAMES = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico', 'avif']);
 export const IMAGE_PREVIEW_BYTES = 4 * 1024 * 1024;
-
-// The image type the bytes are, or null; a signature with nothing after it is none.
-function imageType(bytes: Buffer): string | null {
-  const type = imageSignature(bytes)?.mime ?? null;
-  if (type === 'image/png' && bytes.length <= 8 || type === 'image/jpeg' && bytes.length <= 3 || type === 'image/x-icon' && bytes.length <= 4) return null;
-  return type;
-}
 
 type ReviewPatchOptions = { source: GitPatchSource; ref?: string; binary?: boolean; path?: string; ignoreWhitespace?: boolean; words?: boolean };
 const reviewPatchArgs = (options: ReviewPatchOptions): string[] => [
@@ -1400,23 +1394,6 @@ export async function gitBranch(folder: GitFolder, name: string, create = false)
   await must(ownGit(folder.path, ['switch', ...(create ? ['-c'] : []), name]));
 }
 
-// A program on the login shell's PATH, by an absolute entry only, as Codeshi finds `gh` (`src/routing-references.mjs:13-24`).
-function onPath(name: string): string | null {
-  for (const folder of (process.env.PATH || '').split(path.delimiter)) {
-    if (!path.isAbsolute(folder)) continue;
-    const file = path.join(folder, name);
-    try {
-      if (fs.statSync(file).isFile()) {
-        fs.accessSync(file, fs.constants.X_OK);
-        return file;
-      }
-    } catch {
-      // Not here.
-    }
-  }
-  return null;
-}
-
 /**
  * The user's own `gh` in the folder, as a terminal would run it, without interactive prompts: used by Create PR and
  * Checks reads. Refused where `gh` is not on the login shell's PATH. Tracked so `endGit` ends it on shutdown.
@@ -1450,7 +1427,6 @@ export async function fileBlame(folder: GitFolder, relative: string): Promise<Fi
   }
   return rows;
 }
-import { imageSignature } from './final-files/images.ts';
 export async function fileGithub(folder: GitFolder, relative: string): Promise<string> {
   const run = gitIn(folder.path);
   const remote = await run(['config', '--get', 'remote.origin.url']);

@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { childProcesses } from './platform/index.ts';
+import { killProcessTree } from './platform/index.ts';
 
 /** How a CLI's own HTTP server is started and asked: OpenCode 2.x, OpenCode 1.x, Kilo. */
 export interface ServerKind { args: string[]; user: string; passwords: string[]; userVariable: string; directory: (folder: string) => string }
@@ -47,8 +47,7 @@ export async function withServer<T>(kind: ServerKind, bin: string, env: NodeJS.P
   child.stdin.on('error', () => {});
   const end = async () => {
     try { child.stdin.end(); } catch { /* Already closed. */ }
-    const below = child.pid ? await childProcesses(child.pid).catch(() => [] as number[]) : [];
-    for (const pid of [...below, child.pid]) if (pid) { try { process.kill(pid, 'SIGKILL'); } catch { /* Already gone. */ } }
+    await killProcessTree(child.pid);
     // Gone before the reading is said done, so nothing it writes as it ends is taken for a change of the user's (`stampOf`).
     if (child.exitCode === null && child.signalCode === null) {
       await new Promise<void>(resolve => { child.once('exit', () => resolve()); setTimeout(resolve, 2000).unref(); });

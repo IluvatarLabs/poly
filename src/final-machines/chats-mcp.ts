@@ -12,9 +12,8 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import readline from 'node:readline';
-import { fileURLToPath } from 'node:url';
 import { POLY_VERSION } from '../version.ts';
+import { isMainModule, serveMcpStdio, textResult as text } from './mcp-stdio.ts';
 
 /**
  * Maximum length of a chat-to-chat message, in characters. Keeping messages bounded prevents large queued payloads
@@ -31,8 +30,6 @@ export function chatsIdentity(env: NodeJS.ProcessEnv = process.env): { chat: str
   if (!mailbox || !path.isAbsolute(mailbox) || !given) return null;
   return { chat: given[1], token: given[2], mailbox };
 }
-
-interface JsonRpcRequest { jsonrpc?: string; id?: string | number | null; method?: string; params?: Record<string, unknown> }
 
 const TOOLS = [
   {
@@ -100,12 +97,6 @@ const TOOLS = [
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
   },
 ];
-
-function write(payload: Record<string, unknown>): void {
-  process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...payload })}\n`);
-}
-
-const text = (words: string, isError = false) => ({ ...(isError ? { isError: true } : {}), content: [{ type: 'text', text: words }] });
 
 /** One request to the engine: written whole (a temporary name, then renamed), answered in `out/` under the same id. */
 async function ask(request: Record<string, unknown>): Promise<{ ok: boolean; text: string }> {
@@ -195,38 +186,12 @@ async function call(name: string, args: Record<string, unknown>): Promise<Record
   return text(`Unknown tool: ${name}`, true);
 }
 
-async function handle(message: JsonRpcRequest): Promise<void> {
-  const { id, method } = message;
-  if (!method || id === undefined) return;
-  if (method === 'initialize') {
-    const asked = message.params?.protocolVersion;
-    write({ id, result: { protocolVersion: typeof asked === 'string' && asked ? asked : '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'poly-chats', version: POLY_VERSION } } });
-  } else if (method === 'ping') {
-    write({ id, result: {} });
-  } else if (method === 'tools/list') {
+if (isMainModule(import.meta.url)) {
+  serveMcpStdio({
+    name: 'poly-chats',
+    version: POLY_VERSION,
     // No chat to speak for, no tool: nothing that would only fail, and nothing a model is given each turn for it.
-    write({ id, result: { tools: chatsIdentity() ? TOOLS : [] } });
-  } else if (method === 'tools/call') {
-    const name = typeof message.params?.name === 'string' ? message.params.name : '';
-    const raw = message.params?.arguments;
-    const args = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
-    write({ id, result: await call(name, args) });
-  } else {
-    write({ id, error: { code: -32601, message: `Method not found: ${method}` } });
-  }
-}
-
-// Node names the main module by its real path, and the script is given through the snapshot's `current` link (`chats.ts`).
-const isMain = Boolean(process.argv[1]) && (() => {
-  try { return fs.realpathSync(path.resolve(process.argv[1])) === fs.realpathSync(fileURLToPath(import.meta.url)); } catch { return false; }
-})();
-if (isMain) {
-  readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line', line => {
-    if (!line.trim()) return;
-    let parsed: JsonRpcRequest;
-    try { parsed = JSON.parse(line) as JsonRpcRequest; } catch { write({ id: null, error: { code: -32700, message: 'Parse error' } }); return; }
-    void handle(parsed).catch(error => {
-      if (parsed.id !== undefined) write({ id: parsed.id, error: { code: -32603, message: error instanceof Error ? error.message : String(error) } });
-    });
+    tools: () => (chatsIdentity() ? TOOLS : []),
+    callTool: call,
   });
 }

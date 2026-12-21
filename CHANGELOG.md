@@ -5,6 +5,13 @@ Poly follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.16] - 2026-12-21
+
+- Fixed scheduled task restart recovery so interrupted runs pick up their saved chat state cleanly.
+- Fixed Codex Plan mode (`⇧Tab`) announcements in side chats.
+- Live Computer Use viewer now loads directly without a separate UI runtime bundle.
+- Simplified theme loading, side-chat controls, and the native `poly-chats` helper to reduce overhead and improve reliability.
+
 ## [0.3.15] - 2026-12-20
 
 - Chat-to-chat messages (`Message other chats`) now deliver automatically across machines and permission modes without holding for a manual Send click.

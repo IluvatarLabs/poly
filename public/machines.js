@@ -1,4 +1,6 @@
 import { poly, shell } from './core.js';
+import { actLabel, connectionLabel, machineState } from './final-sidebar/shared.js';
+import { machineAddItems } from './projects.js';
 
 const { el } = poly.ui;
 
@@ -31,8 +33,6 @@ export async function showHostAgents(connection) {
   });
 }
 
-import { actLabel, connectionLabel, machineState } from './final-sidebar/shared.js';
-import { machineAddItems } from './projects.js';
 // Shared dialog for adding and editing an SSH host (modeled on Orca's `SshTargetForm.tsx`: Label, Host or alias, Port,
 // Identity file). The username goes in the host (`user@host`) or comes from SSH config for an alias; nothing under
 // `~/.ssh` is read directly here.

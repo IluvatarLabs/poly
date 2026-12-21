@@ -20,7 +20,6 @@ const SCAN_ROOTS = [
   { dir: 'src', exts: JS_EXTS, skipDirs: new Set(['node_modules']), skipFiles: new Set() },
   { dir: 'server', exts: JS_EXTS, skipDirs: new Set(['node_modules']), skipFiles: new Set() },
   { dir: 'public', exts: JS_EXTS, skipDirs: new Set(['vendor', 'node_modules']), skipFiles: new Set(['public/final-conversation/diagrams.js']) },
-  { dir: 'ui/src', exts: JS_EXTS, skipDirs: new Set(['node_modules']), skipFiles: new Set() },
   { dir: 'macos', exts: SWIFT_EXTS, skipDirs: new Set(['.build', 'DerivedData']), skipFiles: new Set() },
 ];
 

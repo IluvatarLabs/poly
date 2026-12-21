@@ -87,7 +87,7 @@ const antigravityBinary = (override?: string | null): string | null => {
  * in the same way. `split`: what its sessions' model labels put between the provider and the model where they name both
  * (`acp-settings.ts` `apart`); OpenCode's and Kilo's (` / `) and Pi's (`/`) follow from `list`.
  */
-export interface HarnessSettings { list?: 'opencode' | 'kilo' | 'pi' | 'cursor' | 'kiro'; probe?: true; split?: ' / ' | '/' }
+export interface HarnessSettings { list?: 'opencode' | 'kilo' | 'pi' | 'kiro'; probe?: true; split?: ' / ' | '/' }
 /**
  * What an offered agent does over ACP beyond the protocol's own, each read from its own source or a probe of it:
  * - `modes`: for each Poly permission choice, the agent's own mode id that matches it (`AgentInfo.modes`), set through its

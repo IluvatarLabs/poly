@@ -16,6 +16,7 @@ import type { Readable } from 'node:stream';
 import { promisify } from 'node:util';
 import { PolyError, type FindOptions } from '../src/contract.ts';
 import { gitExecutable } from '../src/binaries.ts';
+import { webImageMime as imageMime } from '../src/final-files/images.ts';
 import { keepGit } from '../src/git.ts';
 import {
   isCaseInsensitivePathPlatform,
@@ -60,7 +61,6 @@ export async function openMedia(folder: ExplorerFolder, relative: string, option
 }
 // The bytes a stream reads at a time, and so each piece the Mac app's pipe carries (`server/stdio.ts`).
 export const PIECE = 1024 * 1024;
-import { imageSignature } from '../src/final-files/images.ts';
 function fileMasks(include: string[]): string[] {
   const input = include.join(',');
   if (input.length > 4096) fail('Invalid pattern in File types.');
@@ -546,11 +546,6 @@ export async function listFolder(folder: ExplorerFolder, relative = '', offset =
     entries: page,
     nextOffset: shown.length > offset + PAGE ? offset + PAGE : null,
   };
-}
-
-function imageMime(bytes: Buffer): string | null {
-  const mime = imageSignature(bytes)?.mime;
-  return mime && ['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(mime) ? mime : null;
 }
 
 // A regular file's bytes from an already-resolved path, up to `limit`. O_NONBLOCK keeps a FIFO from hanging the open.

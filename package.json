@@ -1,6 +1,6 @@
 {
   "name": "poly",
-  "version": "0.3.15",
+  "version": "0.3.16",
   "license": "Apache-2.0",
   "private": true,
   "type": "module",
@@ -9,9 +9,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "typecheck:ui": "npm --prefix ui run typecheck",
-    "build:ui": "npm --prefix ui run build",
-    "check:tokens": "node ui/scripts/check-tokens.mjs",
+    "check:tokens": "node scripts/check-tokens.mjs",
     "check:network": "node scripts/check-network.mjs",
     "version:bump": "node scripts/version.mjs",
     "gen:codex": "codex app-server generate-ts --out src/codex-protocol",

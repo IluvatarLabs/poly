@@ -4,10 +4,9 @@
 // Nothing is written until the file-by-file preview is confirmed, and the last rewind can be undone (Redo) until the
 // next message. Backed by the engine (`GET …/checkpoints`, `POST …/rewind`, `POST …/rewind-undo`; `src/contract.ts`
 // `Checkpoint`, `RewindPreview`, `RewindAnswer`, `Rewound`).
-import { shell } from '../core.js';
+import { plural, shell } from '../core.js';
 
 const ACTION = { restore: 'Restore', remove: 'Remove', recreate: 'Bring back' };
-const plural = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`;
 // Preview file path relative to the chat's folder (full path if outside), truncated from the left so the filename
 // remains visible, matching the Changes pane (`final-review/pane.js`, `wb-path`).
 function pathNode(view, path) {

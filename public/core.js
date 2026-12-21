@@ -4,8 +4,23 @@
 //
 // `poly` is the shared API. `start` and `shell` are internal to the shell (`shell.js` and its mounted modules).
 
+import { connectionLabel } from './final-sidebar/shared.js';
+
 const enc = encodeURIComponent;
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || '');
+
+export const baseName = path => String(path || '').replace(/\/+$/, '').split('/').pop() || String(path || '');
+export const plural = (count, one, many = `${one}s`) => `${count} ${count === 1 ? one : many}`;
+export function quotePathForPrompt(path) {
+  let value = String(path || '');
+  if (!/[\s()[\]<>]/.test(value)) return value;
+  if (/\s/.test(value) && !value.includes('/') && !value.startsWith('~')) value = `./${value}`;
+  const longest = Math.max(0, ...(value.match(/`+/g) || []).map(run => run.length));
+  const ticks = '`'.repeat(longest + 1);
+  const pad = value.startsWith('`') || value.endsWith('`') || (value.startsWith(' ') && value.endsWith(' ')) ? ' ' : '';
+  return `${ticks}${pad}${value}${pad}${ticks}`;
+}
+export const isGenericAcp = (id, agents = state.agents) => Boolean(id) && id !== 'antigravity' && (Array.isArray(agents) ? agents : []).find(item => item.id === id)?.kind === 'acp';
 
 // ---- The page's own storage -------------------------------------------------------------------------------------------
 // localStorage, as today's page keeps its drafts and choices (`public/app.js:51-54` on `main`): values are JSON under
@@ -2155,7 +2170,6 @@ function renderOffline() {
   bar.replaceChildren(state.connected ? (away ? connectionLabel(machine.id, `Reconnecting to ${machine.name}…`) : '') : 'Reconnecting to Poly…');
   bar.hidden = state.connected && !away;
 }
-import { connectionLabel } from './final-sidebar/shared.js';
 on('route', renderOffline);
 on('index', renderOffline);
 function findSideChat(id) {

@@ -17,21 +17,23 @@
 // Open in SITREP). Direct messaging uses each CLI's native path: Codex messages the sub-agent thread directly (`POST
 // …/subagents/:sub/message`), while Claude Code continues from the transcript in its own session (`POST
 // …/subagents/:sub/session`, `src/engine.ts` `subagentSession`), queuing messages sent while active.
-import { poly as rootPoly, randomId, settingsForHost, shell, takeTail, trimChatRecords } from '../core.js';
+import { baseName as coreBaseName, isGenericAcp as coreIsGenericAcp, poly as rootPoly, randomId, shell, takeTail, trimChatRecords } from '../core.js';
 import { createCards } from '../cards.js';
 import {
-  cliEntry, createContextRing, createIntake, createTaskList, fitBar, followUpMode, followUpRows, modeRow, nextMode, ownPlanPicked, permissionItems, chosenWord, sendsBy, wentBack,
+  acpPermissionItems, autoResizeInput, computeModelSelectPatch, createContextRing, createIntake, createOnChip, createRichBinding, createTaskList, cycleAgentMode, fitBar, followUpMode, followUpRows, renderAcpSelectors, sendsBy, settingsDefaultsFor, wentBack, whereTreeItems,
 } from '../composer.js';
-import { chatViews, copySelection, createRail, createSteps, createTurns, pageView, placeIn, placeTop, sendsNow, stickToEnd, transcriptAnchor } from '../conversation.js';
+import {
+  chosenWord, getCliPermissions, isCliFull, isNativePermissionAgent, modeRow, onCliPermissions, ownPlanPicked, permissionItems,
+} from '../final-compose/permissions.js';
+import {
+  anchorInLog, anchorScrollOffset, bindScrollNav, chatViews, copySelection, createRail, createScrollSettler, createSteps, createTurns, pageView, placeIn, sendsNow, stickToEnd, transcriptAnchor,
+} from '../conversation.js';
 import { subagentName } from '../final-frame/agents.js';
 import { registerDictationTarget } from '../final-media/controls.js';
 import { confirmFull, createPicker, optionName } from '../model-picker.js';
 
 const barePath = value => String(value || '').replace(/\/+$/, '');
-const baseNameOf = value => {
-  const clean = barePath(value);
-  return clean.slice(clean.lastIndexOf('/') + 1) || clean;
-};
+const baseNameOf = value => { const clean = barePath(value); return clean ? coreBaseName(clean) : ''; };
 const AGENT_NAMES = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity', opencode: 'OpenCode', kilo: 'Kilo' };
 const TERMINAL_AGENTS = new Set(['claude', 'codex', 'antigravity']);
 // Open in terminal: Claude Code's, Codex's and Antigravity's own resume, and any other agent's whose `AgentInfo.resume`
@@ -347,42 +349,18 @@ function sessionLog(view, { steps, cards = null, placeKey = null, waiting = () =
     const held = transcriptAnchor(log, scroller);
     return held ? { ...placeIn(held.node, scroller.getBoundingClientRect().top), id: held.id, seq: Number(held.node.dataset.seq) || undefined } : 'end';
   }
-  // Put back as the main chat puts a chat back, by its settle (`conversation.js` `settle`, T3 Code's `settleListScroll`):
-  // the target set, then corrected every frame against what is drawn after it (a reply's Markdown, a diagram, a picture),
-  // until it holds two frames, at most 60; and held after that whenever the log changes size (T3's
-  // `maintainVisibleContentPosition`), until the person moves it. A one-time scroll left a side chat short of its end
-  // wherever its log grew after it.
+  // Put back as the main chat puts a chat back, by the shared settle (`conversation.js` `createScrollSettler`).
   const endOffset = () => scroller.scrollHeight - scroller.clientHeight;
-  const anchor = at => at?.id?.startsWith('record:') ? log.querySelector(`[data-seq="${CSS.escape(at.id.slice(7))}"]`)
-    : at?.id ? log.querySelector(`#${CSS.escape(at.id)}`) : null;
+  const anchor = at => anchorInLog(log, at?.id);
   const target = () => {
     const node = anchor(place);
-    if (!node) return place?.top ? 0 : endOffset();
-    return Math.max(0, Math.min(endOffset(), scroller.scrollTop + placeTop(node, place) - scroller.getBoundingClientRect().top));
+    return node ? anchorScrollOffset(scroller, node, place) : place?.top ? 0 : endOffset();
   };
-  let settling = null;
   let holding = false;
-  function settle() {
-    settling?.cancel();
-    const run = { cancelled: false, frame: 0 };
-    run.cancel = () => { run.cancelled = true; cancelAnimationFrame(run.frame); if (settling === run) { settling = null; putting = false; } };
-    settling = run;
-    putting = true;
-    let frames = 0;
-    let stable = 0;
-    const reconcile = () => {
-      if (run.cancelled) return;
-      frames += 1;
-      if (!scroller.clientHeight || frames > 60) return run.cancel();
-      const offset = target();
-      if (Math.abs(scroller.scrollTop - offset) > 1) { stable = 0; scroller.scrollTop = offset; }
-      else if (++stable >= 2) return run.cancel();
-      run.frame = requestAnimationFrame(reconcile);
-    };
-    reconcile();
-  }
+  const settler = createScrollSettler(scroller, { onState: run => { putting = Boolean(run); } });
+  const settle = () => settler.settle(target);
   function putBack() { holding = true; settle(); }
-  const navigated = () => { if (seeking) cancelRead(); holding = false; settling?.cancel(); };
+  const navigated = () => { if (seeking) cancelRead(); holding = false; settler.cancel(); };
   // Folded work can occupy less than a screen, even in a huge turn. Wheel and page keys still move by a page
   // when WebKit cannot scroll. Loading alone must never trigger a top/bottom loop on such a page.
   function nearEdge(older) {
@@ -394,15 +372,9 @@ function sessionLog(view, { steps, cards = null, placeKey = null, waiting = () =
     if (hasLater() && log.getBoundingClientRect().height) return;
     void readPage(true, null, true);
   }
-  scroller.addEventListener('wheel', event => {
-    if (!event.ctrlKey && event.deltaY) { navigated(); nearEdge(event.deltaY < 0); }
-  }, { passive: true });
-  scroller.addEventListener('touchmove', navigated, { passive: true });
-  scroller.addEventListener('pointerdown', navigated, { passive: true });
-  scroller.addEventListener('keydown', event => {
-    if (!['PageUp', 'PageDown', 'Home', 'End', 'ArrowUp', 'ArrowDown', ' '].includes(event.key)) return;
-    navigated();
-    nearEdge(['PageUp', 'Home', 'ArrowUp'].includes(event.key) || (event.key === ' ' && event.shiftKey));
+  bindScrollNav(scroller, navigated, {
+    onWheel: (event, nav) => { if (event.deltaY) { nav(); nearEdge(event.deltaY < 0); } },
+    onKey: (event, nav) => { nav(); nearEdge(['PageUp', 'Home', 'ArrowUp'].includes(event.key) || (event.key === ' ' && event.shiftKey)); },
   });
   // No place is read at a width the observer below has not seen yet: that scroll is the browser's, clamping a text the new
   // width made shorter, which WebKit fires before the observer (`conversation.js`, the same).
@@ -427,14 +399,14 @@ function sessionLog(view, { steps, cards = null, placeKey = null, waiting = () =
     if (scroller.clientWidth) width = scroller.clientWidth;
     if (height && !shown) { if (log.childElementCount) putBack(); fill(); }
     else if (height && place === 'end' && !stick.released()) scroller.scrollTop = scroller.scrollHeight;
-    else if (rewrapped && !settling) putBack();
+    else if (rewrapped && !settler.current()) putBack();
     shown = log.childElementCount ? height : 0;
   }).observe(scroller);
   // The whole width, where the rail's room took as much as the pane gained and the box above is unchanged (made after the
   // observer above, so called after it: `conversation.js`, the same).
   new ResizeObserver(() => { if (scroller.clientWidth) width = scroller.clientWidth; }).observe(scroller, { box: 'border-box' });
   new ResizeObserver(() => {
-    if (!shown || settling) return;
+    if (!shown || settler.current()) return;
     if (place === 'end' && !stick.released()) scroller.scrollTop = scroller.scrollHeight;
     else if (holding) settle();
   }).observe(log);
@@ -598,7 +570,7 @@ function sessionLog(view, { steps, cards = null, placeKey = null, waiting = () =
     dispose: () => {
       disposed = true;
       cancelRead();
-      settling?.cancel();
+      settler.cancel();
       clearTimeout(saving);
       if (placeKey) view.poly.store.set(placeKey(), place);
       turns.dispose(); rail.dispose();
@@ -620,7 +592,6 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
   let attachments = [];
   let pending = false;
   let rich = null;
-  let richLoading = null;
   let sel = {
     agent: agent || poly.state.settings?.start?.agent || 'claude',
     model: null, effort: null, speed: null, approval: 'cli', access: 'edit', plan: false, options: {},
@@ -683,123 +654,41 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
   let offCliPerms = null;
   let destroyBarObserver = null;
   if (withControls) {
-    const hasNativePerms = id => id === 'claude' || id === 'codex' || id === 'antigravity';
-    const isCliFull = info => Boolean(info && (info.mode === 'full' || info.mode === 'bypassPermissions'));
-    const cliModes = new Map();
-    const cliLatest = new Map();
-    const cliPending = new Set();
-    offCliPerms = poly.on('cli-permissions', event => {
-      if (!event?.agent) return;
-      const conn = event.connection || 'local';
-      const baseKey = `${conn}:${event.agent}`;
-      const merge = prev => cliEntry(event, prev);
-      cliLatest.set(baseKey, merge(cliLatest.get(baseKey)));
-      const prefix = `${baseKey}:`;
-      for (const key of [...cliModes.keys()]) {
-        if (key.startsWith(prefix)) cliModes.set(key, merge(cliModes.get(key)));
-      }
-      picker?.update();
-      drawPerms();
-    });
+    offCliPerms = onCliPermissions(() => { picker?.update(); drawPerms(); });
     const cliPermissions = targetAgent => {
-      if (!hasNativePerms(targetAgent)) return null;
+      if (!isNativePermissionAgent(targetAgent)) return null;
       const project = poly.state.project;
-      const conn = view.connection?.() || project?.connection || 'local';
-      const key = `${conn}:${targetAgent}:${project?.id || ''}`;
-      if (!cliModes.has(key) && !cliPending.has(key)) {
-        cliPending.add(key);
-        const query = project?.id ? `?projectId=${view.enc(project.id)}` : '';
-        poly.get(`/api/agents/${view.enc(targetAgent)}/default-permissions${query}`)
-          .then(
-            answer => {
-              cliPending.delete(key);
-              cliModes.set(key, cliEntry(answer));
-              picker?.update();
-              drawPerms();
-            },
-            () => { cliPending.delete(key); },
-          );
-      }
-      if (cliModes.has(key)) return cliModes.get(key);
-      return cliLatest.has(`${conn}:${targetAgent}`) ? cliLatest.get(`${conn}:${targetAgent}`) : null;
+      return getCliPermissions(poly, targetAgent, { connection: view.connection?.() || project?.connection || null, projectId: project?.id || null });
     };
     const permissionWord = make('span', 'permission-word');
     const permissions = button('composer-chip permissions', '', () => openPermissions());
     permissions.append(svg('approval'), permissionWord, svg('chevron-down'));
     permissions.setAttribute('aria-haspopup', 'menu');
-    const onChip = (className, iconName, word, tip, off) => {
-      const chip = button(`composer-chip on-chip ${className}`, '', () => { if (!chip.disabled) off(); });
-      chip.append(svg(iconName), make('span', 'on-chip-word', word), svg('close'));
-      chip.title = tip;
-      chip.setAttribute('aria-label', tip);
-      chip.hidden = true;
-      return chip;
-    };
-    const planMode = onChip('plan-mode', 'list', 'Plan', 'Plan mode: turn off', () => saveSelection({ plan: false }));
-    // Fit the toolbar using the same responsive rule as the main composer (`composer.js` `fitBar`) so the model and mode
-    // labels stay readable without collapsing or clipping at narrow side-by-side widths.
+    const planMode = createOnChip(view, 'plan-mode', 'list', 'Plan', 'Plan mode: turn off', () => saveSelection({ plan: false }));
     const fit = () => fitBar(bar, controls);
     const barObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(fit) : null;
     barObserver?.observe(bar);
     barObserver?.observe(actions);
-    // An ACP agent's settings list arriving brings its mode control (`acpMode`) and its chips (`drawSelectors`).
     const offModelsFit = poly.on('models', () => { drawPerms(); requestAnimationFrame(fit); });
-    // Full access is in every agent's menu, its first pick on this Mac asked once (`confirmFull`); ⇧Tab reaches it only
-    // after that, as the message box's (`composer.js` `fullAccessConfirmed`).
-    const fullShown = () => poly.store.get('full-access-confirmed', false) === true;
-    // An ACP agent's modes that run without asking (`AgentInfo.fullModes`) are Full access in all but name: asked once as
-    // it is, ⇧Tab passing them by until then, and the control in Full access's amber while one is in force.
     const fullModesOf = id => {
       const listed = view.agents?.().find(item => item.id === id)?.fullModes;
       return Array.isArray(listed) ? listed : [];
     };
-    // An agent whose Full access is a launch setting of its own (OpenCode's, Kilo's: `AgentInfo.fullLaunch`), as the
-    // message box offers it (`composer.js` `launchFull`): on where chosen with neither Read only, Plan nor its own plan or
-    // read-only mode picked (`ownPlanPicked`'s rule, `src/providers.ts`).
     const infoFor = id => view.agents?.().find(item => item.id === id) || null;
-    const launchFull = () => Boolean(view.isAcp?.(sel.agent)) && sel.agent !== 'antigravity' && infoFor(sel.agent)?.fullLaunch === true;
+    const isGenericAcp = id => coreIsGenericAcp(id, view.agents?.());
+    const launchFull = () => isGenericAcp(sel.agent) && infoFor(sel.agent)?.fullLaunch === true;
     const launchBarred = () => (launchFull() ? ownPlanPicked(infoFor(sel.agent)?.modes, sel.options) : null);
     const launchOn = () => launchFull() && sel.approval === 'full' && sel.access !== 'read' && !sel.plan && !launchBarred();
-    // This session's live selectors while its process runs the agent picked (`engine.ts` `selectors`), else none, so that a
-    // switch not yet run shows the new agent's settings list (`composer.js` `liveSelectors`).
     const liveSelectors = () => (session()?.selection?.agent === sel.agent ? session()?.selectors || [] : []);
-    // An ACP agent's mode in the permissions control's place, as in the message box (`composer.js` `drawMode`): this
-    // session's live selectors while its process runs the agent picked, else the agent's settings list.
-    const acpMode = () => (hasNativePerms(sel.agent) ? null : picker?.acpMode(sel.agent, liveSelectors()) || null);
-    // An ACP agent's selectors, as the message box reads them (`composer.js` `acpSelectors`): its live session's, else its
-    // settings list's (`picker.acpSettings`); Antigravity's live ones alone.
-    const acpSelectors = () => {
-      if (!view.isAcp?.(sel.agent)) return [];
-      const live = liveSelectors();
-      if (live.length || sel.agent === 'antigravity') return live;
-      return picker?.acpSettings(sel.agent)?.selectors || [];
-    };
-    // An ACP agent's other select options, each a chip beside the effort, as in the message box (`composer.js`
-    // `drawSelectors`): all but the model, the mode and the effort control's own thought level (Antigravity's effort and
-    // mode are Poly's own controls). Off only while a send is on its way, as the mode control is: a turn running keeps them.
+    const acpMode = () => (isNativePermissionAgent(sel.agent) ? null : picker?.acpMode(sel.agent, liveSelectors()) || null);
     const selectors = make('span', 'composer-selectors');
-    const drawSelectors = () => {
-      const covered = sel.agent === 'antigravity' ? ['model', 'thought_level', 'mode'] : ['model', 'mode'];
-      const all = acpSelectors();
-      const effort = isGenericAcp(sel.agent) ? all.find(item => item.category === 'thought_level') : null;
-      selectors.replaceChildren(...all.filter(item => !covered.includes(item.category) && item !== effort).map(selector => {
-        const value = sel.options?.[selector.id] || selector.current;
-        const name = value ? optionName(selector.options.find(option => option.value === value)?.name || value, selector.name) : 'Default';
-        const chip = button('composer-chip', '', () => {
-          if (pending) return;
-          poly.ui.menu(chip, selector.options.map(option => ({ label: optionName(option.name, selector.name), detail: option.description || '', checked: option.value === value,
-            run: () => saveSelection({ options: { ...(sel.options || {}), [selector.id]: option.value } }) })));
-        });
-        chip.append(make('span', '', `${selector.name}: ${name}`), svg('chevron-down'));
-        chip.title = `${selector.name}: ${name}`;
-        chip.setAttribute('aria-haspopup', 'menu');
-        chip.disabled = pending;
-        return chip;
-      }));
-    };
+    const drawSelectors = () => renderAcpSelectors(selectors, {
+      view, poly, picker, agent: sel.agent, options: sel.options, liveSelectors: liveSelectors(),
+      disabled: () => pending, optionName, onPick: (id, value) => saveSelection({ options: { ...(sel.options || {}), [id]: value } }),
+    });
     drawPerms = () => {
       drawSelectors();
-      const native = hasNativePerms(sel.agent);
+      const native = isNativePermissionAgent(sel.agent);
       const mode = acpMode();
       permissions.hidden = !native && !mode;
       if (mode) {
@@ -808,8 +697,6 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
         const launch = launchOn();
         const shown = now ? `${now} · ${chosen} chosen` : launch ? `${chosen} · Full access` : chosen;
         permissionWord.textContent = shown;
-        // The mode in force (the session's, else the pick, else the agent's own) one that runs without asking, or its launch
-        // Full access on: amber, as in the message box.
         permissions.classList.toggle('full', !now && (launch || fullModesOf(sel.agent).includes(mode.now || picked || mode.standard)));
         permissions.classList.remove('plan');
         permissions.title = `${mode.selector.name}: ${shown} · ⇧Tab`;
@@ -825,7 +712,6 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
       permissionWord.textContent = word;
       permissions.classList.toggle('full', native && (row?.value === 'full' || (!row && approval === 'cli' && isCliFull(cliInfo))));
       permissions.classList.toggle('plan', native && row?.value === 'plan');
-      // Its key named where ⇧Tab cycles these choices, as the message box's title names it (`composer.js` `update`).
       permissions.title = `Permissions: ${word}${sel.agent === 'claude' || sel.agent === 'antigravity' ? ' · ⇧Tab' : ''}`;
       permissions.disabled = pending;
       planMode.hidden = !native || !sel.plan || sel.agent !== 'codex';
@@ -862,31 +748,17 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
       if (pending) return;
       const mode = acpMode();
       if (mode) {
-        const picked = sel.options?.[mode.selector.id] || null;
-        // As the message box's (`composer.js` `openPermissions`): its modes, the one it runs checked, a divider, Full access;
-        // a mode that runs without asking asked once, as Full access is.
-        const full = fullModesOf(sel.agent);
-        const name = displayAgent(view, sel.agent) || 'This agent';
-        const checked = picked || mode.standard;
-        const items = mode.choices(picked).filter(item => item.value !== null || !mode.standard).map(item => ({ label: item.label, detail: item.detail, checked: checked === item.value,
-          run: async () => {
-            if (full.includes(item.value) && item.value !== picked && !(await confirmFull(name))) return;
-            saveSelection({ options: { ...(sel.options || {}), [mode.selector.id]: item.value } });
-          } }));
-        if (launchFull()) {
-          const barred = sel.approval === 'full' ? launchBarred() : null;
-          const back = mode.standard && mode.standard !== barred ? ` · back on when ${mode.word(mode.standard)} is picked` : '';
-          items.push('-', { label: 'Full access', detail: barred ? `Off in ${mode.word(barred)} mode${back}` : 'Every tool runs without asking', checked: launchOn(), disabled: Boolean(barred),
-            run: async () => {
-              if (launchOn()) { saveSelection({ approval: 'cli' }); return; }
-              if (!(await confirmFull(name))) return;
-              // On: Read only and Plan off, and a pick of its own read-only or plan mode given back to its default.
-              const options = { ...(sel.options || {}) };
-              if (launchBarred()) delete options[mode.selector.id];
-              saveSelection({ approval: 'full', access: 'edit', plan: false, options });
-            } });
-        }
-        poly.ui.menu(permissions, items);
+        poly.ui.menu(permissions, acpPermissionItems(mode, {
+          sel, agentName: displayAgent(view, sel.agent) || 'This agent', fullModes: fullModesOf(sel.agent),
+          launchFull: launchFull(), launchBarred: launchBarred(), launchOn: launchOn(),
+          pickMode: (own, value) => saveSelection({ options: { ...(sel.options || {}), [own.selector.id]: value } }),
+          setLaunchFull: (own, on) => {
+            if (!on) { saveSelection({ approval: 'cli' }); return; }
+            const options = { ...(sel.options || {}) };
+            if (launchBarred()) delete options[own.selector.id];
+            saveSelection({ approval: 'full', access: 'edit', plan: false, options });
+          },
+        }));
         return;
       }
       const agent = sel.agent;
@@ -902,20 +774,6 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
       poly.ui.menu(permissions, items);
     }
     const useSettingsDefaults = () => poly.store.get('switch-defaults', 'settings') !== 'cli';
-    // An ACP agent's (not Antigravity's) effort is its own selector's pick in `options`, as in the message box
-    // (`composer.js` `setEffort`, `selectModel`; `model-picker.js` `fitOptions`).
-    const isGenericAcp = id => Boolean(view.isAcp?.(id)) && id !== 'antigravity';
-    const settingsDefaultFor = targetAgent => {
-      const host = settingsForHost(view.connection?.() || null);
-      const agentDef = host?.agentDefaults?.[targetAgent];
-      const start = host?.start;
-      const options = { ...(start?.agent === targetAgent ? start.options : null), ...agentDef?.options };
-      return {
-        model: agentDef?.model ?? (start?.agent === targetAgent ? start.model : null) ?? null,
-        effort: agentDef?.effort ?? (start?.agent === targetAgent ? start.effort : null) ?? null,
-        options: Object.keys(options).length ? options : null,
-      };
-    };
     const pickerComposer = {
       node,
       selection: () => sel,
@@ -923,34 +781,13 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
       locked: () => pending || running(),
       off: () => false,
       selectModel(nextAgent, model) {
-        const changed = nextAgent !== sel.agent;
         const applyDefaults = useSettingsDefaults();
-        const defaults = applyDefaults ? settingsDefaultFor(nextAgent) : null;
-        const nextModel = model || (changed && applyDefaults ? defaults.model : null) || null;
-        let nextEffort = sel.effort;
-        if (changed) {
-          nextEffort = session()?.agents?.[nextAgent]?.effort ?? (applyDefaults ? defaults.effort : null) ?? null;
-        } else if (nextEffort == null && applyDefaults && defaults?.effort) {
-          const allowed = picker.supportedEfforts(nextAgent, nextModel);
-          if (!Array.isArray(allowed) || allowed.includes(defaults.effort)) nextEffort = defaults.effort;
-        }
-        const allowed = picker.supportedEfforts(nextAgent, nextModel);
-        if (nextEffort && Array.isArray(allowed) && !allowed.includes(nextEffort)) nextEffort = null;
-        const next = changed
-          ? { agent: nextAgent, model: nextModel, effort: nextEffort, speed: null }
-          : { agent: nextAgent, model: nextModel, effort: nextEffort };
-        const ownPlan = changed && isGenericAcp(sel.agent) && Boolean(ownPlanPicked(infoFor(sel.agent)?.modes, sel.options));
-        const plan = sel.plan || ownPlan;
-        if (ownPlan) next.plan = true;
-        // Claude's or Antigravity's Plan (or an ACP agent's own plan/read-only mode) carried into Codex is its Plan over
-        // Read Only (`composer.js` `selectModel`); leaving an ACP agent's own plan/read-only mode never carries Full access.
-        if (ownPlan || (changed && nextAgent === 'codex' && plan && sel.approval !== 'manual')) next.approval = 'manual';
-        // Another agent's picks: those it had in this chat, else, an ACP agent's, its Settings default's.
-        const before = changed ? session()?.agents?.[nextAgent]?.options : null;
-        const options = !changed ? sel.options : before ? { ...before } : isGenericAcp(nextAgent) && applyDefaults && defaults?.options ? { ...defaults.options } : null;
-        next.options = isGenericAcp(nextAgent) ? picker.fitOptions(nextAgent, nextModel, options, applyDefaults ? defaults?.options : null) : options;
+        const defaults = applyDefaults ? settingsDefaultsFor(view.connection?.() || null, nextAgent) : null;
+        const { changed, patch } = computeModelSelectPatch({
+          view, picker, sel, chat: session(), nextAgent, model, applyDefaults, defaults,
+        });
         if (changed) onAgentChange?.(nextAgent);
-        return saveSelection(next);
+        return saveSelection(patch);
       },
       setEffort: effort => {
         const key = isGenericAcp(sel.agent) ? picker.effortKey(sel.agent, sel.model) : null;
@@ -965,45 +802,14 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
     const pickerView = typeof view.windowsFor === 'function' ? view : over(view, { windowsFor: () => [] });
     picker = createPicker(pickerView, pickerComposer, { only: onlyAgent, project: inProject });
     controls.append(picker.trigger, picker.effort, selectors, permissions, planMode);
-    // ⇧Tab, as in the message box (`composer.js` `cycleMode`): Pi's effort where its own app cycles that
-    // (`AgentInfo.cycle`); another ACP agent's modes in its own order, past those that run without asking unless Full
-    // access is allowed; Codex's Plan while no turn runs; Claude's and Antigravity's own modes in their order (`nextMode`).
-    // Each said aloud, as the message box says it (`view.announce`).
     cycleMode = () => {
       if (pending) return false;
-      const announce = words => view.announce?.(words);
-      if (view.agents?.().find(item => item.id === sel.agent)?.cycle === 'thought_level') {
-        const said = picker.cycleEffort();
-        if (said) announce(said);
-        return Boolean(said);
-      }
-      const own = acpMode();
-      if (own) {
-        const full = fullModesOf(sel.agent);
-        const values = own.selector.options.map(option => option.value).filter(value => !full.includes(value) || fullShown());
-        if (!values.length) return false;
-        const next = values[(values.indexOf(sel.options?.[own.selector.id] || own.standard || '') + 1) % values.length];
-        saveSelection({ options: { ...(sel.options || {}), [own.selector.id]: next } });
-        announce(own.word(next));
-        return true;
-      }
-      if (sel.agent === 'codex') {
-        if (running()) return false;
-        saveSelection({ plan: !sel.plan });
-        announce(sel.plan ? 'Plan mode on' : 'Plan mode off');
-        return true;
-      }
-      if (sel.agent !== 'claude' && sel.agent !== 'antigravity') return false;
-      const live = sel.agent === 'claude' ? session()?.agents?.claude : null;
-      const inForce = live && !live.kept ? live.mode || null : null;
-      const next = nextMode(sel.agent, { ...sel, approval: sel.approval || 'cli' }, {
-        cli: cliPermissions(sel.agent), fullShown: fullShown(),
-        autoModel: sel.agent === 'claude' ? picker?.autoMode(sel.agent, sel.model) ?? null : null, inForce,
+      return cycleAgentMode({
+        view, poly, picker, sel, running, chat: session(), cli: cliPermissions(sel.agent),
+        acpMode: acpMode(), fullModes: fullModesOf(sel.agent),
+        pickMode: (own, value) => saveSelection({ options: { ...(sel.options || {}), [own.selector.id]: value } }),
+        savePatch: saveSelection, setPlan: plan => saveSelection({ plan }),
       });
-      if (!next) return false;
-      saveSelection(next.patch);
-      announce(next.row.label);
-      return true;
     };
     syncSelection = next => {
       if (!next || typeof next !== 'object') return;
@@ -1094,13 +900,7 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
     action.disabled = cancels ? flight.cancelling : pending || (!stopping && !hasMessage());
     stopButton.hidden = !turn || !hasMessage() || cancels;
   }
-  function resize() {
-    input.style.height = 'auto';
-    const wanted = input.scrollHeight;
-    const height = Math.min(Math.max(120, Math.round(window.innerHeight * 0.4)), Math.max(40, wanted));
-    input.style.height = `${height}px`;
-    input.style.overflowY = wanted > height ? 'auto' : 'hidden';
-  }
+  const resize = () => autoResizeInput(input);
   function setText(text) {
     input.value = text;
     rich?.setText(text);
@@ -1287,33 +1087,16 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
     giveBack(back.join('\n\n'));
     poly.ui.toast(wentBack(back.length));
   }
-  // Mount the rich ProseMirror editor over the textarea, matching `composer.js` `richMode`.
-  const plainText = () => poly.store.get('plain-text-composer', false) === true;
-  function richMode() {
-    if (plainText()) {
-      if (!rich) return;
-      const focused = rich.dom.contains(document.activeElement);
-      rich.destroy();
-      rich = null;
-      input.hidden = false;
-      resize();
-      if (focused) input.focus();
-      return;
-    }
-    if (rich || richLoading) return;
-    richLoading = import('../final-compose/rich.js').then(({ mountRich }) => {
-      richLoading = null;
-      if (plainText() || rich) return;
-      const focused = document.activeElement === input;
-      rich = mountRich(input, {
-        keydown: keys, paste: intake.boxPaste, blur: () => {}, menuOpen: () => false,
-        placeholder: () => input.placeholder, editable: () => !input.disabled,
-        attributes: () => ({ 'aria-label': label }),
-      });
-      input.hidden = true;
-      if (focused) rich.focus();
-    }, error => { richLoading = null; view.fail(`The message box's formatting could not load. ${error.message}`); });
-  }
+  // Mount the rich ProseMirror editor over the textarea, matching `composer.js` (`createRichBinding`).
+  const richBinding = createRichBinding({
+    poly, view, input, resize, onChange: next => { rich = next; },
+    mountOptions: () => ({
+      keydown: keys, paste: intake.boxPaste, blur: () => {}, menuOpen: () => false,
+      placeholder: () => input.placeholder, editable: () => !input.disabled,
+      attributes: () => ({ 'aria-label': label }),
+    }),
+  });
+  const richMode = () => richBinding.sync();
   const offPrefs = poly.on('prefs', change => {
     if (change?.key === 'plain-text-composer') richMode();
     if (change?.key === 'send-shortcut') drawAction();
@@ -1341,7 +1124,7 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
     owns: target => place.contains(target),
     hasFocus: () => place.contains(document.activeElement),
     blur: () => { (rich?.dom || input).blur?.(); },
-    destroy() { unregisterDictation(); if (typeof offPrefs === 'function') offPrefs(); if (typeof offCliPerms === 'function') offCliPerms(); destroyBarObserver?.(); picker?.dispose(); rich?.destroy(); rich = null; },
+    destroy() { unregisterDictation(); if (typeof offPrefs === 'function') offPrefs(); if (typeof offCliPerms === 'function') offCliPerms(); destroyBarObserver?.(); picker?.dispose(); richBinding.destroy(); },
   };
 }
 
@@ -1501,25 +1284,15 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
       } catch { /* fall back to Choose folder */ }
     }
     if (!anchor.isConnected || ended) return;
-    const { treeDetail, chooseChatFolder } = await import('../projects.js');
+    const { chooseChatFolder } = await import('../projects.js');
     if (!anchor.isConnected || ended) return;
     const items = [];
     if (trees.length) {
-      items.push({ heading: 'Worktrees' });
-      for (const tree of trees) {
-        const isPrimary = Boolean(tree.primary);
-        const name = isPrimary ? 'Local (Primary)' : (tree.name || baseNameOf(tree.top));
-        const detail = treeDetail(tree, name, trees);
-        const active = barePath(tree.top) === currentFolder;
-        items.push({
-          label: name,
-          detail,
-          title: tree.top,
-          checked: active,
-          run: () => { if (!active) switchFolder(tree.top, name); },
-        });
-      }
-      items.push('-');
+      items.push(...whereTreeItems({
+        trees,
+        isChecked: tree => barePath(tree.top) === currentFolder,
+        onPick: (tree, _, name) => { if (barePath(tree.top) !== currentFolder) switchFolder(tree.top, name); },
+      }), '-');
     } else if (currentFolder) {
       items.push(
         { heading: 'Folder' },

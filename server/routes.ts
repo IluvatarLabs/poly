@@ -47,16 +47,12 @@ type Folder = { id: string; name: string; path: string };
 interface Place { where: Folder; others(): Folder[] }
 
 const PUBLIC = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
-const UI_ROOT = path.join(PUBLIC, 'ui');
 const TYPES: Record<string, string> = {
   '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
   '.svg': 'image/svg+xml', '.map': 'application/json; charset=utf-8',
   '.json': 'application/manifest+json; charset=utf-8', '.png': 'image/png', '.html': 'text/html; charset=utf-8',
 };
-const UI_ASSET_TYPES: Record<string, string> = {
-  '.js': TYPES['.js'], '.mjs': TYPES['.mjs'], '.css': TYPES['.css'], '.map': TYPES['.map'],
-};
-// Exactly what public/ ships, as the contract lists the page's files. Anything else (outside safe compiled `/ui/*` assets) is a 404.
+// Exactly what public/ ships, as the contract lists the page's files. Anything else is a 404.
 const FILES = [
   'final-mac/mac.js',
   'schedules.js',
@@ -126,48 +122,13 @@ for (const file of [
   'mobile.css', 'mobile-shell.js',
   'final-settings/remote-access.js', 'final-settings/qr.js',
 ]) STATIC[`/${file}`] = [file, TYPES[path.extname(file)]];
+STATIC['/final-machines/cua-viewer.js'] = ['final-machines/cua-viewer.js', TYPES['.js']];
+STATIC['/final-machines/cua-viewer.css'] = ['final-machines/cua-viewer.css', TYPES['.css']];
 const SW_HEADERS = { 'Service-Worker-Allowed': '/', 'Cache-Control': 'no-cache' };
 const BINARY_STATIC_TYPES = new Set(['image/png']);
 
-/**
- * Safely validates a `/ui/*` path for compiled Vite bundle assets (`.js`, `.mjs`, `.css`, `.map`) with strict
- * path-traversal rejection so compiled assets load cleanly under both `poly://app/` and `npm start`.
- */
-function parseUiAsset(where: string): { relative: string; type: string } | null {
-  if (!where.startsWith('/ui/') || where.includes('\0') || where.includes('\\')) return null;
-  const rawParts = where.slice('/ui/'.length).split('/');
-  if (!rawParts.length) return null;
-  const parts: string[] = [];
-  for (const part of rawParts) {
-    let decoded: string;
-    try { decoded = decodeURIComponent(part); } catch { return null; }
-    if (!decoded || decoded === '.' || decoded === '..' || decoded.includes('/') || decoded.includes('\\') || decoded.includes('\0')) return null;
-    parts.push(decoded);
-  }
-  const relative = parts.join('/');
-  const ext = path.extname(relative).toLowerCase();
-  const type = UI_ASSET_TYPES[ext];
-  return type ? { relative, type } : null;
-}
-
-function resolveUiAsset(where: string): { file: string; type: string } | null {
-  const parsed = parseUiAsset(where);
-  if (!parsed || !fs.existsSync(UI_ROOT)) return null;
-  let rootReal: string;
-  try { rootReal = fs.realpathSync(UI_ROOT); } catch { return null; }
-  const candidate = path.resolve(rootReal, parsed.relative);
-  if (!candidate.startsWith(`${rootReal}${path.sep}`)) return null;
-  let fileReal: string;
-  try { fileReal = fs.realpathSync(candidate); } catch { return null; }
-  if (!fileReal.startsWith(`${rootReal}${path.sep}`)) return null;
-  try {
-    if (!fs.statSync(fileReal).isFile()) return null;
-  } catch { return null; }
-  return { file: fileReal, type: parsed.type };
-}
-
 /** The page's own files, which a browser fetches with no header of the page's (`server/main.ts`, the token). */
-export const isPageFile = (where: string): boolean => Object.hasOwn(STATIC, where) || parseUiAsset(where) !== null;
+export const isPageFile = (where: string): boolean => Object.hasOwn(STATIC, where);
 // Base Content-Security-Policy. Two replies override it: `style-src` on the main page (per-load nonce) and
 // `frame-ancestors` on PDF responses and their errors rendered inside an iframe. `img-src` takes `blob:` for the page's
 // own object addresses: a chat on another machine shows its images from the bytes it read (`conversation.js` `showBytes`).
@@ -1404,8 +1365,6 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}, context?: R
     if (!fs.existsSync(full)) return json(404, { error: 'Not found.' });
     return { status: 200, type, body: BINARY_STATIC_TYPES.has(type) ? fs.readFileSync(full) : fs.readFileSync(full, 'utf8') };
   }
-  const uiAsset = resolveUiAsset(where);
-  if (uiAsset) return { status: 200, type: uiAsset.type, body: fs.readFileSync(uiAsset.file, 'utf8') };
   if (where === '/favicon.ico') return { status: 204, type: '', body: '' };
   if (where === '/api/remote-access/session') {
     return json(200, poly.remoteAccessSession(context?.remoteClient?.deviceId ?? null));

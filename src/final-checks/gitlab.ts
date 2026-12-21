@@ -5,8 +5,7 @@
 // `glab mr` (`src/main/gitlab/requests/`, `merge-requests/merge-request-state-mutations.ts`). glab holds the sign-in
 // (`glab auth login`): Poly reads no credential and sends no request of its own. Each glab runs only on user action.
 import { execFile, type ExecFileException } from 'node:child_process';
-import fs from 'node:fs';
-import path from 'node:path';
+import { onPath } from '../binaries.ts';
 import { holds, referenceText, type IssueReference, type Provider, type ReferenceRow } from '../checks.ts';
 import { PolyError } from '../contract.ts';
 import type { ChecksReading, PrAction, PrComment, PrInput, PrState, ReviewDetail, ReviewItem, ReviewWrite } from '../contract.ts';
@@ -14,30 +13,13 @@ import { gitIn, keepGit, refusal, type GitFolder, type GitResult } from '../git.
 
 const fail = (message: string, status = 400) => Object.assign(new Error(message), { status });
 
-// glab on the login shell's PATH, by an absolute entry only, as `src/git.ts` finds gh (`onPath`).
-function onPath(): string | null {
-  for (const folder of (process.env.PATH || '').split(path.delimiter)) {
-    if (!path.isAbsolute(folder)) continue;
-    const file = path.join(folder, 'glab');
-    try {
-      if (fs.statSync(file).isFile()) {
-        fs.accessSync(file, fs.constants.X_OK);
-        return file;
-      }
-    } catch {
-      // Not here.
-    }
-  }
-  return null;
-}
-
 /**
  * The user's own `glab` in the folder, as a terminal would run it, among the children `endGit` ends (`keepGit`); what it
  * reads, on its standard input. Refused in glab's own words (`refusal`), and where glab says it is not signed in (T3 Code's
  * `classifyGlabFailure`: "glab auth login", "invalid_grant") in one sentence, as gh's is (`src/git.ts`, `ownGh`).
  */
 function run(folder: GitFolder, args: string[], { env = {}, input, timeout = 60_000 }: { env?: Record<string, string>; input?: string; timeout?: number } = {}): Promise<string> {
-  const file = onPath();
+  const file = onPath('glab');
   if (!file) return Promise.reject(fail('GitLab’s command-line tool, glab, is not on the login shell’s PATH. Install it and sign in with glab auth login.', 409));
   return new Promise<GitResult>(resolve => {
     // The environment `src/git.ts` `ownGh` gives gh, glab's own prompt switch (`GLAB_NO_PROMPT`, glab's documented

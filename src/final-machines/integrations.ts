@@ -6,7 +6,7 @@ import { CodexClient, codexHomeOf } from '../codex.ts';
 import { findCommand, namedProgram } from '../binaries.ts';
 import { PolyError } from '../contract.ts';
 import { revealInFileManager } from '../platform/index.ts';
-import { antigravityMcp, claudeMcp, mcp } from './mcp.ts';
+import { antigravityMcp, claudeMcp, mcp, runWithCodex, type CodexRunner } from './mcp.ts';
 import { antigravityPlugins, claudePlugins, plugins } from './plugins.ts';
 import { chatsAction } from './chats.ts';
 import { cuaAction } from './cua.ts';
@@ -18,7 +18,7 @@ export interface IntegrationPrograms {
   claude: string | null;
   antigravity?: string | null;
 }
-export type CodexRunner = <T>(cwd: string, fn: (client: CodexClient) => Promise<T>) => Promise<T | null>;
+export type { CodexRunner };
 
 export interface IntegrationInput {
   kind: 'skills' | 'mcp' | 'plugins' | 'customize' | 'prompts' | 'permissions' | 'provider' | 'subagent-defaults' | 'cua' | 'chats' | 'config';
@@ -113,22 +113,7 @@ const resolveAntigravity = (given?: string | null): string | null => {
   return (named ? findCommand(named) ?? named : null) || findCommand('agy');
 };
 
-async function runWithCodex<T>(
-  bin: string | null,
-  cwd: string,
-  withCodex: CodexRunner | undefined,
-  fn: (client: CodexClient) => Promise<T>,
-): Promise<T> {
-  if (!bin) throw new PolyError('not-installed', 'Codex is not installed.');
-  if (withCodex) {
-    const wrapped = await withCodex(cwd, async client => ({ value: await fn(client) }));
-    if (wrapped === null) throw new PolyError('not-installed', 'Codex is not installed.');
-    return wrapped.value;
-  }
-  const client = new CodexClient({ bin, cwd, isolated: true });
-  try { await client.initialize(); return await fn(client); }
-  finally { client.close(); }
-}
+export { runWithCodex };
 
 /**
  * Native integrations sharing the Skills request channel: `customize`, all three CLIs' skills, commands, sub-agents, hooks and

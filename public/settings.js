@@ -4,6 +4,7 @@
 // reverts the control. The engine persists `settings.json` (`POST /api/settings`) and connections (`/api/connections`);
 // UI preferences live in local storage. No row edits a CLI's own settings or signs anyone in.
 import { poly, shell } from './core.js';
+import { mount as mountMedia } from './final-media/controls.js';
 
 const { el } = poly.ui;
 // Every theme by mode with its display name; token contrast is checked by `npm run check:tokens`. A saved theme not
@@ -188,7 +189,6 @@ poly.commands.register('customize.open', { title: 'Customize', run: tab => Promi
 poly.store.set('context-usage', undefined);
 // Human-readable sizes matching the file tabs (`files.js` `size`), used by the storage dialog.
 const size = value => (value === null ? 'Unavailable' : value >= 1073741824 ? `${(value / 1073741824).toFixed(1)} GB` : value >= 1048576 ? `${(value / 1048576).toFixed(1)} MB` : value >= 1024 ? `${Math.round(value / 1024)} KB` : `${value} B`);
-const plural = (count, one, many) => `${count} ${count === 1 ? one : many}`;
 export { button as frameButton, size as frameSize };
 document.addEventListener('poly-appearance-error', event => tell(event.detail));
 export const macNative = Boolean(window.webkit?.messageHandlers?.mac);
@@ -257,7 +257,6 @@ for (const name of ['click', 'auxclick']) document.addEventListener(name, event 
   event.stopImmediatePropagation();
   Promise.resolve(poly.open('browser', { url: link.href })).catch(shell.fail);
 }, true);
-import { mount as mountMedia } from './final-media/controls.js';
 mountMedia();
 
 // ---- Lazy loading: initial shell vs. Settings pages on first use ----------------------------------------------------
@@ -276,7 +275,6 @@ const pages = () => (pagesModule ||= Promise.all([import('./final-settings/pages
   .catch(error => { pagesModule = null; throw error; }));
 // Where the focus goes back as Settings closes is taken now, as it is asked for, before its pages have loaded.
 function open(name = '', row = null) { const back = shell.focusBefore(); pages().then(module => module.open(name, row, back)).catch(shell.fail); return true; }
-const draw = name => loaded?.draw(name);
 const tell = (text, options = {}) => (loaded ? loaded.tell(text, options) : poly.ui.toast(text, options));
 // ⌘K asks for the rows at its first typed word and keeps the list it is given while it stays open (`palette.js`,
 // `settingsRows`); it draws again when its own search answers. Before the pages are here it is given a list filled in

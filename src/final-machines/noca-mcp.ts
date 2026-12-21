@@ -7,9 +7,8 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import https from 'node:https';
 import path from 'node:path';
-import readline from 'node:readline';
-import { fileURLToPath } from 'node:url';
 import { POLY_VERSION } from '../version.ts';
+import { isMainModule, serveMcpStdio } from './mcp-stdio.ts';
 
 export const NOCA_CONTROLLER_ENV = [
   'NOCA_SERVICE_HOST',
@@ -619,13 +618,6 @@ async function handleTerminal(args: Record<string, unknown>, env: NodeJS.Process
 
 // ---- MCP stdio JSON-RPC 2.0 server ----------------------------------------------------------------------------------
 
-interface JsonRpcRequest {
-  jsonrpc?: string;
-  id?: string | number | null;
-  method?: string;
-  params?: Record<string, unknown>;
-}
-
 export const NOCA_MCP_TOOLS = [
   {
     name: 'noca_status',
@@ -783,76 +775,6 @@ export async function callNocaTool(
   }
 }
 
-function writeJsonRpc(payload: Record<string, unknown>): void {
-  process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...payload })}\n`);
-}
-
-async function handleMcpRequest(msg: JsonRpcRequest): Promise<void> {
-  const id = msg.id;
-  const method = msg.method;
-  if (!method || id === undefined) return;
-
-  if (method === 'initialize') {
-    const requestedVersion =
-      typeof msg.params?.protocolVersion === 'string' && msg.params.protocolVersion
-        ? msg.params.protocolVersion
-        : '2024-11-05';
-    writeJsonRpc({
-      id,
-      result: {
-        protocolVersion: requestedVersion,
-        capabilities: { tools: {} },
-        serverInfo: { name: 'noca-controllers', version: POLY_VERSION },
-      },
-    });
-    return;
-  }
-  if (method === 'ping') {
-    writeJsonRpc({ id, result: {} });
-    return;
-  }
-  if (method === 'tools/list') {
-    writeJsonRpc({ id, result: { tools: NOCA_MCP_TOOLS } });
-    return;
-  }
-  if (method === 'tools/call') {
-    const name = typeof msg.params?.name === 'string' ? msg.params.name : '';
-    const args = object(msg.params?.arguments);
-    const result = await callNocaTool(name, args);
-    writeJsonRpc({ id, result });
-    return;
-  }
-  writeJsonRpc({ id, error: { code: -32601, message: `Method not found: ${method}` } });
-}
-
-function runMcpServer(): void {
-  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-  rl.on('line', (line: string) => {
-    const trimmed = line.trim();
-    if (!trimmed) return;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(trimmed);
-    } catch {
-      writeJsonRpc({ id: null, error: { code: -32700, message: 'Parse error' } });
-      return;
-    }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      writeJsonRpc({ id: null, error: { code: -32600, message: 'Invalid Request' } });
-      return;
-    }
-    const req = parsed as JsonRpcRequest;
-    void handleMcpRequest(req).catch(err => {
-      if (req.id !== undefined) {
-        writeJsonRpc({
-          id: req.id,
-          error: { code: -32603, message: err instanceof Error ? err.message : String(err) },
-        });
-      }
-    });
-  });
-}
-
 async function runCli(args: string[]): Promise<void> {
   const tool = args[0];
   if (!tool || tool === '-h' || tool === '--help') {
@@ -878,14 +800,16 @@ async function runCli(args: string[]): Promise<void> {
   if (result.isError) process.exit(1);
 }
 
-const isMain = Boolean(process.argv[1]) && (() => {
-  try { return fs.realpathSync(path.resolve(process.argv[1])) === fs.realpathSync(fileURLToPath(import.meta.url)); } catch { return false; }
-})();
-if (isMain) {
+if (isMainModule(import.meta.url)) {
   const cliIdx = process.argv.indexOf('--cli');
   if (cliIdx >= 0) {
     void runCli(process.argv.slice(cliIdx + 1));
   } else {
-    runMcpServer();
+    serveMcpStdio({
+      name: 'noca-controllers',
+      version: POLY_VERSION,
+      tools: NOCA_MCP_TOOLS,
+      callTool: (name, args) => callNocaTool(name, args),
+    });
   }
 }

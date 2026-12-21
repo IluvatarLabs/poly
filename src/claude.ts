@@ -210,18 +210,12 @@ export function claudePlanChoices(plan: string, can: PlanModes): ApprovalChoice[
   ];
 }
 
-// The image types the Messages API takes (`Base64ImageSource.media_type`), told by their first bytes.
-function imageType(data: Buffer): 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp' | null {
-  const mime = imageSignature(data)?.mime;
-  return mime === 'image/png' || mime === 'image/jpeg' || mime === 'image/gif' || mime === 'image/webp' ? mime : null;
-}
-
 /** A turn's user message: its images as image blocks, as the SDK takes them (`sdk.d.ts:6655-6660`), then its text. */
 async function userContent(prompt: string, images: string[]): Promise<SDKUserMessage['message']['content']> {
   if (!images.length) return prompt;
   const blocks = await Promise.all(images.map(async path => {
     const data = await readFile(path);
-    const type = imageType(data);
+    const type = webImageMime(data);
     if (!type) throw new Error(`${path} is not a PNG, JPEG, GIF or WebP image.`);
     return { type: 'image' as const, source: { type: 'base64' as const, media_type: type, data: data.toString('base64') } };
   }));
@@ -361,7 +355,7 @@ function planUsage(info: RateInfo): PlanUsage {
   };
 }
 
-import { imageSignature } from './final-files/images.ts';
+import { webImageMime } from './final-files/images.ts';
 // One task as Claude Code reports it (`background_tasks_changed` and the task messages, `sdk.d.ts:3840-3870`, `:6401-6532`).
 interface SdkTask { task_id: string; task_type?: string; subagent_type?: string; description?: string; parent_task_id?: string; ambient?: boolean; prompt?: string; is_backgrounded?: boolean }
 /**

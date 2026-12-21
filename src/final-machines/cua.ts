@@ -37,6 +37,7 @@ import {
   readAntigravityMcpServers,
   readClaudeMcpServers,
   readConfig,
+  runWithCodex,
   userLayer,
   writeConfig,
   type NativeConfig,
@@ -173,7 +174,7 @@ export interface CuaControlOptions {
   onlyIfKilled?: boolean;
 }
 
-const EMPTY_FRAME: CuaHostFrame = {
+export const EMPTY_CUA_FRAME: CuaHostFrame = {
   image: null,
   mime: 'image/jpeg',
   width: 0,
@@ -183,7 +184,13 @@ const EMPTY_FRAME: CuaHostFrame = {
   at: null,
 };
 
-function normalizeHostStatus(raw: Record<string, unknown> | null): CuaHostStatus | null {
+export const VALID_CUA_ACTIONS = new Set<CuaControlAction>(['pause', 'resume', 'takeover', 'kill', 'open-permissions']);
+export const CUA_PRIVACY_URLS: Record<'accessibility' | 'screenRecording', string> = {
+  accessibility: 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility',
+  screenRecording: 'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture',
+};
+
+export function normalizeHostStatus(raw: Record<string, unknown> | null): CuaHostStatus | null {
   if (!raw) return null;
   const perms = object(raw.permissions);
   const mode = raw.mode === 'browser' || raw.mode === 'desktop' ? raw.mode : null;
@@ -200,20 +207,20 @@ function normalizeHostStatus(raw: Record<string, unknown> | null): CuaHostStatus
     },
     startedAt: typeof raw.startedAt === 'string' && raw.startedAt ? raw.startedAt : null,
     updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : null,
-    available: true,
+    available: raw.available !== false,
     takenOver: raw.takenOver === true,
     killed: raw.killed === true,
     driver: Array.isArray(raw.driver) ? raw.driver.filter((pid): pid is number => Number.isSafeInteger(pid) && pid > 1) : null,
   };
 }
 
-function normalizeHostFrame(raw: Record<string, unknown> | null): CuaHostFrame {
-  if (!raw) return { ...EMPTY_FRAME };
+export function normalizeHostFrame(raw: Record<string, unknown> | null): CuaHostFrame {
+  if (!raw) return { ...EMPTY_CUA_FRAME };
   return {
     image: typeof raw.image === 'string' && raw.image ? raw.image : null,
     mime: raw.mime === 'image/png' ? 'image/png' : 'image/jpeg',
-    width: typeof raw.width === 'number' && Number.isFinite(raw.width) ? raw.width : 0,
-    height: typeof raw.height === 'number' && Number.isFinite(raw.height) ? raw.height : 0,
+    width: typeof raw.width === 'number' && Number.isFinite(raw.width) && raw.width >= 0 ? raw.width : 0,
+    height: typeof raw.height === 'number' && Number.isFinite(raw.height) && raw.height >= 0 ? raw.height : 0,
     target: typeof raw.target === 'string' && raw.target ? raw.target : null,
     action: typeof raw.action === 'string' && raw.action ? raw.action : null,
     at: typeof raw.at === 'string' && raw.at ? raw.at : null,
@@ -604,27 +611,6 @@ const onThroughNode = (name: OwnServer, server: { name: string; enabled?: boolea
 /** The same for Codex's effective `mcp_servers` table. */
 const codexOnThroughNode = (name: OwnServer, servers: Record<string, unknown> | null): boolean =>
   Boolean(servers && Object.hasOwn(servers, name) && object(servers[name]).enabled !== false && launchesNode(name, object(servers[name])));
-
-async function runWithCodex<T>(
-  bin: string | null,
-  cwd: string,
-  withCodex: CodexRunner | undefined,
-  fn: (client: CodexClient) => Promise<T>,
-): Promise<T> {
-  if (!bin) throw new PolyError('not-installed', 'Codex is not installed.');
-  if (withCodex) {
-    const wrapped = await withCodex(cwd, async client => ({ value: await fn(client) }));
-    if (wrapped === null) throw new PolyError('not-installed', 'Codex is not installed.');
-    return wrapped.value;
-  }
-  const client = new CodexClient({ bin, cwd, isolated: true });
-  try {
-    await client.initialize();
-    return await fn(client);
-  } finally {
-    client.close();
-  }
-}
 
 /**
  * Codex's own effective state of these features, as `codex features list` shows it: its app-server's

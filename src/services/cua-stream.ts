@@ -13,6 +13,16 @@ import { promisify } from 'node:util';
 import {
   PolyError, type CuaControlAction, type CuaFrame, type CuaLiveStatus, type EngineEvent,
 } from '../contract.ts';
+import {
+  cuaHostControl,
+  cuaHostFrame,
+  cuaHostStatus,
+  EMPTY_CUA_FRAME,
+  subscribeCuaHost,
+  VALID_CUA_ACTIONS,
+  type CuaHostStatus,
+  type CuaHostSubscription,
+} from '../final-machines/cua.ts';
 import { callCuaSocket, CUA_HELPER_APP, cuaSocketPaths } from '../final-machines/cua-mcp.ts';
 import { invalid } from './engine-types.ts';
 
@@ -24,32 +34,6 @@ const execFileAsync = promisify(execFile);
  * inherits it (`cua-mcp.ts` `CUA_HELPER_APP`; `reader-pool.ts` passes it only to the `reader` child, which drops it on load).
  */
 const HELPER_APP = CUA_HELPER_APP;
-
-const VALID_ACTIONS = new Set<CuaControlAction>(['pause', 'resume', 'takeover', 'kill', 'open-permissions']);
-const PRIVACY_URLS: Record<'accessibility' | 'screenRecording', string> = {
-  accessibility: 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility',
-  screenRecording: 'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture',
-};
-
-interface CuaHostSubscription {
-  close(): void;
-}
-
-/** The helper's status as it gives it: with the processes that last acted (`driver`), which the engine turns into a chat. */
-type HostStatus = Partial<CuaLiveStatus> & { driver?: number[] | null };
-
-interface CuaHostBridge {
-  cuaHostStatus?: () => Promise<HostStatus | null>;
-  cuaHostFrame?: () => Promise<Partial<CuaFrame> | null>;
-  cuaHostControl?: (
-    action: CuaControlAction,
-    opts?: { kind?: 'accessibility' | 'screenRecording'; reason?: string; onlyIfKilled?: boolean },
-  ) => Promise<HostStatus | null>;
-  subscribeCuaHost?: (
-    onStatus: (status: HostStatus) => void,
-    onClose?: () => void,
-  ) => CuaHostSubscription | null;
-}
 
 const DEFAULT_STATUS: CuaLiveStatus = {
   active: false,
@@ -67,62 +51,21 @@ const DEFAULT_STATUS: CuaLiveStatus = {
   chat: null,
 };
 
-const EMPTY_FRAME: CuaFrame = {
-  image: null,
-  mime: 'image/jpeg',
-  width: 0,
-  height: 0,
-  target: null,
-  action: null,
-  at: null,
-};
-
-function offlineStatus(): CuaLiveStatus {
-  return {
-    ...DEFAULT_STATUS,
-    permissions: { accessibility: null, screenRecording: null },
-    available: false,
-  };
-}
+const offlineStatus = (): CuaLiveStatus => ({
+  ...DEFAULT_STATUS,
+  permissions: { accessibility: null, screenRecording: null },
+});
 
 /**
- * `chatOf`: the chat whose agent's worker is among the processes given, else null (`engine.ts` `chatOfProcesses`). The
- * helper gives the process that last acted and its parents (`driver`, `CuaHost.ancestry`), so the chat named is the one
- * whose agent acts, whether or not its chat is open on the page; an agent Poly did not start is no chat's.
+ * Converts a normalized `CuaHostStatus` from `cua.ts` into `CuaLiveStatus`, mapping `driver` PIDs to the owning chat id.
  */
-function normalizeStatus(raw: HostStatus | null | undefined, fallback: CuaLiveStatus, chatOf: (pids: number[]) => string | null): CuaLiveStatus {
-  if (!raw || typeof raw !== 'object') return { ...fallback, permissions: { ...fallback.permissions } };
-  const driver = Array.isArray(raw.driver) ? raw.driver.filter(pid => Number.isSafeInteger(pid) && pid > 1) : [];
-  const perms = raw.permissions;
-  const accessibility = typeof perms?.accessibility === 'boolean' ? perms.accessibility : null;
-  const screenRecording = typeof perms?.screenRecording === 'boolean' ? perms.screenRecording : null;
+function toLiveStatus(host: CuaHostStatus, chatOf: (pids: number[]) => string | null): CuaLiveStatus {
+  const { driver, ...rest } = host;
   return {
-    active: raw.active === true,
-    mode: raw.mode === 'browser' || raw.mode === 'desktop' ? raw.mode : null,
-    paused: raw.paused === true,
-    pauseReason: typeof raw.pauseReason === 'string' && raw.pauseReason ? raw.pauseReason : null,
-    target: typeof raw.target === 'string' && raw.target ? raw.target : null,
-    lastAction: typeof raw.lastAction === 'string' && raw.lastAction ? raw.lastAction : null,
-    startedAt: typeof raw.startedAt === 'string' && raw.startedAt ? raw.startedAt : null,
-    permissions: { accessibility, screenRecording },
-    updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : null,
-    available: raw.available !== false,
-    takenOver: raw.takenOver === true,
-    killed: raw.killed === true,
-    chat: raw.active === true && driver.length ? chatOf(driver) : null,
-  };
-}
-
-function normalizeFrame(raw: Partial<CuaFrame> | null | undefined): CuaFrame {
-  if (!raw || typeof raw !== 'object') return { ...EMPTY_FRAME };
-  return {
-    image: typeof raw.image === 'string' && raw.image ? raw.image : null,
-    mime: raw.mime === 'image/png' ? 'image/png' : 'image/jpeg',
-    width: typeof raw.width === 'number' && Number.isFinite(raw.width) && raw.width >= 0 ? raw.width : 0,
-    height: typeof raw.height === 'number' && Number.isFinite(raw.height) && raw.height >= 0 ? raw.height : 0,
-    target: typeof raw.target === 'string' && raw.target ? raw.target : null,
-    action: typeof raw.action === 'string' && raw.action ? raw.action : null,
-    at: typeof raw.at === 'string' ? raw.at : null,
+    ...rest,
+    takenOver: host.takenOver === true,
+    killed: host.killed === true,
+    chat: host.active && driver?.length ? chatOf(driver) : null,
   };
 }
 
@@ -149,15 +92,7 @@ export class CuaStreamService {
     this.emit = emit;
     this.chatOf = chatOf;
     if (process.platform === 'darwin' || Boolean(process.env.POLY_CUA_SOCK)) {
-      void this.ensureSubscribed();
-    }
-  }
-
-  private async bridge(): Promise<CuaHostBridge> {
-    try {
-      return await import('../final-machines/cua.ts') as unknown as CuaHostBridge;
-    } catch {
-      return {};
+      this.ensureSubscribed();
     }
   }
 
@@ -214,12 +149,10 @@ export class CuaStreamService {
     }
   }
 
-  private async ensureSubscribed(): Promise<void> {
+  private ensureSubscribed(): void {
     if (this.closed || this.sub) return;
     if (process.platform !== 'darwin' && !process.env.POLY_CUA_SOCK) return;
     this.ensureWatcher();
-    const { subscribeCuaHost } = await this.bridge();
-    if (this.closed || this.sub || typeof subscribeCuaHost !== 'function') return;
     // Live once the helper has pushed its first status. A live connection that drops is tried once more, as a helper
     // may be replacing its socket; one that never went live (a stale socket a crashed helper left) is not retried: the
     // folder watch connects again when a helper binds a new socket (`ensureWatcher`), so nothing polls a dead socket.
@@ -228,7 +161,7 @@ export class CuaStreamService {
       pushed => {
         if (this.closed) return;
         live = true;
-        this.publish(normalizeStatus(pushed, DEFAULT_STATUS, this.chatOf));
+        this.publish(toLiveStatus(pushed, this.chatOf));
       },
       () => {
         if (this.sub === handle) this.sub = null;
@@ -372,33 +305,27 @@ export class CuaStreamService {
     if (process.platform !== 'darwin' && !process.env.POLY_CUA_SOCK) {
       return this.publish(offlineStatus());
     }
-    void this.ensureSubscribed();
-    const { cuaHostStatus } = await this.bridge();
-    if (typeof cuaHostStatus !== 'function') {
-      return { ...this.lastStatus, permissions: { ...this.lastStatus.permissions } };
-    }
+    this.ensureSubscribed();
     try {
       const live = await cuaHostStatus();
       if (!live) return this.publish(offlineStatus());
-      return this.publish(normalizeStatus(live, DEFAULT_STATUS, this.chatOf));
+      return this.publish(toLiveStatus(live, this.chatOf));
     } catch {
       return this.publish(offlineStatus());
     }
   }
 
   async frame(): Promise<CuaFrame> {
-    if (process.platform !== 'darwin' && !process.env.POLY_CUA_SOCK) return { ...EMPTY_FRAME };
-    const { cuaHostFrame } = await this.bridge();
-    if (typeof cuaHostFrame !== 'function') return { ...EMPTY_FRAME };
+    if (process.platform !== 'darwin' && !process.env.POLY_CUA_SOCK) return { ...EMPTY_CUA_FRAME };
     try {
-      const next = normalizeFrame(await cuaHostFrame());
+      const next = await cuaHostFrame();
       if (next.at && next.at !== this.lastFrameAt) {
         this.lastFrameAt = next.at;
         this.emit({ type: 'cua', status: this.lastStatus, frame: next });
       }
       return next;
     } catch {
-      return { ...EMPTY_FRAME };
+      return { ...EMPTY_CUA_FRAME };
     }
   }
 
@@ -406,7 +333,7 @@ export class CuaStreamService {
     action: CuaControlAction,
     opts?: { kind?: 'accessibility' | 'screenRecording'; reason?: string },
   ): Promise<CuaLiveStatus> {
-    if (typeof action !== 'string' || !VALID_ACTIONS.has(action as CuaControlAction)) {
+    if (typeof action !== 'string' || !VALID_CUA_ACTIONS.has(action as CuaControlAction)) {
       throw invalid('Choose pause, resume, takeover, kill, or open-permissions.');
     }
     if (action === 'open-permissions') {
@@ -419,30 +346,18 @@ export class CuaStreamService {
       ...(opts?.kind ? { kind: opts.kind } : {}),
       ...(reason ? { reason } : {}),
     };
-    void this.ensureSubscribed();
-    const { cuaHostControl } = await this.bridge();
+    this.ensureSubscribed();
     if (action === 'open-permissions') {
-      let triedHostOpenPermissions = false;
-      if ((process.platform === 'darwin' || Boolean(process.env.POLY_CUA_SOCK)) && typeof cuaHostControl === 'function') {
-        triedHostOpenPermissions = true;
+      if (process.platform === 'darwin' || Boolean(process.env.POLY_CUA_SOCK)) {
         const result = await cuaHostControl(action, controlOpts);
-        if (result) return this.publish(normalizeStatus(result, this.lastStatus, this.chatOf), undefined, true);
+        if (result) return this.publish(toLiveStatus(result, this.chatOf), undefined, true);
+        return this.status();
       }
-      if (process.platform !== 'darwin') throw new PolyError('unavailable', 'macOS privacy settings are available only on a Mac.');
-      if (!triedHostOpenPermissions) {
-        await execFileAsync('/usr/bin/open', [PRIVACY_URLS[opts!.kind!]], { timeout: 5000 }).catch(() => {});
-      }
-      return this.status();
-    }
-    // Pause, resume, take over and kill report only what the host confirms; `cuaHostControl` throws, with what is known,
-    // when it cannot (`src/final-machines/cua.ts`). No state is made up here, since a "Stopped" the host never confirmed
-    // would tell the person an agent was stopped while its input went on.
-    if (typeof cuaHostControl !== 'function') {
-      throw new PolyError('unavailable', "This build of Poly cannot reach its computer-use host, so nothing was changed.");
+      throw new PolyError('unavailable', 'macOS privacy settings are available only on a Mac.');
     }
     const result = await cuaHostControl(action, controlOpts);
     if (!result) throw new PolyError('unavailable', "Poly's computer-use host gave no state, so nothing is known to have changed.");
-    return this.publish(normalizeStatus(result, this.lastStatus, this.chatOf), undefined, true);
+    return this.publish(toLiveStatus(result, this.chatOf), undefined, true);
   }
 
   /**
@@ -454,10 +369,8 @@ export class CuaStreamService {
     if (this.closed) return;
     if (!this.lastStatus.killed && !this.lastStatus.active && !this.sub) return;
     try {
-      const { cuaHostControl } = await this.bridge();
-      if (typeof cuaHostControl !== 'function') return;
       const result = await cuaHostControl('resume', { onlyIfKilled: true });
-      if (result) this.publish(normalizeStatus(result, this.lastStatus, this.chatOf), undefined, true);
+      if (result) this.publish(toLiveStatus(result, this.chatOf), undefined, true);
     } catch {
       // Helper offline or unavailable: never block a user message over a CUA socket error.
     }

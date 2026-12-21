@@ -31,10 +31,9 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, extname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC_DIR = join(ROOT, 'public');
 const THEMES_DIR = join(PUBLIC_DIR, 'final-settings', 'themes');
-const UI_SRC_DIR = join(ROOT, 'ui', 'src');
 
 // Every theme `settings.js` offers, light first.
 const EXPECTED_THEMES = [
@@ -220,15 +219,28 @@ for (const block of styleBlocks) {
 }
 
 const LINES = ['--border', '--border-strong', '--input-border'];
-// Each theme's tokens by default, and with Increase contrast: Poly's increased block over its base, then the theme's own
-// blocks (its default block is matched by `:root:root[data-palette]`, one more class than Poly's base, and its
-// increased block by one more again, so each wins over Poly's of its kind wherever the sheets are linked).
+// Shared palette rules hoisted in public/themes.css (e.g., terminal defaults or shared catalog rules), merged after
+// styles.css and before per-theme overrides in public/final-settings/themes/<id>.css.
+const themesBlocks = parseBlocks(readFileSync(join(PUBLIC_DIR, 'themes.css'), 'utf8'));
+const sharedPaletteProps = (id, more = false) => {
+  const out = {};
+  for (const block of themesBlocks) {
+    if (!block.selector.includes(`[data-palette="${id}"]`) && !block.selector.includes(`[data-palette='${id}']`)) continue;
+    if (block.selector.includes('data-contrast') !== more) continue;
+    Object.assign(out, block.props);
+  }
+  return out;
+};
+// Each theme's tokens by default, and with Increase contrast: Poly's increased block over its base, then any shared
+// palette rule in public/themes.css, then the theme's own blocks (its default block is matched by
+// `:root:root[data-palette]`, one more class than Poly's base, and its increased block by one more again, so each wins
+// over Poly's of its kind wherever the sheets are linked).
 const themeMaps = new Map();
 const moreMaps = new Map();
-themeMaps.set('poly-dark', { ...sharedRoot, ...darkBase });
-themeMaps.set('poly-light', { ...sharedRoot, ...lightBase });
-moreMaps.set('poly-dark', { ...sharedRoot, ...darkBase, ...darkMore });
-moreMaps.set('poly-light', { ...sharedRoot, ...lightBase, ...lightMore });
+themeMaps.set('poly-dark', { ...sharedRoot, ...darkBase, ...sharedPaletteProps('poly-dark') });
+themeMaps.set('poly-light', { ...sharedRoot, ...lightBase, ...sharedPaletteProps('poly-light') });
+moreMaps.set('poly-dark', { ...sharedRoot, ...darkBase, ...darkMore, ...sharedPaletteProps('poly-dark'), ...sharedPaletteProps('poly-dark', true) });
+moreMaps.set('poly-light', { ...sharedRoot, ...lightBase, ...lightMore, ...sharedPaletteProps('poly-light'), ...sharedPaletteProps('poly-light', true) });
 for (const [name, more] of [['styles.css dark', darkMore], ['styles.css light', lightMore]]) {
   for (const token of LINES) if (!more[token]) errors.push(`[contrast-more] ${name}: Increase contrast's block does not set ${token}`);
   for (const token of Object.keys(more)) if (!LINES.includes(token)) errors.push(`[contrast-more] ${name}: Increase contrast's block sets ${token}, not a line`);
@@ -261,8 +273,10 @@ for (const id of diskThemeIds) {
   for (const token of Object.keys(moreBlock.props)) if (!LINES.includes(token)) errors.push(`[contrast-more] ${id}: Increase contrast's block sets ${token}, not a line`);
   const scheme = lightIds.has(id) || paletteBlock.props['color-scheme'] === 'light' ? 'light' : 'dark';
   const base = scheme === 'light' ? lightBase : darkBase;
-  themeMaps.set(id, { ...sharedRoot, ...base, ...paletteBlock.props });
-  moreMaps.set(id, { ...sharedRoot, ...base, ...(scheme === 'light' ? lightMore : darkMore), ...paletteBlock.props, ...moreBlock.props });
+  const sharedTheme = sharedPaletteProps(id);
+  const sharedMore = sharedPaletteProps(id, true);
+  themeMaps.set(id, { ...sharedRoot, ...base, ...sharedTheme, ...paletteBlock.props });
+  moreMaps.set(id, { ...sharedRoot, ...base, ...(scheme === 'light' ? lightMore : darkMore), ...sharedTheme, ...sharedMore, ...paletteBlock.props, ...moreBlock.props });
 }
 
 // Parse THEMES from public/settings.js
@@ -517,11 +531,9 @@ else {
 }
 
 // ---- 4. Font sizes: every one written is a token or 12 px or more ---------------------------------------------------
-// The built bundle (public/ui) is ui/src's, read there; vendor/ is skipped by `walkFiles`.
-const cssFiles = [...walkFiles(PUBLIC_DIR, new Set(['.css'])).filter(file => !file.startsWith(join(PUBLIC_DIR, 'ui'))),
-  ...walkFiles(UI_SRC_DIR, new Set(['.css']))];
-const jsFiles = [...walkFiles(PUBLIC_DIR, new Set(['.js'])).filter(file => !file.startsWith(join(PUBLIC_DIR, 'ui'))
-  && !file.endsWith(join('final-conversation', 'diagrams.js'))), ...walkFiles(UI_SRC_DIR, new Set(['.ts', '.tsx']))];
+// vendor/ and themes/ are skipped by `walkFiles`; the vendored Mermaid bundle (`diagrams.js`) sets its floor in `diagram-frame.js`.
+const cssFiles = walkFiles(PUBLIC_DIR, new Set(['.css']));
+const jsFiles = walkFiles(PUBLIC_DIR, new Set(['.js'])).filter(file => !file.endsWith(join('final-conversation', 'diagrams.js')));
 
 // Every sheet whole: its braces balance, read outside comments and strings, and none closes a rule never opened. A rule
 // left open swallows every rule after it, which a browser drops without a word.
