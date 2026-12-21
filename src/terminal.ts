@@ -329,6 +329,7 @@ const AGENT_ALIASES: Record<string, string> = {
   'gitlab-duo': 'gitlab-duo',
   cortex: 'cortex-code', 'cortex-code': 'cortex-code',
   freehand: 'freehand',
+  'noca-agent': 'noca-agent',
   gemini: 'gemini',
   amp: 'amp',
 };

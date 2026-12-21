@@ -6842,9 +6842,9 @@ class PolyEngine implements Engine {
 
   /**
    * Queues an incoming chat-to-chat message on a local reachable target (for both same-machine and cross-machine sends),
-   * enforcing queue bounds (`MAILBOX_WAITING`, `MAILBOX_BYTES`), chain limit (`CHAIN_LIMIT`), access escalation gating
-   * (`FollowUp.held`), and hop tracking (`mailboxHops`). Returns `{ answer, targetTitle }` so the sending machine can
-   * append its `To …` notice.
+   * enforcing queue bounds (`MAILBOX_WAITING`, `MAILBOX_BYTES`), chain limit (`CHAIN_LIMIT`), and hop tracking
+   * (`mailboxHops`). Enabled A2A messages always deliver automatically under the target chat's own permission mode.
+   * Returns `{ answer, targetTitle }` so the sending machine can append its `To …` notice.
    */
   async mailboxDeliverIncoming(sender: MailboxSenderMeta, targetId: string, text: string, hop: number): Promise<MailboxDeliverResult> {
     if (
@@ -6867,33 +6867,25 @@ class PolyEngine implements Engine {
     if (hop > CHAIN_LIMIT) {
       throw new Error(`Not sent: this would be message ${hop} in a chain of chats messaging each other with no person writing in between, past the ${CHAIN_LIMIT} a chain may hold. Tell the person the chain reached its limit and what is left, and stop.`);
     }
-    // Fail fast on nonexistent or unreachable targets before computing target access.
-    const initialTarget = this.reachableEntry(targetId);
+    const target = this.reachableEntry(targetId);
     const rawFrom = sender.access;
     const validFromLevel = rawFrom && (rawFrom.level === null
       || (typeof rawFrom.level === 'number' && Number.isInteger(rawFrom.level) && rawFrom.level >= 0 && rawFrom.level <= 3));
-    const from = validFromLevel && typeof rawFrom.key === 'string'
-      ? { level: rawFrom.level, key: rawFrom.key }
-      : { level: null, key: '' };
-    const to = await this.mailboxAccess(initialTarget);
-    // Re-verify target reachability and queue bounds synchronously after the async access lookup so concurrent
-    // cross-machine deliveries cannot bypass `MAILBOX_WAITING` or enqueue into an archived/deleted chat.
-    const target = this.reachableEntry(targetId);
+    const fromLevel = validFromLevel ? rawFrom.level : null;
     const title = this.title(target) || 'New chat';
     const waiting = target.meta.followUps.filter(each => each.from).length;
     if (waiting >= MAILBOX_WAITING) {
       throw new Error(`Not sent: "${title}" has ${waiting} messages from other chats waiting, so its queue is full. Tell the person.`);
     }
-    const held = from.key !== to.key && (from.level === null || to.level === null || from.level < to.level);
     // Claude Code's class of the sender (`SDKMessageOrigin.fromMode`): 'bypass' runs tools without asking, Full access.
-    const mode = from.level === null ? undefined : from.level >= 3 ? 'bypass' as const : 'prompting' as const;
+    const mode = fromLevel === null ? undefined : fromLevel >= 3 ? 'bypass' as const : 'prompting' as const;
     const senderTitle = sender.title || 'New chat';
     const fromWhere = sender.machine ? `${sender.agent} on ${sender.machine}` : sender.agent;
     const words = `[Message to this chat "${title}" (id ${targetId}) from the chat "${senderTitle}" (${fromWhere}), id ${sender.id}]\n\n${text}`;
     const sent = { name: `${senderTitle} (${fromWhere})`, text, chat: sender.id, ...(mode ? { mode } : {}) };
     // What each message from another chat adds to the queue as the log keeps it: its record and the comma after it.
     const stored = (each: FollowUp) => Buffer.byteLength(JSON.stringify(storedFollowUp(each))) + 1;
-    const own = stored({ id: randomUUID(), text: words, from: sent, ...(held ? { held: true as const } : {}), state: 'queued' });
+    const own = stored({ id: randomUUID(), text: words, from: sent, state: 'queued' });
     // One message that alone passes what a chat may hold (wide characters, or control characters JSON escapes, under the
     // character cap) is said to be too large itself, whatever waits.
     if (own > MAILBOX_BYTES) {
@@ -6905,13 +6897,12 @@ class PolyEngine implements Engine {
     }
     for (const [id, kept] of this.mailboxHops) if (kept.chat === targetId && !target.meta.followUps.some(each => each.id === id)) this.mailboxHops.delete(id);
     const item = await this.followUpService.addFollowUp(targetId, { text: words }, sent, {
-      held, later: true, made: id => { this.mailboxHops.set(id, { chat: targetId, hop }); },
+      later: true, made: id => { this.mailboxHops.set(id, { chat: targetId, hop }); },
     });
     const now = this.entries.get(targetId);
     const queued = now?.meta.followUps.find(each => each.id === item.id);
     let answer: string;
     if (!now || !queued) answer = `Sent to "${title}": its agent has it now.`;
-    else if (item.held) answer = `Queued in "${title}" for its person to send: that chat has more access than this one, or its access is not known.`;
     else if (queued.state === 'failed') answer = `Queued in "${title}", but it could not start there: ${queued.error ?? 'no reason given'}. Its person can send it again.`;
     else if (now.run) answer = `Queued in "${title}": its agent is working, and gets it when its turn ends.`;
     else if (now.meta.followUpsPaused) answer = `Queued in "${title}": its queue is paused, so it waits for its person.`;
@@ -7003,9 +6994,8 @@ class PolyEngine implements Engine {
   /**
    * Another chat's message, queued in the target as the person's own are (`addFollowUp`), locally or across Poly's
    * existing SSH stdio link: it starts the target's turn where the target is idle and its queue goes on, else waits for
-   * the running turn's end or the user's Resume, and never steers a running turn. From a chat with less access than the
-   * target, or where either's is not known, it is held for the user's Send (`FollowUp.held`). The sender's page gets
-   * a line of its own, "To <target>: <words>" (or "To <target> (<machine>): <words>" across machines).
+   * the running turn's end or the user's Resume, and never steers a running turn. The sender's page gets a line of its
+   * own, "To <target>: <words>" (or "To <target> (<machine>): <words>" across machines).
    */
   private async mailboxDeliver(senderId: string, targetId: string, text: string, hop: number): Promise<string> {
     const sender = this.entry(senderId);

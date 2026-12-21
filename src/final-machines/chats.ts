@@ -52,7 +52,7 @@ export async function chatsAction(cwd: string, input: IntegrationInput, programs
   if (agent === 'claude' || agent === 'codex' || agent === 'antigravity') await applyPresetToHarness(agent, SPEC, input.enabled, cwd, programs, withCodex);
   else if (typeof agent === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(agent) && agent !== 'all') {
     // Pi takes no MCP server from a client (pi-acp: `mcpCapabilities` off, its `session/new` drops `mcpServers`).
-    if (input.enabled && harnessAcp(agent).clientMcp === false) throw new PolyError('invalid', 'Pi takes no MCP servers from Poly, so it cannot message other chats.');
+    if (input.enabled && harnessAcp(agent).clientMcp === false) throw new PolyError('invalid', `${agent === 'pi-acp' ? 'Pi' : 'This agent'} takes no MCP servers from Poly, so it cannot message other chats.`);
     setAcpMcp('chats', agent, input.enabled);
   } else throw new PolyError('invalid', 'Choose an agent.');
   return chatsState(cwd, programs, withCodex);

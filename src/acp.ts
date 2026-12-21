@@ -27,6 +27,7 @@ import { POLY_VERSION } from './version.ts';
 import type { ApprovalAnswer, ApprovalAsk, EventItem, TaskInfo, TurnInput, WorkerCallbacks, WorkerConfig } from './worker-types.ts';
 
 const CLIENT_INFO = { name: 'poly', title: 'Poly', version: POLY_VERSION };
+const NOCA_ACP_SCRIPT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'final-machines', 'noca-acp.ts');
 /**
  * How long the agent may take to answer each request of its start (`initialize`, `session/new`, `session/load`): T3 Code's
  * bound for the same requests, "A live child that never answers the handshake would otherwise hold the start open
@@ -825,7 +826,9 @@ class AcpClient extends EventEmitter {
     this.heard = '';
     this.buffered = '';
     const { bin, args, cwd } = this.command;
-    const child = spawn(bin, args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], shell: false, env: withOwn(this.start.env, this.own) });
+    const launchBin = this.agent === 'noca-agent' ? process.execPath : bin;
+    const launchArgs = this.agent === 'noca-agent' ? [NOCA_ACP_SCRIPT, '--bin', bin, ...args] : args;
+    const child = spawn(launchBin, launchArgs, { cwd, stdio: ['pipe', 'pipe', 'pipe'], shell: false, env: withOwn(this.start.env, this.own) });
     this.child = child;
     const current = () => this.child === child && this.retiring !== child;
     // The last 16 KB, as Zed keeps an agent's stderr to show when its start fails (`crates/agent_servers/src/acp/transport.rs:120-136`).

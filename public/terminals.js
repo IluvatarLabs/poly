@@ -1188,7 +1188,7 @@ export function terminals(poly, kit) {
     vibe: 'mistral-vibe', 'vibe-acp': 'mistral-vibe', 'mistral-vibe': 'mistral-vibe', goose: 'goose', droid: 'factory-droid',
     'factory-droid': 'factory-droid', auggie: 'auggie', cline: 'cline', muse: 'muse-code', 'muse-code': 'muse-code',
     'command-code': 'command-code', commandcode: 'command-code', cmdc: 'command-code', poolside: 'poolside', omp: 'omp', 'oh-my-pi': 'omp',
-    'gitlab-duo': 'gitlab-duo', cortex: 'cortex-code', 'cortex-code': 'cortex-code', freehand: 'freehand' };
+    'gitlab-duo': 'gitlab-duo', cortex: 'cortex-code', 'cortex-code': 'cortex-code', freehand: 'freehand', 'noca-agent': 'noca-agent' };
   const markOf = app => {
     if (!app) return null;
     const key = String(app).toLowerCase();

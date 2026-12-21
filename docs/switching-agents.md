@@ -79,7 +79,7 @@ If you want parallel chats in Poly to coordinate with one another, enable **Mess
 
 - Turning it on connects that agent to Poly's local chat mailbox using private files under `~/.poly/mailbox/` (mode `0700`) with zero open network ports.
 - Agents with it enabled can list reachable chats, read recent messages, queue messages to other chats, and move a chat to another folder or worktree of its project.
-- Built-in safeguards enforce hop and loop limits, and messages sent from a lower-permission chat to a higher-permission chat are held in the target composer for your explicit approval before running.
+- Built-in safeguards enforce hop, pair, rate, and queue limits. Messages from enabled agents deliver automatically to idle target chats (or right after a running turn finishes) under each target chat's own permission mode, both locally and across connected SSH machines.
 - Agents where it is off (or agents that do not accept client MCP servers, such as Pi) receive nothing.
 
 ## Remote Control for Claude Code

@@ -1056,7 +1056,7 @@ export async function cuaAction(
     // An ACP agent takes `poly-cua` in its sessions' own `mcpServers`, its switch kept in the data folder (`acp-mcp.ts`).
     if (!['claude', 'codex', 'antigravity', 'all'].includes(target)) {
       if (presetId !== 'poly-cua' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(target)) throw new PolyError('invalid', 'Choose Claude Code, Codex, Antigravity, or All.');
-      if (input.enabled && harnessAcp(target).clientMcp === false) throw new PolyError('invalid', 'Pi takes no MCP servers from Poly, so it cannot use computer use.');
+      if (input.enabled && harnessAcp(target).clientMcp === false) throw new PolyError('invalid', `${target === 'pi-acp' ? 'Pi' : 'This agent'} takes no MCP servers from Poly, so it cannot use computer use.`);
       setAcpMcp('cua', target, input.enabled);
       return listCua(safeCwd, programs, withCodex);
     }

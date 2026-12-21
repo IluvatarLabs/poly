@@ -287,6 +287,13 @@ const HARNESSES: Harness[] = [
   { id: 'freehand', name: 'Freehand', commands: ['freehand'], args: ['acp'],
     install: 'curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh',
     connect: { line: 'freehand login' }, resume: 'freehand --resume {session}' },
+  // NVIDIA NOCA agent (`github.com/NVIDIA/NOCA`, `agent/`, Apache-2.0): Python 3.12+ Planner -> Executor -> Assessor
+  // computer-use agent CLI (`noca-agent`). Exposes no native ACP server, so `AcpClient` runs it through Poly's thin
+  // stdio ACP bridge (`src/final-machines/noca-acp.ts`). Its `sequential`/`parallel` modes are concurrency settings
+  // chosen via the Mode selector (not permission levels); Full access passes `--approve-tools`.
+  { id: 'noca-agent', name: 'NOCA Agent', commands: ['noca-agent'], args: [],
+    install: 'uv tool install "git+https://github.com/NVIDIA/NOCA.git#subdirectory=agent"',
+    fullEnv: { NOCA_ACP_APPROVE_TOOLS: '1' }, clientMcp: false },
 ];
 /** Where an offered agent's settings list is read before its sessions run (`Harness.settings`); none for any other. */
 export function harnessSettings(id: string): HarnessSettings | null {

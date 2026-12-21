@@ -5,6 +5,11 @@ Poly follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.15] - 2026-12-20
+
+- Chat-to-chat messages (`Message other chats`) now deliver automatically across machines and permission modes without holding for a manual Send click.
+- **NOCA Agent** can now run as an ACP harness in Poly.
+
 ## [0.3.14] - 2026-12-20
 
 - **NOCA Controllers MCP** (`Settings › General › Computer & Browser Use`): connect Claude Code, Codex, and Antigravity directly to standalone NOCA HTTPS controllers (desktop, browser, and terminal) on Linux, Windows, macOS, and remote SSH hosts without Docker.

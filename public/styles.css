@@ -179,7 +179,7 @@
   --agent-muse-code: #13aafd; --agent-omp: #ce6bff; --agent-gitlab-duo: #ff8890; --agent-kimi-code: #ab9900;
   --agent-qoder: #00f600; --agent-qoder-cn: #c0c3ff; --agent-mimo-code: #ff30ff; --agent-goose: #ff8dd2;
   --agent-factory-droid: #00aba8; --agent-auggie: #ff75ff; --agent-cline: #ffb4ff; --agent-command-code: #d2a2cc;
-  --agent-poolside: #d578cf; --agent-cortex-code: #b19078; --agent-freehand: #ff6c00;
+  --agent-poolside: #d578cf; --agent-cortex-code: #b19078; --agent-freehand: #ff6c00; --agent-noca-agent: #b8e000;
   --success: #73c991;
   --success-bg: #73c9911a;
   --warning: #e2c08d;
@@ -252,7 +252,7 @@
   --agent-muse-code: #007bd7; --agent-omp: #8766db; --agent-gitlab-duo: #c62f3b; --agent-kimi-code: #242400;
   --agent-qoder: #006900; --agent-qoder-cn: #1e0081; --agent-mimo-code: #c900d8; --agent-goose: #66003c;
   --agent-factory-droid: #003639; --agent-auggie: #a5009f; --agent-cline: #936993; --agent-command-code: #331530;
-  --agent-poolside: #b451b7; --agent-cortex-code: #753906; --agent-freehand: #d20096;
+  --agent-poolside: #b451b7; --agent-cortex-code: #753906; --agent-freehand: #d20096; --agent-noca-agent: #0058d8;
   --success: #28732e;
   --success-bg: #2b753014;
   --warning: #8a5d00;
@@ -435,6 +435,7 @@
 :is(.agent-mark.agent-poolside:empty, :root[data-agent-marks="color"] .agent-logo[data-agent="poolside"]) { background: var(--agent-poolside); }
 :is(.agent-mark.agent-cortex-code:empty, :root[data-agent-marks="color"] .agent-logo[data-agent="cortex-code"]) { background: var(--agent-cortex-code); }
 :is(.agent-mark.agent-freehand:empty, :root[data-agent-marks="color"] .agent-logo[data-agent="freehand"]) { background: var(--agent-freehand); }
+:is(.agent-mark.agent-noca-agent:empty, :root[data-agent-marks="color"] .agent-logo[data-agent="noca-agent"]) { background: var(--agent-noca-agent); }
 .count-added, .count-removed { font-family: var(--mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 .count-added { color: var(--success); }
 .count-removed { color: var(--danger); }
