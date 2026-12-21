@@ -1,6 +1,6 @@
 // Zero-dependency Web Push sender implementing RFC 8292 (VAPID ES256) and RFC 8291 / RFC 8188 (`aes128gcm`).
 // Keeps a local ECDSA P-256 keypair in `<dataDir>/vapid.json` (mode 0600) and paired push subscriptions in
-// `<dataDir>/push-subscriptions.json` (mode 0600). Sends strictly content-free payloads (<= 128 bytes JSON)
+// `<dataDir>/push-subscriptions.json` (mode 0600). Sends strictly content-free payloads (<= 256 bytes JSON)
 // only to allowlisted browser push services whose resolved DNS addresses are all public IPs.
 import crypto from 'node:crypto';
 import dns from 'node:dns';
@@ -13,8 +13,12 @@ import { readJson, writeJson } from '../log.ts';
 export type PushKind = 'approval' | 'question' | 'limit' | 'setup' | 'done' | 'test';
 
 export interface PushPayload {
+  id?: string;
   chat: string | null;
+  req?: string | null;
   kind: PushKind;
+  agent?: string | null;
+  project?: string | null;
 }
 
 export interface PushSubscriptionInput {
@@ -52,16 +56,28 @@ interface StoredVapid {
 }
 
 const VALID_KINDS = new Set<PushKind>(['approval', 'question', 'limit', 'setup', 'done', 'test']);
-const MAX_PAYLOAD_BYTES = 128;
+const MAX_PAYLOAD_BYTES = 256;
 const MAX_ENDPOINT_LENGTH = 2048;
 const REQUEST_TIMEOUT_MS = 10_000;
 const OVERALL_TIMEOUT_MS = 15_000;
 const DEDUPE_WINDOW_MS = 5_000;
-const VAPID_TTL_SECONDS = 12 * 3600;
+const VAPID_TTL_SECONDS = 900;
 const VAPID_SUBJECT = 'https://github.com/IluvatarLabs/poly';
 const RECORD_SIZE = 4096;
 const MAX_SUBSCRIPTIONS_PER_DEVICE = 3;
 const MAX_TOTAL_SUBSCRIPTIONS = 50;
+
+/**
+ * Optional stateless blind push bridge hostname. Kept empty (disabled) unless configured.
+ */
+export const POLY_PUSH_BRIDGE_HOST = '';
+
+const POLY_PUSH_BRIDGE_PATH_RE = /^\/v1\/push\/[A-Za-z0-9_-]{1,16}\.[A-Za-z0-9_-]{40,256}$/;
+
+/** Strict single-segment path validator for sealed Poly push bridge endpoints (`/v1/push/<kid>.<blob>`). */
+export function isPolyPushBridgePath(pathname: string): boolean {
+  return typeof pathname === 'string' && POLY_PUSH_BRIDGE_PATH_RE.test(pathname);
+}
 
 const EXACT_PUSH_HOSTS = new Set([
   'web.push.apple.com',
@@ -112,10 +128,18 @@ export function validatePushEndpoint(urlStr: string): URL {
   if (!isValidDnsHostname(host)) {
     throw new PolyError('invalid', 'Push subscription endpoint host is invalid.');
   }
-  const allowed = EXACT_PUSH_HOSTS.has(host)
+  const bridgeHost = POLY_PUSH_BRIDGE_HOST.trim().toLowerCase();
+  const isBridgeHost = Boolean(bridgeHost && host === bridgeHost);
+  const allowed = isBridgeHost
+    || EXACT_PUSH_HOSTS.has(host)
     || SUFFIX_PUSH_HOSTS.some(suffix => host.endsWith(suffix) && host.length > suffix.length);
   if (!allowed) {
     throw new PolyError('invalid', `Push endpoint host "${host}" is not an allowed browser push service.`);
+  }
+  if (isBridgeHost) {
+    if (!isPolyPushBridgePath(parsed.pathname) || parsed.search !== '' || parsed.hash !== '') {
+      throw new PolyError('invalid', 'Push bridge endpoint path is invalid.');
+    }
   }
   return parsed;
 }
@@ -350,12 +374,53 @@ function extractRawPublicKey(key: crypto.KeyObject): string {
   return raw.toString('base64url');
 }
 
+function sanitizeAgentLabel(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const clean = raw.replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 24);
+  return clean || undefined;
+}
+
+function sanitizeProjectBasename(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.replace(/[\x00-\x1f\x7f]+/g, ' ').trim();
+  if (!trimmed) return undefined;
+  // Strictly basename only (never a full filesystem path): take the final segment if any path separator slipped in.
+  const base = trimmed.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || '';
+  const clean = base.replace(/[\\/]+/g, '').trim().slice(0, 32);
+  return clean || undefined;
+}
+
 function encodeContentFreePayload(payload: PushPayload): Buffer {
   if (!VALID_KINDS.has(payload.kind)) {
     throw new PolyError('invalid', 'Invalid push notification kind.');
   }
+  const id = typeof payload.id === 'string' && /^[A-Za-z0-9_-]{16,64}$/.test(payload.id.trim())
+    ? payload.id.trim()
+    : crypto.randomUUID();
   const chat = typeof payload.chat === 'string' && payload.chat.trim() ? payload.chat.trim() : null;
-  const body = Buffer.from(JSON.stringify({ chat, kind: payload.kind }), 'utf8');
+  const req = typeof payload.req === 'string' && payload.req.trim() ? payload.req.trim().slice(0, 128) : undefined;
+  let agent = sanitizeAgentLabel(payload.agent);
+  let project = sanitizeProjectBasename(payload.project);
+
+  const build = () => Buffer.from(JSON.stringify({
+    v: 1,
+    id,
+    chat,
+    ...(req ? { req } : {}),
+    kind: payload.kind,
+    ...(agent ? { agent } : {}),
+    ...(project ? { project } : {}),
+  }), 'utf8');
+
+  let body = build();
+  if (body.length > MAX_PAYLOAD_BYTES && project) {
+    project = undefined;
+    body = build();
+  }
+  if (body.length > MAX_PAYLOAD_BYTES && agent) {
+    agent = undefined;
+    body = build();
+  }
   if (body.length > MAX_PAYLOAD_BYTES) {
     throw new PolyError('invalid', 'Push payload exceeds content-free size limit.');
   }
@@ -574,11 +639,12 @@ export class WebPushService {
     let dueSubs = subs;
     if (payload.kind !== 'test') {
       const now = Date.now();
+      const reqKey = typeof payload.req === 'string' && payload.req.trim() ? payload.req.trim() : '';
       for (const [k, ts] of this.dedupe) {
         if (now - ts >= DEDUPE_WINDOW_MS) this.dedupe.delete(k);
       }
       dueSubs = subs.filter(sub => {
-        const key = `${sub.deviceId ?? 'local'}:${payload.chat ?? ''}:${payload.kind}`;
+        const key = `${sub.deviceId ?? 'local'}:${payload.chat ?? ''}:${payload.kind}:${reqKey}`;
         const last = this.dedupe.get(key);
         return last === undefined || now - last >= DEDUPE_WINDOW_MS;
       });
@@ -590,7 +656,7 @@ export class WebPushService {
         const owner = sub.deviceId ?? 'local';
         if (marked.has(owner)) continue;
         marked.add(owner);
-        this.dedupe.set(`${owner}:${payload.chat ?? ''}:${payload.kind}`, now);
+        this.dedupe.set(`${owner}:${payload.chat ?? ''}:${payload.kind}:${reqKey}`, now);
       }
     }
 

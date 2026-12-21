@@ -290,7 +290,11 @@ export function terminals(poly, kit) {
       if (recovering) retry();
     }
   }
-  const isMobileTerminalViewport = () => !poly.app.native && window.matchMedia('(max-width: 768px), (pointer: coarse) and (orientation: landscape) and (max-height: 768px)').matches;
+  const isMobileTerminalViewport = () => !poly.app.native && (
+    poly.app.ios
+    || (poly.state.remoteSession?.remote === true
+      && window.matchMedia('(max-width: 768px), (pointer: coarse) and (orientation: landscape) and (max-height: 768px)').matches)
+  );
   function sendResize(view, cols, rows) {
     if (isMobileTerminalViewport()) return;
     if (view.gone || exited(view.id)) return;
@@ -377,6 +381,7 @@ export function terminals(poly, kit) {
       return cached;
     }
     const pane = make('div', 'wb-term-pane');
+    pane.dataset.terminalId = id;
     const host = make('div', 'wb-term-host');
     const ended = make('div', 'wb-term-ended');
     ended.hidden = true;
@@ -467,8 +472,10 @@ export function terminals(poly, kit) {
     return view;
   }
   // Not while the kept output is drawn again at its own sizes (`sync`), which fits it at its end.
+  // On mobile viewports (and iOS shell), skip `view.fit.fit()` as well as `/resize` so Mac PTY dimensions are preserved.
   function fit(view) {
     if (!view.term || view.replaying || !view.host.clientWidth || !view.host.clientHeight) return;
+    if (isMobileTerminalViewport()) return;
     try { view.fit.fit(); } catch { /* not laid out yet: the next resize fits it */ }
   }
   // Pending focus target once a shell finishes mounting: at most one at a time, cleared if focus moves elsewhere first
@@ -560,6 +567,8 @@ export function terminals(poly, kit) {
     attachWebgl(view, xterm);
     term.onData(data => input(view, data));
     term.onResize(({ cols, rows }) => {
+      view.pane.dataset.cols = String(cols);
+      view.pane.dataset.rows = String(rows);
       // Ignore synthetic resize events during buffered output replay or while parked so we do not resize the live PTY.
       if (view.parked || view.replaying || exited(view.id)) return;
       clearTimeout(view.resizeTimer);
@@ -632,8 +641,18 @@ export function terminals(poly, kit) {
         });
       }
       const lastSize = shot.sizes.at(-1);
+      if (!lastSize && shot.info?.cols && shot.info?.rows && (term.cols !== shot.info.cols || term.rows !== shot.info.rows)) {
+        view.replaying = true;
+        term.resize(shot.info.cols, shot.info.rows);
+        view.replaying = false;
+      }
+      view.pane.dataset.cols = String(term.cols);
+      view.pane.dataset.rows = String(term.rows);
       view.lastSentSize = lastSize ? { cols: lastSize.cols, rows: lastSize.rows } : null;
       if (!view.parked) fit(view);
+      view.pane.dataset.cols = String(term.cols);
+      view.pane.dataset.rows = String(term.rows);
+      page.emit('terminal-size', { id: view.id, cols: term.cols, rows: term.rows });
       view.base = shot.seq;
       for (const event of view.buffer) after(view, event);
       if (shot.info && !view.parked) infos.set(view.id, shot.info);
@@ -1570,7 +1589,11 @@ export function terminals(poly, kit) {
       let info;
       opening.set(id, (opening.get(id) || 0) + 1);
       try {
-        info = await poly.post(`/api/chats/${enc(id)}/terminals`, { ...size, shell: poly.store.get('terminal-shell', ''), ...(command ? { command } : {}), ...(folder ? { folder } : {}) });
+        const isRemote = poly.state.remoteSession?.remote === true;
+        const body = isRemote
+          ? { ...size, ...(folder ? { folder } : {}) }
+          : { ...size, shell: poly.store.get('terminal-shell', ''), ...(command ? { command } : {}), ...(folder ? { folder } : {}) };
+        info = await poly.post(`/api/chats/${enc(id)}/terminals`, body);
       } finally {
         const left = opening.get(id) - 1;
         if (left > 0) opening.set(id, left); else opening.delete(id);

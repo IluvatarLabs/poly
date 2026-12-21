@@ -2,7 +2,7 @@
 
 Computer & Browser Use in Poly is **strictly opt-in**. Nothing runs in the background, no helper launches, and no computer-use tool is exposed to any agent until you enable it in **Settings › General › Computer & Browser Use**.
 
-Native macOS desktop Computer Use requires the Mac app (`Poly.app`); it is not available in the browser backup (`npm start`) or on remote SSH hosts.
+Native macOS desktop Computer Use requires the Mac app (`Poly.app`); it is not available in the browser backup (`npm start`) or on remote SSH hosts. On Linux, Windows, and connected remote SSH machines, **Settings › General › Computer & Browser Use** offers cross-OS presets including **NOCA CLI** and **NOCA Controllers MCP**.
 
 ## How Poly Native macOS CUA works
 
@@ -52,7 +52,9 @@ In addition to **Poly Native macOS CUA**, **Settings › General › Computer & 
 - **Chrome DevTools (Live Chrome):** per-agent MCP preset connecting to your live authenticated Google Chrome (144+) via `--autoConnect`.
 - **Playwright MCP (Headless):** per-agent MCP preset launching an isolated headless Chrome with its own clean profile per chat (no sign-ins kept).
 - **agent-browser** (`npm install -g agent-browser`) and **Playwright CLI** (`npm install -g @playwright/cli`): CLI browser automation tools that Poly detects and can install in a terminal tab.
-- **Peekaboo MCP:** per-agent MCP preset for Peekaboo desktop capture and background input.
+- **NOCA (VM & Multi-OS CUA):** detects the `noca` CLI, offers a one-click terminal installer on macOS and Linux, and toggles NOCA's native agent skill (`noca agent-skill install|uninstall`) for Claude Code and Codex.
+- **NOCA Controllers MCP:** per-agent stdio MCP bridge (`noca-controllers`) connecting Claude Code, Codex, and Antigravity directly to standalone NOCA HTTPS controllers (Computer `:8000`, Browser `:8001`, Terminal `:8002`) on Linux, Windows, macOS, or remote SSH hosts without Docker. Configure `NOCA_SERVICE_AUTH_TOKEN_FILE` (and optional `NOCA_SERVICE_TLS_CA_FILE`, `NOCA_SERVICE_HOST`, or per-service `NOCA_*_URL` variables) in the agent's environment.
+- **Peekaboo MCP:** per-agent MCP preset for Peekaboo desktop capture and background input (macOS only).
 
 ---
 

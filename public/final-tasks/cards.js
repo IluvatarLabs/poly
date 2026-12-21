@@ -454,18 +454,28 @@ export function cardBuilders(view, { planActions, dismissOffer, markResolved = (
     actions.append(make('span', 'spacer'), ...(note ? [note, noteButton] : []), denyButton, allowButton);
     card.append(actions);
     tabbable(controls);
-    // Remote and mobile approval cards disable affirmative controls for 500 ms on mount to prevent accidental pocket or
-    // layout-shift taps; Deny remains immediately enabled and desktop Mac stays 0 ms instant. Fail closed for non-native
-    // browsers if `remoteSession` has not settled yet.
+    // Remote and iOS approval cards disable affirmative controls for 500 ms on mount to prevent accidental pocket or
+    // layout-shift taps; Deny remains immediately enabled and desktop Mac / local `npm start` stay 0 ms instant at all
+    // widths. Fail closed for non-native browsers if `remoteSession` has not settled yet.
     const isRemote = poly.state.remoteSession ? poly.state.remoteSession.remote === true : !poly.app.native;
-    const tapArm = Boolean(isRemote || window.matchMedia?.('(max-width: 768px)').matches);
+    const tapArm = Boolean(!poly.app.native && (isRemote || poly.app.ios));
     if (tapArm) {
       arming = true;
       for (const control of armedControls) control.disabled = true;
+      const armNote = make('div', 'card-arm-note');
+      const armState = make('span', 'card-arm-state', 'Arming… (0.5 s)');
+      const armInstant = make('span', 'card-arm-instant', 'Deny is instant');
+      armNote.append(armState, armInstant);
+      card.append(armNote);
       setTimeout(() => {
         arming = false;
-        if (!resolved && card.isConnected) {
-          for (const control of armedControls) control.disabled = false;
+        if (card.isConnected) {
+          armNote.dataset.armed = '1';
+          armState.textContent = '✓ Tap-guard armed';
+          armInstant.textContent = 'Deny is instant';
+          if (!resolved) {
+            for (const control of armedControls) control.disabled = false;
+          }
         }
       }, 500);
     }
@@ -509,6 +519,7 @@ export function cardBuilders(view, { planActions, dismissOffer, markResolved = (
     if (questions.length && questions.every(question => question.field)) return formCard(request, questions);
     const card = make('article', 'card question-card');
     card.tabIndex = -1;
+    card.dataset.requestId = request.id;
     const agent = view.agentName(request.agent);
     const heading = make('h3', 'card-title', questions.length === 1 ? `${agent} has a question` : `${agent} has ${questions.length} questions`);
     card.append(head(request, heading));
@@ -755,6 +766,8 @@ export function cardBuilders(view, { planActions, dismissOffer, markResolved = (
   // Code's "MCP Server “<name>” requests your input" over the message; Codex's "Server: <name>" over it).
   function formCard(request, questions) {
     const card = make('form', 'card question-card');
+    card.tabIndex = -1;
+    card.dataset.requestId = request.id;
     const intro = questions[0]?.intro || {};
     card.append(head(request, make('h3', 'card-title', `${intro.server || view.agentName(request.agent)} requests input`)));
     const who = asker(request);

@@ -1253,6 +1253,10 @@ export interface ChatSummary {
    * that did not end with 0, or the offer at a limit; else null. `waiting` counts the held turn as one.
    */
   waitingFor: 'approval' | 'question' | 'setup' | 'limit' | null;
+  /** ID of the oldest pending approval, plan, or question request when waiting on the user; omitted or null when none. */
+  waitingRequestId?: string | null;
+  /** Sanitized project basename (never a full path), for content-free notifications and mobile summaries. */
+  projectName?: string | null;
   /** When the oldest pending approval or question waiting on the user began, UTC ISO 8601; omitted when none has a timestamp. */
   waitingSince?: string;
   /**
@@ -1887,7 +1891,7 @@ export interface SubagentDefaults {
   file: string | null;
 }
 /** Computer & Browser Use prerequisites, TCC permissions, Codex native policy, presets, and live stream types. */
-export type CuaPresetId = 'poly-cua' | 'noca' | 'lightpanda' | 'agent-browser' | 'chrome-devtools' | 'playwright-cli' | 'playwright-mcp' | 'peekaboo';
+export type CuaPresetId = 'poly-cua' | 'noca' | 'noca-controllers' | 'lightpanda' | 'agent-browser' | 'chrome-devtools' | 'playwright-cli' | 'playwright-mcp' | 'peekaboo';
 export interface CuaPermissions {
   accessibility: boolean | null;
   screenRecording: boolean | null;
@@ -1895,6 +1899,7 @@ export interface CuaPermissions {
 export interface CuaPrerequisites {
   chrome: { installed: boolean; version: string | null; autoConnect: boolean };
   noca: boolean;
+  nocaControllers: boolean;
   lightpanda: boolean;
   agentBrowser: boolean;
   playwrightCli: boolean;
@@ -2619,6 +2624,8 @@ export interface RemoteAccessSession {
   remote: boolean;
   deviceId: string | null;
   deviceName: string | null;
+  hostName: string;
+  waitingCount: number;
   pushEnabled: boolean;
   vapidPublicKey: string | null;
   subscribed: boolean;

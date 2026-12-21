@@ -92,6 +92,10 @@ const ALLOWLIST = {
     patterns: ['net.createConnection', 'net-import'],
     reason: 'Local AF_UNIX socket client for the PolyCUA MCP bridge (`cua.sock`)',
   },
+  'src/final-machines/noca-mcp.ts': {
+    patterns: ['https.request', 'net-import'],
+    reason: 'Opt-in stdio MCP bridge (agent child) making authenticated TLS-verified HTTPS requests to user-configured NOCA controllers',
+  },
   'public/core.js': {
     patterns: ['fetch(', 'EventSource'],
     reason: 'Page-to-engine API requests (`/api/...`) and SSE event stream (`/api/events`)',

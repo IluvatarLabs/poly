@@ -40,6 +40,7 @@ export interface RemoteClaimPending {
   pollSecret: string;
   verifyCode: string;
   deviceName: string;
+  hostName: string;
   expiresAt: string;
 }
 
@@ -480,6 +481,7 @@ export function createPolyHttpServer(options: PolyHttpServerOptions): PolyHttpSe
         pollSecret: pending.pollSecret,
         verifyCode: pending.verifyCode,
         deviceName: pending.deviceName,
+        hostName: pending.hostName,
         expiresAt: pending.expiresAt,
       }));
     }

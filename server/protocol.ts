@@ -267,11 +267,24 @@ export async function writeReply(
 
 const PARTIAL_GRACE_MS = 10 * 60_000;
 
+/** Atomically points `<parent>/current` at `<targetName>` so saved MCP paths survive version cleanup. */
+function pointCurrent(parent: string, targetName: string): void {
+  const link = path.join(parent, 'current');
+  const tmp = path.join(parent, `current.partial-${randomUUID().slice(0, 8)}`);
+  try {
+    fs.symlinkSync(targetName, tmp);
+    fs.renameSync(tmp, link);
+  } catch {
+    try { fs.rmSync(tmp, { force: true }); } catch {}
+  }
+}
+
 /**
  * Removes old folders under `~/.poly/engine/`, `~/.poly/node/`, and `~/.poly/deps/` except the ones this engine runs
  * from (`<engine>`, `<node>/bin/node`, and `<deps>/node_modules` when symlinked into `~/.poly/deps/`), once this engine
- * holds the machine's lock. Each runs only where this host lives under that folder (never beside a checkout or on a
- * system Node.js), and spares fresh `.partial*` directories from an in-flight concurrent install.
+ * holds the machine's lock. Also keeps `~/.poly/engine/current` and `~/.poly/node/current` pointing at the active
+ * version so saved CLI MCP entries stay valid across updates. Each runs only where this host lives under that folder
+ * (never beside a checkout or on a system Node.js), and spares fresh `.partial*` directories from an in-flight install.
  */
 export function removeOtherVersions(): void {
   let engine = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -292,8 +305,10 @@ export function removeOtherVersions(): void {
       continue;
     }
     if (path.dirname(own) !== parent) continue;
+    const activeName = path.basename(own);
+    if (folder === 'engine' || folder === 'node') pointCurrent(parent, activeName);
     for (const name of names) {
-      if (name === path.basename(own)) continue;
+      if (name === activeName || ((folder === 'engine' || folder === 'node') && name === 'current')) continue;
       const target = path.join(parent, name);
       if (name.includes('.partial')) {
         if (!name.includes('.partial-rm-')) {

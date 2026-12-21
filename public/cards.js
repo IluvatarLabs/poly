@@ -112,6 +112,7 @@ export function createCards(view) {
   // an older chat has it only in its turn's summary.
   let review = null;
   function hookRequest(chat) {
+    if (poly.state.remoteSession?.remote === true) { review = null; return null; }
     if ((chat?.turn?.agent || chat?.selection?.agent || chat?.last?.agent) !== 'codex') { review = null; return null; }
     const live = chat.turn;
     const failed = poly.state.records?.findLast(row => row.agent === 'codex' && (row.hooks?.some(approvalFailed) || approvalFailed(row.hook)))?.turn;

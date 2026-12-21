@@ -5,6 +5,12 @@ Poly follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.14] - 2026-12-20
+
+- **NOCA Controllers MCP** (`Settings › General › Computer & Browser Use`): connect Claude Code, Codex, and Antigravity directly to standalone NOCA HTTPS controllers (desktop, browser, and terminal) on Linux, Windows, macOS, and remote SSH hosts without Docker.
+- Remote SSH hosts now maintain stable `~/.poly/engine/current` and `~/.poly/node/current` links so saved MCP tool paths keep working across engine and Node updates.
+- Phone-first layout on narrow Remote Access screens: Inbox Home, sticky approval jump pill, and full-screen Diffs, Files, and Terminal sheets.
+
 ## [0.3.13] - 2026-12-20
 
 - Pairing a remote device now asks you to confirm a 6-digit code on this Mac before the device connects.

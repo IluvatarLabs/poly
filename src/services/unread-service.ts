@@ -5,7 +5,7 @@ import path from 'node:path';
 import { PolyError, type ChatSummary, type EngineEvent } from '../contract.ts';
 import { readJson, writeJson } from '../log.ts';
 
-export type SummarySnapshot = Pick<ChatSummary, 'status' | 'waitingFor'>;
+export type SummarySnapshot = Pick<ChatSummary, 'status' | 'waitingFor' | 'waitingRequestId' | 'projectName'>;
 
 interface ClientPresence {
   deviceId?: string;

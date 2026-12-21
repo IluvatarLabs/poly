@@ -11,6 +11,7 @@ import { mount as mountSettings } from './settings.js';
 import { mount as mountNotify } from './notify.js';
 import { mount as mountStatusBar } from './status-bar.js';
 import { mountSection as mountUsage } from './usage.js';
+import { mount as mountMobileShell } from './mobile-shell.js';
 
 const { el, icon } = poly.ui;
 const root = document.documentElement;
@@ -112,7 +113,7 @@ let panelSheet = false;
 const scrim = el('div', { class: 'sidebar-scrim', hidden: true, onclick: () => setDrawer(false) });
 const panelScrim = el('div', { class: 'panel-scrim', hidden: true, onclick: () => { if (shell.panelParts.right.api.isOpen()) shell.panelParts.right.api.toggle(); } });
 frame.append(scrim, panelScrim);
-shell.chatsCovered = () => frame.inert || !scrim.hidden || !panelScrim.hidden;
+shell.chatsCovered = () => frame.inert || !scrim.hidden || !panelScrim.hidden || Boolean(shell.isMobileInboxOpen?.());
 function setDrawer(open) {
   if (drawerOpen === open) return;
   if (open && panelSheet && shell.panelParts.right.api.isOpen()) shell.panelParts.right.api.toggle();
@@ -142,7 +143,7 @@ function fit() {
   const least = shell.tabs.least({ lead: false, unfolded: true });
   const leastGiven = shell.tabs.least({ lead: true, unfolded: true });
   drawer = !poly.app.native && innerWidth < 240 + least;
-  panelSheet = !poly.app.native && innerWidth <= 600;
+  panelSheet = !poly.app.native && (innerWidth <= 600 || frame.classList.contains('phone-ui'));
   frame.classList.toggle('sidebar-drawer', drawer);
   frame.classList.toggle('panel-sheet', panelSheet);
   rightDivider.hidden = panelSheet;
@@ -807,6 +808,7 @@ mountProjects();
 mountPalette();
 mountSettings();
 mountNotify();
+mountMobileShell();
 poly.on('route', () => { shell.panelParts.right.route(); applyChatWidths(); renderHeader(); if (drawer) setDrawer(false); });
 poly.on('chat', renderHeader);
 poly.on('summary', summary => { if (summary.id === poly.state.chatId) renderHeader(); });
@@ -830,7 +832,8 @@ poly.on('cua', event => {
   if (status && typeof status === 'object') followCua(status);
 });
 // A session already running as the page loads is followed as one that starts now.
-shell.ready.then(() => poly.get('/api/cua/status')).then(status => { if (status && typeof status === 'object' && !cuaStatus) followCua(status); }, () => {});
+shell.ready.then(() => (poly.state.remoteSession?.remote === true ? null : poly.get('/api/cua/status')))
+  .then(status => { if (status && typeof status === 'object' && !cuaStatus) followCua(status); }, () => {});
 poly.on('keys', () => { drawTitles(); renderHeader(); });
 drawTitles();
 renderHeader();

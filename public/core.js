@@ -146,9 +146,16 @@ let redirectingToPair = false;
 function redirectToPair() {
   if (redirectingToPair || app.native || location.pathname === '/pair') return;
   redirectingToPair = true;
+  state.remoteRevoked = true;
   if (eventSource) {
     try { eventSource.close(); } catch { /* ignore close errors */ }
     eventSource = null;
+  }
+  setConnected(false);
+  emit('remote-revoked', { status: 401 });
+  if (app.ios && typeof window.polyIOS?.onSessionRevoked === 'function') {
+    Promise.resolve(window.polyIOS.onSessionRevoked()).catch(() => {});
+    return;
   }
   const target = state.chatId ? `/pair?chat=${enc(state.chatId)}` : '/pair';
   location.replace(target);
@@ -1131,6 +1138,7 @@ function makePanel(name, host) {
       tab.badge.dataset.tone = value?.tone || '';
       tab.badge.classList.toggle('panel-tab-dot', Boolean(value) && !text);
       fitTabs();
+      emit('panel-badge', { id, text, tone: value?.tone || '' });
     },
     // Hide or show a tab in place; if the active tab is hidden, advance to the next visible tab.
     setHidden(id, hidden) {
@@ -1244,6 +1252,7 @@ function browserNotify({ title, body, chat }) {
 }
 const app = {
   native: Boolean(handlers?.pickFolder),
+  get ios() { return Boolean(window.polyIOS); },
   async pickFolder() { return (await ask('pickFolder')) || null; },
   // Save As of an untitled document (New File): the Mac's own save panel, in `folder`, offering `name`; the file's whole
   // path, or null where it was cancelled. Only in an app whose build has the panel (`canPickSave`); a browser, or an
@@ -1363,11 +1372,14 @@ document.addEventListener('contextmenu', event => {
 // for the chat on screen, or for the project named. An empty `path` with `finder` is the folder itself.
 // On paired remote devices, external http(s) links open locally in a new browser tab instead of invoking `/api/open` on the Mac.
 function open(target, { url: address = null, path, app: application = null, projectId = null } = {}) {
-  if (target === 'browser' && state.remoteSession?.remote === true) {
+  if (target === 'browser' && (state.remoteSession?.remote === true || app.ios)) {
     let parsed = null;
     try { parsed = new URL(String(address || '')); } catch { /* refused below */ }
     if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
       return Promise.reject(new Error('Only a web address opens in the browser.'));
+    }
+    if (app.ios && typeof window.polyIOS?.openExternal === 'function') {
+      return Promise.resolve(window.polyIOS.openExternal(parsed.href)).then(() => ({}));
     }
     window.open(parsed.href, '_blank', 'noopener,noreferrer');
     return Promise.resolve({});
@@ -2060,6 +2072,15 @@ async function readAgents() {
 // for this: the lists read and the first chat on screen, so the command's chat is not replaced by the first route.
 let markReady;
 const ready = new Promise(resolve => { markReady = resolve; });
+function bindIosOpenChat() {
+  if (!window.polyIOS || typeof window.polyIOS !== 'object') return;
+  window.polyIOS.onOpenChat = (chatId, requestId = null) => {
+    if (typeof chatId !== 'string' || !chatId) return Promise.resolve();
+    const req = typeof requestId === 'string' && requestId ? requestId : null;
+    return ready.then(() => openDeepLinkChat(chatId, { reveal: true, focus: !req, requestId: req })).catch(fail);
+  };
+}
+bindIosOpenChat();
 let firstRead = true;
 async function readAll() {
   // The other machines and engine unread state are read beside the lists without holding the window back.
@@ -2144,8 +2165,36 @@ function findSideChat(id) {
   }
   return null;
 }
-async function openDeepLinkChat(chatId, { reveal = true, focus = false } = {}) {
+let focusCardTicket = 0;
+function focusRequestCard(requestId) {
+  if (typeof requestId !== 'string' || !requestId) return;
+  const ticket = ++focusCardTicket;
+  const selector = `[data-request-id="${CSS.escape(requestId)}"]`;
+  const tryFocus = () => {
+    if (ticket !== focusCardTicket) return true;
+    const target = document.querySelector(`#conversation ${selector}`) || document.querySelector(selector);
+    if (!target) return false;
+    target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    if (typeof target.focus === 'function') target.focus({ preventScroll: true });
+    return true;
+  };
+  if (tryFocus()) return;
+  const host = document.getElementById('conversation') || document.body;
+  const observer = new MutationObserver(() => {
+    if (tryFocus()) {
+      observer.disconnect();
+      clearTimeout(timer);
+    }
+  });
+  observer.observe(host, { childList: true, subtree: true });
+  const timer = setTimeout(() => {
+    observer.disconnect();
+    tryFocus();
+  }, 3500);
+}
+async function openDeepLinkChat(chatId, { reveal = true, focus = false, requestId = null } = {}) {
   if (!chatId) return undefined;
+  emit('deep-link', { chatId, requestId });
   let summary = chatSummary(chatId);
   let side = summary ? null : findSideChat(chatId);
   if (!summary && !side) {
@@ -2155,7 +2204,7 @@ async function openDeepLinkChat(chatId, { reveal = true, focus = false } = {}) {
   }
   // A notification names a conversation, even when its saved workspace left a file or terminal in front.
   const owner = side?.sideParent || chatId;
-  await openChat(owner, { reveal, focus: side ? false : focus });
+  await openChat(owner, { reveal, focus: side || requestId ? false : focus });
   if (state.chatId !== owner) return;
   shell.closeOverlays();
   if (side?.sideParent) {
@@ -2163,21 +2212,27 @@ async function openDeepLinkChat(chatId, { reveal = true, focus = false } = {}) {
   } else {
     bringFront(ownChatTab());
   }
+  if (requestId) focusRequestCard(requestId);
 }
 // At startup restore the last open chat or project, otherwise the first project; its box takes the keys, as a launched
 // Codex, Claude or T3 Code window's does, so the first letters typed are not lost (unless the person is already in a field).
 async function firstRoute() {
   const last = store.get('route', null) || {};
-  const focus = !document.activeElement || document.activeElement === document.body;
+  const isPhoneLayout = !app.native && (app.ios || (state.remoteSession?.remote === true && window.matchMedia?.('(max-width: 768px)').matches));
+  const focus = !isPhoneLayout && (!document.activeElement || document.activeElement === document.body);
   const params = new URLSearchParams(location.search);
   const requestedChat = params.get('chat');
-  if (requestedChat) {
+  const focusApproval = params.get('focusApproval');
+  if (requestedChat || focusApproval) {
     params.delete('chat');
+    params.delete('focusApproval');
     const nextSearch = params.toString();
     try {
       history.replaceState(null, document.title, `${location.pathname}${nextSearch ? `?${nextSearch}` : ''}${location.hash}`);
     } catch { /* ignore history restrictions */ }
-    return openDeepLinkChat(requestedChat, { reveal: true, focus });
+    if (requestedChat) {
+      return openDeepLinkChat(requestedChat, { reveal: true, focus: !focusApproval && focus, requestId: focusApproval || null });
+    }
   }
   if (last.chatId && chatSummary(last.chatId)) return openChat(last.chatId, { reveal: false, focus });
   if (last.projectId && projectById(last.projectId)) return openProject(last.projectId, { reveal: false, focus });
@@ -2252,6 +2307,7 @@ export function readRemoteSession() {
   return checkingSession ??= get('/api/remote-access/session').then(answer => {
     if (typeof answer?.remote !== 'boolean') throw new Error('Unable to identify this device.');
     state.remoteSession = answer;
+    emit('remote-session', answer);
     return answer;
   }).finally(() => { checkingSession = null; });
 }
@@ -2410,13 +2466,17 @@ function start() {
       }, 15_000);
     }
 
+    // Wire native iOS shell deep-link bridge (`window.polyIOS.onOpenChat(chatId, requestId)`).
+    bindIosOpenChat();
+
     // Register service worker for Web Push notifications and deep-link clicks.
     if (window.isSecureContext && 'serviceWorker' in navigator) {
       navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {});
       navigator.serviceWorker.addEventListener('message', event => {
         const msg = event.data;
         if (msg?.type === 'poly:open-chat' && typeof msg.chatId === 'string' && msg.chatId) {
-          ready.then(() => openDeepLinkChat(msg.chatId, { reveal: true, focus: false })).catch(fail);
+          const req = typeof msg.requestId === 'string' && msg.requestId ? msg.requestId : null;
+          ready.then(() => openDeepLinkChat(msg.chatId, { reveal: true, focus: !req, requestId: req })).catch(fail);
         }
       });
     }
@@ -2429,7 +2489,7 @@ function start() {
     // Track mobile virtual keyboard height via `visualViewport` for composer inset.
     if (window.visualViewport) {
       const syncKeyboard = () => {
-        const narrow = window.matchMedia('(max-width: 600px)').matches;
+        const narrow = app.ios || window.matchMedia('(max-width: 768px)').matches;
         if (!narrow) {
           document.documentElement.style.setProperty('--vv-keyboard', '0px');
           return;
@@ -5535,7 +5595,7 @@ export const shell = {
   // The chat menu's first items for a chat, `items(chatId)`, given by shell.js, read by `projects.js` `chatMenu`.
   columns: {},
   emit, dialog, askToSave, fail, ordered, applySummary, readProjects, readSettings, readAgents, keyLabel, parseKey, matchesKey, zoomStep, isMac, rightClickSelection, addUnloadVeto,
-  focusBefore, returnFocus,
+  focusBefore, returnFocus, reconnect, focusRequestCard,
   chatSummary, projectById, ready, moveChatFolder,
   panel(name, host) { panelParts[name] = makePanel(name, host); return panelParts[name]; },
   panelParts,

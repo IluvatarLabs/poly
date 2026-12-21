@@ -394,7 +394,16 @@ export function createIntake(view, { items, setItems, strip, form, dropHint, ins
   async function pickFiles() {
     if (off()) return;
     let paths = [];
-    try { paths = (await poly.app.pickFiles()) || []; } catch (error) { view.fail(error); return; }
+    try {
+      if (poly.app.ios && typeof window.polyIOS?.stageFiles === 'function') {
+        const staged = await window.polyIOS.stageFiles();
+        paths = Array.isArray(staged)
+          ? staged.map(item => (typeof item === 'string' ? item : item?.path)).filter(p => typeof p === 'string' && p)
+          : [];
+      } else {
+        paths = (await poly.app.pickFiles()) || [];
+      }
+    } catch (error) { view.fail(error); return; }
     if (paths.length) takePaths(paths, []);
   }
   function boxPaste(event) {
@@ -820,7 +829,11 @@ export function createComposer(view) {
   // Browser file input accepts any file, matching the native Mac file picker (`takeFiles`).
   const files = make('input');
   Object.assign(files, { type: 'file', multiple: true, hidden: true });
-  const attach = button('icon-btn', '', () => (poly.app.native ? pickFiles() : files.click()));
+  const attach = button('icon-btn', '', () => (
+    poly.app.native || (poly.app.ios && typeof window.polyIOS?.stageFiles === 'function')
+      ? pickFiles()
+      : files.click()
+  ));
   attach.append(svg('plus'));
   attach.title = 'Attach files and folders';
   attach.setAttribute('aria-label', 'Attach files and folders');
@@ -1078,6 +1091,7 @@ export function createComposer(view) {
   // The maker just added from this row, for its chat: the one-click offer to go on with it.
   let added = null;
   function readEarning() {
+    if (poly.state.remoteSession?.remote === true) { earning = null; return; }
     const connection = view.connection() || '';
     const there = connection ? `?connection=${enc(connection)}` : '';
     readingEarning ||= (async () => {
@@ -1106,6 +1120,7 @@ export function createComposer(view) {
     return bare(provider.id).startsWith(bare(maker.id)) || bare(provider.name).startsWith(bare(maker.name));
   };
   function referral(agent, busy, via = undefined) {
+    if (poly.state.remoteSession?.remote === true) return null;
     const chatId = view.chat()?.id;
     const connection = view.connection() || null;
     if (agent === 'codex') {
@@ -1288,20 +1303,21 @@ export function createComposer(view) {
         const maker = !picker.gone(item.id, id) ? picker.makerName(item.id, id) : null;
         return { label: item.name, detail: [bare, maker || 'your account'].filter(Boolean).join(' · '), mark: view.mark(item.id), run };
       };
+      const isRemoteClient = poly.state.remoteSession?.remote === true;
       const items = [
         ...(siblings.length ? [{ heading: `On ${name}` }, ...siblings.map(sibling)] : []),
         ...(others.length ? [{ heading: 'Other agents' }, ...others.sort((a, b) => rank(a) - rank(b)).map(other)] : []),
         '-',
         { label: 'Choose a model…', run: () => picker.openFor(choose, { title: 'Continue with…', first: room, onChoose: () => send({ continuing: true }) }) },
-        '-',
+        ...((later && !waitsAsPrimary) || !isRemoteClient ? ['-'] : []),
         ...(later && !waitsAsPrimary ? [{ label: siblings.length ? 'Continue here when it resets' : 'Continue when it resets', detail: time, run: () => continueAtReset(true) }] : []),
         // A setting, its checkbox empty while off (figures 5 and 6). Turned on with the next agent offered, it goes on with
-        // it now, as the switch would have (`src/engine.ts` `atLimit`).
-        { label: 'Always switch automatically', checked: atLimit === 'switch', box: true, run: async () => {
+        // it now, as the switch would have (`src/engine.ts` `atLimit`). Hidden on paired remote devices (`POST /api/settings` is Mac-only).
+        ...(!isRemoteClient ? [{ label: 'Always switch automatically', checked: atLimit === 'switch', box: true, run: async () => {
           const on = atLimit !== 'switch';
           if (await saveAtLimit(on ? 'switch' : 'ask') && on && offer && !siblings.length) send({ continuing: true, offer });
-        } },
-        ...(ref && !ref.button ? ['-', { label: ref.label, run: ref.run }] : []),
+        } }] : []),
+        ...(!isRemoteClient && ref && !ref.button ? ['-', { label: ref.label, run: ref.run }] : []),
       ];
       // As wide as its words (figures 5 and 6): "Set up Z.AI Coding Plan for Claude Code…" whole, never cut.
       poly.ui.menu(choose, items, { whole: true });
@@ -1476,28 +1492,31 @@ export function createComposer(view) {
           ...(where.answer?.available ? [{ label: '+ New worktree…', checked: where.mode === 'worktree', run: () => chooseStart('worktree') }] : []),
         );
       }
-      items.push({
-        label: 'Choose folder…',
-        run: async () => {
-          try {
-            const { chooseChatFolder } = await import('./projects.js');
-            const chosen = await chooseChatFolder(null, project.path, project.connection || null);
-            if (!chosen) return;
-            const chatId = await poly.ensureChat();
-            if (!chatId) return;
-            await switchChatToFolder(chatId, project, chosen, baseName(chosen));
-            await poly.openChat(chatId);
-          } catch (error) { view.fail(error); }
-        },
-      });
+      if (poly.state.remoteSession?.remote !== true) {
+        items.push({
+          label: 'Choose folder…',
+          run: async () => {
+            try {
+              const { chooseChatFolder } = await import('./projects.js');
+              const chosen = await chooseChatFolder(null, project.path, project.connection || null);
+              if (!chosen) return;
+              const chatId = await poly.ensureChat();
+              if (!chatId) return;
+              await switchChatToFolder(chatId, project, chosen, baseName(chosen));
+              await poly.openChat(chatId);
+            } catch (error) { view.fail(error); }
+          },
+        });
+      }
       poly.ui.menu(whereChip, items);
       return;
     }
+    const isRemoteClient = poly.state.remoteSession?.remote === true;
     const summary = where.summary;
     const chatId = summary.id;
     const currentFolder = barePath(summary.checkout?.folder || '');
     const isManagedWorktree = summary.checkout?.kind === 'worktree';
-    if (trees?.length) {
+    if (trees?.length && !isRemoteClient) {
       items.push({ heading: 'Worktrees' });
       for (const tree of trees) {
         const isPrimary = Boolean(tree.primary);
@@ -1529,17 +1548,19 @@ export function createComposer(view) {
         { label: 'Worktree', checked: where.mode === 'worktree', run: () => { if (where.mode !== 'worktree') toWorktree(); } },
       );
     }
-    items.push({
-      label: 'Choose folder…',
-      run: async () => {
-        try {
-          const { chooseChatFolder } = await import('./projects.js');
-          const chosen = await chooseChatFolder(chatId, currentFolder, project.connection || null);
-          if (!chosen || barePath(chosen) === currentFolder) return;
-          await switchChatToFolder(chatId, project, chosen, baseName(chosen));
-        } catch (error) { view.fail(error); }
-      },
-    });
+    if (!isRemoteClient) {
+      items.push({
+        label: 'Choose folder…',
+        run: async () => {
+          try {
+            const { chooseChatFolder } = await import('./projects.js');
+            const chosen = await chooseChatFolder(chatId, currentFolder, project.connection || null);
+            if (!chosen || barePath(chosen) === currentFolder) return;
+            await switchChatToFolder(chatId, project, chosen, baseName(chosen));
+          } catch (error) { view.fail(error); }
+        },
+      });
+    }
     poly.ui.menu(whereChip, items);
   }
   poly.commands.register('chat.switchWorktree', {
@@ -1919,7 +1940,7 @@ export function createComposer(view) {
   }
   function drawTrust() {
     const chatId = poly.state.chatId;
-    const wanted = Boolean(chatId && view.chat()) && sel.agent === 'codex' && !off() && !missing();
+    const wanted = poly.state.remoteSession?.remote !== true && Boolean(chatId && view.chat()) && sel.agent === 'codex' && !off() && !missing();
     const place = wanted ? JSON.stringify([poly.state.project?.connection || null, view.chat().cwd]) : '';
     let entry = wanted ? trusts.get(place) : null;
     if (wanted && (!entry || (entry.level === 'unknown' && entry.chat !== chatId))) entry = askTrust(place, chatId);
@@ -2211,7 +2232,7 @@ export function createComposer(view) {
     // Local `/remote-control` (`/rc`) toggle for Claude Code (`POST …/remote-control`). Only shown as a fallback when
     // the CLI's own command list does not already define a command or skill with that name, so user-defined commands are
     // never shadowed.
-    if ((sel.agent === 'claude' || remoteActive()) && !cliOffers('remote-control')) {
+    if (poly.state.remoteSession?.remote !== true && (sel.agent === 'claude' || remoteActive()) && !cliOffers('remote-control')) {
       const on = remoteActive();
       list.push({ name: 'remote-control', description: on ? 'Stop using this session from other devices' : 'Use this session from your phone or a browser too',
         hint: '', aliases: cliOffers('rc') ? [] : ['rc'], app: true, run: () => setRemote(!on), ...(!made || stuck ? { disabled: true } : {}) });
@@ -2233,7 +2254,7 @@ export function createComposer(view) {
       } catch (error) { view.fail(error); }
     }, stuck || running());
     // Codex's `/memories`, its picker drawn here (`showMemories`); not while a turn runs, as Codex's screen refuses it then.
-    if (sel.agent === 'codex') add('memories', 'Configure memory use and generation', () => showMemories(), stuck || running());
+    if (poly.state.remoteSession?.remote !== true && sel.agent === 'codex') add('memories', 'Configure memory use and generation', () => showMemories(), stuck || running());
     // Offered for ACP chats too: Fork chat's dialog lets the user pick the target agent, copying history and preparing a
     // switch brief when forking across agents (`src/engine.ts` `forkChat`).
     add('fork', 'Fork this conversation', () => poly.commands.run('chat.fork'), !made || stuck);
@@ -3453,7 +3474,8 @@ export function createComposer(view) {
   // feedback and allows disconnecting before the CLI answers.
   function drawRemote() {
     const remote = remoteOf();
-    remoteChip.hidden = !remoteActive();
+    const isRemoteClient = poly.state.remoteSession?.remote === true;
+    remoteChip.hidden = !remoteActive() || (isRemoteClient && !remote?.url);
     if (remoteChip.hidden) return;
     const state = remote.state && !/^(connected|ready|active)$/i.test(remote.state) ? String(remote.state) : '';
     const words = state ? `Remote Control · ${state.charAt(0).toUpperCase()}${state.slice(1)}` : 'Remote Control';
@@ -3463,10 +3485,10 @@ export function createComposer(view) {
   }
   function openRemote() {
     const remote = remoteOf();
+    const isRemoteClient = poly.state.remoteSession?.remote === true;
     poly.ui.menu(remoteChip, [
       { label: 'Open in browser', disabled: !remote?.url, run: () => Promise.resolve(poly.open('browser', { url: remote.url })).catch(view.fail) },
-      '-',
-      { label: 'Disconnect', run: () => setRemote(false) },
+      ...(!isRemoteClient ? ['-', { label: 'Disconnect', run: () => setRemote(false) }] : []),
     ]);
   }
   // Failures during connection are already surfaced as a chat notice from the engine, so avoid duplicating them with a

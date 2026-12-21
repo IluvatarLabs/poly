@@ -1,32 +1,70 @@
 // Poly service worker: handles content-free Web Push notifications and deep-linking into chats.
 // Deliberately installs no network interceptor so assets always load straight from the Mac engine.
 
-const PUSH_COPY = {
-  approval: {
-    title: 'Poly · Approval needed',
-    body: 'An agent is waiting for your approval.',
-  },
-  question: {
-    title: 'Poly · Question waiting',
-    body: 'An agent asked a question.',
-  },
-  limit: {
-    title: 'Poly · Usage limit',
-    body: 'An agent reached a usage limit.',
-  },
-  setup: {
-    title: 'Poly · Setup waiting',
-    body: 'A worktree setup needs attention.',
-  },
-  done: {
-    title: 'Poly · Turn finished',
-    body: 'Your agent finished responding.',
-  },
-  test: {
-    title: 'Poly',
-    body: 'Phone notifications are working.',
-  },
+const AGENT_NAMES = {
+  claude: 'Claude Code',
+  codex: 'Codex',
+  antigravity: 'Antigravity',
+  opencode: 'OpenCode',
+  kilo: 'Kilo',
+  cursor: 'Cursor',
+  kiro: 'Kiro',
+  'pi-acp': 'Pi',
 };
+
+function formatAgent(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const clean = raw.trim();
+  const key = clean.toLowerCase();
+  return AGENT_NAMES[key] || (clean.length > 24 ? clean.slice(0, 24) : clean);
+}
+
+function formatProject(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const clean = raw.replace(/[\\/]+/g, '').trim();
+  return clean ? clean.slice(0, 32) : null;
+}
+
+function copyFor(kind, agent, project) {
+  const who = agent || 'An agent';
+  switch (kind) {
+    case 'approval':
+      return {
+        title: project ? `Approval · ${project}` : 'Poly · Approval needed',
+        body: `${who} is waiting for your approval.`,
+      };
+    case 'question':
+      return {
+        title: project ? `Question · ${project}` : 'Poly · Question waiting',
+        body: `${who} asked a question.`,
+      };
+    case 'limit':
+      return {
+        title: project ? `Usage limit · ${project}` : 'Poly · Usage limit',
+        body: `${who} reached a usage limit.`,
+      };
+    case 'setup':
+      return {
+        title: project ? `Setup · ${project}` : 'Poly · Setup waiting',
+        body: 'Worktree setup needs attention.',
+      };
+    case 'done':
+      return {
+        title: project ? `Turn finished · ${project}` : 'Poly · Turn finished',
+        body: `${agent || 'Your agent'} finished responding.`,
+      };
+    case 'test':
+      return {
+        title: 'Poly',
+        body: 'Phone notifications are working.',
+      };
+    default:
+      return {
+        title: project ? `Poly · ${project}` : 'Poly',
+        body: `${who} needs your attention.`,
+      };
+  }
+}
 
 self.addEventListener('install', () => {
   self.skipWaiting();
@@ -48,28 +86,37 @@ self.addEventListener('push', event => {
   }
   const kind = typeof payload.kind === 'string' ? payload.kind : '';
   const chat = typeof payload.chat === 'string' && payload.chat ? payload.chat : null;
-  const copy = PUSH_COPY[kind] || {
-    title: 'Poly',
-    body: 'An agent needs your attention.',
-  };
+  const req = typeof payload.req === 'string' && payload.req ? payload.req : null;
+  const id = typeof payload.id === 'string' && payload.id ? payload.id : null;
+  const agent = formatAgent(payload.agent);
+  const project = formatProject(payload.project);
+  const copy = copyFor(kind, agent, project);
+  const tag = req ? `poly:${chat || 'req'}:${req}` : chat ? `poly:${chat}` : 'poly:test';
+
   event.waitUntil(
     self.registration.showNotification(copy.title, {
       body: copy.body,
       icon: '/icon-192.png',
       badge: '/icon-180.png',
-      tag: chat ? `poly:${chat}` : 'poly:test',
+      tag,
       renotify: true,
-      data: { chat },
+      data: { chat, req, id },
     }),
   );
 });
 
 self.addEventListener('notificationclick', event => {
   event.notification.close();
-  const chat = typeof event.notification?.data?.chat === 'string' && event.notification.data.chat
-    ? event.notification.data.chat
-    : null;
-  const targetUrl = chat ? `/?chat=${encodeURIComponent(chat)}` : '/';
+  const data = event.notification?.data || {};
+  const chat = typeof data.chat === 'string' && data.chat ? data.chat : null;
+  const req = typeof data.req === 'string' && data.req ? data.req : null;
+  let targetUrl = '/';
+  if (chat) {
+    const params = new URLSearchParams();
+    params.set('chat', chat);
+    if (req) params.set('focusApproval', req);
+    targetUrl = `/?${params.toString()}`;
+  }
 
   event.waitUntil((async () => {
     const windowClients = await self.clients.matchAll({
@@ -97,7 +144,13 @@ self.addEventListener('notificationclick', event => {
 
     if (chosen) {
       if (typeof chosen.focus === 'function') await chosen.focus();
-      if (chat) chosen.postMessage({ type: 'poly:open-chat', chatId: chat });
+      if (chat) {
+        chosen.postMessage({
+          type: 'poly:open-chat',
+          chatId: chat,
+          ...(req ? { requestId: req } : {}),
+        });
+      }
       return;
     }
     if (typeof self.clients.openWindow === 'function') {

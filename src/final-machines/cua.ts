@@ -28,6 +28,7 @@ import { harnessAcp } from '../providers.ts';
 import type { AcpMcpServer } from '../worker-types.ts';
 import { acpMcpAgents, setAcpMcp } from './acp-mcp.ts';
 import { callCuaSocket, CUA_HELPER_APP, CuaSocketError, cuaSocketPaths } from './cua-mcp.ts';
+import { NOCA_CONTROLLER_ENV } from './noca-mcp.ts';
 import type { CodexRunner, IntegrationInput, IntegrationPrograms } from './integrations.ts';
 import {
   antigravityMcp,
@@ -61,15 +62,37 @@ function mcpScript(name: string): string {
 }
 const CUA_MCP_SCRIPT = mcpScript('cua-mcp.ts');
 const CHATS_MCP_SCRIPT = mcpScript('chats-mcp.ts');
+const NOCA_MCP_SCRIPT = mcpScript('noca-mcp.ts');
 /**
- * The Node a CLI starts Poly's own MCP servers with (`poly-cua`, `poly-chats`) where PolyCUA's binary is not there to
- * serve them (`POLY_CUA_BINARY`): `node` on the CLI's PATH; or, where the engine runs from inside the Mac app's release
- * build (`Contents/Resources/engine`, `macos/Poly/Launch.swift` `bundled`), the app's own Node that runs this engine,
- * since a Mac with only Poly has no other.
+ * The Node a CLI starts Poly's own MCP servers with (`poly-cua`, `poly-chats`, `noca-controllers`) where PolyCUA's
+ * binary is not there to serve them (`POLY_CUA_BINARY`): `node` on the CLI's PATH; or, where the engine runs from
+ * inside the Mac app's release build (`Contents/Resources/engine`, `macos/Poly/Launch.swift` `bundled`) or a remote
+ * SSH host's own engine (`~/.poly/engine/<version>`, `src/remote.ts`), Poly's own Node that runs this engine, since
+ * that host may lack Node >= 22.6 on PATH.
  */
-const MCP_NODE = /\.app\/Contents\/Resources\/engine$/.test(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..'))
-  ? process.execPath
-  : 'node';
+const ENGINE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+const IS_BUNDLED_OR_REMOTE_ENGINE =
+  /(?:[/\\][^/\\]+\.app[/\\]Contents[/\\]Resources[/\\]engine|[/\\]\.poly[/\\]engine[/\\][^/\\]+)$/.test(ENGINE_ROOT);
+/**
+ * When running from a remote host's `~/.poly/node/<ver>/bin/node`, prefer `~/.poly/node/current/bin/node` (maintained
+ * by `removeOtherVersions()` in `server/protocol.ts`) so saved CLI MCP entries survive Node updates.
+ */
+function mcpNode(): string {
+  if (!IS_BUNDLED_OR_REMOTE_ENGINE) return 'node';
+  const exec = process.execPath;
+  const binDir = path.dirname(exec);
+  const nodeVerDir = path.dirname(binDir);
+  const currentLink = path.join(path.dirname(nodeVerDir), 'current');
+  try {
+    if (fs.realpathSync(currentLink) === fs.realpathSync(nodeVerDir)) {
+      return path.join(currentLink, path.basename(binDir), path.basename(exec));
+    }
+  } catch {
+    /* Fall back to execPath when no `current` symlink exists yet. */
+  }
+  return exec;
+}
+const MCP_NODE = mcpNode();
 const object = (value: unknown): Record<string, unknown> =>
   value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 const safeDir = (cwd: string): string => {
@@ -396,7 +419,7 @@ export function cuaServer(): AcpMcpServer {
 }
 
 interface McpPresetSpec {
-  id: 'poly-cua' | 'lightpanda' | 'chrome-devtools' | 'playwright-mcp' | 'peekaboo';
+  id: 'poly-cua' | 'noca-controllers' | 'lightpanda' | 'chrome-devtools' | 'playwright-mcp' | 'peekaboo';
   name: string;
   target: 'browser' | 'desktop';
   description: string;
@@ -415,6 +438,15 @@ const MCP_PRESETS: Record<McpPresetSpec['id'], McpPresetSpec> = {
     tokenNote: 'Background input · zero TCP ports · stdio MCP',
     serverName: 'poly-cua',
     mcpConfig: POLY_CUA_MCP,
+  },
+  'noca-controllers': {
+    id: 'noca-controllers',
+    name: 'NOCA Controllers MCP',
+    target: 'desktop',
+    description: 'Cross-OS desktop, browser, and terminal CUA over standalone NOCA HTTPS controllers (ports 8000–8002, no Docker required).',
+    tokenNote: 'stdio MCP · Linux/Windows/macOS & remote targets · requires NOCA_SERVICE_AUTH_TOKEN_FILE',
+    serverName: 'noca-controllers',
+    mcpConfig: { command: MCP_NODE, args: [NOCA_MCP_SCRIPT], env_vars: [...NOCA_CONTROLLER_ENV] },
   },
   lightpanda: {
     id: 'lightpanda',
@@ -524,11 +556,29 @@ async function detectChrome(): Promise<CuaPrerequisites['chrome']> {
   return { installed: true, version, autoConnect: Number.isFinite(major) && major >= 144 };
 }
 
+/** Pure local check (no network probe) for whether standalone NOCA controller credentials or binaries are present. */
+function detectNocaControllers(): boolean {
+  const tokenFile = process.env.NOCA_SERVICE_AUTH_TOKEN_FILE?.trim();
+  if (tokenFile) {
+    try {
+      if (fs.statSync(tokenFile).isFile()) return true;
+    } catch {
+      /* Missing or unreadable token file. */
+    }
+  }
+  return Boolean(
+    resolveBinary('computer_controller')
+    || resolveBinary('browser_controller')
+    || resolveBinary('terminal_controller'),
+  );
+}
+
 async function detectPrerequisites(): Promise<CuaPrerequisites> {
   const chrome = await detectChrome();
   return {
     chrome,
     noca: Boolean(resolveBinary('noca')),
+    nocaControllers: detectNocaControllers(),
     lightpanda: Boolean(resolveBinary('lightpanda')),
     agentBrowser: Boolean(resolveBinary('agent-browser')),
     playwrightCli: Boolean(resolveBinary('playwright-cli')),
@@ -659,6 +709,7 @@ async function listCua(
     codex: programs.codex ? nocaSkillInstalled('codex') : null,
     antigravity: null,
   };
+  const nocaControllersAgents = mcpAgents(MCP_PRESETS['noca-controllers'].serverName);
   const lightpandaAgents = mcpAgents(MCP_PRESETS.lightpanda.serverName);
   const chromeAgents = mcpAgents(MCP_PRESETS['chrome-devtools'].serverName);
   const playwrightAgents = mcpAgents(MCP_PRESETS['playwright-mcp'].serverName);
@@ -713,6 +764,20 @@ async function listCua(
       installCommand: process.platform === 'win32' ? null : NOCA_INSTALL_COMMAND,
       serverName: null,
       agents: nocaAgents,
+    },
+    {
+      id: 'noca-controllers',
+      name: MCP_PRESETS['noca-controllers'].name,
+      target: MCP_PRESETS['noca-controllers'].target,
+      kind: 'mcp',
+      description: MCP_PRESETS['noca-controllers'].description,
+      tokenNote: MCP_PRESETS['noca-controllers'].tokenNote,
+      recommended: process.platform === 'linux' || process.platform === 'win32',
+      ready: fs.existsSync(NOCA_MCP_SCRIPT),
+      installed: Object.values(nocaControllersAgents).some(value => value === true),
+      installCommand: null,
+      serverName: MCP_PRESETS['noca-controllers'].serverName,
+      agents: nocaControllersAgents,
     },
     {
       id: 'lightpanda',
@@ -984,7 +1049,7 @@ export async function cuaAction(
       return listCua(safeCwd, programs, withCodex);
     }
     if (!Object.hasOwn(MCP_PRESETS, presetId)) {
-      throw new PolyError('invalid', 'Choose poly-cua, noca, lightpanda, chrome-devtools, playwright-mcp, or peekaboo.');
+      throw new PolyError('invalid', 'Choose poly-cua, noca, noca-controllers, lightpanda, chrome-devtools, playwright-mcp, or peekaboo.');
     }
     if (typeof input.enabled !== 'boolean') throw new PolyError('invalid', 'Choose Enable or Disable.');
     const target = (input.agent as string | undefined) ?? 'all';
@@ -996,6 +1061,14 @@ export async function cuaAction(
       return listCua(safeCwd, programs, withCodex);
     }
     let spec: Pick<McpPresetSpec, 'serverName' | 'mcpConfig'> = MCP_PRESETS[presetId as McpPresetSpec['id']];
+    if (presetId === 'noca-controllers') {
+      // Resolve `current` symlinks dynamically so remote SSH hosts pick up `~/.poly/{engine,node}/current`
+      // created by `removeOtherVersions()` after module load.
+      spec = {
+        serverName: 'noca-controllers',
+        mcpConfig: { command: mcpNode(), args: [mcpScript('noca-mcp.ts')], env_vars: [...NOCA_CONTROLLER_ENV] },
+      };
+    }
     if (presetId === 'lightpanda' && input.enabled) {
       const bin = resolveBinary('lightpanda');
       if (!bin) {

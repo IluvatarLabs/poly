@@ -119,6 +119,10 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
   }
 
   async function inspectLocalPush() {
+    if (poly.app.ios) {
+      localSubscribed = null;
+      return;
+    }
     if (!window.isSecureContext || !('serviceWorker' in navigator) || !('PushManager' in window)) {
       localSubscribed = false;
       return;
@@ -371,6 +375,39 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
     rowOf(rowId)?.showError('');
     node.disabled = true;
     try {
+      if (poly.app.ios && typeof window.polyIOS?.registerPush === 'function') {
+        if (checked) {
+          let publicKey = session?.vapidPublicKey || null;
+          if (!publicKey) {
+            const keyRes = await poly.get('/api/push/vapid-key');
+            if (!keyRes?.enabled || !keyRes?.publicKey) throw new Error('Phone push notifications are off on your Mac.');
+            publicKey = keyRes.publicKey;
+          }
+          const sub = await window.polyIOS.registerPush(publicKey);
+          if (!sub?.endpoint || !sub?.keys?.p256dh || !sub?.keys?.auth) {
+            throw new Error('iOS returned an incomplete push subscription.');
+          }
+          const saved = await poly.post('/api/push/subscribe', {
+            endpoint: sub.endpoint,
+            keys: { p256dh: sub.keys.p256dh, auth: sub.keys.auth },
+          });
+          localSubscribed = true;
+          session = { ...session, subscribed: Boolean(saved?.subscribed ?? true) };
+          poly.state.remoteSession = session;
+          tell('Phone notifications enabled');
+        } else {
+          await poly.post('/api/push/unsubscribe', {});
+          if (typeof window.polyIOS?.unregisterPush === 'function') {
+            await Promise.resolve(window.polyIOS.unregisterPush()).catch(() => {});
+          }
+          localSubscribed = false;
+          session = { ...session, subscribed: false };
+          poly.state.remoteSession = session;
+          tell('Phone notifications disabled');
+        }
+        redraw();
+        return;
+      }
       if (checked) {
         const permission = await Notification.requestPermission();
         if (permission !== 'granted') {
@@ -444,6 +481,10 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
     rowOf('remote-device-identity')?.showError('');
     try {
       await poly.post('/api/remote-access/sign-out', {});
+      if (poly.app.ios && typeof window.polyIOS?.onSessionRevoked === 'function') {
+        Promise.resolve(window.polyIOS.onSessionRevoked()).catch(() => {});
+        return;
+      }
       location.replace('/pair');
     } catch (error) {
       rowOf('remote-device-identity')?.showError(error?.message || String(error));
@@ -451,10 +492,15 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
   }
 
   function remoteDeviceSections() {
-    const iosNonStandalone = isIosBrowser() && !isStandaloneMode();
-    const pushSupported = Boolean(window.isSecureContext && 'Notification' in window && 'serviceWorker' in navigator && 'PushManager' in window);
-    const permission = 'Notification' in window ? Notification.permission : 'unsupported';
-    const subscribed = localSubscribed !== null ? Boolean(localSubscribed && session.subscribed) : Boolean(session.subscribed);
+    const iosNative = poly.app.ios;
+    const iosNonStandalone = !iosNative && isIosBrowser() && !isStandaloneMode();
+    const pushSupported = iosNative
+      ? typeof window.polyIOS?.registerPush === 'function'
+      : Boolean(window.isSecureContext && 'Notification' in window && 'serviceWorker' in navigator && 'PushManager' in window);
+    const permission = !iosNative && 'Notification' in window ? Notification.permission : 'granted';
+    const subscribed = iosNative
+      ? Boolean(session.subscribed)
+      : (localSubscribed !== null ? Boolean(localSubscribed && session.subscribed) : Boolean(session.subscribed));
 
     let pushHint = '';
     let canTogglePush = false;
@@ -463,13 +509,15 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
     } else if (iosNonStandalone) {
       pushHint = 'Add Poly to your Home Screen from Safari’s Share menu to enable lock-screen notifications.';
     } else if (!pushSupported) {
-      pushHint = 'Requires HTTPS and a browser that supports Web Push.';
-    } else if (permission === 'denied') {
+      pushHint = iosNative
+        ? 'Push notifications are unavailable in this app build.'
+        : 'Requires HTTPS and a browser that supports Web Push.';
+    } else if (!iosNative && permission === 'denied') {
       pushHint = 'Notifications are blocked for this site. Allow them in your browser or system settings.';
     } else {
       pushHint = subscribed
-        ? 'Receiving content-free lock-screen alerts on this device.'
-        : 'Get content-free lock-screen alerts when an agent needs approval or finishes.';
+        ? (iosNative ? 'Receiving end-to-end encrypted lock-screen alerts on this iPhone.' : 'Receiving content-free lock-screen alerts on this device.')
+        : (iosNative ? 'Get end-to-end encrypted lock-screen alerts when an agent needs approval or finishes.' : 'Get content-free lock-screen alerts when an agent needs approval or finishes.');
       canTogglePush = true;
     }
 
@@ -478,7 +526,7 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
         {
           id: 'remote-device-identity',
           title: `Connected as ${session.deviceName || 'Paired device'}`,
-          hint: 'Paired remote browser session',
+          hint: iosNative ? 'Paired iOS app session' : 'Paired remote browser session',
           keywords: 'remote access device phone sign out disconnect session',
           controls: () => el('button', {
             type: 'button',

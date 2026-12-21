@@ -196,6 +196,7 @@ class PolyEngine implements Engine {
   private readonly unreadService: UnreadService | null = null;
   private readonly remoteAccess: RemoteAccessService | null = null;
   private readonly lastSummaries = new Map<string, SummarySnapshot>();
+  private readonly remoteWaiting = new Set<string>();
   private readonly offlineSubs = new Map<string, { chatId: string; subId: string; title: string; cwd: string; startedAt: string; handle: OfflineSubagentHandle }>();
   private readonly offlineSubLocks = new Map<string, Promise<void>>();
   private readonly entries = new Map<string, ChatEntry>();
@@ -555,7 +556,12 @@ class PolyEngine implements Engine {
     if (this.remote === null) {
       for (const entry of this.entries.values()) {
         const waitingFor = entry.setup?.held?.failed ? 'setup' : entry.limited ? 'limit' : null;
-        this.lastSummaries.set(entry.id, { status: 'idle', waitingFor });
+        this.lastSummaries.set(entry.id, {
+          status: 'idle',
+          waitingFor,
+          waitingRequestId: null,
+          projectName: this.projectNameOf(entry),
+        });
       }
       this.unreadService = new UnreadService(root, event => this.emit(event));
       this.remoteAccess = new RemoteAccessService({
@@ -564,6 +570,7 @@ class PolyEngine implements Engine {
         emit: event => this.emit(event),
         onAwake: () => this.awake(),
         onDisconnect: id => this.unreadService?.disconnectRemote(id),
+        waitingCount: () => this.waitingCount(),
       });
       if (process.env.POLY_NO_REMOTE_ACCESS !== '1') {
         queueMicrotask(() => { this.remoteAccess?.startIfEnabled(); });
@@ -753,8 +760,17 @@ class PolyEngine implements Engine {
     // The sidebar tracks side chats through their last subagent, excluding History session previews.
     if (next.sideParent?.startsWith('session:')) return;
     if (next.sideParent && next.subagents > 0 && next.status !== 'running') next = { ...next, status: 'running' };
+    if (!this.entries.has(next.id)) {
+      if (!next.archived && next.waitingFor !== null) this.remoteWaiting.add(next.id);
+      else this.remoteWaiting.delete(next.id);
+    }
     const prev = this.lastSummaries.get(next.id);
-    this.lastSummaries.set(next.id, { status: next.status, waitingFor: next.waitingFor });
+    this.lastSummaries.set(next.id, {
+      status: next.status,
+      waitingFor: next.waitingFor,
+      waitingRequestId: next.waitingRequestId ?? null,
+      projectName: next.projectName ?? null,
+    });
     this.unreadService?.observeSummary(prev, next);
     this.remoteAccess?.notifySummary(
       prev,
@@ -2077,10 +2093,65 @@ class PolyEngine implements Engine {
     this.syncChildWaiting(entry);
   }
 
+  private projectNameOf(entry: ChatEntry): string | null {
+    let raw = '';
+    try {
+      const project = this.projectService.project(this.projectOf(entry));
+      if (project && !project.standalone) {
+        const primary = primaryOf(project);
+        raw = project.name || (primary ? path.basename(primary) : '');
+      }
+    } catch {
+      raw = '';
+    }
+    const base = raw.replace(/[\x00-\x1f\x7f]+/g, ' ').trim().replace(/[\\/]+$/, '').split(/[\\/]/).pop() || '';
+    const clean = base.replace(/[\\/]+/g, '').trim().slice(0, 32);
+    return clean || null;
+  }
+
+  private waitingForOf(entry: ChatEntry): ChatSummary['waitingFor'] {
+    const requests = this.requests(entry);
+    if (requests.some(request => request.kind !== 'question')) return 'approval';
+    if (requests.length > 0) return 'question';
+    if (entry.setup?.held?.failed === true) return 'setup';
+    if (!entry.run && entry.limited && !entry.keying && this.current.atLimit !== 'stop'
+      && this.takeover(derive(this.facts(entry)), entry.chain) !== null) return 'limit';
+    return null;
+  }
+
+  private waitingCount(): number {
+    let count = 0;
+    for (const entry of this.entries.values()) {
+      if (entry.meta.archived || !this.projectService.listedEntry(entry)) continue;
+      if (this.waitingForOf(entry) !== null) count += 1;
+    }
+    for (const id of this.remoteWaiting) {
+      if (!this.entries.has(id)) count += 1;
+    }
+    return count;
+  }
+
   private summary(entry: ChatEntry): ChatSummary {
     // A chat stopped at a limit waits for the user while its offer does.
     const offer = !entry.run && entry.limited && !entry.keying && this.current.atLimit !== 'stop' && this.takeover(derive(this.facts(entry)), entry.chain) !== null;
     const requests = this.requests(entry);
+    const waitingFor: ChatSummary['waitingFor'] = requests.some(request => request.kind !== 'question')
+      ? 'approval'
+      : requests.length ? 'question' : entry.setup?.held?.failed === true ? 'setup' : offer ? 'limit' : null;
+    const waitingPool = waitingFor === 'approval'
+      ? requests.filter(request => request.kind !== 'question')
+      : waitingFor === 'question'
+        ? requests
+        : [];
+    const oldestRequest = waitingPool.length > 0
+      ? [...waitingPool].sort((a, b) => {
+        const ta = typeof a.at === 'string' && !Number.isNaN(Date.parse(a.at)) ? Date.parse(a.at) : Infinity;
+        const tb = typeof b.at === 'string' && !Number.isNaN(Date.parse(b.at)) ? Date.parse(b.at) : Infinity;
+        return ta - tb;
+      })[0]
+      : null;
+    const waitingRequestId = oldestRequest?.id ?? null;
+    const projectName = this.projectNameOf(entry);
     const waitingSince = requests.length > 0
       ? requests
         .map(request => request.at)
@@ -2103,7 +2174,9 @@ class PolyEngine implements Engine {
       background: work.length, subagents: work.filter(task => task.kind === 'agent').length,
       createdAt: entry.createdAt, updatedAt: entry.updatedAt, status: entry.run ? 'running' : 'idle', agent: entry.agent,
       waiting: requests.length + (setup ? 1 : 0) + (offer ? 1 : 0),
-      waitingFor: requests.some(request => request.kind !== 'question') ? 'approval' : requests.length ? 'question' : setup ? 'setup' : offer ? 'limit' : null,
+      waitingFor,
+      ...(waitingRequestId ? { waitingRequestId } : {}),
+      ...(projectName ? { projectName } : {}),
       ...(waitingSince ? { waitingSince } : {}),
       queued: entry.run?.queued.map(item => ({ ...item })) ?? [],
       last: entry.run ? null : lastOf(entry.end),
@@ -2532,6 +2605,7 @@ class PolyEngine implements Engine {
     this.rewindService.forget(chatId);
     this.mailbox.forget(chatId);
     this.lastSummaries.delete(chatId);
+    this.remoteWaiting.delete(chatId);
     this.unreadService?.forget(chatId);
     for (const [id, kept] of this.mailboxHops) if (kept.chat === chatId) this.mailboxHops.delete(id);
     // A deleted chat's sessions are held by no log: History reads the logs again when it is next entered.
@@ -6369,7 +6443,16 @@ class PolyEngine implements Engine {
 
   remoteAccessSession(deviceId?: string | null): RemoteAccessSession {
     if (!this.remoteAccess) {
-      return { remote: false, deviceId: null, deviceName: null, pushEnabled: false, vapidPublicKey: null, subscribed: false };
+      return {
+        remote: false,
+        deviceId: null,
+        deviceName: null,
+        hostName: os.hostname().replace(/\.local$/i, '').trim() || 'Mac',
+        waitingCount: this.waitingCount(),
+        pushEnabled: false,
+        vapidPublicKey: null,
+        subscribed: false,
+      };
     }
     return this.remoteAccess.sessionInfo(deviceId);
   }

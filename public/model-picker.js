@@ -375,11 +375,13 @@ export function createPicker(view, composer, { heading = null, project: inProjec
   // provider…" or "Change provider…" depending on active provider kind), or OpenCode, Kilo and Pi (the key window).
   const providerRow = button('picker-row picker-foot picker-foot-next', '', () => setUpFromMenu());
   providerRow.hidden = true;
+  const isRemoteClient = () => poly.state.remoteSession?.remote === true;
   // Claude Code's provider on each machine ('' for this Mac) as its settings say (`account` or another kind); undefined
   // while it is read, null where it could not be (no row then; asked again when the menu opens). Read once, and again
   // after a provider is saved there.
   const claudeKinds = new Map();
   function readClaudeKind() {
+    if (isRemoteClient()) return;
     const connection = view.connection() || '';
     if (claudeKinds.has(connection)) return;
     claudeKinds.set(connection, undefined);
@@ -388,7 +390,7 @@ export function createPicker(view, composer, { heading = null, project: inProjec
       .finally(() => { if (isOpen()) draw(); });
   }
   function providerWords(agent) {
-    if (!inProject) return null;
+    if (!inProject || isRemoteClient()) return null;
     if (agent === 'codex') return 'Add a provider…';
     if (agent === 'claude') {
       const kind = claudeKinds.get(view.connection() || '');
@@ -1242,7 +1244,8 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     if (setUp && providerRow.textContent !== setUp) providerRow.textContent = setUp;
     // An agent's own enabled models and providers (OpenCode, Kilo, Pi): Claude's, Codex's and Antigravity's menus as they were.
     // Only where the sheet opens (`pages.js` `manageModels`): the agent's list names a model, or it is OpenCode's own switch.
-    manageRow.hidden = !inProject || !poly.state.project || !isGeneric(listedAgent()) || (!OWN_SWITCH.has(listedAgent()) && !listsModels(listedAgent()));
+    // Omitted on paired remote devices where Mac-only agent settings are unavailable.
+    manageRow.hidden = isRemoteClient() || !inProject || !poly.state.project || !isGeneric(listedAgent()) || (!OWN_SWITCH.has(listedAgent()) && !listsModels(listedAgent()));
     compareRow.hidden = !compare || !poly.state.project || Boolean(view.chat()?.archived) || Boolean(composer.off?.());
     const compareKeyLabel = poly.commands.keyLabel('chat.compare');
     compareRow.title = compareKeyLabel ? `Run 2–3 agents side by side (${compareKeyLabel})` : 'Run 2–3 agents side by side';
@@ -1277,7 +1280,7 @@ export function createPicker(view, composer, { heading = null, project: inProjec
           // Not signed in (Antigravity's `agy models`): its own words, and its own sign-in (`poly.settings.signIn`).
           if (query) continue;
           note.textContent = '';
-          rows = [make('p', 'picker-empty', failures.get(agent.id) || ''), signInRow(agent)];
+          rows = [make('p', 'picker-empty', failures.get(agent.id) || ''), ...(isRemoteClient() ? [] : [signInRow(agent)])];
           kids.push(section, ...rows);
           continue;
         }
@@ -1290,7 +1293,7 @@ export function createPicker(view, composer, { heading = null, project: inProjec
             const retry = button('picker-row', 'Refresh', () => { fetchModels(agent.id, { refresh: true, force: true }).catch(() => {}); draw(); });
             retry.dataset.nav = 'true';
             rows.push(retry);
-          } else if (signsIn(agent) && !reportsModels(agent.id)) {
+          } else if (!isRemoteClient() && signsIn(agent) && !reportsModels(agent.id)) {
             // An agent without Poly's key window that has reported no model yet (each of these refuses a session signed out,
             // so reports its models only once signed in): its own sign-in under its Default, as Antigravity's signed out.
             rows.push(signInRow(agent));

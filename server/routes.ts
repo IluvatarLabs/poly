@@ -123,6 +123,7 @@ STATIC['/final-files/html-preview.js'] = ['final-files/html-preview.js', TYPES['
 const HTML_PREVIEW_HEADERS = { 'Content-Security-Policy': "default-src 'self' 'unsafe-inline' 'unsafe-eval' https: http: data: blob:; frame-ancestors 'self'" };
 for (const file of [
   'manifest.json', 'sw.js', 'pair.js', 'icon-180.png', 'icon-192.png', 'icon-512.png',
+  'mobile.css', 'mobile-shell.js',
   'final-settings/remote-access.js', 'final-settings/qr.js',
 ]) STATIC[`/${file}`] = [file, TYPES[path.extname(file)]];
 const SW_HEADERS = { 'Service-Worker-Allowed': '/', 'Cache-Control': 'no-cache' };

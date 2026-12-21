@@ -60,6 +60,9 @@ const EXTENSION_TABS = [
 ];
 let extensionsTab = 'mcp';
 let customizeSubTab = 'skills';
+const REMOTE_CLIENT_PAGES = new Set(['remote-access', 'appearance']);
+const isRemoteClient = () => poly.state.remoteSession?.remote === true;
+const visiblePages = () => (isRemoteClient() ? PAGES.filter(([key]) => REMOTE_CLIENT_PAGES.has(key)) : PAGES);
 const pageTitle = name => PAGES.find(([key]) => key === name)?.[1] || 'General';
 // Category assignments for Keyboard Shortcuts: explicit overrides plus prefix rules so every command lands in a clear,
 // scannable category rather than a single catch-all list. Fixed shortcuts and untitled commands are omitted.
@@ -2867,10 +2870,10 @@ function appearance() {
   const notifSections = notifications();
   return [
     { heading: 'Theme & Display', rows: [theme, light, dark, contrast, colors, marks, chatStyle, chatWidth, jumpRail, diffMarkerPreference(), ...rest.filter(row => row.section !== 'fonts')] },
-    { heading: 'Sidebar', className: 'settings-sidebar-section', rows: sidebarRows() },
+    ...(isRemoteClient() ? [] : [{ heading: 'Sidebar', className: 'settings-sidebar-section', rows: sidebarRows() }]),
     { heading: 'Fonts', rows: rest.filter(row => row.section === 'fonts').concat([font, size]) },
-    { heading: 'CSS snippets', className: 'settings-snippets-section', rows: [snippetsRow()] },
-    ...notifSections.map(part => ({ ...part, heading: 'Notifications', className: 'settings-notifications-section' })),
+    ...(isRemoteClient() ? [] : [{ heading: 'CSS snippets', className: 'settings-snippets-section', rows: [snippetsRow()] }]),
+    ...(isRemoteClient() ? [] : notifSections.map(part => ({ ...part, heading: 'Notifications', className: 'settings-notifications-section' }))),
   ];
 }
 
@@ -4044,14 +4047,15 @@ function customizeColors() {
 }
 function settingsNavigation() {
   const list = el('div', { class: 'settings-page-list' });
-  for (const heading of [...new Set(PAGES.map(([, , group]) => group))]) {
-    const entries = navButtons.filter(node => PAGES.find(([key]) => key === node.dataset.page)?.[2] === heading);
+  const shown = visiblePages();
+  for (const heading of [...new Set(shown.map(([, , group]) => group))]) {
+    const entries = navButtons.filter(node => shown.find(([key]) => key === node.dataset.page)?.[2] === heading);
     if (entries.length) list.append(el('section', null, el('h2', { class: 'settings-nav-heading' }, heading), ...entries));
   }
   // When a remote machine is selected, filter the navigation list to pages that apply to that host.
   clearHost = el('p', { class: 'settings-host-clear' },
     el('button', { type: 'button', onclick: () => chooseScope('all') }, 'All machines'), ' to view all settings');
-  list.append(clearHost);
+  if (!isRemoteClient()) list.append(clearHost);
   filterHostPages();
   return el('div', { class: 'settings-navigation' }, list);
 }
@@ -4674,7 +4678,7 @@ function hostPicker() {
   return scopeWrap;
 }
 function updateScopeChrome() {
-  const visible = pageName !== 'remote-access' && hasRemoteMachines();
+  const visible = !isRemoteClient() && pageName !== 'remote-access' && hasRemoteMachines();
   const remotes = connectedHosts();
   const host = settingsHost ? connections().find(item => item.id === settingsHost) || null : null;
   if (scopeWrap) scopeWrap.hidden = !visible;
@@ -4742,9 +4746,14 @@ function updateScopeChrome() {
   }
 }
 function filterHostPages() {
-  for (const nav of navButtons) nav.hidden = Boolean(settingsHost) && !HOST_PAGES.has(nav.dataset.page);
+  const remoteOnly = isRemoteClient();
+  for (const nav of navButtons) {
+    nav.hidden = remoteOnly
+      ? !REMOTE_CLIENT_PAGES.has(nav.dataset.page)
+      : Boolean(settingsHost) && !HOST_PAGES.has(nav.dataset.page);
+  }
   for (const group of clearHost?.parentElement?.querySelectorAll('section') || []) group.hidden = ![...group.querySelectorAll('.side-row')].some(nav => !nav.hidden);
-  if (clearHost) clearHost.hidden = !settingsHost;
+  if (clearHost) clearHost.hidden = remoteOnly || !settingsHost;
   updateScopeChrome();
 }
 async function chooseScope(nextScope) {
@@ -5078,6 +5087,7 @@ function sitrepRows() {
 const CUA_DEFAULTS = [
   { id: 'poly-cua', name: 'Poly Native macOS CUA', kind: 'mcp', platforms: ['darwin'], description: 'Desktop apps in the background, through Poly’s helper PolyCUA; Esc stops it', keywords: 'cua computer use macos desktop poly-cua native swift background accessibility screen recording' },
   { id: 'noca', name: 'NOCA (VM & Multi-OS CUA)', kind: 'cli', skillAgents: true, description: 'NVIDIA Open Computer Agent CLI for isolated VMs and multi-OS desktop, browser, and terminal workflows', installCommand: 'curl -fsSL https://github.com/NVIDIA/NOCA/releases/latest/download/install.sh | sh', keywords: 'cua computer use noca nvidia vm linux windows macos desktop browser terminal sandbox cli skill' },
+  { id: 'noca-controllers', name: 'NOCA Controllers MCP', kind: 'mcp', description: 'Cross-OS desktop, browser, and terminal CUA over standalone NOCA HTTPS controllers (ports 8000–8002, no Docker required)', keywords: 'cua computer use noca controllers mcp linux windows macos remote desktop browser terminal https' },
   { id: 'lightpanda', name: 'Lightpanda MCP', kind: 'mcp', description: 'Fast Zig headless browser over stdio MCP (lightpanda mcp), low RAM with no Chrome overhead', installCommand: 'brew install lightpanda-io/browser/lightpanda', keywords: 'cua browser lightpanda zig headless mcp computer use' },
   { id: 'agent-browser', name: 'agent-browser', kind: 'cli', description: 'Fast Chromium automation over Unix socket', installCommand: 'npm install -g agent-browser', keywords: 'cua browser agent-browser vercel chromium cli computer use' },
   { id: 'chrome-devtools', name: 'Chrome DevTools (Live Chrome)', kind: 'mcp', description: 'Live authenticated Chrome via --autoConnect', keywords: 'cua browser chrome devtools mcp autoconnect live computer use' },
@@ -5231,7 +5241,7 @@ function cuaPresetList({ isRemote = false, hostPlatform = null } = {}) {
     ? (() => {
         const merged = backend.map(item => {
           const fallback = byId.get(item.id) || {};
-          const kind = item.kind || item.type || fallback.kind || (['chrome-devtools', 'playwright-mcp', 'peekaboo', 'poly-cua', 'lightpanda'].includes(item.id) ? 'mcp' : 'cli');
+          const kind = item.kind || item.type || fallback.kind || (['chrome-devtools', 'playwright-mcp', 'peekaboo', 'poly-cua', 'noca-controllers', 'lightpanda'].includes(item.id) ? 'mcp' : 'cli');
           return {
             ...fallback, ...item, kind,
             name: item.name || item.title || fallback.name || item.id,
@@ -5308,6 +5318,8 @@ function cuaRows() {
             chrome.autoConnect ? '--autoConnect ready' : 'Chrome 144+ needed') : null),
         el('span', { class: `cua-prereq${prereqs.noca ? ' ok' : ''}` }, el('i'),
           prereqs.noca ? 'NOCA' : 'NOCA · Not installed'),
+        el('span', { class: `cua-prereq${prereqs.nocaControllers ? ' ok' : ''}` }, el('i'),
+          prereqs.nocaControllers ? 'NOCA Controllers' : 'NOCA Controllers · Set token env'),
         el('span', { class: `cua-prereq${prereqs.lightpanda ? ' ok' : ''}` }, el('i'),
           prereqs.lightpanda ? 'Lightpanda' : 'Lightpanda · Not installed'),
         el('span', { class: `cua-prereq${prereqs.agentBrowser ? ' ok' : ''}` }, el('i'),
@@ -5565,6 +5577,7 @@ function sectionNode(part) {
 // A page drawn again keeps the focus on the same row's control.
 function draw(name) {
   if (!page || !DRAW[name]) return;
+  if (isRemoteClient() && !REMOTE_CLIENT_PAGES.has(name)) return;
   closeFontPicker(false);
   const old = sections.get(name);
   const focused = old?.contains(document.activeElement) ? document.activeElement.closest('.setting')?.dataset.row : null;
@@ -5667,7 +5680,9 @@ function show(rawName, row = null) {
   let name = ALIASES[requested] || requested;
   const holder = row ? [...sections.values()].find(node => node.querySelector(`.setting[data-row="${CSS.escape(String(row))}"]`))?.dataset.page : null;
   if (holder && holder !== name && name !== 'connections') name = holder;
-  pageName = PAGES.some(([key]) => key === name) && (!settingsHost || HOST_PAGES.has(name)) ? name : (name ? 'general' : PAGES[0][0]);
+  const allowed = visiblePages();
+  const fallback = isRemoteClient() ? 'remote-access' : (name ? 'general' : allowed[0][0]);
+  pageName = allowed.some(([key]) => key === name) && (!settingsHost || HOST_PAGES.has(name)) ? name : fallback;
   updateScopeChrome();
   pageOpen = true;
   if (prev === 'remote-access' && pageName !== 'remote-access') {
@@ -5779,8 +5794,9 @@ function open(name = '', row = null, back = undefined) {
   }
   focusBack = back === undefined ? shell.focusBefore() : back;
   shell.closeOverlays?.();
+  const shownPages = visiblePages();
   search = el('input', { class: 'input settings-search', type: 'search', placeholder: 'Search settings', autocomplete: 'off', 'aria-label': 'Search settings' });
-  navButtons = PAGES.map(([key, label]) => el('button', { type: 'button', class: 'side-row', dataset: { page: key }, onclick: () => show(key) }, el('span', { class: 'side-label' }, label)));
+  navButtons = shownPages.map(([key, label]) => el('button', { type: 'button', class: 'side-row', dataset: { page: key }, onclick: () => show(key) }, el('span', { class: 'side-label' }, label)));
   title = el('h1', { class: 'settings-title' });
   empty = el('p', { class: 'settings-empty', hidden: true }, 'No settings match');
   notice = el('div', { class: 'settings-notice', 'aria-live': 'polite' });
@@ -5825,10 +5841,10 @@ function open(name = '', row = null, back = undefined) {
   const app = document.getElementById('shell');
   if (app) app.inert = true;
   shell.emit('settings-view', true);
-  const readingHost = settingsHost ? readHostSettings(settingsHost) : null;
-  for (const [key] of PAGES) draw(key);
-  if (readingHost) void readingHost.then(() => { if (page) { for (const [key] of PAGES) draw(key); readModels(); } }).catch(() => { if (page) for (const [key] of PAGES) draw(key); });
-  else if (isAllMachinesScope()) warmRemoteSettings();
+  const readingHost = !isRemoteClient() && settingsHost ? readHostSettings(settingsHost) : null;
+  for (const [key] of shownPages) draw(key);
+  if (readingHost) void readingHost.then(() => { if (page) { for (const [key] of shownPages) draw(key); readModels(); } }).catch(() => { if (page) for (const [key] of shownPages) draw(key); });
+  else if (!isRemoteClient() && isAllMachinesScope()) warmRemoteSettings();
   focusIn(show(target, row));
   return true;
 }
@@ -5836,11 +5852,12 @@ function open(name = '', row = null, back = undefined) {
 // Expose every row across all pages for ⌘K quick search under Actions & Settings.
 function rows() {
   const out = [];
-  for (const [name, label] of PAGES) {
+  for (const [name, label] of visiblePages()) {
     for (const part of DRAW[name]()) {
       for (const spec of part.rows) out.push({ page: name, pageTitle: label, row: spec.id, title: spec.label || spec.title, keywords: spec.keywords || '' });
     }
   }
+  if (isRemoteClient()) return out;
   // Include Keyboard Shortcuts (rendered inside keysPage's note wrapper) and Extensions sub-tabs for ⌘K search.
   for (const part of keysSections()) {
     for (const spec of part.rows) out.push({ page: 'keys', pageTitle: 'Keyboard Shortcuts', row: spec.id, title: spec.label || spec.title, keywords: spec.keywords || '', shortcut: true });

@@ -5,6 +5,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { findCommand } from '../binaries.ts';
 import {
@@ -190,6 +191,12 @@ export interface RemoteAccessHost {
   emit: (event: EngineEvent) => void;
   onAwake: () => void;
   onDisconnect: (deviceId?: string) => void;
+  waitingCount?: () => number;
+}
+
+function hostDisplayName(): string {
+  const clean = os.hostname().replace(/\.local$/i, '').trim();
+  return clean || 'Mac';
 }
 
 function sha256Hex(value: string): string {
@@ -1004,11 +1011,15 @@ export class RemoteAccessService {
   sessionInfo(deviceId?: string | null): RemoteAccessSession {
     const pushEnabled = this.pushActive;
     const vapidPublicKey = pushEnabled ? this.webPush.getPublicKey() : null;
+    const hostName = hostDisplayName();
+    const waitingCount = this.host.waitingCount ? this.host.waitingCount() : 0;
     if (!deviceId) {
       return {
         remote: false,
         deviceId: null,
         deviceName: null,
+        hostName,
+        waitingCount,
         pushEnabled,
         vapidPublicKey,
         subscribed: pushEnabled && this.webPush.hasSubscriptionForDevice('local'),
@@ -1019,6 +1030,8 @@ export class RemoteAccessService {
       remote: true,
       deviceId,
       deviceName: found?.name ?? null,
+      hostName,
+      waitingCount,
       pushEnabled,
       vapidPublicKey,
       subscribed: this.webPush.hasSubscriptionForDevice(deviceId),
@@ -1568,7 +1581,7 @@ export class RemoteAccessService {
     this.claimClients.delete(clientKey);
     this.host.emit({ type: 'remote-access' });
 
-    return { claimId, pollSecret, verifyCode, deviceName: name, expiresAt };
+    return { claimId, pollSecret, verifyCode, deviceName: name, hostName: hostDisplayName(), expiresAt };
   }
 
   pollPairing(input: Body, meta: { ip: string }): RemoteClaimPollResult {
@@ -1728,7 +1741,14 @@ export class RemoteAccessService {
   ): void {
     if (!this.pushActive) return;
     const send = (kind: PushKind, excludeDeviceIds?: ReadonlySet<string>) => {
-      void this.webPush.sendNotification({ chat: next.id, kind }, excludeDeviceIds?.size ? { excludeDeviceIds } : undefined).then(
+      const payload = {
+        chat: next.id,
+        kind,
+        ...(kind !== 'done' && next.waitingRequestId ? { req: next.waitingRequestId } : {}),
+        ...(next.agent ? { agent: next.agent } : {}),
+        ...(next.projectName ? { project: next.projectName } : {}),
+      };
+      void this.webPush.sendNotification(payload, excludeDeviceIds?.size ? { excludeDeviceIds } : undefined).then(
         res => {
           if (!this.closed && res.pruned > 0) this.host.emit({ type: 'remote-access' });
         },
@@ -1737,7 +1757,13 @@ export class RemoteAccessService {
         },
       );
     };
-    if (next.waitingFor && next.waitingFor !== (prev?.waitingFor ?? null)) {
+    const waitingChanged = Boolean(
+      next.waitingFor && (
+        next.waitingFor !== (prev?.waitingFor ?? null)
+        || (next.waitingRequestId && next.waitingRequestId !== (prev?.waitingRequestId ?? null))
+      ),
+    );
+    if (waitingChanged && next.waitingFor) {
       const viewers = viewingDevices(next.id);
       if (viewers.local) return;
       send(next.waitingFor, viewers.devices);
