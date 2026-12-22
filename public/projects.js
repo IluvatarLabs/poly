@@ -493,7 +493,7 @@ function chatMenuItems(anchor, chatId, extra, tail = []) {
     { label: 'Rename chat…', key: side ? null : keyOf('chat.rename'), run: () => renameChat(chatId) },
     { label: chat.pinned ? 'Unpin chat' : 'Pin chat', key: side ? null : keyOf('chat.pin'), run: () => pinChat(chatId).catch(shell.fail) },
     // Toggle unread via `chat.unread` (`sidebar.js`); omitted for archived chats and hidden side chats.
-    ...(chat.archived || (side && !chat.pinned && poly.store.get('sidebar-working-sides', false) !== true) ? [] : [{ label: (poly.store.get('unread', []) || []).includes(chatId) ? 'Mark as read' : 'Mark as unread', key: side ? null : keyOf('chat.unread'), run: () => poly.commands.run('chat.unread', chatId) }]),
+    ...(chat.archived || (side && !chat.pinned && poly.store.get('sidebar-working-sides', true) === false) ? [] : [{ label: (poly.store.get('unread', []) || []).includes(chatId) ? 'Mark as read' : 'Mark as unread', key: side ? null : keyOf('chat.unread'), run: () => poly.commands.run('chat.unread', chatId) }]),
     { label: 'Tag', items: tagItems(chatId) },
     '-',
     ...(canSwitchWorktree ? [{ label: 'Switch worktree…', disabled: running, run: () => openChatWorktreeMenu(anchor, chatId, project).catch(shell.fail) }] : []),

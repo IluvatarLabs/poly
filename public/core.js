@@ -2404,13 +2404,13 @@ function connect() {
   events.addEventListener('chat', event => { if (!live()) return; touch(); const data = parse(event); emit('chat-changed', data); if (data?.chat === state.chatId) scheduleRefresh(); });
   events.addEventListener('index', () => { if (!live()) return; touch(); indexSeq += 1; readProjects().catch(fail); });
   events.addEventListener('summary', event => { if (!live()) return; touch(); applySummary(parse(event)?.summary); });
-  for (const type of ['terminal', 'terminals', 'terminal-reset', 'cua', 'agent-lists', 'unread', 'remote-access']) {
+  for (const type of ['terminal', 'terminals', 'terminal-reset', 'cua', 'agent-lists', 'unread', 'remote-access', 'speech']) {
     events.addEventListener(type, event => {
       if (!live()) return;
       touch();
       const data = parse(event);
       if (data && type === 'unread') unreadRequest += 1; // A newer event supersedes an in-flight snapshot.
-      if (data || type === 'remote-access') emit(type, data || { type });
+      if (data || type === 'remote-access' || type === 'speech') emit(type, data || { type });
     });
   }
   events.addEventListener('usage', event => {

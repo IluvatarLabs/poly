@@ -125,7 +125,7 @@ export function agents(poly, host) {
       groups.push({ label: sub ? `Stop background terminals of ${nameOf(live.find(task => task.id === sub) || { title: 'the sub-agent' })}` : 'Stop background terminals', run: () => stopAll(sub ? { sub } : {}, members), members });
     }
     for (const agent of ['codex', 'claude', 'antigravity', 'opencode', 'kilo']) {
-      const agents = live.filter(task => task.kind === 'agent' && task.agent === agent && !stopped.has(task.id));
+      const agents = live.filter(task => task.kind === 'agent' && task.agent === agent && !String(task.id).startsWith('cli:') && !stopped.has(task.id));
       if (agents.length > 1) groups.push({ label: 'Stop all sub-agents', run: () => stopAll({ agents: true, agent }, agents), members: agents });
     }
     return groups;

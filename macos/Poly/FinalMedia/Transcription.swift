@@ -56,24 +56,12 @@ final class MediaTranscription {
         }
     }
 
-    /// The languages this Mac recognizes on-device, named in the person's own language, for Settings' Language.
-    static func languages() async -> [[String: String]] {
-        let speechLocales = SpeechTranscriber.isAvailable ? await SpeechTranscriber.supportedLocales : []
-        let dictationLocales = await DictationTranscriber.supportedLocales
-        var seen = Set<String>()
-        var items: [[String: String]] = []
-        for locale in speechLocales + dictationLocales {
-            let id = locale.identifier(.bcp47)
-            guard seen.insert(id).inserted else { continue }
-            let name = Locale.current.localizedString(forIdentifier: id) ?? id
-            items.append(["id": id, "name": name])
-        }
-        return items.sorted { ($0["name"] ?? "") < ($1["name"] ?? "") }
-    }
-
     /// Transcribes a recorded WAV file on-device in the chosen language (none: the system's), optionally running
-    /// Apple's offline neural `AUSoundIsolation` first. Cancelling via `cancel()` stops both stages cleanly.
-    func recognize(url: URL, language: String?, noiseReduction: Bool) async throws -> (text: String, warning: String?) {
+    /// Apple's offline neural `AUSoundIsolation` first and passing custom dictionary/project terms via
+    /// `AnalysisContext`. Cancelling via `cancel()` stops both stages cleanly.
+    func recognize(
+        url: URL, language: String?, noiseReduction: Bool, contextualStrings: [String] = []
+    ) async throws -> (text: String, warning: String?) {
         guard requestID == nil else { throw Media.failure("A transcription is already running.") }
         let id = UUID()
         requestID = id
@@ -88,6 +76,7 @@ final class MediaTranscription {
         }
         guard requestID == id else { throw Media.failure("Dictation was cancelled.") }
 
+        let cleanedContext = Self.cleanContextualStrings(contextualStrings)
         let job = Task { () throws -> String in
             var isolatedURL: URL?
             defer {
@@ -101,7 +90,7 @@ final class MediaTranscription {
                 }
             }
             try Task.checkCancellation()
-            return try await Self.transcribe(url: targetURL, language: language)
+            return try await Self.transcribe(url: targetURL, language: language, contextualStrings: cleanedContext)
         }
         activeTask = job
         do {
@@ -120,6 +109,19 @@ final class MediaTranscription {
         requestID = nil
         activeTask?.cancel()
         activeTask = nil
+    }
+
+    private nonisolated static func cleanContextualStrings(_ terms: [String]) -> [String] {
+        var seen = Set<String>()
+        var cleaned: [String] = []
+        cleaned.reserveCapacity(min(terms.count, 100))
+        for raw in terms {
+            let term = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !term.isEmpty, seen.insert(term).inserted else { continue }
+            cleaned.append(term)
+            if cleaned.count >= 100 { break }
+        }
+        return cleaned
     }
 
     private nonisolated static func resolveModule(for language: String?) async throws -> TranscriberModule {
@@ -179,7 +181,9 @@ final class MediaTranscription {
         }
     }
 
-    private nonisolated static func transcribe(url: URL, language: String?) async throws -> String {
+    private nonisolated static func transcribe(
+        url: URL, language: String?, contextualStrings: [String]
+    ) async throws -> String {
         let audioFile = try AVAudioFile(forReading: url)
         guard audioFile.length > 0, audioFile.processingFormat.sampleRate > 0 else {
             throw Media.failure("The dictation recording is empty.")
@@ -195,6 +199,12 @@ final class MediaTranscription {
         }
         return try await withTaskCancellationHandler {
             do {
+                if !contextualStrings.isEmpty {
+                    let context = AnalysisContext()
+                    context.contextualStrings[.general] = Array(contextualStrings.prefix(100))
+                    try? await analyzer.setContext(context)
+                    try Task.checkCancellation()
+                }
                 if let lastSampleTime = try await analyzer.analyzeSequence(from: audioFile) {
                     try await analyzer.finalizeAndFinish(through: lastSampleTime)
                 } else {

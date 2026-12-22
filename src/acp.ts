@@ -1334,6 +1334,7 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     callbacks.stopped(null);
     event({ type: 'acp', session_id: sessionId, result: reason });
     oc.settleForeground(reason === 'cancelled' || Boolean(failure));
+    agy.settleForeground(reason === 'cancelled' || Boolean(failure));
     calls.clear();
     openTools.clear();
     callbacks.autonomousEnded?.(failure);
@@ -1516,6 +1517,16 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
       }
     }
     const mergedCall = typeof update.toolCallId === 'string' ? (calls.get(update.toolCallId) ?? update) : update;
+    const isAgyCommandCall = isAntigravity
+      && (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update')
+      && typeof update.toolCallId === 'string'
+      && (callName === 'run_command' || update.kind === 'execute' || mergedCall.kind === 'execute');
+    if (isAgyCommandCall && typeof update.toolCallId === 'string') {
+      agy.recordCommandCall(update.toolCallId, update, mergedCall);
+    }
+    if (isAntigravity && (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') && callName === 'manage_task') {
+      agy.recordManageTask(update, mergedCall);
+    }
     const suppressOcCall = oc.handleToolUpdate(update, mergedCall, callName, session);
     // Antigravity ends every model reply with a `usage_update` of the tokens used (T3 Code's `replyEndsWithUsageUpdate`,
     // `AntigravityAdapterV2.ts`; agy 1.5.25 sends it after a reply, and its answer to a message sent mid-reply follows it
@@ -1811,7 +1822,7 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
         ? agy.stopAll
         : isOpenCodeLike ? oc.stopAll : noBackgroundWork,
       taskOutput: noBackgroundWork,
-      subagent: isAntigravity ? (id => readAntigravitySubagent(id, config.workspace))
+      subagent: isAntigravity ? (id => (id.startsWith('cli:') ? agy.readCliSubagent(id) : readAntigravitySubagent(id, config.workspace)))
         : isOpenCodeLike ? oc.readSubagent
           : noBackgroundWork,
       setOption,
@@ -2094,6 +2105,7 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
       sessionReadyAt = null;
       const failure: Error | null = await Promise.race([turn(next), dead]).catch(error => { throw quiet(error); });
       oc.settleForeground(Boolean(failure) || cancelled());
+      agy.settleForeground(Boolean(failure) || cancelled());
       calls.clear();
       openTools.clear();
       const waitingNext = turnEnded(failure);
@@ -2111,6 +2123,7 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
         callbacks.stopped(null);
         if (needsCancel) client.send({ method: 'session/cancel', params: { sessionId: session } });
         oc.settleForeground(true);
+        agy.settleForeground(true);
         calls.clear();
         openTools.clear();
       }

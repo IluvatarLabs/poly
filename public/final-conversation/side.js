@@ -1838,13 +1838,13 @@ export function mountSubagent(context, host) {
     }
     const state = ['done', 'failed', 'stopped'].includes(ended?.state) ? ended.state : ['done', 'failed', 'stopped'].includes(last.state) ? last.state : stopped.has(activeId) ? 'stopped' : 'done';
     if (!ended && state === 'stopped' && last.state !== 'stopped') last = { ...last, state };
-    const canMessage = ended ? ended.canMessage === true : agentOf(last) === 'antigravity';
+    const canMessage = ended ? ended.canMessage === true : (!String(activeId || '').startsWith('cli:') && agentOf(last) === 'antigravity');
     return { ...last, ...(ended || {}), id: activeId, state, stoppable: false, canMessage };
   };
   const live = () => ['running', 'waiting'].includes(current().state);
   const hasRealSessionId = (agent, now) => {
     const id = String(now?.id || activeId || '').trim();
-    if (!id) return false;
+    if (!id || id.startsWith('cli:')) return false;
     if (agent === 'opencode' || agent === 'kilo') {
       if (live() && !now.stoppable) return false;
       if (/^(?:call_|toolu_|tooluse_|tool_|fc_|tc_|function_call_|chatcmpl-)/i.test(id)) return false;
@@ -1940,10 +1940,11 @@ export function mountSubagent(context, host) {
     back.title = `${AGENT_NAMES[agent] || view.agentName(agent)} sub-agent of ${parentTitle}: open the chat`;
     of.append('Sub-agent of ', back);
     // The box where its CLI takes a message: Claude Code always, Codex/Antigravity while the sub-agent's thread takes one.
-    const takes = agent === 'claude' || ((agent === 'codex' || agent === 'antigravity') && now.canMessage === true);
+    const isCli = String(now?.id || activeId || '').startsWith('cli:');
+    const takes = !isCli && (agent === 'claude' || ((agent === 'codex' || agent === 'antigravity') && now.canMessage === true));
     const tools = make('span', 'session-tools');
     if (live() && now.stoppable) tools.append(button('btn btn-small', stopped.has(now.id) ? 'Stopping…' : 'Stop', () => stopTask(now)));
-    if ((((agent === 'opencode' || agent === 'kilo') && hasRealSessionId(agent, now)) || (agent === 'codex' && !takes)) && !live() && (now.cwd || view.chat()?.cwd)) {
+    if (hasRealSessionId(agent, now) && ((agent === 'opencode' || agent === 'kilo') || (agent === 'codex' && !takes)) && !live() && (now.cwd || view.chat()?.cwd)) {
       tools.append(button('btn btn-small', 'Open as chat tab', () => { openAsChatTab(); }));
     }
     if ((agent === 'codex' || agent === 'antigravity' || agent === 'opencode' || agent === 'kilo') && hasRealSessionId(agent, now)) {
@@ -1964,7 +1965,7 @@ export function mountSubagent(context, host) {
       });
       element.append(composer.node);
     } else if (!takes && composer) { composer.node.remove(); composer.destroy(); composer = null; }
-    const words = own?.records.length ? '' : boxWords(agent, live(), takes);
+    const words = own?.records.length || isCli ? '' : boxWords(agent, live(), takes);
     quiet.textContent = words;
     quiet.hidden = !words;
     composer?.drawAction();

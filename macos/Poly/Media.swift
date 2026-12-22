@@ -1,6 +1,7 @@
 // Dictation recording, started by user action, in this process using AVAudioEngine (no external recording CLI). Audio
-// is recorded as 16 kHz mono 16-bit PCM WAV into a single overwritten temp cache file and transcribed directly in
-// Swift with no artificial duration or size limit; the last clip stays cached for retry until the next dictation.
+// is recorded as 16 kHz mono 16-bit PCM WAV into a single overwritten temp cache file (with optional live PCM16 chunk
+// streaming) for external transcription or Apple Speech fallback; the last clip stays cached for retry until the next
+// dictation.
 import AVFoundation
 import Accelerate
 import AppKit
@@ -14,7 +15,6 @@ final class Media {
     private var recording: MediaRecording?
     private var startingRecording = false
     private var lastRecordingURL: URL?
-    private var lastNoiseReduction = true
     private let transcription = MediaTranscription()
 
     static var microphoneConfigured: Bool {
@@ -27,37 +27,81 @@ final class Media {
         }
         switch action {
         case "capabilities":
-            let dictation: Bool
+            let appleSpeech: Bool
             if Self.microphoneConfigured {
-                dictation = await MediaTranscription.available
+                appleSpeech = await MediaTranscription.available
             } else {
-                dictation = false
+                appleSpeech = false
             }
             return [
                 "audio": Self.microphoneConfigured,
-                "dictation": dictation,
+                "dictation": Self.microphoneConfigured,
+                "appleSpeech": appleSpeech,
             ]
         case "record":
-            try await startRecording(
-                device: fields["microphone"] as? String, noiseReduction: fields["noiseReduction"] as? Bool ?? true)
-            return ["recording": true]
+            let streaming = try await startRecording(
+                device: fields["microphone"] as? String,
+                streamChunks: fields["streamChunks"] as? Bool ?? false)
+            return ["recording": true, "streaming": streaming]
         // The input's loudest level since the last read, for the page's meter while it records.
         case "level": return ["level": recording?.level() ?? 0]
-        case "stop":
-            return try await stopAndTranscribe(
+        case "drainChunks":
+            guard let recording else {
+                return ["level": Float(0), "pcm16Base64": ""]
+            }
+            let drained = recording.drainChunks()
+            return [
+                "level": drained.level,
+                "pcm16Base64": drained.data.isEmpty ? "" : drained.data.base64EncodedString(),
+            ]
+        case "stopAudio":
+            return try stopAudio()
+        case "retryAudio":
+            return try retryAudio()
+        case "appleTranscribe":
+            return try await appleTranscribe(
+                wavPath: fields["wavPath"] as? String,
                 language: fields["language"] as? String,
-                noiseReduction: fields["noiseReduction"] as? Bool ?? lastNoiseReduction)
-        case "retry":
-            return try await retryTranscription(
-                language: fields["language"] as? String,
-                noiseReduction: fields["noiseReduction"] as? Bool ?? lastNoiseReduction)
+                noiseReduction: fields["noiseReduction"] as? Bool ?? false,
+                contextualStrings: Self.parseContextualStrings(fields["contextualStrings"]))
         case "cancel":
             cancel()
             return [:] as [String: String]
         case "microphones": return Self.microphones()
-        case "languages": return await MediaTranscription.languages()
         default: throw Self.failure("Unknown media action.")
         }
+    }
+
+    private static func parseContextualStrings(_ raw: Any?) -> [String] {
+        guard let items = raw as? [Any] else { return [] }
+        return items.compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    private static func validatedWavURL(_ wavPath: String?, fallback: URL) throws -> URL {
+        guard let wavPath, !wavPath.isEmpty else { return fallback }
+        guard !wavPath.hasSuffix("/"), !wavPath.contains("\0") else {
+            throw Self.failure("Invalid dictation audio path.")
+        }
+        let expectedName = MediaRecording.cacheURL.lastPathComponent
+        let rawURL = URL(fileURLWithPath: wavPath).standardizedFileURL
+        let tempDir = FileManager.default.temporaryDirectory.standardizedFileURL.resolvingSymlinksInPath()
+        let resolvedParent = rawURL.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath()
+        guard rawURL.lastPathComponent == expectedName, resolvedParent.path == tempDir.path else {
+            throw Self.failure("Invalid dictation audio path.")
+        }
+        let candidate = resolvedParent.appendingPathComponent(expectedName)
+        var st = stat()
+        guard lstat(candidate.path, &st) == 0 else {
+            if errno == ENOENT {
+                throw Self.failure("No cached dictation recording is available to retry.")
+            }
+            throw Self.failure("Invalid dictation audio path.")
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            throw Self.failure("Invalid dictation audio path.")
+        }
+        return candidate
     }
 
     nonisolated static func failure(_ message: String) -> NSError {
@@ -93,7 +137,7 @@ final class Media {
             && actual == expected
     }
 
-    func startRecording(device: String?, noiseReduction: Bool) async throws {
+    func startRecording(device: String?, streamChunks: Bool = false) async throws -> Bool {
         guard Self.microphoneConfigured else { throw Self.failure("This build lacks NSMicrophoneUsageDescription.") }
         guard !startingRecording, audioEngine == nil, recording == nil else {
             throw Self.failure("A recording is already active.")
@@ -111,7 +155,7 @@ final class Media {
         let input = engine.inputNode
         // Never enable AUVoiceIO (`setVoiceProcessingEnabled(true)`): on macOS it forces an aggregate device that
         // breaks selecting non-default USB/external microphones. Noise reduction runs offline via Apple's neural
-        // `AUSoundIsolation` effect right before transcription instead.
+        // `AUSoundIsolation` effect right before transcription when opted in.
         var selectedDeviceID: AudioDeviceID?
         if let device, !device.isEmpty {
             guard let chosen = Self.microphones().first(where: { $0["id"] as? String == device }),
@@ -128,9 +172,8 @@ final class Media {
         guard format.sampleRate > 0, format.channelCount > 0 else {
             throw Self.failure("The selected microphone has no input.")
         }
-        lastNoiseReduction = noiseReduction
         lastRecordingURL = nil
-        let capture = try MediaRecording(format: format)
+        let capture = try MediaRecording(format: format, streamChunks: streamChunks)
         // `@Sendable`: AVFAudio calls the tap on its own real-time queue; inferred main-actor isolation traps there (Swift 6).
         input.installTap(onBus: 0, bufferSize: 4096, format: format) { @Sendable buffer, _ in capture.write(buffer) }
         do {
@@ -147,6 +190,7 @@ final class Media {
         }
         audioEngine = engine
         recording = capture
+        return capture.streamingActive
     }
 
     private func stopInput() {
@@ -155,21 +199,22 @@ final class Media {
         audioEngine = nil
     }
 
-    func stopAndTranscribe(language: String?, noiseReduction: Bool) async throws -> [String: Any] {
+    func stopAudio() throws -> [String: Any] {
         stopInput()
         guard let capture = recording else { throw Self.failure("No recording is active.") }
         recording = nil
         let captured = try capture.finish()
         lastRecordingURL = captured.url
-        let result = try await transcription.recognize(
-            url: captured.url, language: language, noiseReduction: noiseReduction)
-        var payload: [String: Any] = ["text": result.text]
-        let warnings = [captured.warning, result.warning].compactMap { $0 }
-        if !warnings.isEmpty { payload["warning"] = warnings.joined(separator: " ") }
+        var payload: [String: Any] = [
+            "wavPath": captured.url.path,
+            "durationMs": captured.durationMs,
+            "pcm16Base64": captured.trailingPcm16Base64,
+        ]
+        if let warning = captured.warning { payload["warning"] = warning }
         return payload
     }
 
-    func retryTranscription(language: String?, noiseReduction: Bool) async throws -> [String: Any] {
+    func retryAudio() throws -> [String: Any] {
         guard !startingRecording, audioEngine == nil, recording == nil else {
             throw Self.failure("Finish or cancel the active recording first.")
         }
@@ -179,7 +224,24 @@ final class Media {
             throw Self.failure("No cached dictation recording is available to retry.")
         }
         lastRecordingURL = url
-        let result = try await transcription.recognize(url: url, language: language, noiseReduction: noiseReduction)
+        return ["wavPath": url.path]
+    }
+
+    func appleTranscribe(
+        wavPath: String?, language: String?, noiseReduction: Bool, contextualStrings: [String] = []
+    ) async throws -> [String: Any] {
+        guard !startingRecording, audioEngine == nil, recording == nil else {
+            throw Self.failure("Finish or cancel the active recording first.")
+        }
+        guard !transcription.isActive else { throw Self.failure("A transcription is already running.") }
+        let fallback = lastRecordingURL ?? MediaRecording.cacheURL
+        let url = try Self.validatedWavURL(wavPath, fallback: fallback)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw Self.failure("No cached dictation recording is available to retry.")
+        }
+        lastRecordingURL = url
+        let result = try await transcription.recognize(
+            url: url, language: language, noiseReduction: noiseReduction, contextualStrings: contextualStrings)
         var payload: [String: Any] = ["text": result.text]
         if let warning = result.warning { payload["warning"] = warning }
         return payload
@@ -241,20 +303,25 @@ final class Media {
 private final class MediaRecording: @unchecked Sendable {
     static let cacheURL = FileManager.default.temporaryDirectory.appendingPathComponent("poly-last-dictation.wav")
     private static let targetSampleRate: Double = 16_000
+    private static let maxChunkBufferBytes = 2 * 1024 * 1024
 
-    private let lock = NSLock()
+    private let fileLock = NSLock()
+    private let chunkLock = NSLock()
     private let url = MediaRecording.cacheURL
     private let downmixFormat: AVAudioFormat?
     private let converter: AVAudioConverter?
     private let sampleRateRatio: Double
+    private let fileSampleRate: Double
+    let streamingActive: Bool
     private var file: AVAudioFile?
     private var writeError: Error?
     private var frames: AVAudioFramePosition = 0
     private var hasInput = false
     private var peak: Float = 0
+    private var chunkBuffer = Data()
     private var kept = false
 
-    init(format: AVAudioFormat) throws {
+    init(format: AVAudioFormat, streamChunks: Bool = false) throws {
         try Self.prepareCacheFile(at: url)
         let monoInput =
             format.channelCount > 1
@@ -269,7 +336,7 @@ private final class MediaRecording: @unchecked Sendable {
                 converterInput.sampleRate == $0.sampleRate && converterInput.channelCount == $0.channelCount
                     && converterInput.commonFormat == $0.commonFormat
                     && converterInput.isInterleaved == $0.isInterleaved
-            } ?? true
+            } ?? false
         if let targetFormat, !sameFormat, let audioConverter = AVAudioConverter(from: converterInput, to: targetFormat)
         {
             chosenConverter = audioConverter
@@ -281,6 +348,8 @@ private final class MediaRecording: @unchecked Sendable {
         downmixFormat = monoInput
         converter = chosenConverter
         sampleRateRatio = fileFormat.sampleRate / converterInput.sampleRate
+        fileSampleRate = fileFormat.sampleRate
+        streamingActive = streamChunks && (chosenConverter != nil || sameFormat)
         let settings: [String: Any] = [
             AVFormatIDKey: kAudioFormatLinearPCM,
             AVSampleRateKey: fileFormat.sampleRate,
@@ -412,9 +481,12 @@ private final class MediaRecording: @unchecked Sendable {
         guard buffer.frameLength > 0 else { return }
         let sourceBuffer = downmixFormat.flatMap { Self.downmixToMono(buffer, format: $0) } ?? buffer
         let rms = Self.rmsLevel(of: sourceBuffer)
-        lock.lock()
-        defer { lock.unlock() }
+        chunkLock.lock()
         peak = max(peak, rms)
+        chunkLock.unlock()
+
+        fileLock.lock()
+        defer { fileLock.unlock() }
         guard writeError == nil, let file else { return }
         hasInput = true
         do {
@@ -443,12 +515,14 @@ private final class MediaRecording: @unchecked Sendable {
                     if converted.frameLength > 0 {
                         try file.write(from: converted)
                         frames += AVAudioFramePosition(converted.frameLength)
+                        appendStreamChunk(converted)
                     }
                     if status != .haveData || converted.frameLength == 0 { break }
                 }
             } else {
                 try file.write(from: sourceBuffer)
                 frames += AVAudioFramePosition(sourceBuffer.frameLength)
+                appendStreamChunk(sourceBuffer)
             }
         } catch {
             // Stop further writes and close the file immediately so already-recorded frames stay readable on disk.
@@ -457,18 +531,57 @@ private final class MediaRecording: @unchecked Sendable {
         }
     }
 
+    private func appendStreamChunk(_ buffer: AVAudioPCMBuffer) {
+        guard streamingActive,
+            buffer.frameLength > 0,
+            buffer.format.commonFormat == .pcmFormatInt16,
+            buffer.format.channelCount == 1,
+            buffer.format.sampleRate == Self.targetSampleRate,
+            let samples = buffer.int16ChannelData?[0]
+        else { return }
+        let sampleSize = MemoryLayout<Int16>.size
+        let frameCount = Int(buffer.frameLength)
+        let byteCount = frameCount * sampleSize
+        guard byteCount > 0 else { return }
+        chunkLock.lock()
+        defer { chunkLock.unlock() }
+        if byteCount >= Self.maxChunkBufferBytes {
+            let keepSamples = Self.maxChunkBufferBytes / sampleSize
+            let startSample = frameCount - keepSamples
+            chunkBuffer = Data(bytes: samples.advanced(by: startSample), count: keepSamples * sampleSize)
+            return
+        }
+        let bytes = UnsafeRawPointer(samples).assumingMemoryBound(to: UInt8.self)
+        chunkBuffer.append(bytes, count: byteCount)
+        if chunkBuffer.count > Self.maxChunkBufferBytes {
+            let rawOverflow = chunkBuffer.count - Self.maxChunkBufferBytes
+            let alignedOverflow = (rawOverflow + sampleSize - 1) / sampleSize * sampleSize
+            chunkBuffer.removeFirst(min(alignedOverflow, chunkBuffer.count))
+        }
+    }
+
     /// The mixed input's loudest RMS since the last read (OpenWhispr's held peak between its meter's frames).
     func level() -> Float {
-        lock.lock()
-        defer { lock.unlock() }
+        chunkLock.lock()
+        defer { chunkLock.unlock() }
         let value = peak
         peak = 0
         return value
     }
 
-    func finish() throws -> (url: URL, warning: String?) {
-        lock.lock()
-        defer { lock.unlock() }
+    /// Atomically drains buffered 16 kHz mono Int16 PCM bytes and the held RMS peak since the last read.
+    func drainChunks() -> (level: Float, data: Data) {
+        chunkLock.lock()
+        defer { chunkLock.unlock() }
+        let value = peak
+        peak = 0
+        let data = chunkBuffer
+        chunkBuffer = Data()
+        return (value, data)
+    }
+
+    func finish() throws -> (url: URL, durationMs: Int, warning: String?, trailingPcm16Base64: String) {
+        fileLock.lock()
         if let converter, let file, writeError == nil, hasInput {
             while let tail = AVAudioPCMBuffer(pcmFormat: converter.outputFormat, frameCapacity: 2048) {
                 var flushError: NSError?
@@ -480,6 +593,7 @@ private final class MediaRecording: @unchecked Sendable {
                 do {
                     try file.write(from: tail)
                     frames += AVAudioFramePosition(tail.frameLength)
+                    appendStreamChunk(tail)
                 } catch {
                     writeError = error
                     break
@@ -488,24 +602,43 @@ private final class MediaRecording: @unchecked Sendable {
             }
         }
         file = nil
-        if frames > 0 {
+        let recordedFrames = frames
+        let recordedError = writeError
+        if recordedFrames > 0 {
             kept = true
-            let warning = writeError.map {
+        }
+        fileLock.unlock()
+
+        chunkLock.lock()
+        let trailingData = chunkBuffer
+        chunkBuffer = Data()
+        peak = 0
+        chunkLock.unlock()
+
+        if recordedFrames > 0 {
+            let durationMs =
+                fileSampleRate > 0 ? Int((Double(recordedFrames) * 1000.0 / fileSampleRate).rounded()) : 0
+            let warning = recordedError.map {
                 "Recording stopped writing early (\($0.localizedDescription)). Transcribing what was captured so far."
             }
-            return (url, warning)
+            let trailingPcm16Base64 = trailingData.isEmpty ? "" : trailingData.base64EncodedString()
+            return (url, durationMs, warning, trailingPcm16Base64)
         }
         try? FileManager.default.removeItem(at: url)
-        if let writeError { throw writeError }
+        if let recordedError { throw recordedError }
         throw NSError(
             domain: "Poly.Media", code: 2, userInfo: [NSLocalizedDescriptionKey: "The recording contains no audio."])
     }
 
     func discard() {
-        lock.lock()
+        fileLock.lock()
         let shouldRemove = !kept
         file = nil
-        lock.unlock()
+        fileLock.unlock()
+        chunkLock.lock()
+        chunkBuffer = Data()
+        peak = 0
+        chunkLock.unlock()
         if shouldRemove { try? FileManager.default.removeItem(at: url) }
     }
 

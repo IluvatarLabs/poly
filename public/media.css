@@ -1,1 +1,36 @@
 .media-preview { display: block; max-width: 100%; max-height: 58vh; object-fit: contain; margin-inline: auto; }
+
+/* Live partial transcript chip shown beside the waveform while streaming dictation is active. */
+.media-preview-live {
+  max-width: 240px;
+  padding: 2px var(--space-2);
+  border-radius: var(--radius-md);
+  background: var(--chip-bg);
+  color: var(--fg);
+  font-size: var(--text-sm);
+  line-height: 18px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Inline "Cleaning up…" status pill with instant Skip button beside the composer mic button. */
+.media-cleaning {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  height: var(--control);
+  padding: 0 var(--space-1) 0 var(--space-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--surface-raised);
+  color: var(--fg-muted);
+  font-size: var(--text-sm);
+  white-space: nowrap;
+}
+.media-cleaning-label { line-height: 18px; }
+.media-skip-btn {
+  height: 22px;
+  padding: 0 var(--space-2);
+  font-size: var(--text-sm);
+}

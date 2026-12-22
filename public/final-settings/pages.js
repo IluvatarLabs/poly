@@ -2,7 +2,6 @@
 import { HARNESS_KEYS, poly, readSettingsForHost, rememberHostSettings, settingsForHost, shell, withHarnessSettings } from '../core.js';
 import { setMenuKeysCapturing, sendMenuKeys } from '../keys.js';
 import { THEMES, resolveTheme, button, prefer, mac, macNative, splitChoices, splitOpens } from '../settings.js';
-import { mediaCapabilities, mediaList, chooseMicrophone } from '../final-media/controls.js';
 import { SOUNDS, notificationRefusal, notificationStatus, openNotificationSettings, sound as chosenSound, taskNative, test as testNotification } from '../notify.js';
 import { agentMark } from '../projects.js';
 import { autoSaveOn } from '../files.js';
@@ -14,13 +13,15 @@ import { agentMakers, gatewayGroup, keyGroup, keysField, makerFields, makerLabel
 import { readItems as readStatusBarItems } from '../status-bar.js';
 import { EFFORT_WORD, GATEWAY_ROWS, byMaker, byProviderRank, effortWord, modelEfforts, modelMaker, optionName, providerRank, rereadAfterConnect } from '../model-picker.js';
 import { createRemoteAccess } from './remote-access.js';
+import { createVoiceSettings } from './voice.js';
 
 const { el, icon } = poly.ui;
-// 10 settings pages grouped by area, with ALIASES preserving retired/merged page IDs.
+// 11 settings pages grouped by area, with ALIASES preserving retired/merged page IDs.
 const PAGES = [
   ['agents', 'Agents', 'AI Capabilities'],
   ['providers', 'Providers', 'AI Capabilities'],
   ['general', 'General', 'Set Up'],
+  ['voice', 'Voice', 'Set Up'],
   ['extensions', 'Extensions', 'Set Up'],
   ['appearance', 'Appearance', 'Interface'],
   ['keys', 'Keyboard Shortcuts', 'Interface'],
@@ -30,6 +31,8 @@ const PAGES = [
   ['remote-access', 'Remote Access', 'Remote Hosts'],
 ];
 const ALIASES = {
+  dictation: 'voice',
+  speech: 'voice',
   worktrees: 'git',
   'code-review': 'git',
   mcp: 'extensions',
@@ -51,6 +54,14 @@ const ALIASES = {
   mobile: 'remote-access',
   'remote-access': 'remote-access',
   remote: 'remote-access',
+};
+const ROW_ALIASES = {
+  'media-microphone': { page: 'voice', row: 'voice-microphone' },
+  'dictation-noise': { page: 'voice', row: 'voice-noise-reduction' },
+  'dictation-language': { page: 'voice', row: 'voice-language' },
+  'dictation-mode': { page: 'voice', row: 'voice-shortcut-mode' },
+  'voice-noise': { page: 'voice', row: 'voice-noise-reduction' },
+  'voice-shortcut': { page: 'voice', row: 'voice-shortcut-mode' },
 };
 const EXTENSION_TABS = [
   ['mcp', 'MCP servers', 'mcp servers integrations tools claude codex antigravity stdio http'],
@@ -125,6 +136,9 @@ let page = null;
 let pageOpen = false;
 let viewingRemote = false;
 let remoteSearchTimer = 0;
+let viewingVoice = false;
+let voiceSearchTimer = 0;
+let pendingVoiceRow = null;
 let pageName = 'general';
 let focusBack = null;
 let content;
@@ -3683,7 +3697,7 @@ function sidebarRows() {
     id: 'sidebar-working-sides', title: 'Working side chats',
     tip: 'Off: rolls active or waiting side chats onto their parent row; on: shows nested rows',
     keywords: 'sidebar working side chats sub-agents running nested',
-    controls: () => toggle(poly.store.get('sidebar-working-sides', false) === true, 'Working side chats',
+    controls: () => toggle(poly.store.get('sidebar-working-sides', true) !== false, 'Working side chats',
       value => writeSidebarPref('sidebar-working-sides', value)),
   }, {
     id: 'worktrees-empty', title: 'Empty worktrees',
@@ -4678,7 +4692,7 @@ function hostPicker() {
   return scopeWrap;
 }
 function updateScopeChrome() {
-  const visible = !isRemoteClient() && pageName !== 'remote-access' && hasRemoteMachines();
+  const visible = !isRemoteClient() && pageName !== 'remote-access' && pageName !== 'voice' && hasRemoteMachines();
   const remotes = connectedHosts();
   const host = settingsHost ? connections().find(item => item.id === settingsHost) || null : null;
   if (scopeWrap) scopeWrap.hidden = !visible;
@@ -5532,7 +5546,7 @@ async function editPrompt(id) {
     } });
 }
 
-// ---- Remote Access ---------------------------------------------------------------------------------------------------
+// ---- Remote Access & Voice -------------------------------------------------------------------------------------------
 const remoteAccess = createRemoteAccess({
   draw: () => draw('remote-access'),
   tell,
@@ -5543,9 +5557,20 @@ const remoteAccess = createRemoteAccess({
   isVisible: () => viewingRemote,
 });
 
-// ---- The 10 Pages ----------------------------------------------------------------------------------------
+const voiceSettings = createVoiceSettings({
+  draw: () => draw('voice'),
+  tell,
+  rowOf,
+  toggle,
+  select,
+  addDisposer: fn => { disposers.get('voice')?.push(fn); },
+  isVisible: () => viewingVoice,
+});
+
+// ---- The 11 Pages ----------------------------------------------------------------------------------------
 const DRAW = {
   general,
+  voice: () => voiceSettings.page(),
   agents,
   providers: providersPage,
   appearance,
@@ -5595,6 +5620,19 @@ function draw(name) {
   sections.set(name, node);
   if (name === 'keys') filterKeys();
   filter();
+  if (name === 'voice' && pendingVoiceRow && pageOpen && pageName === 'voice' && !search?.value.trim()) {
+    const targetLine = node.querySelector(`.setting[data-row="${CSS.escape(pendingVoiceRow)}"]`);
+    if (targetLine && !targetLine.hidden) {
+      pendingVoiceRow = null;
+      unmark();
+      targetLine.classList.add('marked');
+      targetLine.scrollIntoView({ block: 'center' });
+      focusIn(targetLine);
+      return;
+    } else if (!node.querySelector('.setting[data-row="voice-loading"]')) {
+      pendingVoiceRow = null;
+    }
+  }
   if (focused) node.querySelector(`.setting[data-row="${CSS.escape(focused)}"]`)?.querySelector('select, input, button')?.focus({ preventScroll: true });
 }
 // Settings search: matches every row across all pages whose indexed text contains all typed terms.
@@ -5665,11 +5703,45 @@ function filter() {
     if (shown && words.length) remoteSearchTimer = setTimeout(() => remoteAccess.read(), 180);
     else if (shown) void remoteAccess.read();
   }
+  const voiceShown = pageOpen && !settingsHost && sections.get('voice')?.hidden === false;
+  if (voiceShown !== viewingVoice) {
+    viewingVoice = voiceShown;
+    clearTimeout(voiceSearchTimer);
+    if (voiceShown && words.length) voiceSearchTimer = setTimeout(() => voiceSettings.read(), 180);
+    else if (voiceShown) void voiceSettings.read();
+  }
 }
 function unmark() { for (const node of page?.querySelectorAll('.setting.marked') || []) node.classList.remove('marked'); }
-function show(rawName, row = null) {
+function resolveTarget(rawName, rawRow) {
+  let requested = typeof rawName === 'string' ? rawName : '';
+  let row = rawRow;
+  if (typeof row === 'string' && Object.hasOwn(ROW_ALIASES, row)) {
+    const aliased = ROW_ALIASES[row];
+    requested = aliased.page;
+    row = aliased.row;
+  }
+  const name = ALIASES[requested] || requested;
+  return { requested, name, row };
+}
+function resetHostForLocalPage(name) {
+  if (!settingsHost) return false;
+  if (!visiblePages().some(([key]) => key === name) || HOST_PAGES.has(name)) return false;
+  settingsScope = 'all';
+  settingsHost = '';
+  starts.clear(); subagentDefaults.clear();
+  claudeProvider = null; codexConfig = null;
+  providerGroups = null; pickedProviders.clear();
+  resetCuaState();
+  if (page) {
+    filterHostPages();
+    for (const [key] of PAGES) draw(key);
+  }
+  return true;
+}
+function show(rawName, rawRow = null) {
   const prev = pageName;
-  const requested = typeof rawName === 'string' ? rawName : '';
+  let { requested, name, row } = resolveTarget(rawName, rawRow);
+  pendingVoiceRow = null;
   if (['mcp', 'plugins', 'customize', 'prompts'].includes(requested)) {
     extensionsTab = requested;
     if (requested === 'customize' && typeof row === 'string' && row.startsWith('customize:')) {
@@ -5680,7 +5752,7 @@ function show(rawName, row = null) {
     extensionsTab = 'customize';
     customizeSubTab = 'skills';
   }
-  let name = ALIASES[requested] || requested;
+  resetHostForLocalPage(name);
   const holder = row ? [...sections.values()].find(node => node.querySelector(`.setting[data-row="${CSS.escape(String(row))}"]`))?.dataset.page : null;
   if (holder && holder !== name && name !== 'connections') name = holder;
   const allowed = visiblePages();
@@ -5693,8 +5765,14 @@ function show(rawName, row = null) {
     disposers.set('remote-access', []);
     remoteAccess.onLeave();
   }
+  if (prev === 'voice' && pageName !== 'voice') {
+    for (const dispose of disposers.get('voice') || []) dispose();
+    disposers.set('voice', []);
+    voiceSettings.onLeave();
+  }
   if (pageName === 'extensions') draw('extensions');
   else if (pageName === 'remote-access') draw('remote-access');
+  else if (pageName === 'voice') draw('voice');
   search.value = '';
   unmark();
   ON_SHOW[pageName]?.();
@@ -5707,6 +5785,8 @@ function show(rawName, row = null) {
     line.classList.add('marked');
     line.scrollIntoView({ block: 'center' });
     return line;
+  } else if (id && pageName === 'voice' && rowOf('voice-loading')) {
+    pendingVoiceRow = String(id);
   } else if (!row) {
     // Scroll cleanly to merged sub-section when navigated via legacy alias.
     const anchorSelector = requested === 'notifications' ? '.settings-notifications-section'
@@ -5748,10 +5828,14 @@ function close() {
   pageOpen = false;
   viewingRemote = false;
   clearTimeout(remoteSearchTimer);
+  viewingVoice = false;
+  clearTimeout(voiceSearchTimer);
+  pendingVoiceRow = null;
   document.removeEventListener('keydown', onEscape, true);
   for (const list of disposers.values()) for (const dispose of list) dispose();
   disposers.clear();
   remoteAccess.onLeave(true);
+  voiceSettings.onLeave(true);
   page.remove();
   // Nothing of the Settings closed stays held: each open draws them all anew.
   page = null;
@@ -5795,6 +5879,7 @@ function open(name = '', row = null, back = undefined) {
     settingsHost = '';
     if (hadHost) resetCuaState();
   }
+  resetHostForLocalPage(resolveTarget(target, row).name);
   focusBack = back === undefined ? shell.focusBefore() : back;
   shell.closeOverlays?.();
   const shownPages = visiblePages();
@@ -5812,7 +5897,7 @@ function open(name = '', row = null, back = undefined) {
       hostPicker(),
       el('div', { class: 'settings-search-row' }, search), settingsNavigation()),
     el('div', { class: 'settings-main' }, el('div', { class: 'settings-main-top', 'data-drag': '' }), notice, el('div', { class: 'settings-content' }, content)));
-  search.addEventListener('input', () => { unmark(); filter(); });
+  search.addEventListener('input', () => { pendingVoiceRow = null; unmark(); filter(); });
   // Pressing Enter or ArrowDown in Settings search picks the first visible matching row and focuses its control.
   search.addEventListener('keydown', event => {
     if ((event.key !== 'Enter' && event.key !== 'ArrowDown') || !search.value.trim()) return;
@@ -5861,6 +5946,12 @@ function rows() {
     }
   }
   if (isRemoteClient()) return out;
+  // Include Voice settings rows for ⌘K quick search even before Settings › Voice has loaded backend status.
+  for (const spec of voiceSettings.searchRows()) {
+    if (!out.some(entry => entry.page === 'voice' && entry.row === spec.row)) {
+      out.push({ page: 'voice', pageTitle: 'Voice', row: spec.row, title: spec.title, keywords: spec.keywords });
+    }
+  }
   // Include Keyboard Shortcuts (rendered inside keysPage's note wrapper) and Extensions sub-tabs for ⌘K search.
   for (const part of keysSections()) {
     for (const spec of part.rows) out.push({ page: 'keys', pageTitle: 'Keyboard Shortcuts', row: spec.id, title: spec.label || spec.title, keywords: spec.keywords || '', shortcut: true });
@@ -5878,62 +5969,31 @@ function rows() {
   return out;
 }
 
-// One of the app's lists (`mediaList`) as a menu, System default first (Handy's microphone menu, MIT); a saved choice no
-// longer listed stays shown as `missing`, so the menu never claims one that dictation will not use.
-function mediaChoice(id, action, key, label, missing) {
-  const saved = String(poly.store.get(key, ''));
-  const box = select([['', 'System default']], '', value => prefer(key, value), label);
-  const node = box.querySelector('select');
-  mediaList(action).then(items => {
-    const options = [['', 'System default'], ...items.map(item => [String(item.id), item.name || String(item.id)])];
-    if (saved && !items.some(item => String(item.id) === saved)) options.push([saved, missing]);
-    node.replaceChildren(...options.map(([value, text]) => el('option', { value }, text)));
-    node.value = saved;
-  }, error => rowOf(id)?.showError(error.message));
-  return box;
-}
-// Dictation: the settings macOS's own Dictation and Handy share that Poly lacked (the microphone shown and chosen in
-// place, the language), and the system's noise reduction; in a browser, the microphone's dialog alone.
-const mediaGeneral = DRAW.general;
-DRAW.general = () => {
-  const capabilities = mediaCapabilities();
-  const app = Boolean(window.webkit?.messageHandlers?.media);
-  const mediaRows = [];
-  if (capabilities.audio) mediaRows.push({ id: 'media-microphone', title: 'Microphone', keywords: 'microphone recording dictation audio input device',
-    controls: () => app ? mediaChoice('media-microphone', 'microphones', 'media-microphone', 'Microphone', 'Disconnected microphone')
-      : button('Choose…', () => chooseMicrophone().catch(error => rowOf('media-microphone')?.showError(error.message))) });
-  if (capabilities.dictation && app) mediaRows.push(
-    { id: 'dictation-noise', title: 'Reduce background noise', tip: 'Apple neural voice isolation: removes background noise before transcription on any microphone.',
-      keywords: 'noise reduction cancellation suppression voice isolation echo microphone dictation',
-      controls: () => toggle(poly.store.get('media-noise-reduction', true) !== false, 'Reduce background noise', checked => prefer('media-noise-reduction', checked)) },
-    { id: 'dictation-language', title: 'Language', tip: 'The languages this Mac recognizes on-device', keywords: 'language locale speech recognition dictation',
-      controls: () => mediaChoice('dictation-language', 'languages', 'media-dictation-language', 'Dictation language', 'Unavailable language') });
-  if (capabilities.dictation) mediaRows.push(
-    { id: 'dictation-mode', title: 'Hold the shortcut to dictate', tip: 'Off: press it to start and again to finish', keywords: 'hold toggle recording dictation shortcut',
-      controls: () => toggle(poly.store.get('media-dictation-mode', 'toggle') === 'hold', 'Hold the shortcut to dictate',
-        checked => prefer('media-dictation-mode', checked ? 'hold' : 'toggle')) });
-  return [...mediaGeneral(), ...(mediaRows.length ? [{ heading: 'Dictation', rows: mediaRows }] : []),
-    ...(settingsHost ? [] : [{
-      id: 'settings-scheduled',
-      heading: 'Scheduled tasks',
-      className: 'settings-integration-section settings-scheduled-section',
-      rows: [{
-        id: 'scheduled-tasks',
-        title: 'Scheduled tasks',
-        untitled: true,
-        keywords: 'scheduled tasks automations cron recurring timer schedule',
-        body: () => {
-          const host = el('div', { class: 'settings-scheduled-host' });
-          const dispose = mountSchedules(host, close);
-          disposers.get('general')?.push(dispose);
-          return host;
-        },
-      }],
-    }]),
-    { heading: 'Computer & Browser Use', rows: cuaRows() },
-    ...(settingsHost ? [] : [{ heading: 'SITREP', rows: sitrepRows() }])];
-};
-poly.on('media-ready', () => draw('general'));
+const baseGeneral = DRAW.general;
+DRAW.general = () => [
+  ...baseGeneral(),
+  ...(settingsHost ? [] : [{
+    id: 'settings-scheduled',
+    heading: 'Scheduled tasks',
+    className: 'settings-integration-section settings-scheduled-section',
+    rows: [{
+      id: 'scheduled-tasks',
+      title: 'Scheduled tasks',
+      untitled: true,
+      keywords: 'scheduled tasks automations cron recurring timer schedule',
+      body: () => {
+        const host = el('div', { class: 'settings-scheduled-host' });
+        const dispose = mountSchedules(host, close);
+        disposers.get('general')?.push(dispose);
+        return host;
+      },
+    }],
+  }]),
+  { heading: 'Computer & Browser Use', rows: cuaRows() },
+  ...(settingsHost ? [] : [{ heading: 'SITREP', rows: sitrepRows() }]),
+];
+poly.on('media-ready', () => { if (viewingVoice) void voiceSettings.read(); else draw('voice'); });
+poly.on('speech', event => voiceSettings.onEvent(event));
 poly.on('settings', () => { draw('general'); draw('agents'); draw('git'); if (!capturing) draw('appearance'); });
 poly.on('agents', () => { if (page && pageName === 'agents') readModels(); draw('agents'); if (page && pageName === 'general') draw('general'); });
 // The engine's word that an agent's providers or models changed on a machine (its own sign-in or configuration files, a
@@ -5967,6 +6027,7 @@ poly.on('prefs', ({ key } = {}) => {
   if (!syncingAppearance && (key === 'chat-style' || key === 'css-snippets')) draw('appearance');
   if (!syncingStatusBar && (key === 'status-bar' || key === 'status-bar.items')) draw('appearance');
   if (!syncingSidebarPref && SIDEBAR_PREF_KEYS.has(key)) draw('appearance');
+  if (key === 'media-microphone' || key === 'media-dictation-mode' || key === 'media-noise-reduction') draw('voice');
 });
 poly.on('connection', data => { draw('connections'); afterConnect(data?.status); });
 poly.on('remote-access', () => { if (viewingRemote) void remoteAccess.read(); });
@@ -5979,6 +6040,7 @@ window.addEventListener('focus', () => {
     }
   }
   if (viewingRemote) void remoteAccess.read();
+  if (viewingVoice) void voiceSettings.read();
 });
 poly.on('route', close);
 export { open, rows, draw, tell };
