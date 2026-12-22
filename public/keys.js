@@ -16,10 +16,11 @@ const EDITABLE = 'input, textarea, select, [contenteditable=""], [contenteditabl
 // A text field, a terminal or an editor keeps its own undo and redo: there ⌘Z and ⇧⌘Z belong to the field, never the
 // app's last action.
 const FIELD_KEYS = shell.parseKey('⌘Z, ⇧⌘Z');
-// Where two commands share a key (⌘L: the composer, or a line in a file tab; ⌘F: a focused terminal's find, or the
-// chat's; ⌘L, ⌘F, ⌘[ and ⌘]: a browser tab's), the one for the focused region goes first; a command that does not
-// apply returns false and the next is tried. The regions are the right panel and every tab of the middle except "Chat":
-// a terminal's tab (including its find bar), a file's, a diff's, an output's, or a browser's.
+// Where two commands share a key (⌘L: the composer, a File Browser's path bar, or a line in a file tab; ⌘F: a focused
+// terminal's or File Browser's find, or the chat's; ⌘L, ⌘F, ⌘[ and ⌘]: a browser or File Browser tab's), the one for
+// the focused region goes first; a command that does not apply returns false and the next is tried. The regions are the
+// right panel and every tab of the middle except "Chat": a terminal's tab (including its find bar), a file's, a diff's,
+// an output's, or a browser's.
 const WORKBENCH = /^(?:file|terminal|browser)\.|^view\.(?:files|review)$/;
 const TOOL_PLACE = '#panel-right, .tab-body:not([data-kind="chat"])';
 // A user-customized shortcut takes precedence over a default shortcut bound to the same key.
@@ -200,7 +201,15 @@ function mouseNav(event) {
   return true;
 }
 function mouseNavUp(event) {
-  if (mouseNav(event) && event.isTrusted && !hasOpenDialog()) poly.commands.run(event.button === 3 ? 'nav.back' : 'nav.forward');
+  if (!mouseNav(event) || !event.isTrusted || hasOpenDialog()) return;
+  const back = event.button === 3;
+  const folderHost = event.target?.closest?.('.wb-folder-tab') || document.activeElement?.closest?.('.wb-folder-tab');
+  if (folderHost) {
+    const cmd = new CustomEvent('poly-folder-cmd', { detail: { action: back ? 'back' : 'forward' }, cancelable: true });
+    folderHost.dispatchEvent(cmd);
+    if (cmd.defaultPrevented) return;
+  }
+  poly.commands.run(back ? 'nav.back' : 'nav.forward');
 }
 
 export function mount() {

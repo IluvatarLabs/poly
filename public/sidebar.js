@@ -103,6 +103,7 @@ const readRowTags = () => {
   return 'compact';
 };
 const readShowWorkingSides = () => poly.store.get('sidebar-working-sides', true) !== false;
+const readShowAgentIcon = () => poly.store.get('sidebar-agent-icon', true) !== false;
 const readShowEmptyTrees = () => poly.store.get('worktrees-empty', true) !== false;
 
 let sort = poly.store.get('chat-sort', 'updated');
@@ -122,8 +123,11 @@ let showTagBar = readShowTagBar();
 let rowTags = readRowTags();
 // Optional nested rows for working/unread side chats under their parent chat (on by default).
 let showWorkingSides = readShowWorkingSides();
+// Leading agent icon on left-sidebar chat rows (on by default; hiding keeps the green unread dot aligned).
+let showAgentIcon = readShowAgentIcon();
 // Worktrees view lists every Git working tree by default unless "Empty worktrees" is off; primary always stays.
 let showEmptyTrees = readShowEmptyTrees();
+let sidebarRoot = null;
 const includePinnedInProject = () => showPinnedInProjects;
 const filters = { tags: new Set(), agents: new Set(), states: new Set() };
 // Inline text filter matching against chat title, project name, branch, worktree, and tags (not persisted).
@@ -722,8 +726,8 @@ function toolButton(iconName, label, run, extra = {}) {
 }
 // Leading chat mark: agent logo (or terminal icon for terminal-only chats) with an unread corner dot when unread.
 // Shared by sidebar, History, and command palette (`inline` for inline flow; `read` allows a snapshot unread set).
-export function chatMark(chat, inline = false, read = unread) {
-  const mark = chat.agent ? agentMark(chat.agent) : (chat.terminals || 0) > 0 ? icon('terminal') : null;
+export function chatMark(chat, inline = false, read = unread, { hideAgent = false } = {}) {
+  const mark = hideAgent ? null : (chat.agent ? agentMark(chat.agent) : (chat.terminals || 0) > 0 ? icon('terminal') : null);
   const isUnread = read.has(chat.id);
   return el('span', { class: `chat-mark${inline ? ' inline' : ''}${isUnread ? ' unread' : ''}`, title: isUnread ? 'Unread' : null },
     mark, isUnread ? el('span', { class: 'unread-dot' }) : null);
@@ -988,7 +992,7 @@ export function chatRow(chat, { project = false, line: withLine = rowWorktree, i
       selectionAnchor = chat.id; poly.openChat(chat.id, { reveal: false, focus: true });
     },
     oncontextmenu: event => { event.preventDefault(); if (side) sideMenu({ x: event.clientX, y: event.clientY }, chat); else sidebarChatMenu(event, chat.id); },
-  }, chatMark(chat),
+  }, chatMark(chat, false, unread, { hideAgent: !showAgentIcon }),
   // Keep line 1 non-wrapping so an optional second line never displaces status/age; the title truncates first.
   el('span', { class: 'chat-main' },
     chatTitle(chat),
@@ -1125,7 +1129,7 @@ const liveSubagentRows = chat => (chat.liveSubagents || []).map(sub => {
     role: 'treeitem', tabIndex: -1, 'aria-selected': 'false', title: tip, draggable: 'false',
     dataset: { subagent: sub.id, parent: chat.id, nav: '' },
     onclick: () => { if (selection.size) { selection.clear(); render(); } openLiveSubagent(chat, sub); },
-  }, chatMark({ agent: sub.agent }),
+  }, chatMark({ agent: sub.agent }, false, unread, { hideAgent: !showAgentIcon }),
   el('span', { class: 'chat-main' },
     el('span', { class: 'chat-title' }, title),
     el('span', { class: 'row-gap' }),
@@ -1459,7 +1463,7 @@ function focusOrigin(node) {
 // `pinnedInputs`).
 function sharedInputs() {
   return JSON.stringify([group, sort, rowWorktree, pinnedStyle, pinnedGrouped, pinnedOrder, pinnedProject, pinnedTags, pinnedTime,
-    showPinnedInProjects, rowTags, showWorkingSides, showEmptyTrees, query, tagMatch, generalOnly, [...filters.tags], [...filters.agents],
+    showPinnedInProjects, rowTags, showWorkingSides, showAgentIcon, showEmptyTrees, query, tagMatch, generalOnly, [...filters.tags], [...filters.agents],
     [...filters.states], [...selection], poly.state.settings?.tags || [], poly.state.settings?.projectlessFolder || '',
     poly.state.connections || [], (poly.state.agents || []).map(agent => [agent.id, agent.name]), keyOf('chat.archive'), new Date().toDateString()]);
 }
@@ -1682,6 +1686,7 @@ function showFirstMatch() {
 // The list drawn from the state: each group kept or drawn again (`keepGroup`), then put in order (`steady`).
 function render() {
   if (drag) { drag.redraw = true; return; }
+  sidebarRoot?.classList.toggle('hide-agent-icons', !showAgentIcon);
   drawn.clear();
   keeping = new Map();
   sectionsNext = new Map();
@@ -2708,6 +2713,7 @@ function applyPref(key) {
   take('show-tag-bar', showTagBar, readShowTagBar, v => { showTagBar = v; });
   take('row-tags', rowTags, readRowTags, v => { rowTags = v; });
   take('sidebar-working-sides', showWorkingSides, readShowWorkingSides, v => { showWorkingSides = v; });
+  take('sidebar-agent-icon', showAgentIcon, readShowAgentIcon, v => { showAgentIcon = v; });
   take('worktrees-empty', showEmptyTrees, readShowEmptyTrees, v => { showEmptyTrees = v; });
   if (all || key === 'pinned-project-order') {
     const next = readPinnedProjectOrder();
@@ -2780,6 +2786,7 @@ function sortMenu(anchor) {
         })),
       },
     ] : []),
+    flag('Agent icons', () => showAgentIcon, 'sidebar-agent-icon'),
     flag('Working side chats', () => showWorkingSides, 'sidebar-working-sides'),
     ...(group === 'worktree' ? [flag('Empty worktrees', () => showEmptyTrees, 'worktrees-empty')] : []),
     ...(group === 'worktree' ? [] : [{
@@ -3378,6 +3385,8 @@ function keyedButton(iconName, label, id, run, extra = {}) {
 
 export function mount() {
   const side = document.getElementById('sidebar');
+  sidebarRoot = side;
+  sidebarRoot?.classList.toggle('hide-agent-icons', !showAgentIcon);
   const { commands } = poly;
   speaker = el('div', { class: 'sr-only', 'aria-live': 'assertive' });
   const back = keyedButton('arrow-left', 'Go back', 'nav.back', () => commands.run('nav.back'), { disabled: true });

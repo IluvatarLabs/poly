@@ -22,7 +22,7 @@ export function level(window) {
   return share <= 10 ? 'critical' : share <= 25 ? 'low' : 'ok';
 }
 export const leftText = window => known(window) ? `${left(window)}% left` : '';
-// Format reset time: clock time if today, otherwise weekday and clock time.
+// Format reset time: clock time if today, otherwise weekday and clock time (used in banners and /status).
 function resetTime(window) {
   const at = new Date(window?.resetsAt || '');
   if (Number.isNaN(at.getTime())) return '';
@@ -30,6 +30,57 @@ function resetTime(window) {
   return at.toLocaleString(undefined, today ? { hour: 'numeric', minute: '2-digit' } : { weekday: 'short', hour: 'numeric', minute: '2-digit' });
 }
 export const resetText = window => { const time = resetTime(window); return time ? `resets ${time}` : ''; };
+// Compact time-left countdown shown next to quota bars by default (`38m`, `4h 12m`, `5d 18h`, `resetting`).
+export function resetCountdown(window) {
+  const ms = Date.parse(window?.resetsAt || '');
+  if (!Number.isFinite(ms)) return '';
+  const diff = ms - Date.now();
+  if (diff <= 0) return 'resetting';
+  if (diff < 60_000) return '<1m';
+  const totalMins = Math.round(diff / 60_000);
+  if (totalMins < 60) return `${totalMins}m`;
+  if (totalMins < 24 * 60) {
+    const hours = Math.floor(totalMins / 60);
+    const mins = totalMins % 60;
+    return mins ? `${hours}h ${mins}m` : `${hours}h`;
+  }
+  const totalHours = Math.round(diff / 3_600_000);
+  const days = Math.floor(totalHours / 24);
+  const hours = totalHours % 24;
+  return hours ? `${days}d ${hours}h` : `${days}d`;
+}
+// Exact human-readable reset timestamp for detail popovers and tooltips.
+export function exactResetDate(iso) {
+  const at = new Date(iso || '');
+  if (Number.isNaN(at.getTime())) return '';
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const target = new Date(at.getFullYear(), at.getMonth(), at.getDate()).getTime();
+  const dayDiff = Math.round((target - today) / 86_400_000);
+  const clock = at.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+  if (dayDiff === 0) return `Today, ${clock}`;
+  if (dayDiff === 1) return `Tomorrow, ${clock}`;
+  return at.toLocaleString(undefined, { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+}
+// Session/login expiry formatter (`Claude loginExpiresAt`), with severity level for UI tinting.
+export function expiryInfo(expiresAt) {
+  const ms = Date.parse(expiresAt || '');
+  if (!Number.isFinite(ms)) return null;
+  const at = new Date(ms);
+  const now = new Date();
+  const shortDate = at.toLocaleDateString(undefined, at.getFullYear() === now.getFullYear()
+    ? { month: 'short', day: 'numeric' }
+    : { month: 'short', day: 'numeric', year: 'numeric' });
+  const diff = ms - Date.now();
+  if (diff <= 0) return { text: `Expired ${shortDate}`, shortDate, level: 'critical', expired: true };
+  if (diff <= 7 * 86_400_000) {
+    const leftWords = resetCountdown({ resetsAt: expiresAt });
+    return { text: `${shortDate} (${leftWords} left)`, shortDate, level: 'low', expired: false };
+  }
+  const days = Math.round(diff / 86_400_000);
+  return { text: `${shortDate} (${days}d left)`, shortDate, level: 'ok', expired: false };
+}
+const isExpired = acct => Boolean(acct?.expiresAt && expiryInfo(acct.expiresAt)?.expired);
 // A count as the message box writes it ("55k", "1.2M"), and a cost in its currency ("$0.42").
 export const shortCount = n => (n >= 1e6 ? `${Number((n / 1e6).toFixed(1))}M` : n >= 1e3 ? `${Math.min(999, Math.round(n / 1e3))}k` : String(n));
 export const money = ({ amount, currency }) => (String(currency || '').toUpperCase() === 'USD' ? `$${Number(amount).toFixed(2)}` : `${amount} ${currency || ''}`.trim());
@@ -196,6 +247,7 @@ export const unreachable = (agent, connection = null) => {
 export const usageError = (agent, connection = null) => failures.get(keyOf(agent, connection))?.message || null;
 export const runsOn = (agent, connection = null) => answers.get(keyOf(agent, connection))?.runsOn || null;
 export const offPlan = (agent, connection = null) => Boolean(answers.get(keyOf(agent, connection))?.offPlan);
+export const account = (agent, connection = null) => answers.get(keyOf(agent, connection))?.account || null;
 // Fallback status line when no windows or unreachable error are shown: "Refreshing…", "Pay per token", or the CLI's own
 // non-error reason ("Not available for this account"); null where there is nothing to say, the engine's "Not reported"
 // included, so that no line says only that.
@@ -226,11 +278,14 @@ async function ask(agent, connection, query, { resetStreak = false } = {}) {
     answers.set(key, {
       reason: result?.available === false && !isUnreachable ? result.reason || null : null,
       detail: typeof result?.detail === 'string' ? result.detail : null,
+      errorKind: result?.errorKind || null,
       // What it runs on, as this answer says; an earlier answer's only where this one could not reach the CLI, so that a
       // change of provider (to a maker and back) never leaves the heading naming what it no longer runs on.
       runsOn: isUnreachable ? prev?.runsOn || null : result?.runsOn || null,
       offPlan: Boolean(result?.offPlan),
       plan: result?.plan || null,
+      // CLI-reported account status kept strictly in memory (never persisted to localStorage).
+      account: isUnreachable ? prev?.account || null : result?.account || null,
       at: Date.now(),
     });
     if (isUnreachable) {
@@ -325,6 +380,22 @@ function syncAutoRefresh() {
   }
   if (!autoTimer) autoTimer = setInterval(() => refreshStale(AUTO_REFRESH_MS), AUTO_CHECK_MS);
 }
+// Lightweight 60s local redraw tick while visible so countdowns (`resetCountdown`) stay current without polling CLIs.
+const tickListeners = new Set();
+let tickTimer = 0;
+function syncCountdownTimer() {
+  const active = !document.hidden && tickListeners.size > 0;
+  if (!active) {
+    if (tickTimer) { clearInterval(tickTimer); tickTimer = 0; }
+    return;
+  }
+  if (!tickTimer) tickTimer = setInterval(() => { for (const fn of tickListeners) fn(); }, 60_000);
+}
+function onCountdownTick(fn) {
+  tickListeners.add(fn);
+  syncCountdownTimer();
+  return () => { tickListeners.delete(fn); syncCountdownTimer(); };
+}
 // Until the engine has listed the agents, nothing is said of them (not "No agents installed").
 let agentsListed = false;
 poly.on('agents', agents => { agentsListed = true; firstReadings(usageIds(agents)); remoteFirstReadings(); syncAutoRefresh(); });
@@ -343,10 +414,11 @@ window.addEventListener('focus', () => { refreshStale(FOCUS_STALE_MS); syncAutoR
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) { retryFailuresFor(null, false); refreshStale(FOCUS_STALE_MS); }
   syncAutoRefresh();
+  syncCountdownTimer();
 });
 syncAutoRefresh();
 // Shared usage helpers exposed on `poly.usage` (also read by Settings for `runsOn`).
-Object.assign(poly.usage, { lines, checked, note, error: usageError, unreachable, retry, refresh, refreshing: isRefreshing, runsOn, refreshEverything: () => refreshEverything() });
+Object.assign(poly.usage, { lines, checked, note, error: usageError, unreachable, retry, refresh, refreshing: isRefreshing, runsOn, account, openDetail: opts => openDetail(opts), refreshEverything: () => refreshEverything() });
 // The engine's word that an agent's lists changed (`EngineEvent` `agent-lists`: a sign-in, a provider, its configuration):
 // its plan usage read again where it has been read.
 poly.on('agent-lists', event => {
@@ -412,21 +484,25 @@ export function drawRefresh(button, groups) {
 }
 
 // ---- The rows -----------------------------------------------------------------------------------------------------------
-// An agent row: logo, name, and plan on one line (similar to Orca's `UsageRosterPanel.tsx`), followed by each quota
-// window (name, remaining percentage, reset time, and progress bar). Non-window figures (extra usage, credits) get
-// their own row; fallback notes ("Pay per token", or a CLI reason) appear inline when no plan is shown
-// or on a line below; failed refreshes render an error block above stale bars.
-function windowRow(window) {
-  const time = resetTime(window);
+// An agent row: clickable header (logo, name, plan/status badge, optional truncated account subtitle), followed by each
+// quota window (name, remaining percentage, countdown to reset, and progress bar). Non-window figures (extra usage,
+// credits) get their own row; failed refreshes render an error block above stale bars.
+function windowRow(window, { showExact = false } = {}) {
+  const countdown = resetCountdown(window);
+  const exact = exactResetDate(window?.resetsAt);
   const name = window.label || window.name || 'Limit';
   const share = left(window);
-  return el('div', { class: 'usage-window', title: `${name}: ${[leftText(window), resetText(window)].filter(Boolean).join(', ')}` },
+  const tipParts = [leftText(window)];
+  if (countdown) tipParts.push(exact ? `${countdown} (resets ${exact})` : countdown);
+  else if (exact) tipParts.push(`resets ${exact}`);
+  return el('div', { class: 'usage-window', title: `${name}: ${tipParts.join(' · ')}` },
     el('div', { class: 'usage-window-head' },
       el('span', { class: 'usage-window-name' }, name),
       el('span', { class: 'usage-window-meta' },
         el('span', { class: 'usage-window-left', dataset: { level: level(window) } }, `${share}%`),
-        time ? el('span', { class: 'usage-window-reset' }, time) : null)),
-    usageBar(window));
+        countdown ? el('span', { class: 'usage-window-reset' }, countdown) : null)),
+    usageBar(window),
+    showExact && exact ? el('div', { class: 'usage-window-date' }, `Resets ${exact}`) : null);
 }
 function figureRow(item) {
   const share = typeof item.left === 'number' ? { used: 100 - item.left } : null;
@@ -460,25 +536,347 @@ function errorRow(entry, failed, stale) {
       retryBtn),
     stamped ? el('div', { class: 'usage-stale-time' }, stamped) : null);
 }
-// An agent's quota: its plan at its line's end, then each window, extra usage or credits. Usage remaining lists only an
-// agent with quota to show or a reading that failed: never a plan's name, "Pay per token" or a session's cost alone (the
-// ring's tooltip and `/status` say those, `composer.js`).
+const isSignedOut = (answer, acct) => Boolean(acct?.loggedIn === false || (answer?.errorKind === 'account' && answer?.reason === 'Signed out'));
+function planDisplay(answer, acct) {
+  const base = answer?.runsOn || answer?.plan || (answer?.offPlan ? 'Pay per token' : '');
+  const tier = acct?.tier || '';
+  if (!base) return tier;
+  if (!tier) return base;
+  const bLow = base.toLowerCase();
+  const tLow = tier.toLowerCase();
+  if (bLow.includes(tLow)) return base;
+  const lastWord = bLow.split(/\s+/).pop();
+  if (lastWord && tLow.startsWith(`${lastWord} `)) return `${base} · ${tier.slice(lastWord.length).trim()}`;
+  return `${base} · ${tier}`;
+}
 function entryNode(entry) {
   const windows = windowsOf(entry.agent, entry.connection);
   const extraLines = lines(entry.agent, entry.connection);
   const hasData = windows.length > 0 || extraLines.length > 0;
   const failed = entry.native ? unreachable(entry.agent, entry.connection) : null;
-  if (!hasData && !failed) return null;
-  const end = entry.native ? runsOn(entry.agent, entry.connection) : null;
+  const answer = answers.get(keyOf(entry.agent, entry.connection));
+  const acct = entry.native ? answer?.account || null : null;
+  const expired = entry.native && isExpired(acct);
+  const signedOut = entry.native && isSignedOut(answer, acct);
+  const needsAuth = entry.native && (signedOut || expired || answer?.errorKind === 'account');
+  const end = entry.native ? (answer?.runsOn || answer?.plan || (answer?.offPlan ? 'Pay per token' : null)) : null;
+  const hasIdentity = Boolean(entry.native && (acct?.email || acct?.org || end));
+  if (!hasData && !failed && !needsAuth && !hasIdentity) return null;
   const rows = [
     ...(failed ? [errorRow(entry, failed, hasData)] : []),
-    ...windows.map(windowRow),
+    ...windows.map(w => windowRow(w)),
     ...extraLines.map(figureRow),
   ];
+  let head;
+  if (entry.native) {
+    let badge = null;
+    if (expired) badge = el('span', { class: 'usage-agent-badge is-danger' }, 'Expired');
+    else if (signedOut) badge = el('span', { class: 'usage-agent-badge is-warn' }, 'Signed out');
+    else if (end) badge = el('span', { class: 'usage-agent-end', title: end }, end);
+    let subNode = null;
+    if (expired) subNode = el('span', { class: 'usage-agent-sub is-danger' }, 'Session expired · click to log in');
+    else if (signedOut) subNode = el('span', { class: 'usage-agent-sub is-warn' }, 'Signed out · click to sign in');
+    else if (acct?.email) {
+      const subText = [acct.email, acct.org].filter(Boolean).join(' · ');
+      subNode = el('span', { class: 'usage-agent-sub', title: subText }, subText);
+    } else if (acct?.org) {
+      subNode = el('span', { class: 'usage-agent-sub', title: acct.org }, acct.org);
+    } else if (answer?.offPlan && !answer?.runsOn) {
+      subNode = el('span', { class: 'usage-agent-sub' }, 'Pay per token');
+    }
+    const expanded = Boolean(detailOpen() && detailState?.placement === 'side' && detailState.agent === entry.agent && (detailState.connection || null) === (entry.connection || null));
+    head = el('button', {
+      type: 'button',
+      class: 'usage-agent-trigger',
+      'aria-haspopup': 'dialog',
+      'aria-expanded': String(expanded),
+      dataset: { agent: entry.agent, connection: entry.connection || '' },
+      onclick: event => openDetail({ agent: entry.agent, connection: entry.connection, anchor: event.currentTarget, placement: 'side' }),
+    },
+      el('span', { class: 'usage-agent-top' },
+        agentMark(entry.agent, entry.name),
+        el('span', { class: 'usage-agent-name' }, entry.name),
+        badge,
+        icon('chevron-right')),
+      subNode);
+  } else {
+    head = el('div', { class: 'usage-agent-head' }, agentMark(entry.agent, entry.name), el('span', { class: 'usage-agent-name' }, entry.name));
+  }
   return el('section', { class: `usage-agent${failed ? ' is-error' : ''}${failed && hasData ? ' is-stale' : ''}`, 'aria-label': entry.name },
-    el('div', { class: 'usage-agent-head' }, agentMark(entry.agent, entry.name), el('span', { class: 'usage-agent-name' }, entry.name),
-      end ? el('span', { class: 'usage-agent-end', title: end }, end) : null),
+    head,
     rows.length ? el('div', { class: 'usage-windows' }, rows) : null);
+}
+
+// ---- Unified per-agent usage & account detail popover ------------------------------------------------------------------
+// Shared by right-bar agent header clicks (`placement: 'side'`) and the composer usage ring/figure (`placement: 'above'`,
+// scoped to the chat's active/selected harness and machine). Mounted on `document.body` so it is never clipped or hidden
+// by container scoping and updates live on `usage`, `agents`, `connection`, `lists`, `chat`, and 60s countdown ticks.
+let detailPop = null;
+let detailState = null;
+let detailUntick = null;
+let drawnDetail = null;
+let dismissedKey = null;
+let dismissedTimer = 0;
+const detailOpen = () => Boolean(detailPop?.matches(':popover-open'));
+function machineNameOf(connection) {
+  if (!connection) return 'This Mac';
+  const status = (poly.state.connections || []).find(item => item.id === connection);
+  return status?.name || connection;
+}
+function agentInfoOn(agent, connection) {
+  const list = connection ? poly.state.remoteAgents?.[connection] : poly.state.agents;
+  return (list || []).find(item => item.id === agent) || null;
+}
+function liveDetailAnchor() {
+  if (!detailState) return null;
+  if (detailState.anchor?.isConnected && detailState.anchor.getBoundingClientRect().width > 0) return detailState.anchor;
+  if (detailState.placement === 'side') {
+    const conn = detailState.connection || '';
+    const match = [...document.querySelectorAll('.usage-agent-trigger')].find(btn => btn.dataset.agent === detailState.agent && (btn.dataset.connection || '') === conn);
+    if (match) { detailState.anchor = match; return match; }
+  }
+  return null;
+}
+function placeDetail() {
+  if (!detailPop || !detailOpen() || !detailState) return;
+  const width = Math.min(340, window.innerWidth - 24);
+  detailPop.style.width = `${width}px`;
+  const anchorEl = liveDetailAnchor();
+  const rect = anchorEl?.getBoundingClientRect() || null;
+  const maxH = Math.min(560, window.innerHeight - 24);
+  if (detailState.placement === 'above' && rect) {
+    detailPop.style.left = `${Math.max(12, Math.min(rect.right - width, window.innerWidth - width - 12))}px`;
+    detailPop.style.top = 'auto';
+    detailPop.style.bottom = `${window.innerHeight - rect.top + 8}px`;
+    detailPop.style.maxHeight = `${Math.max(180, Math.min(maxH, rect.top - 20))}px`;
+    return;
+  }
+  if (rect) {
+    let leftPx = rect.left - width - 8;
+    if (leftPx < 12) leftPx = rect.right + 8;
+    if (leftPx + width > window.innerWidth - 12) leftPx = Math.max(12, window.innerWidth - width - 12);
+    detailPop.style.left = `${leftPx}px`;
+    detailPop.style.maxHeight = `${maxH}px`;
+    const popH = Math.min(detailPop.scrollHeight || 300, maxH);
+    const topPx = Math.max(12, Math.min(rect.top, window.innerHeight - popH - 12));
+    detailPop.style.top = `${topPx}px`;
+    detailPop.style.bottom = 'auto';
+    return;
+  }
+  detailPop.style.left = `${Math.max(12, window.innerWidth - width - 16)}px`;
+  detailPop.style.top = 'auto';
+  detailPop.style.bottom = '16px';
+  detailPop.style.maxHeight = `${maxH}px`;
+}
+function drawDetail() {
+  if (!detailPop || !detailOpen() || !detailState) return;
+  const { agent, connection } = detailState;
+  const info = agentInfoOn(agent, connection);
+  const name = info?.name || agentLabel(agent);
+  const isPlanAgent = Boolean(info ? reportsPlanUsage(info) : (agent === 'claude' || agent === 'codex' || agent === 'antigravity'));
+  const hostReady = connectionReady(connection);
+  const machineName = machineNameOf(connection);
+  const showMachine = Boolean(connection) || (poly.state.connections || []).length > 0;
+  const working = isRefreshing(agent, connection);
+  const answer = answers.get(keyOf(agent, connection));
+  const acct = isPlanAgent ? answer?.account || null : null;
+  const expiry = acct?.expiresAt ? expiryInfo(acct.expiresAt) : null;
+  const expired = Boolean(expiry?.expired);
+  const signedOut = isPlanAgent && isSignedOut(answer, acct);
+  const windows = windowsOf(agent, connection);
+  const extraLines = lines(agent, connection);
+  const hasData = windows.length > 0 || extraLines.length > 0;
+  const failed = isPlanAgent ? unreachable(agent, connection) : null;
+  const spend = typeof detailState.sessionSpend === 'function' ? detailState.sessionSpend() : detailState.sessionSpend || null;
+
+  detailPop.setAttribute('aria-label', `${name} account and usage`);
+
+  const head = el('div', { class: 'usage-detail-head' },
+    agentMark(agent, name),
+    el('span', { class: 'usage-detail-title' }, name),
+    showMachine ? el('span', { class: 'usage-detail-machine-badge', title: machineName },
+      connection ? connectionMark(connection) : null,
+      el('span', { class: 'usage-detail-machine-name' }, machineName)) : null,
+    isPlanAgent ? el('button', {
+      type: 'button',
+      class: 'icon-btn usage-refresh',
+      dataset: { action: 'refresh' },
+      disabled: working || !hostReady,
+      'aria-busy': String(working),
+      title: hostReady ? `Refresh ${name} usage` : 'Host is not connected',
+      'aria-label': `Refresh ${name} usage`,
+      onclick: () => refresh(agent, connection),
+    }, icon('refresh')) : null);
+
+  const bodyParts = [];
+  if (!hostReady) {
+    bodyParts.push(el('div', { class: 'usage-detail-banner' }, `${machineName} is not connected.`));
+  } else if (failed) {
+    bodyParts.push(errorRow({ agent, connection }, failed, hasData));
+  } else if (expired) {
+    bodyParts.push(el('div', { class: 'usage-detail-banner is-danger' }, `Session expired ${expiry.shortDate}`));
+  } else if (signedOut) {
+    bodyParts.push(el('div', { class: 'usage-detail-banner is-warn' }, `Not signed in on ${machineName}`));
+  }
+
+  const metaRows = [];
+  const addMeta = (label, value, { title = value, levelTone = null } = {}) => {
+    if (!value) return;
+    metaRows.push(el('div', { class: 'usage-detail-meta-row' },
+      el('span', { class: 'usage-detail-meta-label' }, label),
+      el('span', { class: 'usage-detail-meta-value', title, ...(levelTone ? { dataset: { level: levelTone } } : {}) }, value)));
+  };
+  if (acct?.email) addMeta('Account', acct.email);
+  if (acct?.org) addMeta(agent === 'codex' ? 'Workspace' : 'Organization', acct.org);
+  const planText = planDisplay(answer, acct);
+  if (planText) addMeta('Plan', planText);
+  if (acct?.authMethod && (!planText || !planText.toLowerCase().includes(acct.authMethod.toLowerCase()))) {
+    addMeta('Auth', acct.authMethod);
+  }
+  if (expiry && !expired) addMeta('Expires', expiry.text, { title: exactResetDate(acct.expiresAt) || expiry.text, levelTone: expiry.level });
+  if (spend?.text) addMeta('Session', spend.text, { title: spend.title || spend.text });
+  if (metaRows.length) bodyParts.push(el('div', { class: 'usage-detail-meta' }, metaRows));
+
+  const quotaRows = [
+    ...windows.map(w => windowRow(w, { showExact: true })),
+    ...extraLines.map(figureRow),
+  ];
+  if (quotaRows.length) bodyParts.push(el('div', { class: 'usage-windows' }, quotaRows));
+
+  if (!quotaRows.length && !failed && !signedOut && !expired && hostReady) {
+    const fallback = note(agent, connection);
+    if (fallback && !(fallback === 'Pay per token' && planText === 'Pay per token')) {
+      bodyParts.push(el('p', { class: 'usage-note' }, fallback));
+    }
+  }
+
+  const at = checked(agent, connection);
+  if (at) bodyParts.push(el('div', { class: 'usage-detail-time' }, `Checked ${poly.ui.time(at)}`));
+
+  const body = el('div', { class: 'usage-detail-body' }, bodyParts);
+
+  let actions = null;
+  if (!poly.state.remoteSession?.remote) {
+    const hasAuth = Boolean(info?.signIn?.command || (info?.installed && isPlanAgent));
+    const hasLogout = Boolean(info?.signIn?.logout || (info?.installed && isPlanAgent));
+    const buttons = [];
+    if (hasAuth) {
+      const primaryLabel = expired ? 'Log back in…' : signedOut ? 'Sign in…' : 'Switch account…';
+      buttons.push(el('button', {
+        type: 'button',
+        class: `btn usage-detail-btn${signedOut || expired ? ' btn-primary' : ''}`,
+        dataset: { action: 'signin' },
+        disabled: !hostReady,
+        title: hostReady ? '' : 'Host is not connected',
+        onclick: () => { detailPop.hidePopover(); poly.settings.signIn(agent, connection); },
+      }, primaryLabel));
+    }
+    if (hasLogout && !signedOut) {
+      buttons.push(el('button', {
+        type: 'button',
+        class: 'btn usage-detail-btn',
+        dataset: { action: 'signout' },
+        disabled: !hostReady,
+        title: hostReady ? '' : 'Host is not connected',
+        onclick: () => { detailPop.hidePopover(); poly.settings.signOut(agent, connection); },
+      }, 'Sign out'));
+    }
+    buttons.push(el('button', {
+      type: 'button',
+      class: 'usage-detail-link',
+      dataset: { action: 'settings' },
+      onclick: () => { detailPop.hidePopover(); poly.settings.openAgent(agent, connection); },
+    }, 'Settings…'));
+    actions = el('div', { class: 'usage-detail-actions' }, buttons);
+  }
+
+  const scratch = document.createElement('div');
+  scratch.append(head, body, ...(actions ? [actions] : []));
+  const markup = scratch.innerHTML;
+  if (drawnDetail === markup) {
+    placeDetail();
+    return;
+  }
+  const prevScroll = detailPop.querySelector('.usage-detail-body')?.scrollTop || 0;
+  const active = detailPop.contains(document.activeElement) ? document.activeElement : null;
+  const activeAction = active instanceof HTMLElement ? active.dataset.action || null : null;
+  const prevButtons = [...detailPop.querySelectorAll('button')];
+  const prevIdx = active ? prevButtons.indexOf(active) : -1;
+  drawnDetail = markup;
+  detailPop.replaceChildren(...scratch.childNodes);
+  if (prevScroll > 0) {
+    const nextBody = detailPop.querySelector('.usage-detail-body');
+    if (nextBody) nextBody.scrollTop = prevScroll;
+  }
+  if (active) {
+    const nextButtons = [...detailPop.querySelectorAll('button')];
+    const target = (activeAction && nextButtons.find(btn => btn.dataset.action === activeAction))
+      || (prevIdx >= 0 ? nextButtons[Math.min(prevIdx, nextButtons.length - 1)] : null);
+    if (target) target.focus({ preventScroll: true });
+    else if (active === detailPop) detailPop.focus({ preventScroll: true });
+  }
+  placeDetail();
+}
+function clearDismissed() {
+  dismissedKey = null;
+  if (dismissedTimer) { clearTimeout(dismissedTimer); dismissedTimer = 0; }
+}
+function ensureDetailPop() {
+  if (detailPop) return detailPop;
+  detailPop = el('div', { class: 'picker-popover usage-popover usage-detail-popover', popover: 'auto', role: 'dialog' });
+  detailPop.tabIndex = -1;
+  document.body.append(detailPop);
+  // Track capture-phase pointerdown on the open popover's own trigger so clicking it closes cleanly instead of
+  // light-dismissing on pointerdown and immediately reopening on click (mirroring `sidebar.js` `suppressFilterOpen`).
+  document.addEventListener('pointerdown', event => {
+    if (!detailOpen() || !detailState) return;
+    const anchorEl = liveDetailAnchor();
+    if (!anchorEl || !(event.target instanceof Node) || !anchorEl.contains(event.target)) return;
+    clearDismissed();
+    dismissedKey = { anchor: anchorEl, agent: detailState.agent, connection: detailState.connection || null };
+  }, true);
+  document.addEventListener('pointerup', () => {
+    if (dismissedKey && !dismissedTimer) dismissedTimer = setTimeout(clearDismissed, 0);
+  }, true);
+  document.addEventListener('pointercancel', clearDismissed, true);
+  detailPop.addEventListener('toggle', () => {
+    if (detailOpen()) return;
+    if (detailUntick) { detailUntick(); detailUntick = null; }
+    drawnDetail = null;
+    const anchorEl = liveDetailAnchor();
+    anchorEl?.setAttribute('aria-expanded', 'false');
+    if (detailPop.contains(document.activeElement) || document.activeElement === document.body) anchorEl?.focus?.();
+    detailState = null;
+  });
+  for (const type of ['usage', 'agents', 'connection', 'lists', 'chat']) poly.on(type, drawDetail);
+  poly.on('route', () => { if (detailOpen() && detailState?.placement === 'above') detailPop.hidePopover(); });
+  window.addEventListener('resize', placeDetail);
+  return detailPop;
+}
+export function openDetail({ agent, connection = null, anchor = null, placement = 'side', sessionSpend = null } = {}) {
+  if (!agent) return false;
+  const pop = ensureDetailPop();
+  if (dismissedKey) {
+    const same = dismissedKey.anchor === anchor
+      || (placement === 'side' && dismissedKey.agent === agent && dismissedKey.connection === (connection || null));
+    clearDismissed();
+    if (same) return true;
+  }
+  if (detailOpen() && detailState && detailState.agent === agent && (detailState.connection || null) === (connection || null) && detailState.anchor === anchor) {
+    pop.hidePopover();
+    return true;
+  }
+  if (detailState) {
+    liveDetailAnchor()?.setAttribute('aria-expanded', 'false');
+  }
+  drawnDetail = null;
+  detailState = { agent, connection: connection || null, anchor, placement, sessionSpend };
+  anchor?.setAttribute('aria-expanded', 'true');
+  if (!detailOpen()) pop.showPopover();
+  if (!detailUntick) detailUntick = onCountdownTick(drawDetail);
+  drawDetail();
+  pop.focus({ preventScroll: true });
+  return true;
 }
 // A machine's heading folds its agents on its own, a chevron before its colour and name, as a tree's row folds in VS Code
 // (Enter or Space, ← to fold and → to open: `paneview.ts`, `Pane.render`). With no other machine, no heading: one that
@@ -567,6 +965,7 @@ export function mountSection(host) {
     if (open) drawGroups(body, groups, { folded, onFold });
   }
   for (const type of ['usage', 'agents', 'connection', 'index', 'settings', 'route', 'chat', 'layout', 'lists']) poly.on(type, draw);
+  onCountdownTick(draw);
   draw();
   return { draw };
 }

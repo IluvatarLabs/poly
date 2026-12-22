@@ -3845,11 +3845,10 @@ export function createComposer(view) {
       figure.title = shown.title;
       figure.setAttribute('aria-label', `${shown.text}. ${shown.title}`);
     }
-    // Always open the shared cross-machine usage popup on click (including from the off-plan cost figure). An agent with
-    // no plan usage of its own (every ACP agent but Antigravity) has no ring: its context is the gauge beside it, what it
-    // runs on the model control's words, its pay-as-you-go cost the figure.
+    // Always open the per-agent usage & account detail popover on click (including from the off-plan cost figure). An
+    // agent with no plan usage of its own (every ACP agent but Antigravity) has no ring: its context is the gauge beside
+    // it, what it runs on the model control's words, its pay-as-you-go cost the figure.
     ring.hidden = Boolean(shown) || isGenericAcp(agent);
-    drawUsage();
     if (ring.hidden) return;
     if (ringAgent !== agent) { ringAgent = agent; ringDial.replaceChildren(view.mark(agent), ringInner); }
     const row = limited ? hitWindow(agent) : usage.tightest(view.windowsFor(agent, agent === sel.agent ? sel.model : view.chat()?.agents?.[agent]?.model));
@@ -3867,10 +3866,11 @@ export function createComposer(view) {
     const inner = share && leftOf(row.used) < 100 ? String(leftOf(row.used)) : '';
     if (ringInner.textContent !== inner) ringInner.textContent = inner;
     let title;
+    const resetWords = row ? (usage.resetCountdown(row) ? `${usage.resetCountdown(row)} (${usage.resetText(row)})` : usage.resetText(row)) : '';
     if (failed) {
       const lastAt = row ? usage.checked(agent, connection) : null;
       const head = row
-        ? [failed.message, lastAt ? `Last checked ${poly.ui.time(lastAt)}` : '', usage.leftText(row), usage.resetText(row)].filter(Boolean).join(' · ')
+        ? [failed.message, lastAt ? `Last checked ${poly.ui.time(lastAt)}` : '', usage.leftText(row), resetWords].filter(Boolean).join(' · ')
         : failed.message;
       title = failed.detail && failed.detail !== failed.message ? `${head}\n${failed.detail}` : head;
     } else {
@@ -3878,7 +3878,7 @@ export function createComposer(view) {
       // ring for an ACP agent but Antigravity).
       const plan = view.chat()?.agents?.[agent]?.spend?.plan || null;
       const words = row
-        ? [usage.leftText(row), usage.resetText(row)].filter(Boolean).join(' · ')
+        ? [usage.leftText(row), resetWords].filter(Boolean).join(' · ')
         : plan || (offPlan(agent, connection) ? 'Pay per token' : usage.note(agent, connection));
       title = words ? `${view.agentName(agent)}: ${words}` : view.agentName(agent);
     }
@@ -3886,65 +3886,20 @@ export function createComposer(view) {
     ring.setAttribute('aria-label', `Usage remaining. ${title.replace(/\n/g, ' ')}`);
   }
 
-  // ---- Cross-machine usage popup -------------------------------------------------------------------------------------
-  // Available from the composer ring even when the right panel is closed, reusing `usage.js` `drawGroups` (local agents
-  // first, then each remote machine) with a Refresh trigger and persisted fold state (`usage-popup`).
-  const usagePop = make('div', 'picker-popover usage-popover');
-  usagePop.setAttribute('popover', 'auto');
-  usagePop.setAttribute('role', 'dialog');
-  usagePop.setAttribute('aria-label', 'Usage remaining');
-  const usageChecked = make('span', 'usage-pop-checked');
-  let usageShown = [];
-  const usageRefresh = usage.refreshButton();
-  poly.on('lists', () => drawUsage());
-  const usageHead = make('div', 'usage-pop-head');
-  usageHead.append(make('span', 'usage-pop-title', 'Usage remaining'), usageChecked, usageRefresh);
-  const usageBody = make('div', 'usage-pop-body');
-  usagePop.append(usageHead, usageBody);
-  node.append(usagePop);
-  let usageAnchor = ring;
-  const usageOpen = () => usagePop.matches(':popover-open');
-  const usageFolded = { ...(poly.store.get('usage-popup', null)?.folded || {}) };
-  const usageFold = (key, shut) => {
-    if (shut) usageFolded[key] = true; else delete usageFolded[key];
-    poly.store.set('usage-popup', { folded: { ...usageFolded } });
-    drawUsage();
-  };
-  function drawUsage() {
-    if (!usageOpen()) return;
-    usageShown = usage.usageGroups();
-    const words = usage.checkedWords(usageShown);
-    if (usageChecked.textContent !== words) usageChecked.textContent = words;
-    usage.drawRefresh(usageRefresh, usageShown);
-    usage.drawGroups(usageBody, usageShown, { folded: usageFolded, onFold: usageFold });
-    placeUsage();
-  }
-  // Position above its anchor control, right-aligned and clamped inside the window.
-  function placeUsage() {
-    const anchor = (usageAnchor?.offsetParent ? usageAnchor : null)?.getBoundingClientRect() || form.getBoundingClientRect();
-    const width = Math.min(340, window.innerWidth - 24);
-    usagePop.style.width = `${width}px`;
-    usagePop.style.left = `${Math.max(12, Math.min(anchor.right - width, window.innerWidth - width - 12))}px`;
-    usagePop.style.top = 'auto';
-    usagePop.style.bottom = `${window.innerHeight - anchor.top + 8}px`;
-    usagePop.style.maxHeight = `${Math.max(160, anchor.top - 20)}px`;
-  }
+  // ---- Chat-scoped usage & account detail popover --------------------------------------------------------------------
+  // Scoped strictly to the chat's active/selected harness on the chat's own machine (all machines live in the right bar).
   function openUsage(from = null) {
-    if (usageOpen()) { usagePop.hidePopover(); return true; }
-    usageAnchor = from || (!ring.hidden ? ring : figure);
-    usagePop.tabIndex = -1;
-    usagePop.showPopover();
-    usageAnchor.setAttribute('aria-expanded', 'true');
-    drawUsage();
-    usagePop.focus({ preventScroll: true });
-    return true;
+    const agent = limitAgent() || sel.agent;
+    const connection = view.connection();
+    const anchor = from || (!ring.hidden ? ring : figure);
+    return usage.openDetail({
+      agent,
+      connection,
+      anchor: anchor?.offsetParent ? anchor : form,
+      placement: 'above',
+      sessionSpend: () => spendFigure(agent, connection),
+    });
   }
-  usagePop.addEventListener('toggle', () => {
-    if (usageOpen()) return;
-    usageAnchor?.setAttribute('aria-expanded', 'false');
-    if (usagePop.contains(document.activeElement) || document.activeElement === document.body) usageAnchor?.focus();
-  });
-  window.addEventListener('resize', () => { if (usageOpen()) placeUsage(); });
 
   // ---- Primary action button (Send / Queue / Stop) and responsive bar fitting ----------------------------------------
   // Shows Send with text, Stop when running with an empty box, or Send/Queue plus Stop when running with text (respecting

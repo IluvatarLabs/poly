@@ -16,16 +16,25 @@ const enc = encodeURIComponent;
 export const agentName = id => poly.state.agents.find(agent => agent.id === id)?.name || String(id || '').replace(/^./, c => c.toUpperCase());
 // CLI display name for session listings.
 export const cliName = agentName;
+// Eight project icon colors; yellow, purple, and pink use mid-tone shades readable on both light and dark themes.
+export const PROJECT_COLORS = {
+  default: 'var(--muted)',
+  red: 'var(--danger)',
+  orange: 'var(--warning)',
+  yellow: '#e0ac00',
+  green: 'var(--success)',
+  blue: 'var(--gemini)',
+  purple: '#8046d9',
+  pink: '#e04c91',
+};
 export function projectMark(project) {
-  // Eight project icon colors; yellow, purple, and pink use mid-tone shades readable on both light and dark themes.
-  const colors = { default: 'var(--muted)', blue: 'var(--gemini)', green: 'var(--success)', orange: 'var(--warning)', red: 'var(--danger)', yellow: '#e0ac00', purple: '#8046d9', pink: '#e04c91' };
   const appearance = project?.appearance || { icon: 'folder', color: 'default' };
   if (appearance.emoji) {
     return el('span', { class: 'project-emoji', role: 'img', 'aria-label': `${project?.name || 'Project'} ${appearance.emoji}` }, appearance.emoji);
   }
   const node = icon(appearance.icon);
   node.setAttribute('aria-label', `${appearance.color} ${appearance.icon}`);
-  if (appearance.color !== 'default') node.style.color = colors[appearance.color] || colors.default;
+  if (appearance.color !== 'default') node.style.color = PROJECT_COLORS[appearance.color] || PROJECT_COLORS.default;
   return node;
 }
 export const sameFolder = (a, b) => String(a || '').replace(/\/+$/, '') === String(b || '').replace(/\/+$/, '');

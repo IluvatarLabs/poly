@@ -26,7 +26,7 @@ import type {
 } from '../src/index.ts';
 import type { CodexMemoriesInput, EditInput, FindOptions, FollowUpInput, GitPatchSource, GitView, HandoffInput, HunkInput, KeyAction, ReviewInput } from '../src/index.ts';
 import type { Readable } from 'node:stream';
-import { cliFolders, createFile, fileLocation, findInFiles, listFolder, makeFolder, openMedia, readAsset, readRaw, readText, refusedPaths, renameEntry, verifyOpenable, writeText, type ConfineOptions } from './explorer.ts';
+import { cliFolders, createFile, fileLocation, findInFiles, listFolder, makeFolder, openMedia, readAsset, readRaw, readText, refusedPaths, renameEntry, verifyOpenable, writeText, type ConfineOptions, type ListSort } from './explorer.ts';
 import * as explorerModule from './explorer.ts';
 import * as gitModule from '../src/git.ts';
 import * as checksModule from '../src/checks.ts';
@@ -76,12 +76,15 @@ STATIC['/final-sidebar/shared.js'] = ['final-sidebar/shared.js', TYPES['.js']];
 for (const file of ['final-sidebar/palette.js', 'final-sidebar/history.js', 'final-sidebar/lower.js', 'final-sidebar/sidebar.js']) STATIC[`/${file}`] = [file, TYPES['.js']];
 STATIC['/final-files/pane.js'] = ['final-files/pane.js', TYPES['.js']];
 STATIC['/final-files/folder-tab.js'] = ['final-files/folder-tab.js', TYPES['.js']];
+STATIC['/final-files/folder-helpers.js'] = ['final-files/folder-helpers.js', TYPES['.js']];
+STATIC['/final-files/folder-ops.js'] = ['final-files/folder-ops.js', TYPES['.js']];
 STATIC['/final-files/markdown-preview.js'] = ['final-files/markdown-preview.js', TYPES['.js']];
 STATIC['/final-files/json-tree.js'] = ['final-files/json-tree.js', TYPES['.js']];
 STATIC['/final-files/files.css'] = ['final-files/files.css', TYPES['.css']];
 STATIC['/final-review/pane.js'] = ['final-review/pane.js', TYPES['.js']];
 STATIC['/final-files/terminal-find.js'] = ['final-files/terminal-find.js', TYPES['.js']];
 STATIC['/final-projects/dialogs.js'] = ['final-projects/dialogs.js', TYPES['.js']];
+STATIC['/final-projects/emoji-catalog.js'] = ['final-projects/emoji-catalog.js', TYPES['.js']];
 for (const file of ['final-compose/mention.js', 'final-compose/dialogs.js', 'final-compose/picker.js', 'final-compose/pins.js', 'final-compose/pins.css']) STATIC[`/${file}`] = [file, TYPES[path.extname(file)]];
 STATIC['/final-compose/permissions.js'] = ['final-compose/permissions.js', TYPES['.js']];
 const THEMES = path.join(PUBLIC, 'final-settings', 'themes');
@@ -328,6 +331,45 @@ function fileRequestFolder(poly: Engine, url: URL, context?: RequestContext): Pl
   if (isExternal) {
     const expanded = path.resolve(homeExpanded(rawPath) as string);
     const base = url.pathname === '/api/files' ? expanded : path.dirname(expanded);
+    return { where: { id: base, name: path.basename(base) || '/', path: base }, others: () => [] };
+  }
+  return folderOf(poly, url);
+}
+
+const FILE_WRITE_ROUTES = new Set([
+  '/api/files/write',
+  '/api/files/create',
+  '/api/files/mkdir',
+  '/api/files/rename',
+  '/api/files/trash',
+  '/api/files/copy',
+  '/api/files/import',
+]);
+
+// For `/api/files/{write,create,mkdir,rename,trash,copy,import}`: when `!context?.remoteClient`, allow local mutations
+// on explicit absolute or `~/` paths outside a project (or when the scoped folder is unavailable), matching
+// `fileRequestFolder`. `explorer.ts` `resolveInside(..., { change: true })` still strictly refuses CLI session stores.
+// Remote Access clients (`context?.remoteClient`) are always strictly confined via `folderOf(poly, url, context)`.
+function fileWriteFolder(poly: Engine, url: URL, body: Body, context?: RequestContext): Place {
+  if (context?.remoteClient) {
+    return folderOf(poly, url, context);
+  }
+  const where = url.pathname;
+  const rawPath = where === '/api/files/import'
+    ? (typeof body.to === 'string' ? body.to : '')
+    : (typeof body.path === 'string' ? body.path : '');
+  const isExternal = rawPath === '~' || rawPath.startsWith('~/') || rawPath.startsWith('/');
+  const query = url.searchParams;
+  const scoped = Boolean(query.get('chatId') || query.get('projectId'));
+  if (scoped) {
+    try { return folderOf(poly, url); }
+    catch (error) {
+      if (!isExternal || !(error instanceof PolyError && error.code === 'unavailable')) throw error;
+    }
+  }
+  if (isExternal) {
+    const expanded = path.resolve(homeExpanded(rawPath) as string);
+    const base = where === '/api/files/import' ? expanded : path.dirname(expanded);
     return { where: { id: base, name: path.basename(base) || '/', path: base }, others: () => [] };
   }
   return folderOf(poly, url);
@@ -919,7 +961,18 @@ async function withRemotes<T extends { repositories: { available: boolean; error
 
 // Files and Git, read in the request's folder (`folderOf`); `others`, the project's other folders, where a read lists them.
 const READS: Record<string, (where: Folder, query: URLSearchParams, others: () => Folder[], context?: RequestContext) => unknown> = {
-  '/api/files': (where, query, _others, context) => listFolder(where, query.get('path') || '', Number(query.get('offset') || 0), { confine: Boolean(context?.remoteClient) }),
+  '/api/files': (where, query, _others, context) => {
+    const rawSort = query.get('sort') || 'name';
+    const sort: ListSort = rawSort === 'mtime' || rawSort === 'size' || rawSort === 'kind' ? rawSort : 'name';
+    return listFolder(where, query.get('path') || '', Number(query.get('offset') || 0), {
+      confine: Boolean(context?.remoteClient),
+      sort,
+      order: query.get('order') === 'desc' ? 'desc' : 'asc',
+      foldersFirst: query.get('foldersFirst') !== '0',
+      hidden: query.get('hidden') !== '0',
+      q: query.get('q') || '',
+    });
+  },
   // Searches the folder's file index on the engine (`searchFiles`), returning top matches across the folder and the
   // project's other folders. Supports `?query=`, `&limit=` (default 80), `&kind=file|directory`, and `&fuzzy=0`.
   '/api/files/search': async (where, query, others, context) => {
@@ -2233,15 +2286,58 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
   if (where === '/api/files/download') {
     const blocked = requireLocalAdmin(context);
     if (blocked) return blocked;
-    const machine = machineFor(poly, url);
+    const machine = machineFor(poly, url) || url.searchParams.get('connection');
     if (!machine) throw invalid('This file is on this Mac already.');
     if (typeof body.path !== 'string' || !body.path) throw invalid('Name the file.');
-    const query = url.searchParams;
-    const chatId = query.get('chatId');
-    const root = query.get('folder') || (chatId ? (await ask<{ chat: ChatState }>(poly, machine, `/api/chats/${encodeURIComponent(chatId)}?limit=1`)).chat.cwd : projectById(poly, query.get('projectId')).path);
-    const full = path.posix.isAbsolute(body.path) ? body.path : path.posix.join(root, body.path);
+    let full: string;
+    if (path.posix.isAbsolute(body.path)) {
+      full = body.path;
+    } else {
+      const query = url.searchParams;
+      const chatId = query.get('chatId');
+      const root = query.get('folder') || (chatId ? (await ask<{ chat: ChatState }>(poly, machine, `/api/chats/${encodeURIComponent(chatId)}?limit=1`)).chat.cwd : projectById(poly, query.get('projectId')).path);
+      full = path.posix.join(root, body.path);
+    }
     return json(200, await (poly.remotes as unknown as { download?: (id: string, path: string) => Promise<unknown> }).download?.(machine, full)
       ?? Promise.reject(new PolyError('unavailable', 'This build of Poly cannot do that yet.')));
+  }
+  if (where === '/api/files/upload') {
+    const blocked = requireLocalAdmin(context);
+    if (blocked) return blocked;
+    const machine = machineFor(poly, url) || url.searchParams.get('connection');
+    if (!machine) throw invalid('Use /api/files/import for local folders.');
+    if (!Array.isArray(body.paths) || !body.paths.length || !body.paths.every(item => typeof item === 'string' && path.isAbsolute(item))) {
+      throw invalid('Send the dropped files by their absolute paths.');
+    }
+    if (typeof body.to !== 'string') throw invalid('Choose the folder they go into.');
+    if (body.to.includes('\0')) throw invalid('A file path cannot hold a NUL character.');
+    let resolvedRemoteDir: string;
+    if (path.posix.isAbsolute(body.to) || body.to === '~' || body.to.startsWith('~/')) {
+      resolvedRemoteDir = body.to;
+    } else {
+      const query = url.searchParams;
+      const chatId = query.get('chatId');
+      const root = query.get('folder')
+        || (chatId
+          ? (await ask<{ chat: ChatState }>(poly, machine, `/api/chats/${encodeURIComponent(chatId)}?limit=1`)).chat.cwd
+          : projectById(poly, query.get('projectId')).path);
+      resolvedRemoteDir = body.to ? path.posix.join(root, body.to) : root;
+    }
+    const uploaded = await poly.remotes.upload(machine, body.paths as string[]);
+    const dropDir = uploaded.dropDir ?? (() => {
+      const first = uploaded.paths[0] ?? '';
+      const match = /\/(\.poly\/drops\/[0-9a-f-]+)\//i.exec(first);
+      return match ? match[1] : null;
+    })();
+    try {
+      const importUrl = new URL(url.href);
+      importUrl.pathname = '/api/files/import';
+      return await carried(poly, machine, importUrl, { paths: uploaded.paths, to: resolvedRemoteDir }, {}, context);
+    } finally {
+      if (dropDir) {
+        await poly.remotes.cleanupDrop(machine, dropDir).catch(() => {});
+      }
+    }
   }
   if (where === '/api/files/terminal-editor') {
     const blocked = requireLocalAdmin(context);
@@ -2255,9 +2351,10 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
     const blocked = assertRemoteStagedPaths(poly, body.paths, context);
     if (blocked) return blocked;
     if (!Array.isArray(body.paths) || !body.paths.every(item => typeof item === 'string' && path.isAbsolute(item))) throw invalid('Name the files by their absolute paths.');
-    const send = (poly.remotes as unknown as { upload?: (id: string, paths: string[]) => Promise<unknown> }).upload;
+    const send = (poly.remotes as unknown as { upload?: (id: string, paths: string[]) => Promise<{ paths: string[] }> }).upload;
     if (!send) throw new PolyError('unavailable', 'This build of Poly cannot do that yet.');
-    return json(200, await send.call(poly.remotes, segment(upload[1]), body.paths as string[]));
+    const uploaded = await send.call(poly.remotes, segment(upload[1]), body.paths as string[]);
+    return json(200, { paths: uploaded.paths });
   }
   if (where === '/api/files/refused') {
     const blocked = assertRemoteStagedPaths(poly, body.paths, context);
@@ -2283,7 +2380,7 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
   }
   // Forward remaining remote project, chat, and terminal POST requests to their owning engine (except project update,
   // project remove, local image uploads by path, and SSH-wrapped resume commands).
-  const there = machineFor(poly, url);
+  const there = machineFor(poly, url) || (!context?.remoteClient && FILE_WRITE_ROUTES.has(where) ? url.searchParams.get('connection') : null);
   const project = /^\/api\/projects\/([^/]+)\/(update|remove|chats|pr-chat)$/.exec(where);
   if (there && project?.[2] !== 'update' && project?.[2] !== 'remove') {
     const fileBlocked = assertRemoteForwardedFileRequest(poly, there, url, body, context);
@@ -2371,7 +2468,9 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
       if (refusedPaths(body.paths as string[]).length) return json(403, { error: REMOTE_STAGED_ERR });
     }
     return json(200, await poly.writeIn(url.searchParams.get('chatId'), () => {
-      const into = folderOf(poly, url, context).where;
+      const into = FILE_WRITE_ROUTES.has(where)
+        ? fileWriteFolder(poly, url, body, context).where
+        : folderOf(poly, url, context).where;
       if (IDLE_ONLY.has(where)) idleIn(poly, url, context);
       return WRITES[where](into, body, context);
     }));

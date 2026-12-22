@@ -4745,7 +4745,7 @@ poly.tabs = {
       const shown = shownLeaf(leaf);
       return liveIn(leaf).map(entry => {
         const record = tabRecords.get(entry.id);
-        return { id: record.id, kind: record.kind, title: shownTitle(record), tooltip: record.tooltip, pane: leaf.id, front: record.id === front, shown: shown && record.id === front };
+        return { id: record.id, kind: record.kind, title: shownTitle(record), tooltip: record.tooltip, pane: leaf.id, front: record.id === front, shown: shown && record.id === front, preview: Boolean(record.preview) };
       });
     });
   },
@@ -4847,6 +4847,7 @@ Object.assign(commands, {
       && p.meta === q.meta && p.ctrl === q.ctrl && p.alt === q.alt && p.shift === q.shift
       && (p.code || q.code ? p.code === q.code : p.key === q.key);
     for (const command of registry.values()) {
+      if (!command.title) continue;
       if (parseKey(keyOf(command)).some(held => wanted.some(key => same(held, key)))) return command.id;
     }
     return null;
@@ -4878,6 +4879,9 @@ poly.settings = {
   // Settings › Agents' Install for `agent` (an entry of `state.agents` with its `install` line): the line shown, then run
   // in a terminal tab of this Mac's open project. Resolves true once it runs, false when cancelled or refused.
   install(agent) { throw new Error('not built'); },
+  signIn(agent, connection = null) { throw new Error('not built'); },
+  signOut(agent, connection = null) { throw new Error('not built'); },
+  openAgent(agent, connection = null) { throw new Error('not built'); },
 };
 
 // ---- Background tasks (`poly.background`), populated by `background.js` -----------------------------------------------
@@ -4915,6 +4919,10 @@ poly.usage = {
   refreshing(agent, connection = null) { throw new Error('not built'); },
   // Human-readable billing/plan label ('Claude Max', 'API key'), or null.
   runsOn(agent, connection = null) { throw new Error('not built'); },
+  // CLI-reported account status (in memory only, never persisted), or null.
+  account(agent, connection = null) { throw new Error('not built'); },
+  // Opens the unified per-agent usage & account detail popover anchored to a trigger control.
+  openDetail(options) { throw new Error('not built'); },
 };
 
 // ---- Standalone model/effort picker (`poly.modelControl`), populated by `model-picker.js` -----------------------------

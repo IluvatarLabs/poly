@@ -10,7 +10,10 @@
    A full-width line in the theme's strong border colour between the top rows and the list, under the Pinned section,
    between machines, over the lower part and over the foot. `--border` sits at ~1.1:1 on Poly Light's sidebar and is
    nearly invisible there; `--border-strong` keeps section boundaries clearly legible in both dark and light themes. */
-#sidebar { --side-rule: var(--border-strong); --mark-ground: var(--bg-sunken); border-right-color: var(--side-rule); }
+#sidebar { --side-rule: var(--border-strong); --mark-ground: var(--bg-sunken); --mark-slot: var(--space-6); border-right-color: var(--side-rule); }
+#sidebar.hide-agent-icons { --mark-slot: 14px; }
+#sidebar .chat-row, #sidebar .show-more { padding-left: calc(var(--mark-slot) + var(--space-2)); }
+#sidebar.hide-agent-icons .chat-row .chat-mark { width: 10px; }
 #sidebar .side-head { padding-bottom: var(--space-2); border-bottom: 1px solid var(--side-rule); }
 /* Pinned is the list's first section and ends with a full-width line in the sidebar's rule colour, 8 px under its last
    row and 8 px over the projects (16 px between). Because the list head stands above Pinned, this divider cleanly
@@ -249,7 +252,10 @@
 /* ---- A chat's row: agent logo, title, marks, and state or age at its end ------------------------------------------- */
 /* The mark slot holds the agent's logo with the unread dot at its corner. */
 #sidebar .chat-mark .icon-terminal { width: 14px; height: 14px; color: var(--fg-muted); }
-#sidebar .chat-mark.unread .unread-dot { position: absolute; top: -1px; right: -2px; width: 7px; height: 7px; box-shadow: 0 0 0 2px var(--bg-sunken); }
+#sidebar .chat-mark.unread .unread-dot { position: absolute; top: -2px; right: -3px; width: 8px; height: 8px; box-shadow: 0 0 0 2px var(--bg-sunken); }
+#sidebar .chat-row:hover .chat-mark.unread .unread-dot { box-shadow: 0 0 0 2px color-mix(in srgb, var(--fg) 6%, var(--bg-sunken)); }
+#sidebar .chat-row.selected .chat-mark.unread .unread-dot { box-shadow: 0 0 0 2px var(--row-selected); }
+#sidebar .chat-row.multi-selected .chat-mark.unread .unread-dot { box-shadow: 0 0 0 2px var(--active); }
 #sidebar .chat-mark.unread:not(:has(.agent-mark, .icon)) .unread-dot { position: static; box-shadow: none; }
 #sidebar .chat-row.unread .chat-title { color: var(--fg-strong); font-weight: var(--weight-medium); }
 #sidebar .chat-pin { display: inline-grid; place-items: center; flex: none; width: 14px; height: 14px; color: var(--fg-muted); }
@@ -306,17 +312,17 @@
 :root[data-theme="light"] :is(#sidebar, .filter-pop, .menu, .tags-dialog, .history-full, .palette) .tag-dot[data-color="pink"] { background: #c94684; }
 /* Compact inline tag swatches on 1-line Pinned rows, History, and Command Palette (`projects.js` `tagDots`). */
 :is(#sidebar, .history-full, .palette) .tag-dots { display: inline-flex; align-items: center; gap: 3px; flex: none; }
-:is(#sidebar, .history-full, .palette) .tag-dots .tag-dot { width: 6px; height: 6px; border-radius: 2px; }
+:is(#sidebar, .history-full, .palette) .tag-dots .tag-dot { width: 12px; height: 5px; border-radius: 2.5px; }
 :is(#sidebar, .history-full, .palette) .tag-dots-more { flex: none; color: var(--fg-muted); font-size: var(--text-sm); line-height: 16px; font-variant-numeric: tabular-nums; }
 /* A row's tags by name (`projects.js` `tagChips`): SITREP's tag chip (`chips.css` `.chip`: a thin outline, 0 6px, the
    small size in the second ink) with the tag's swatch before its name; the name in the text colour, never the grey. */
-/* Dedicated tags row on sidebar chat items (`sidebar.js` `rowTagsLine`): Compact (default) shows one row of 10 px
-   rounded color squares with no pill outline; Full shows full named tag pills wrapping cleanly across rows. History
+/* Dedicated tags row on sidebar chat items (`sidebar.js` `rowTagsLine`): Compact (default) shows one row of 20×6 px
+   rounded rectangle color pills with no outline; Full shows full named tag pills wrapping cleanly across rows. History
    and `This chat` keep single-line chips. */
 :is(.history-full, #sidebar .history, #sidebar .lower-part) .tag-chips { display: inline-flex; flex-wrap: wrap; align-items: center; align-content: flex-start; gap: 0 var(--space-1); flex: 0 1 auto; min-width: 0; max-height: 18px; overflow: hidden; }
 #sidebar .chat-tags-row { display: flex; align-items: center; flex-basis: 100%; order: 12; min-width: 0; margin-top: 4px; }
-#sidebar .chat-tags-compact { flex-wrap: nowrap; gap: 6px; overflow: hidden; }
-#sidebar .chat-tags-compact .tag-dot { width: 10px; height: 10px; flex: none; border-radius: 3px; }
+#sidebar .chat-tags-compact { flex-wrap: nowrap; gap: 5px; overflow: hidden; }
+#sidebar .chat-tags-compact .tag-dot { width: 20px; height: 6px; flex: none; border-radius: 3px; }
 #sidebar .chat-tags-full { flex-wrap: wrap; gap: var(--space-1); }
 #sidebar .chat-tags-full .tag-chips { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); flex: 0 1 auto; min-width: 0; }
 :is(#sidebar, .history-full) .tag-label {
@@ -344,9 +350,9 @@
    Indent a project's chats one level in from the project heading so folders and sessions are clearly distinct at a
    glance: the chat's agent logo aligns under the project's name and the title sits past it, like a Finder outline.
    Rows outside a project (Pinned, flat list, section, History) remain flush at the left edge. */
-#sidebar .project:has(> .project-row) .chat-row { padding-left: calc(var(--nest) + var(--space-6) + var(--space-2)); }
+#sidebar .project:has(> .project-row) .chat-row { padding-left: calc(var(--nest) + var(--mark-slot) + var(--space-2)); }
 #sidebar .project:has(> .project-row) .chat-row .chat-mark { left: calc(var(--nest) + var(--space-2)); }
-#sidebar .project:has(> .project-row) .show-more { padding-left: calc(var(--nest) + var(--space-6) + var(--space-2)); }
+#sidebar .project:has(> .project-row) .show-more { padding-left: calc(var(--nest) + var(--mark-slot) + var(--space-2)); }
 /* The project is the heading: its name in the medium weight (T3's folder header `font-medium`,
    `SidebarProjectFolderHeader.tsx` 92; Orca's project header `font-semibold`, `SectionHeader.tsx` 332), a chat's title in
    the regular one; the chat in use is marked by its row's colour, as T3's and the Codex app's are, not by weight, which
@@ -369,9 +375,9 @@
 #sidebar .worktree-words { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg); font-weight: var(--weight-medium); }
 #sidebar .worktree-primary { flex: none; color: var(--fg-muted); font-size: var(--text-sm); }
 #sidebar .tree-row > .row-gap { flex: 1 1 0; min-width: 0; }
-#sidebar .project .worktree-group .chat-row { padding-left: calc(var(--nest) * 2 + var(--space-6) + var(--space-2)); }
+#sidebar .project .worktree-group .chat-row { padding-left: calc(var(--nest) * 2 + var(--mark-slot) + var(--space-2)); }
 #sidebar .project .worktree-group .chat-row .chat-mark { left: calc(var(--nest) * 2 + var(--space-2)); }
-#sidebar .project .worktree-group .show-more { padding-left: calc(var(--nest) * 2 + var(--space-6) + var(--space-2)); }
+#sidebar .project .worktree-group .show-more { padding-left: calc(var(--nest) * 2 + var(--mark-slot) + var(--space-2)); }
 /* Compact task-list progress at a single-line row's end (`2/5` in tabular numerals, icon + count, no box). */
 #sidebar .chat-plan-count { display: inline-flex; align-items: center; gap: 3px; flex: none; color: var(--fg-muted); font-size: var(--text-xs); line-height: 16px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 #sidebar .chat-plan-count .icon { flex: none; width: 12px; height: 12px; }
@@ -428,22 +434,22 @@
 /* A machine's projects one step in, their folders under the machine's mark, and their chats with them, as SITREP sets a
    machine's projects under its logo (`shell.css` `.shell-mach.shell-proj`, `.shell-sess.is-nested`). */
 #sidebar .connection-group .project-row { padding-left: calc(var(--nest) + var(--space-2)); }
-#sidebar .connection-group .project:has(> .project-row) .chat-row { padding-left: calc(var(--nest) * 2 + var(--space-6) + var(--space-2)); }
+#sidebar .connection-group .project:has(> .project-row) .chat-row { padding-left: calc(var(--nest) * 2 + var(--mark-slot) + var(--space-2)); }
 #sidebar .connection-group .project:has(> .project-row) .chat-row .chat-mark { left: calc(var(--nest) * 2 + var(--space-2)); }
-#sidebar .connection-group .project:has(> .project-row) .show-more { padding-left: calc(var(--nest) * 2 + var(--space-6) + var(--space-2)); }
+#sidebar .connection-group .project:has(> .project-row) .show-more { padding-left: calc(var(--nest) * 2 + var(--mark-slot) + var(--space-2)); }
 #sidebar .project.away .chat-row { opacity: .5; }
 
 /* ---- Optional nested side chats under a parent chat -----------------------------------------------------------------
    Indented one step further than the parent chat row wherever it appears, so side chats read as children of their
    parent rather than sibling project chats. `.chat-row.side-chat-row` outranks each placement's chat-row rule. */
-#sidebar .chat-row.side-chat-row { padding-left: calc(var(--nest) + var(--space-6) + var(--space-2)); }
+#sidebar .chat-row.side-chat-row { padding-left: calc(var(--nest) + var(--mark-slot) + var(--space-2)); }
 #sidebar .chat-row.side-chat-row .chat-mark { left: calc(var(--nest) + var(--space-2)); }
 #sidebar .project:has(> .project-row) .chat-row.side-chat-row,
-#sidebar .pinned-project-group .chat-row.side-chat-row { padding-left: calc(var(--nest) * 2 + var(--space-6) + var(--space-2)); }
+#sidebar .pinned-project-group .chat-row.side-chat-row { padding-left: calc(var(--nest) * 2 + var(--mark-slot) + var(--space-2)); }
 #sidebar .project:has(> .project-row) .chat-row.side-chat-row .chat-mark,
 #sidebar .pinned-project-group .chat-row.side-chat-row .chat-mark { left: calc(var(--nest) * 2 + var(--space-2)); }
 #sidebar .project .worktree-group .chat-row.side-chat-row,
-#sidebar .connection-group .project:has(> .project-row) .chat-row.side-chat-row { padding-left: calc(var(--nest) * 3 + var(--space-6) + var(--space-2)); }
+#sidebar .connection-group .project:has(> .project-row) .chat-row.side-chat-row { padding-left: calc(var(--nest) * 3 + var(--mark-slot) + var(--space-2)); }
 #sidebar .project .worktree-group .chat-row.side-chat-row .chat-mark,
 #sidebar .connection-group .project:has(> .project-row) .chat-row.side-chat-row .chat-mark { left: calc(var(--nest) * 3 + var(--space-2)); }
 
@@ -679,7 +685,7 @@
 #sidebar .pinned-project-group > .pinned-project-label > .row-tools { display: flex; width: 0; margin: -3px 0 -3px calc(-1 * var(--space-2)); overflow: hidden; }
 #sidebar .pinned-project-group > .pinned-project-label:is(:hover, :focus-visible, :has(:focus-visible), :has([aria-expanded="true"])) > .row-tools { width: auto; margin: -3px calc(-1 * var(--space-1)) -3px 0; overflow: visible; }
 #sidebar .pinned-project-group > .pinned-project-label:is(:hover, :focus-visible, :has(:focus-visible), :has([aria-expanded="true"])):has(> .project-machine) > .row-tools { margin-right: 0; }
-#sidebar .pinned-project-group .chat-row { padding-left: calc(var(--nest) + var(--space-6) + var(--space-2)); }
+#sidebar .pinned-project-group .chat-row { padding-left: calc(var(--nest) + var(--mark-slot) + var(--space-2)); }
 #sidebar .pinned-project-group .chat-row .chat-mark { left: calc(var(--nest) + var(--space-2)); }
 
 /* ---- Poly's folder browser (`final-projects/dialogs.js` `folderBrowser`) ------------------------------------------- */
@@ -707,15 +713,52 @@
 .tags-dialog .rename-field { height: var(--control); }
 
 /* ---- Edit project and Local environment ---------------------------------------------------------------------------- */
+.dialog.edit-project { max-height: min(680px, calc(100vh - 32px)); }
+.dialog.edit-project .dialog-form { max-height: calc(min(680px, 100vh - 32px) - 40px); }
+.dialog.edit-project .dialog-form > :not(.edit-appearance, .edit-folders) { flex: none; }
 :is(.edit-project, .local-environment) .edit-label { display: flex; flex-direction: column; gap: var(--space-1); color: var(--fg); font-size: var(--text-sm); font-weight: var(--weight-medium); line-height: 18px; }
-.edit-project .project-mark-preview { display: inline-grid; place-items: center; flex: none; width: 20px; height: 20px; }
-.edit-project .project-emoji-input { flex: 1; min-width: 0; }
-.edit-project .project-emoji-picks { display: flex; flex-wrap: wrap; gap: var(--space-1); margin-top: 2px; }
-.edit-project .project-emoji-pick { width: 28px; height: 28px; font-size: 14px; line-height: 1; }
+.edit-project .edit-name-row { display: flex; align-items: center; gap: var(--space-2); }
+.edit-project .edit-name-row > .input { flex: 1; min-width: 0; }
+.edit-project .project-mark-preview {
+  display: inline-grid; place-items: center; flex: none; width: 34px; height: 34px;
+  border: 1px solid var(--border-strong); border-radius: var(--radius-md); background: var(--surface-raised, var(--bg-raised));
+}
+.edit-project .project-mark-preview > .icon { width: 18px; height: 18px; }
+.edit-project .project-mark-preview > .project-emoji { width: auto; height: auto; font-size: 18px; line-height: 1; }
+.edit-project .edit-appearance { display: flex; flex-direction: column; flex: 0 1 auto; min-height: 0; gap: var(--space-2); }
+.edit-project .edit-appearance-head { display: flex; flex: none; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.edit-project .edit-label-title { color: var(--fg); font-size: var(--text-sm); font-weight: var(--weight-medium); line-height: 18px; }
+.edit-project .edit-appearance-card {
+  display: flex; flex-direction: column; flex: 0 1 auto; min-height: 0; gap: var(--space-2); padding: 10px 12px;
+  border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface-raised, var(--bg-raised));
+}
+.edit-project .edit-appearance-card[hidden] { display: none; }
+.edit-project .edit-appearance-row { display: flex; align-items: center; gap: var(--space-3); min-height: 32px; }
+.edit-project .edit-appearance-sublabel { flex: none; width: 46px; color: var(--fg-muted); font-size: var(--text-sm); font-weight: var(--weight-medium); }
+.edit-project .project-shape-picks { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.edit-project .project-shape-pick { width: 32px; height: 32px; border-radius: var(--radius-md); color: var(--fg); }
+.edit-project .project-shape-pick .icon { width: 16px; height: 16px; }
+.edit-project .project-shape-pick[aria-pressed="true"] { background: var(--active); box-shadow: inset 0 0 0 1px var(--focus); }
+.edit-project .project-color-picks { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.edit-project .project-color-pick {
+  display: inline-grid; place-items: center; width: 26px; height: 26px; padding: 0; border: 0; border-radius: 9999px;
+  background: transparent; cursor: pointer; transition: background var(--basic) ease;
+}
+.edit-project .project-color-pick:hover { background: var(--hover); }
+.edit-project .project-color-pick:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.edit-project .project-color-swatch { display: block; width: 18px; height: 18px; border-radius: 9999px; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--fg) 18%, transparent); }
+.edit-project .project-color-pick[aria-pressed="true"] { box-shadow: inset 0 0 0 2px var(--focus); }
+.edit-project .project-emoji-search { flex: none; width: 100%; }
+.edit-project .project-emoji-scroll { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 96px; max-height: 176px; gap: 8px; overflow-y: auto; overscroll-behavior: contain; padding-right: 2px; }
+.edit-project .project-emoji-group { display: flex; flex-direction: column; gap: 4px; }
+.edit-project .project-emoji-cat { color: var(--fg-muted); font-size: var(--text-sm); font-weight: var(--weight-medium); line-height: 18px; }
+.edit-project .project-emoji-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(32px, 1fr)); gap: 3px; }
+.edit-project .project-emoji-pick { width: 32px; height: 32px; border-radius: var(--radius-md); font-size: 16px; line-height: 1; }
 .edit-project .project-emoji-pick[aria-pressed="true"] { background: var(--active); box-shadow: inset 0 0 0 1px var(--focus); }
+.edit-project .project-emoji-empty { margin: 8px 0; color: var(--fg-muted); font-size: var(--text-sm); text-align: center; }
 /* A row's name with its line under it, as a setting's name and hint stand (`.setting-text`), in the dialog's label. */
 .local-environment .edit-head { display: flex; flex-direction: column; }
-.edit-project .edit-folders { display: flex; flex-direction: column; gap: 2px; }
+.edit-project .edit-folders { display: flex; flex-direction: column; flex: 0 1 auto; min-height: 0; max-height: 140px; gap: 2px; overflow-y: auto; overscroll-behavior: contain; }
 .edit-project .edit-folder > .icon { color: var(--fg-muted); }
 .edit-project .dialog-error { white-space: pre-line; }
 /* Setup script in monospace at `--code-size`, matching a code block (`chat.css`): 4 rows growing to 12, then scrolling,

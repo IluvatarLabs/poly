@@ -197,6 +197,17 @@ export function mount(poly) {
   // New File: an untitled document on ⌥⌘N (since ⌘N is New Chat); `{ pane }`, the pane whose + or empty middle asked,
   // opens it there. Does nothing where no project folder is on screen to save it in.
   poly.commands.register('file.new', { title: 'New File', key: '⌥⌘N', run: arg => (kit.scope() ? tree.newFile(arg && typeof arg === 'object' ? arg : {}) : false) });
+  // New File Browser: opens the current scope's folder in a fresh File Browser tab (`{ pane }` targets a pane/split).
+  // Unbound by default so users can assign any key in Settings › Keyboard Shortcuts without colliding with existing chords.
+  poly.commands.register('file.browse', {
+    title: 'New File Browser',
+    run: arg => {
+      const folder = kit.scope()?.folder;
+      if (!folder) return false;
+      tree.openFolder(folder, { mode: 'tab', fresh: true, pane: arg && typeof arg === 'object' ? arg.pane : undefined });
+      return true;
+    },
+  });
   poly.commands.register('file.save', { title: 'Save', key: '⌘S', run: () => tree.saveActive() });
   poly.commands.register('file.save-as', { title: 'Save As…', key: '⇧⌘S', run: () => tree.saveAs() });
   // Internal app command (unlisted, no title): saves every file with unsaved edits before Quit or window close,
@@ -217,9 +228,21 @@ export function mount(poly) {
     navigator.clipboard.writeText(folder).then(() => poly.ui.toast('Copied'), error => poly.ui.toast(error.message));
     return true;
   } });
-  // ⌘L is shared with the composer: in a focused editor CodeMirror takes it (`editor.js`); elsewhere in a front file tab
-  // this handles it; anywhere else it returns false so the composer's command takes it.
-  poly.commands.register('file.goto-line', { title: 'Go to Line', key: '⌘L', run: () => tree.gotoLine() });
+  // Dispatch folder-browser-local shortcuts (⌘[, ⌘], ⌘F, ⌘L) to whichever `.wb-folder-tab` currently holds focus
+  // across any open chat pane, falling through (`false`) when focus is elsewhere.
+  function folderAction(action) {
+    const host = document.activeElement?.closest?.('.wb-folder-tab');
+    if (!host) return false;
+    const event = new CustomEvent('poly-folder-cmd', { detail: { action }, cancelable: true });
+    host.dispatchEvent(event);
+    return event.defaultPrevented;
+  }
+  poly.commands.register('file.folder-back', { key: '⌘[', run: () => folderAction('back') });
+  poly.commands.register('file.folder-forward', { key: '⌘]', run: () => folderAction('forward') });
+  poly.commands.register('file.folder-find', { key: '⌘F', run: () => folderAction('find') });
+  // ⌘L is shared with the composer: in a focused File Browser tab it edits the path bar; in a focused editor CodeMirror
+  // takes it (`editor.js`); elsewhere in a front file tab this handles it; anywhere else the composer takes it.
+  poly.commands.register('file.goto-line', { title: 'Go to Line', key: '⌘L', run: () => folderAction('path') || tree.gotoLine() });
   // ⇧⌘V toggles preview/source for dual-mode files (Markdown, SVG, CSV/TSV, HTML) and toggles back from a file's browser tab.
   poly.commands.register('file.toggle-preview', { title: 'Toggle File Preview', key: '⇧⌘V', run: () => {
     const activeEl = document.activeElement;

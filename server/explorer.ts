@@ -252,10 +252,14 @@ export interface Listing {
   /** `link`: a symbolic link, listed as what it leads to. */
   entries: { name: string; path: string; kind: 'directory' | 'file'; link?: true; size?: number; mtime?: number }[];
   nextOffset: number | null;
+  total: number;
+  sortCapped?: boolean;
 }
 export interface Match { path: string; line: number; column: number; text: string }
 
 const PAGE = 200;
+const STAT_SORT_CAP = 5000;
+const STAT_BATCH_SIZE = 64;
 // What the lists leave out, as VS Code's `files.exclude` default does (`**/.git`, `**/.DS_Store`): Git's own folder (or a
 // worktree's `.git` file) and Finder's records. Each still opens by its path.
 const HIDDEN = new Set(['.git', '.DS_Store']);
@@ -274,6 +278,15 @@ const CONFIRM_LOCAL = 1024 * 1024 * 1024;
 const CONFIRM_REMOTE = 10 * 1024 * 1024;
 /** `anyway`: the person said "Open Anyway"; `remote`: the read is for a Mac from another machine; `confine`: restrict strictly within `folder.path`. */
 export interface ConfineOptions { confine?: boolean }
+export type ListSort = 'name' | 'mtime' | 'size' | 'kind';
+export type ListOrder = 'asc' | 'desc';
+export interface ListOptions extends ConfineOptions {
+  sort?: ListSort;
+  order?: ListOrder;
+  foldersFirst?: boolean;
+  hidden?: boolean;
+  q?: string;
+}
 export interface OpenOptions extends ConfineOptions { anyway?: boolean; remote?: boolean }
 export interface AssetOptions extends OpenOptions { root?: string }
 export const confirmAbove = (options: OpenOptions = {}): number => (options.anyway ? Infinity : options.remote ? CONFIRM_REMOTE : CONFIRM_LOCAL);
@@ -479,9 +492,17 @@ export function verifyOpenable(folder: ExplorerFolder, relative = ''): string {
   return target;
 }
 
-export async function listFolder(folder: ExplorerFolder, relative = '', offset = 0, options: ConfineOptions = {}): Promise<Listing> {
+const compareNatural = (a: string, b: string): number => a.localeCompare(b, undefined, { numeric: true });
+const kindOf = (entry: { name: string; directory: boolean }): string => (entry.directory ? '' : path.extname(entry.name).slice(1).toLowerCase());
+
+export async function listFolder(folder: ExplorerFolder, relative = '', offset = 0, options: ListOptions = {}): Promise<Listing> {
   if (!Number.isSafeInteger(offset) || offset < 0) fail('Invalid directory offset.');
   const confine = options.confine === true;
+  const sort: ListSort = options.sort ?? 'name';
+  const order: ListOrder = options.order === 'desc' ? 'desc' : 'asc';
+  const foldersFirst = options.foldersFirst !== false;
+  const hidden = options.hidden !== false;
+  const query = typeof options.q === 'string' ? options.q.trim().toLowerCase() : '';
   const target = resolveInside(folder, relative, { confine });
   let realFolder: string | null = null;
   let resolvedFolder = '';
@@ -501,6 +522,8 @@ export async function listFolder(folder: ExplorerFolder, relative = '', offset =
   // then says so where it is opened), as Orca's tree lists one; nothing of a CLI's session store.
   const shown = fs.readdirSync(target, { withFileTypes: true }).flatMap(entry => {
     if (HIDDEN.has(entry.name)) return [];
+    if (!hidden && entry.name.startsWith('.')) return [];
+    if (query && !entry.name.toLowerCase().includes(query)) return [];
     const full = path.join(target, entry.name);
     if (inSessionStore(full)) return [];
     if (entry.isSymbolicLink()) {
@@ -522,10 +545,57 @@ export async function listFolder(folder: ExplorerFolder, relative = '', offset =
     return entry.isDirectory() || entry.isFile()
       ? [{ name: entry.name, full, directory: entry.isDirectory(), link: false, stat: null as fs.Stats | null }]
       : [];
-  })
-    // Folders first, then names in natural order.
-    .sort((a, b) => Number(b.directory) - Number(a.directory) || a.name.localeCompare(b.name, undefined, { numeric: true }));
-  const page = shown.slice(offset, offset + PAGE).map(entry => {
+  });
+
+  const dir = order === 'desc' ? -1 : 1;
+  const folderOrder = (a: { directory: boolean }, b: { directory: boolean }) => (foldersFirst ? Number(b.directory) - Number(a.directory) : 0);
+  let ordered = shown;
+  let sortCapped = false;
+
+  if (sort === 'name') {
+    ordered.sort((a, b) => folderOrder(a, b) || dir * compareNatural(a.name, b.name));
+  } else if (sort === 'kind') {
+    ordered.sort((a, b) => folderOrder(a, b) || dir * compareNatural(kindOf(a), kindOf(b)) || compareNatural(a.name, b.name));
+  } else {
+    // Event-loop safe async batched stat for mtime/size sorting, capped at STAT_SORT_CAP entries.
+    let toSort = shown;
+    let tail: typeof shown = [];
+    if (shown.length > STAT_SORT_CAP) {
+      shown.sort((a, b) => folderOrder(a, b) || compareNatural(a.name, b.name));
+      toSort = shown.slice(0, STAT_SORT_CAP);
+      tail = shown.slice(STAT_SORT_CAP);
+      sortCapped = true;
+    }
+    const needStat = toSort.filter(entry => !entry.stat && !entry.link);
+    for (let i = 0; i < needStat.length; i += STAT_BATCH_SIZE) {
+      const batch = needStat.slice(i, i + STAT_BATCH_SIZE);
+      await Promise.all(batch.map(async entry => {
+        try { entry.stat = await fs.promises.stat(entry.full); } catch { /* Entry disappeared between readdir and stat. */ }
+      }));
+    }
+    if (sort === 'mtime') {
+      toSort.sort((a, b) => {
+        const fc = folderOrder(a, b);
+        if (fc !== 0) return fc;
+        const ma = a.stat ? a.stat.mtimeMs : -1;
+        const mb = b.stat ? b.stat.mtimeMs : -1;
+        if (ma !== mb) return dir * (ma - mb);
+        return compareNatural(a.name, b.name);
+      });
+    } else {
+      toSort.sort((a, b) => {
+        const fc = folderOrder(a, b);
+        if (fc !== 0) return fc;
+        const sa = a.directory ? -1 : (a.stat ? a.stat.size : -1);
+        const sb = b.directory ? -1 : (b.stat ? b.stat.size : -1);
+        if (sa !== sb) return dir * (sa - sb);
+        return compareNatural(a.name, b.name);
+      });
+    }
+    ordered = tail.length ? [...toSort, ...tail] : toSort;
+  }
+
+  const page = ordered.slice(offset, offset + PAGE).map(entry => {
     let stat = entry.stat;
     if (!stat && !entry.link) {
       try { stat = fs.statSync(entry.full); } catch { /* Entry disappeared between readdir and stat. */ }
@@ -544,7 +614,9 @@ export async function listFolder(folder: ExplorerFolder, relative = '', offset =
     path: base,
     ...(external ? { folder: target } : {}),
     entries: page,
-    nextOffset: shown.length > offset + PAGE ? offset + PAGE : null,
+    nextOffset: ordered.length > offset + PAGE ? offset + PAGE : null,
+    total: ordered.length,
+    ...(sortCapped ? { sortCapped: true } : {}),
   };
 }
 

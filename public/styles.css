@@ -715,7 +715,7 @@
 .chat-mark .icon-failed { color: var(--danger); }
 /* In History the agent's mark sits before the title, and this status mark stands after it. */
 .chat-mark.inline { position: static; transform: none; }
-.unread-dot { width: 8px; height: 8px; border-radius: 9999px; background: var(--link); }
+.unread-dot { width: 8px; height: 8px; border-radius: 9999px; background: var(--success); }
 .chat-title { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-row .chat-title { flex-shrink: 1; }
 .age { flex: none; color: var(--fg-muted); font-size: var(--text-xs); line-height: 16px; font-variant-numeric: tabular-nums; }

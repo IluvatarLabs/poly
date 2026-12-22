@@ -65,7 +65,9 @@ declare module './contract.ts' {
     download(id: string, remotePath: string): Promise<{ path: string }>;
     /** Files of this Mac dropped on a chat of the machine, copied there by `scp` into a folder of their own
      *  under its `~/.poly/drops/`, so that nothing there is written over; their paths there, for the message. */
-    upload(id: string, localPaths: string[]): Promise<{ paths: string[] }>;
+    upload(id: string, localPaths: string[]): Promise<{ paths: string[]; dropDir?: string }>;
+    /** Removes a temporary `~/.poly/drops/<uuid>` staging folder on the connected remote machine. */
+    cleanupDrop(id: string, relativeDropDir: string): Promise<void>;
     /** A GET may carry the page's `Range` (`server/routes.ts`, `carried`). */
     request(id: string, request: { method: 'GET' | 'POST'; path: string; body?: string; range?: string }): Promise<RelayReply>;
   }
@@ -1328,8 +1330,26 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
       const made = await run(m, ssh, [...SSH_OPTIONS, '--', m.conn.host, login(`mkdir -p ${relative}`)], { time: CHECK_TIME, transfer: true });
       if (made.code !== 0) throw new Error(lastLine(made.err) ?? `ssh ended with ${made.code ?? 'a signal'}.`);
       const copied = await run(m, scp, ['-r', ...OPTIONS, '--', ...localPaths, scpTarget(m.conn.host, m.home, `${relative}/`)], { time: 30 * 60_000, transfer: true });
-      if (copied.code !== 0) throw new Error(lastLine(copied.err) ?? `scp ended with ${copied.code ?? 'a signal'}.`);
-      return { paths: localPaths.map(file => path.posix.join(m.home!, relative, path.basename(file))) };
+      if (copied.code !== 0) {
+        await run(m, ssh, [...SSH_OPTIONS, '--', m.conn.host, login(`rm -rf -- "$HOME/${relative}"`)], { time: CHECK_TIME, transfer: true }).catch(() => {});
+        throw new Error(lastLine(copied.err) ?? `scp ended with ${copied.code ?? 'a signal'}.`);
+      }
+      return { paths: localPaths.map(file => path.posix.join(m.home!, relative, path.basename(file))), dropDir: relative };
+    },
+
+    async cleanupDrop(id, relativeDropDir) {
+      if (typeof relativeDropDir !== 'string' || !/^\.poly\/drops\/[0-9a-f-]+$/i.test(relativeDropDir)) {
+        throw new PolyError('invalid', 'Invalid remote drop directory.');
+      }
+      const m = machines.get(id);
+      if (!m || m.state !== 'connected' || !m.engine) return;
+      const ssh = findCommand('ssh');
+      if (!ssh) return;
+      try {
+        await run(m, ssh, [...SSH_OPTIONS, '--', m.conn.host, login(`rm -rf -- "$HOME/${relativeDropDir}"`)], { time: CHECK_TIME, transfer: true });
+      } catch {
+        /* Ignore cleanup errors if the staging directory is already gone or the connection dropped. */
+      }
     },
 
     on(listener) {

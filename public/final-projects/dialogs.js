@@ -1,7 +1,8 @@
 // Dialogs and the Projects page are loaded only at their first use.
 import { poly, randomId, shell } from '../core.js';
 import { connectionLabel } from '../final-sidebar/shared.js';
-import { addFolders, addOne, addProjectMenu, afterAdding, age, agentName, baseName, cliName, folderWords, machineName, nextTagColor, notConnected, pinProject, plural, projectMark, projectMenu, putProject, removeProject, sameFolder, setChatTitle, summaryOf, TAG_COLORS, tagDot, titleOf } from '../projects.js';
+import { addFolders, addOne, addProjectMenu, afterAdding, age, agentName, baseName, cliName, folderWords, machineName, nextTagColor, notConnected, pinProject, plural, PROJECT_COLORS, projectMark, projectMenu, putProject, removeProject, sameFolder, setChatTitle, summaryOf, TAG_COLORS, tagDot, titleOf } from '../projects.js';
+import { DEFAULT_PROJECT_EMOJI, EMOJI_CATALOG, isValidProjectEmoji, KNOWN_EMOJIS, matchEmojis } from './emoji-catalog.js';
 const { el, icon, menu, toast } = poly.ui;
 const enc = encodeURIComponent;
 
@@ -748,17 +749,24 @@ export function importProjects() {
   });
 }
 
-const PROJECT_EMOJIS = ['🚀', '⚡', '🧠', '📦', '🔧', '🎨', '🔒', '🌐', '📱', '🤖', '🔬', '🗂️'];
-const PROJECT_EMOJI_RE = /(?:\p{Extended_Pictographic}|\p{Regional_Indicator}{2}|[0-9#*]\uFE0F?\u20E3)/u;
-function isValidProjectEmoji(value) {
-  if (!value) return true;
-  if (/[<>&\x00-\x1f\x7f]/.test(value) || value.length > 32) return false;
-  if (typeof Intl?.Segmenter === 'function') {
-    const segments = [...new Intl.Segmenter('en', { granularity: 'grapheme' }).segment(value)];
-    if (segments.length !== 1) return false;
-  }
-  return PROJECT_EMOJI_RE.test(value);
-}
+const PROJECT_ICONS = [
+  ['folder', 'Folder'],
+  ['code', 'Code'],
+  ['terminal', 'Terminal'],
+  ['globe', 'Globe'],
+  ['pencil', 'Pencil'],
+  ['branch', 'Branch'],
+];
+const PROJECT_COLOR_LIST = [
+  ['default', 'Default'],
+  ['red', 'Red'],
+  ['orange', 'Orange'],
+  ['yellow', 'Yellow'],
+  ['green', 'Green'],
+  ['blue', 'Blue'],
+  ['purple', 'Purple'],
+  ['pink', 'Pink'],
+];
 
 // ---- Edit project dialog ---------------------------------------------------------------------------------------------
 export function editProject(projectId) {
@@ -773,34 +781,142 @@ export function editProject(projectId) {
   if (!folders.some(folder => folder.primary) && folders[0]) folders[0].primary = true;
   const nameField = el('input', { class: 'input', value: project.name, placeholder: 'Project name', autocomplete: 'off', 'aria-label': 'Name' });
   nameField.spellcheck = false;
-  // Project icon, color, and optional emoji matching the sidebar appearance badges.
-  const marker = el('select', { class: 'input', 'aria-label': 'Project icon' }, [['folder', 'Folder'], ['code', 'Code Brackets'], ['terminal', 'Terminal'], ['globe', 'Globe'], ['pencil', 'Pencil'], ['branch', 'Branch']].map(([value, label]) => el('option', { value }, label)));
-  const color = el('select', { class: 'input', 'aria-label': 'Project color' }, [['default', 'Default'], ['red', 'Red'], ['orange', 'Orange'], ['yellow', 'Yellow'], ['green', 'Green'], ['blue', 'Blue'], ['purple', 'Purple'], ['pink', 'Pink']].map(([value, label]) => el('option', { value }, label)));
-  marker.value = project.appearance?.icon || 'folder'; color.value = project.appearance?.color || 'default';
-  const emojiField = el('input', { class: 'input project-emoji-input', value: project.appearance?.emoji || '', placeholder: 'Emoji (e.g. 🚀)', maxlength: 32, autocomplete: 'off', 'aria-label': 'Project emoji' });
-  emojiField.spellcheck = false;
-  const clearEmoji = el('button', { type: 'button', class: 'btn', onclick: () => { emojiField.value = ''; drawMarker(); emojiField.focus(); } }, 'Clear');
-  const emojiButtons = PROJECT_EMOJIS.map(glyph => el('button', {
-    type: 'button', class: 'icon-btn project-emoji-pick', title: `Use ${glyph}`, 'aria-label': `Use ${glyph}`, 'aria-pressed': 'false',
-    onclick: () => { emojiField.value = glyph; drawMarker(); },
-  }, glyph));
-  const emojiPicks = el('div', { class: 'project-emoji-picks', role: 'group', 'aria-label': 'Quick pick emoji' }, ...emojiButtons);
-  const preview = el('span', { class: 'project-mark-preview' });
-  const drawMarker = () => {
-    const emoji = emojiField.value.trim();
-    const hasEmoji = Boolean(emoji);
-    const validEmoji = hasEmoji && isValidProjectEmoji(emoji);
-    preview.replaceChildren(projectMark({ name: project.name, appearance: { icon: marker.value, color: color.value, ...(validEmoji ? { emoji } : {}) } }));
-    color.disabled = validEmoji;
-    color.title = validEmoji ? 'Clear emoji to pick an icon color' : '';
-    clearEmoji.hidden = !hasEmoji;
-    clearEmoji.disabled = !hasEmoji;
-    for (const button of emojiButtons) button.setAttribute('aria-pressed', String(emoji === button.textContent));
-  };
-  marker.addEventListener('change', () => { if (emojiField.value.trim()) emojiField.value = ''; drawMarker(); });
-  color.addEventListener('change', drawMarker);
-  emojiField.addEventListener('input', drawMarker);
-  drawMarker();
+
+  // Appearance state: mutually exclusive `icon` (shape + color) vs `emoji` (searchable catalog or pasted emoji).
+  let selectedIcon = project.appearance?.icon || 'folder';
+  let selectedColor = project.appearance?.color || 'default';
+  let selectedEmoji = project.appearance?.emoji || '';
+  let mode = selectedEmoji ? 'emoji' : 'icon';
+
+  const preview = el('span', { class: 'project-mark-preview', 'aria-hidden': 'true' });
+  const nameRow = el('div', { class: 'edit-name-row' }, preview, nameField);
+
+  const modeIconBtn = el('button', { type: 'button', 'aria-pressed': String(mode === 'icon'), onclick: () => setMode('icon') }, 'Icon');
+  const modeEmojiBtn = el('button', { type: 'button', 'aria-pressed': String(mode === 'emoji'), onclick: () => setMode('emoji') }, 'Emoji');
+  const modeSwitch = el('div', {
+    class: 'segmented', role: 'group', 'aria-label': 'Appearance type',
+    onkeydown: event => {
+      if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+        event.preventDefault();
+        const next = mode === 'icon' ? 'emoji' : 'icon';
+        setMode(next);
+        (next === 'icon' ? modeIconBtn : modeEmojiBtn).focus();
+      }
+    },
+  }, modeIconBtn, modeEmojiBtn);
+
+  // Icon panel: 6 visual shape buttons + 8 circular color swatches.
+  const shapeButtons = PROJECT_ICONS.map(([id, label]) => el('button', {
+    type: 'button', class: 'icon-btn project-shape-pick', title: label, 'aria-label': label, 'aria-pressed': String(id === selectedIcon),
+    dataset: { icon: id },
+    onclick: () => { selectedIcon = id; drawAppearance(); },
+  }, icon(id)));
+  const colorButtons = PROJECT_COLOR_LIST.map(([id, label]) => el('button', {
+    type: 'button', class: 'project-color-pick', title: label, 'aria-label': label, 'aria-pressed': String(id === selectedColor),
+    dataset: { color: id },
+    onclick: () => { selectedColor = id; drawAppearance(); },
+  }, el('span', { class: 'project-color-swatch', style: { background: PROJECT_COLORS[id] } })));
+  const iconPanel = el('div', { class: 'edit-appearance-card edit-icon-panel', hidden: mode !== 'icon' },
+    el('div', { class: 'edit-appearance-row' },
+      el('span', { class: 'edit-appearance-sublabel' }, 'Shape'),
+      el('div', { class: 'project-shape-picks', role: 'group', 'aria-label': 'Icon shape' }, ...shapeButtons)),
+    el('div', { class: 'edit-appearance-row' },
+      el('span', { class: 'edit-appearance-sublabel' }, 'Color'),
+      el('div', { class: 'project-color-picks', role: 'group', 'aria-label': 'Icon color' }, ...colorButtons)));
+
+  // Emoji panel: live search / paste input + categorized scrollable emoji grid.
+  const emojiSearch = el('input', {
+    class: 'input project-emoji-search', type: 'search', placeholder: 'Search emojis or paste one…',
+    autocomplete: 'off', 'aria-label': 'Search emojis',
+  });
+  emojiSearch.spellcheck = false;
+  const emojiGrid = el('div', { class: 'project-emoji-scroll', role: 'group', 'aria-label': 'Choose emoji' });
+  const emojiPanel = el('div', { class: 'edit-appearance-card edit-emoji-panel', hidden: mode !== 'emoji' }, emojiSearch, emojiGrid);
+
+  const emojiBtn = (glyph, label) => el('button', {
+    type: 'button', class: 'icon-btn project-emoji-pick', title: label, 'aria-label': label,
+    'aria-pressed': String(selectedEmoji === glyph), dataset: { emoji: glyph },
+    onclick: () => { selectedEmoji = glyph; drawPreview(); syncEmojiSelection(); },
+  }, glyph);
+
+  function syncEmojiSelection() {
+    for (const btn of emojiGrid.querySelectorAll('.project-emoji-pick')) {
+      btn.setAttribute('aria-pressed', String(btn.dataset.emoji === selectedEmoji));
+    }
+  }
+  function drawPreview() {
+    const appearance = mode === 'emoji' && selectedEmoji && isValidProjectEmoji(selectedEmoji)
+      ? { icon: selectedIcon, color: selectedColor, emoji: selectedEmoji }
+      : { icon: selectedIcon, color: selectedColor };
+    preview.replaceChildren(projectMark({ name: nameField.value.trim() || project.name, appearance }));
+  }
+  function drawEmojiGrid() {
+    const raw = emojiSearch.value.trim();
+    const sections = [];
+    if (!raw) {
+      if (selectedEmoji && !KNOWN_EMOJIS.has(selectedEmoji)) {
+        sections.push(el('div', { class: 'project-emoji-group' },
+          el('div', { class: 'project-emoji-cat' }, 'Selected'),
+          el('div', { class: 'project-emoji-grid' }, emojiBtn(selectedEmoji, `Selected ${selectedEmoji}`))));
+      }
+      for (const [category, items] of EMOJI_CATALOG) {
+        sections.push(el('div', { class: 'project-emoji-group' },
+          el('div', { class: 'project-emoji-cat' }, category),
+          el('div', { class: 'project-emoji-grid' }, ...items.map(([glyph, label]) => emojiBtn(glyph, label)))));
+      }
+      emojiGrid.replaceChildren(...sections);
+      return;
+    }
+    const matches = matchEmojis(raw);
+    const pastedCustom = isValidProjectEmoji(raw) && !matches.some(item => item.glyph === raw);
+    if (!matches.length && !pastedCustom) {
+      emojiGrid.replaceChildren(el('p', { class: 'project-emoji-empty' }, 'No matching emojis — paste any emoji or press ⌃⌘Space'));
+      return;
+    }
+    const buttons = [];
+    if (pastedCustom) buttons.push(emojiBtn(raw, `Use ${raw}`));
+    for (const item of matches) buttons.push(emojiBtn(item.glyph, item.name));
+    emojiGrid.replaceChildren(el('div', { class: 'project-emoji-grid' }, ...buttons));
+  }
+  function drawAppearance() {
+    modeIconBtn.setAttribute('aria-pressed', String(mode === 'icon'));
+    modeEmojiBtn.setAttribute('aria-pressed', String(mode === 'emoji'));
+    iconPanel.hidden = mode !== 'icon';
+    emojiPanel.hidden = mode !== 'emoji';
+    const tint = selectedColor === 'default' ? '' : (PROJECT_COLORS[selectedColor] || '');
+    for (const btn of shapeButtons) {
+      btn.setAttribute('aria-pressed', String(btn.dataset.icon === selectedIcon));
+      btn.style.color = tint;
+    }
+    for (const btn of colorButtons) btn.setAttribute('aria-pressed', String(btn.dataset.color === selectedColor));
+    drawPreview();
+    if (mode === 'emoji') drawEmojiGrid();
+  }
+  function setMode(next) {
+    if (mode === next) return;
+    mode = next;
+    if (mode === 'emoji' && !selectedEmoji) selectedEmoji = DEFAULT_PROJECT_EMOJI;
+    drawAppearance();
+  }
+  emojiSearch.addEventListener('input', () => {
+    const raw = emojiSearch.value.trim();
+    if (raw && isValidProjectEmoji(raw)) {
+      selectedEmoji = raw;
+      drawPreview();
+    }
+    drawEmojiGrid();
+  });
+  emojiSearch.addEventListener('keydown', event => {
+    if (event.key !== 'Enter') return;
+    event.preventDefault();
+    const first = emojiGrid.querySelector('.project-emoji-pick');
+    if (first?.dataset.emoji) {
+      selectedEmoji = first.dataset.emoji;
+      drawPreview();
+      syncEmojiSelection();
+    }
+  });
+  drawAppearance();
   const rows = el('div', { class: 'edit-folders' });
   function draw() {
     rows.replaceChildren(...folders.map(folder => {
@@ -836,20 +952,18 @@ export function editProject(projectId) {
   return shell.dialog({
     title: connectionLabel(project.connection, remote ? 'Edit remote project' : 'Edit project'), className: 'dialog-wide edit-project',
     body: [
-      el('label', { class: 'edit-label' }, 'Name', nameField),
-      el('label', { class: 'edit-label' }, 'Icon', el('span', { class: 'order-item' }, preview, marker)),
-      el('label', { class: 'edit-label' }, 'Color', color),
-      el('div', { class: 'edit-label project-emoji-field' },
-        el('span', null, 'Emoji'),
-        el('div', { class: 'order-item project-emoji-row' }, emojiField, clearEmoji),
-        emojiPicks),
+      el('label', { class: 'edit-label' }, 'Name', nameRow),
+      el('div', { class: 'edit-appearance' },
+        el('div', { class: 'edit-appearance-head' }, el('span', { class: 'edit-label-title' }, 'Appearance'), modeSwitch),
+        iconPanel,
+        emojiPanel),
       el('div', { class: 'edit-label' }, 'Source folders'), rows, el('div', null, addButton),
     ],
     extra: removeButton, submit: 'Save',
     onOpen: (node, finish) => { close = finish; },
     onSubmit: async () => {
-      const emoji = emojiField.value.trim();
-      if (!isValidProjectEmoji(emoji)) throw new Error('Choose a single emoji for the project icon.');
+      const emoji = mode === 'emoji' ? (selectedEmoji || DEFAULT_PROJECT_EMOJI) : '';
+      if (emoji && !isValidProjectEmoji(emoji)) throw new Error('Choose a single emoji for the project icon.');
       const primary = folders.find(folder => folder.primary) || folders[0];
       const patch = { name: nameField.value.trim() || baseName(primary?.path || project.path) };
       Object.assign(patch, { folders: folders.map(folder => folder.path), primary: primary?.path });
@@ -858,7 +972,7 @@ export function editProject(projectId) {
       // Push a rename undo entry when the project name changed.
       const before = project.name;
       if (patch.name !== before) poly.undo.push({ location: { projectId }, label: 'Project name restored', undo: () => putProject(projectId, { name: before }), redo: () => putProject(projectId, { name: patch.name }) });
-      await poly.post(`/api/projects/${enc(projectId)}/appearance`, { icon: marker.value, color: color.value, ...(emoji ? { emoji } : {}) });
+      await poly.post(`/api/projects/${enc(projectId)}/appearance`, { icon: selectedIcon, color: selectedColor, ...(emoji ? { emoji } : {}) });
       await shell.readProjects();
       return true;
     },

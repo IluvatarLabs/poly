@@ -423,6 +423,7 @@ export function newTabMenu(anchor, paneId) {
     if (target) placeTab('chat', { type: 'into', leaf: target });
   } }, '-');
   items.push({ label: 'New terminal', key: commands.keyLabel('terminal.new'), run: () => poly.workbench?.terminal({ pane: paneId }) });
+  if (project) items.push({ label: 'New file browser', key: commands.keyLabel('file.browse'), run: () => commands.run('file.browse', { pane: paneId }) });
   // The browser tab, in the Mac app (`browser.js`); the backup's browser is the one it runs in.
   if (poly.browser?.available) items.push({ label: 'New browser tab', key: commands.keyLabel('tab.new'), run: () => poly.browser.open({ pane: paneId }) });
   if (project) items.push({ label: 'Compare agents…', key: commands.keyLabel('chat.compare'), run: () => poly.commands.run('chat.compare') });
@@ -509,6 +510,10 @@ export function splitItems(leaf, side = 'right') {
         ],
       });
     }
+    items.push({ id: 'folder', label: 'New file browser', key: commands.keyLabel('file.browse'), run: () => {
+      const target = edgeTarget();
+      if (target) commands.run('file.browse', { pane: target });
+    } });
     if (poly.browser?.available) {
       items.push({ id: 'browser', label: 'New browser tab', key: commands.keyLabel('tab.new'), run: () => {
         const target = edgeTarget();

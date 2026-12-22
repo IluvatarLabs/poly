@@ -234,7 +234,7 @@ poly.browser = {
 // ⌥⌘\: Settings › General › "Split opens" (`split-opens`), New terminal unless chosen, as Orca's split button opens a
 // terminal; "Show the menu" asks, as Split's click did through 0.3.4. Its right-click lists them all, this choice among
 // them (`final-frame/hand.js` `splitDefault`, `splitMenu`). A browser tab only where Poly has one.
-const SPLIT_OPENS = [['terminal', 'New terminal'], ['chat', 'New chat'], ['side', 'New side chat'], ['browser', 'New browser tab'], ['file', 'New file'], ['open', 'Open file…'], ['menu', 'Show the menu']];
+const SPLIT_OPENS = [['terminal', 'New terminal'], ['folder', 'New file browser'], ['chat', 'New chat'], ['side', 'New side chat'], ['browser', 'New browser tab'], ['file', 'New file'], ['open', 'Open file…'], ['menu', 'Show the menu']];
 export const splitChoices = () => SPLIT_OPENS.filter(([id]) => id !== 'browser' || browserNative);
 export function splitOpens() {
   const saved = poly.store.get('split-opens', 'terminal');
@@ -295,6 +295,8 @@ export function mount() {
     manageModels: (agent, connection = null) => pages().then(module => module.manageModels(agent, connection)),
     // A failed turn's "Change key…": Settings at `agent`'s key window on `provider` (`pages.js` `editKey`).
     editKey: (agent, provider = '', connection = null) => pages().then(module => module.editKey(agent, provider, connection)),
-    signIn: (agent, connection = null) => pages().then(module => module.signInAgent(agent, connection)) });
+    signIn: (agent, connection = null) => pages().then(module => module.signInAgent(agent, connection)),
+    signOut: (agent, connection = null) => pages().then(module => module.signOutAgentById(agent, connection)),
+    openAgent: (agent, connection = null) => pages().then(module => module.openAgentSettings(agent, connection)) });
   poly.commands.register('settings.open', { title: 'Settings…', key: '⌘,', run: name => open(name) });
 }
