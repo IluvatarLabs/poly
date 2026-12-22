@@ -5,6 +5,14 @@ Poly follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.18] - 2026-12-22
+
+- **File Browser** is now a first-class tab in the `+` New Tab menu, **Split opens**, and `⌘K` (**New File Browser**), supporting side-by-side browser tabs on local and remote SSH hosts.
+- Sort and filter folders server-side across all entries by **Name**, **Kind**, **Size**, or **Modified**, with **Folders on top** and **Show dotfiles** toggles, a remote host indicator, Back/Forward (`⌘[`/`⌘]`), and an inline editable path bar (`⌘L`).
+- Navigate files with Finder-style selection, keyboard shortcuts (`↑`/`↓`, `Enter` to open, `Space` for live Quick Preview in a split tab, `F2` to rename, `⌘⌫` to Trash), a contextual Selection Bar (**Attach to chat**, remote **Download**, **Copy paths**, **Trash**), and drag-and-drop or `+ New` uploads (including Mac-to-SSH uploads).
+- Click any agent header in the **Usage** panel (or chat-box usage popup) to inspect account, plan, auth status, countdown reset times, and direct Sign in / Switch account / Sign out actions.
+- **Edit project** now lets you choose between custom **Icon** (6 shapes × 8 colors) and a searchable **Emoji** picker with live preview, and **Sidebar Display** adds an **Agent icons** toggle alongside refreshed green unread dots and compact tag pills.
+
 ## [0.3.17] - 2026-12-22
 
 - **Settings › Voice** replaces the old dictation toggles with a dedicated Voice page for microphones, Auto/Hold/Toggle shortcuts, speech engines, fallbacks, personal dictionary, and inline **Test dictation**.

@@ -1,7 +1,8 @@
 // Error categories, the agents Poly can run, and the two read-only probes: the model list and the plan usage each CLI
-// reports. Logins are outside Poly: Poly signs in to nothing and reads no credential. What a CLI itself says it runs
-// on is read with its usage, and of it only the provider and the plan are kept: never an e-mail, an organization or
-// a workspace. Claude's probes load the user's user-level settings, as every chat does, with every hook and MCP server
+// reports. Logins are outside Poly: Poly signs in to nothing and reads no credential files. What a CLI itself says it
+// runs on — including the account status, e-mail, organization/workspace, auth method, and login expiry returned by each
+// CLI's own read-only status command or RPC — is passed along with its usage for the account detail popover and never
+// persisted. Claude's probes load the user's user-level settings, as every chat does, with every hook and MCP server
 // off; Codex's run on the user's config.toml with its hooks and `notify` off. A probe starts a CLI, sends no prompt,
 // and runs only when the user asks or the page first shows. Codex's model list, where its configuration holds OpenRouter's
 // table, also asks OpenRouter for its catalogue for Codex, with no key, as Codex itself would (`readFetchedList`).
@@ -13,7 +14,7 @@ import { promisify } from 'node:util';
 import type { Options } from '@anthropic-ai/claude-agent-sdk';
 import { findCommand, namedProgram, onPath, resolveBinary, searchBinary, NATIVE_NAMES } from './binaries.ts';
 import { CODEX_COMPACT, CodexClient, codexConfigUserAgent, codexCredits, codexUsageWindows, enabledSkills } from './codex.ts';
-import { AGENTS, PolyError, type Agent, type AgentInfo, type CustomAgent, type Diagnosis, type NativeAgent, type PlanUsage, type UsageAnswer } from './contract.ts';
+import { AGENTS, PolyError, type Agent, type AgentInfo, type CustomAgent, type Diagnosis, type NativeAgent, type PlanUsage, type UsageAccount, type UsageAnswer } from './contract.ts';
 import { claudeProvider } from './final-machines/permissions.ts';
 import { readJson } from './log.ts';
 import { fetchedLists, makerListFile, makerModels, matchAddress } from './final-machines/provider-catalogue.ts';
@@ -574,8 +575,12 @@ function claudeExtra(extra: { is_enabled?: unknown; monthly_limit?: unknown; use
   return { used: count(extra.used_credits), limit: count(extra.monthly_limit), currency: typeof extra.currency === 'string' ? extra.currency : null, utilization: count(extra.utilization) };
 }
 
-/** Claude Code's report of its credential, the three fields kept of its `account` (`sdk.d.ts:23-32`); the rest is dropped at the read. */
-interface ClaudeCredential { apiProvider?: string; tokenSource?: string; apiKeySource?: string }
+/** Claude Code's report of its credential from `initialize`'s `account` (`sdk.d.ts:23-32`). */
+interface ClaudeCredential { apiProvider?: string; tokenSource?: string; apiKeySource?: string; email?: string; organization?: string }
+interface ClaudeAuthStatus {
+  loggedIn?: unknown; authMethod?: unknown; apiProvider?: unknown; email?: unknown;
+  orgName?: unknown; subscriptionType?: unknown; planTier?: unknown; loginExpiresAt?: unknown;
+}
 /** The providers Claude Code names (`sdk.d.ts:32`), as display labels; any other except `firstParty` is shown as given. */
 const CLAUDE_PROVIDERS: Record<string, string> = {
   bedrock: 'Amazon Bedrock', vertex: 'Google Cloud Agent Platform', foundry: 'Microsoft Foundry', anthropicAws: 'Claude Platform on AWS', gateway: 'Claude apps gateway',
@@ -583,6 +588,97 @@ const CLAUDE_PROVIDERS: Record<string, string> = {
 /** The key sources that are a key (`sdk.d.ts:6312-6316`): not `none`, which a claude.ai sign-in, a token or a cloud provider gives. */
 const CLAUDE_KEYS = ['ANTHROPIC_API_KEY', 'apiKeyHelper', '/login managed key'];
 const capitalised = (word: string) => `${word.charAt(0).toUpperCase()}${word.slice(1)}`;
+const cleanText = (value: unknown): string | undefined => (typeof value === 'string' && value.trim() ? value.trim() : undefined);
+const distinctOrg = (org: string | undefined, email: string | undefined): string | undefined => {
+  if (!org) return undefined;
+  if (!email) return org;
+  const orgLow = org.toLowerCase();
+  const emailLow = email.toLowerCase();
+  if (orgLow === emailLow || orgLow === `${emailLow}'s organization` || orgLow === `${emailLow}\u2019s organization`) return undefined;
+  return org;
+};
+function formatClaudeTier(planTier: unknown, subscriptionType: string | null, runsOn: string | undefined): string | undefined {
+  const raw = cleanText(planTier);
+  if (!raw) return undefined;
+  const formatted = raw.split(/[_\s-]+/).filter(Boolean)
+    .map(part => (/^\d+x$/i.test(part) ? part.toLowerCase() : capitalised(part)))
+    .join(' ');
+  if (!formatted) return undefined;
+  const norm = (text: string) => text.toLowerCase().replace(/^claude\s+/, '').trim();
+  if (subscriptionType && norm(formatted) === norm(subscriptionType)) return undefined;
+  if (runsOn && norm(formatted) === norm(runsOn)) return undefined;
+  return formatted;
+}
+function formatClaudeAuthMethod(raw: unknown, statusApiProvider: unknown, credential: ClaudeCredential): string | undefined {
+  const method = cleanText(raw);
+  const low = method?.toLowerCase();
+  if (method && low !== 'none' && low !== 'third_party') {
+    const map: Record<string, string> = {
+      'claude.ai': 'claude.ai',
+      api_key: 'API key',
+      apikey: 'API key',
+      oauth_token: 'Auth token',
+      auth_token: 'Auth token',
+      console: 'Anthropic Console',
+      bedrock: 'Amazon Bedrock',
+      vertex: 'Google Cloud Agent Platform',
+      foundry: 'Microsoft Foundry',
+    };
+    return map[low!] ?? method;
+  }
+  const apiProvider = cleanText(statusApiProvider) ?? credential.apiProvider;
+  if (apiProvider && apiProvider !== 'firstParty') return CLAUDE_PROVIDERS[apiProvider] ?? apiProvider;
+  if (credential.tokenSource === 'ANTHROPIC_AUTH_TOKEN') return 'Auth token';
+  if (credential.apiKeySource && CLAUDE_KEYS.includes(credential.apiKeySource)) return 'API key';
+  return undefined;
+}
+async function readClaudeAuthStatus(bin: string, workspace: string): Promise<ClaudeAuthStatus | null> {
+  let stdout = '';
+  try {
+    ({ stdout } = await execFileAsync(bin, ['auth', 'status', '--json'], { cwd: workspace, env: cleanClaudeEnv(), timeout: 5_000, maxBuffer: 64 * 1024 }));
+  } catch (error) {
+    const out = (error as { stdout?: unknown }).stdout;
+    stdout = typeof out === 'string' ? out : '';
+  }
+  const trimmed = stdout.trim();
+  if (!trimmed) return null;
+  const parse = (text: string): ClaudeAuthStatus | null => {
+    try {
+      const parsed = JSON.parse(text);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as ClaudeAuthStatus : null;
+    } catch { return null; }
+  };
+  const direct = parse(trimmed);
+  if (direct) return direct;
+  const start = trimmed.indexOf('{');
+  const end = trimmed.lastIndexOf('}');
+  return start >= 0 && end > start ? parse(trimmed.slice(start, end + 1)) : null;
+}
+function buildClaudeAccount(
+  status: ClaudeAuthStatus | null,
+  credential: ClaudeCredential,
+  plan: string | null,
+  runsOn: string | undefined,
+  hasQuota: boolean,
+): UsageAccount | undefined {
+  const email = cleanText(status?.email) ?? cleanText(credential.email);
+  const org = distinctOrg(cleanText(status?.orgName) ?? cleanText(credential.organization), email);
+  const tier = formatClaudeTier(status?.planTier, plan, runsOn);
+  const authMethod = formatClaudeAuthMethod(status?.authMethod, status?.apiProvider, credential);
+  const expiresRaw = cleanText(status?.loginExpiresAt);
+  const expiresAt = expiresRaw && Number.isFinite(Date.parse(expiresRaw)) ? expiresRaw : undefined;
+  const hasAny = status !== null || Boolean(email || org || tier || authMethod || expiresAt);
+  if (!hasAny) return undefined;
+  const loggedIn = typeof status?.loggedIn === 'boolean' ? status.loggedIn : Boolean(email || runsOn || hasQuota);
+  return {
+    loggedIn,
+    ...(email ? { email } : {}),
+    ...(org ? { org } : {}),
+    ...(tier ? { tier } : {}),
+    ...(authMethod ? { authMethod } : {}),
+    ...(expiresAt ? { expiresAt } : {}),
+  };
+}
 
 /**
  * What Claude runs on, in one or two words, the first that applies: its provider, a token, a key, or its plan
@@ -611,8 +707,8 @@ const CODEX_PLANS: Record<string, string> = {
   enterprise_cbp_automation: 'Enterprise (Automation)', enterprise: 'Enterprise', ent26: 'Enterprise', enterprise_cbp_usage_based: 'Enterprise',
   edu: 'Edu', edu_plus: 'Edu Plus', edu_pro: 'Edu Pro', sci: 'Academic Researchers', sci_plus: 'Academic Researchers Plus', unknown: 'Unknown',
 };
-/** Codex's account, the two fields kept of `account/read` (`v2/account.rs:18-51`); its e-mail and workspace are dropped at the read. */
-interface CodexAccount { type: string | null; plan: string | null; requiresOpenaiAuth: boolean | null }
+/** Codex's account from `account/read` (`v2/account.rs:18-51`), including CLI-reported email and workspace name. */
+interface CodexAccount { type: string | null; plan: string | null; requiresOpenaiAuth: boolean | null; email: string | null; workspace: string | null }
 /** Codex's provider: `config/read`'s `model_provider` with no `cwd`, and that provider's own `name` where its config defines it. */
 interface CodexProvider { id: string | null; name: string | null }
 /**
@@ -630,10 +726,11 @@ function codexRunsOn(provider: CodexProvider | null, account: CodexAccount | nul
   }
 }
 
-/** What a probe read: the reading's parts, why there is no window, and what the CLI says it runs on. */
+/** What a probe read: the reading's parts, why there is no window, what the CLI says it runs on, and CLI-reported account info. */
 interface Read {
   windows: UsageWindow[]; reason: string; extra?: PlanUsage['extra']; credits?: PlanUsage['credits'];
   runsOn?: string; offPlan?: boolean; plan?: string; errorKind?: 'unreachable' | 'account'; detail?: string;
+  account?: UsageAccount;
 }
 
 /**
@@ -678,13 +775,14 @@ export function providerUsage(provider: Agent, { bin, workspace = os.homedir(), 
   if (!refresh && !(first && !known)) return known ?? noReading('No reading yet.');
   const executable = bin === undefined ? (isNative(provider) ? resolveBinary(provider) : antigravityBinary()) : bin;
   const promise = (isNative(provider) ? readUsage(provider, executable, workspace) : readAntigravityUsage(executable, workspace))
-    .then(({ windows, reason, extra, credits, runsOn, offPlan, plan, errorKind, detail }): UsageAnswer => ({
+    .then(({ windows, reason, extra, credits, runsOn, offPlan, plan, errorKind, detail, account }): UsageAnswer => ({
       ...(windows.length || extra || credits
         ? { available: true, reason: null, reading: { at: new Date().toISOString(), windows, ...(extra ? { extra } : {}), ...(credits ? { credits } : {}) } }
         : { available: false, reason, reading: null, ...(errorKind ? { errorKind } : {}), ...(detail ? { detail } : {}) }),
       ...(runsOn ? { runsOn } : {}),
       ...(offPlan ? { offPlan: true } : {}),
       ...(plan ? { plan } : {}),
+      ...(account ? { account } : {}),
     }))
     .catch((error): UsageAnswer => ({
       available: false, reading: null, ...usageFailure(provider, (error as Error)?.message || 'Usage could not be read.'),
@@ -698,13 +796,36 @@ export function providerUsage(provider: Agent, { bin, workspace = os.homedir(), 
 const AGY_LEVEL_ORDER = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 const AGY_LEVEL_SUFFIX = /^(.*)-(low|medium|high|xhigh|max)$/;
 
+async function readAntigravityAccount(bin: string, workspace: string): Promise<UsageAccount | undefined> {
+  try {
+    const { stdout } = await execFileAsync(bin, ['login', '--status'], { cwd: workspace, timeout: 5_000, maxBuffer: 32 * 1024 });
+    const match = /Signed in as\s+([^\s(]+)(?:\s*\(([^)]+)\))?/i.exec(stdout);
+    if (match) {
+      const email = cleanText(match[1]);
+      const authMethod = cleanText(match[2]);
+      return { loggedIn: true, ...(email ? { email } : {}), ...(authMethod ? { authMethod } : {}) };
+    }
+    if (/not signed in|signed out|logged out/i.test(stdout)) return { loggedIn: false };
+    return { loggedIn: true };
+  } catch (error) {
+    const shape = error as { stdout?: unknown; stderr?: unknown; message?: unknown; killed?: unknown; signal?: unknown };
+    const combined = [shape.stdout, shape.stderr, shape.message].filter(part => typeof part === 'string').join('\n');
+    if (!shape.killed && !shape.signal && /\b(?:not signed in|signed out|logged out|unauthenticated)\b/i.test(combined)) {
+      return { loggedIn: false };
+    }
+    return undefined;
+  }
+}
+
 /**
  * Antigravity's plan usage from its native `agy usage --json` subcommand (zero turns, zero tokens, empty
  * conversation_id). Parses `command.data.groups` buckets, skips disabled (unmetered) buckets, drops 1970 placeholder
- * reset timestamps, and scopes Gemini vs third-party pools to match model selection.
+ * reset timestamps, and scopes Gemini vs third-party pools to match model selection. Runs `agy login --status` in
+ * parallel to capture CLI-reported account email and auth method.
  */
 async function readAntigravityUsage(bin: string | null, workspace: string): Promise<Read> {
   if (!bin) return { windows: [], reason: 'Install the Antigravity CLI first.' };
+  const accountPromise = readAntigravityAccount(bin, workspace);
   let stdout = '';
   let execError: (Error & { stdout?: unknown; stderr?: unknown }) | null = null;
   try {
@@ -713,6 +834,7 @@ async function readAntigravityUsage(bin: string | null, workspace: string): Prom
     execError = error as Error & { stdout?: unknown; stderr?: unknown };
     stdout = typeof execError.stdout === 'string' ? execError.stdout : '';
   }
+  const account = await accountPromise;
   const envelopes: Record<string, unknown>[] = [];
   for (const line of stdout.split(/\r?\n/)) {
     const trimmed = line.trim();
@@ -723,16 +845,29 @@ async function readAntigravityUsage(bin: string | null, workspace: string): Prom
     } catch { /* Ignore non-JSON log lines. */ }
   }
   const errorLine = envelopes.find(item => item.status === 'ERROR' && typeof item.error === 'string');
-  if (errorLine) return { windows: [], ...usageFailure('antigravity', String(errorLine.error)) };
+  if (errorLine) {
+    const fail = usageFailure('antigravity', String(errorLine.error));
+    if (account?.loggedIn === false && fail.errorKind === 'account') {
+      return { windows: [], reason: 'Signed out', errorKind: 'account', ...(fail.detail ? { detail: fail.detail } : {}), account };
+    }
+    return { windows: [], ...fail, ...(account ? { account } : {}) };
+  }
   if (execError) {
     const stderr = typeof execError.stderr === 'string' ? execError.stderr.trim() : '';
-    return { windows: [], ...usageFailure('antigravity', stderr || execError.message || 'Usage could not be read.') };
+    const fail = usageFailure('antigravity', stderr || execError.message || 'Usage could not be read.');
+    if (account?.loggedIn === false && fail.errorKind === 'account') {
+      return { windows: [], reason: 'Signed out', errorKind: 'account', ...(fail.detail ? { detail: fail.detail } : {}), account };
+    }
+    return { windows: [], ...fail, ...(account ? { account } : {}) };
   }
   const envelope = envelopes.find(item => item.status === 'SUCCESS' && (item.command as { name?: unknown } | undefined)?.name === 'usage');
-  if (!envelope) return { windows: [], reason: 'Not reported' };
+  if (!envelope) {
+    if (account?.loggedIn === false) return { windows: [], reason: 'Signed out', errorKind: 'account', account };
+    return { windows: [], reason: 'Not reported', ...(account ? { account } : {}) };
+  }
   // Safety check (Orca `didRunModelTurn`): never treat a billed turn response as a quota envelope.
   if ((typeof envelope.num_turns === 'number' && envelope.num_turns > 0) || (typeof envelope.conversation_id === 'string' && envelope.conversation_id)) {
-    return { windows: [], ...usageFailure('antigravity', 'Antigravity returned a turn response instead of usage.') };
+    return { windows: [], ...usageFailure('antigravity', 'Antigravity returned a turn response instead of usage.'), ...(account ? { account } : {}) };
   }
   const data = (envelope.command as { data?: { groups?: unknown } }).data;
   const groups = Array.isArray(data?.groups) ? data.groups : [];
@@ -773,7 +908,9 @@ async function readAntigravityUsage(bin: string | null, workspace: string): Prom
       windows.push({ name: label ? `${label} · ${win}` : win, used, resetsAt, status: null, scope });
     }
   }
-  return { windows, reason: 'Not reported' };
+  if (!windows.length && account?.loggedIn === false) return { windows: [], reason: 'Signed out', errorKind: 'account', account };
+  const validAccount = windows.length > 0 && account?.loggedIn === false ? undefined : account;
+  return { windows, reason: 'Not reported', ...(validAccount ? { account: validAccount } : {}) };
 }
 
 /**
@@ -849,6 +986,7 @@ interface ClaudeUsage {
 async function readUsage(provider: NativeAgent, bin: string | null, workspace: string): Promise<Read> {
   if (!bin) return { windows: [], reason: 'Install the provider CLI first.' };
   if (provider === 'claude') {
+    const authStatusPromise = readClaudeAuthStatus(bin, workspace);
     const { query } = await import('@anthropic-ai/claude-agent-sdk');
     const controller = new AbortController();
     let timedOut = false;
@@ -856,16 +994,23 @@ async function readUsage(provider: NativeAgent, bin: string | null, workspace: s
     const timeout = setTimeout(() => { timedOut = true; controller.abort(); }, 10_000);
     try {
       // Claude Code's report of its credential comes with its initialize reply, with no prompt sent (`sdk.d.ts:4809-4820`).
-      // Only three fields are kept; e-mail and organization are dropped.
       const credential: ClaudeCredential = await stream.initializationResult().then(({ account }) => ({
         ...(typeof account?.apiProvider === 'string' ? { apiProvider: account.apiProvider } : {}),
         ...(typeof account?.tokenSource === 'string' ? { tokenSource: account.tokenSource } : {}),
         ...(typeof account?.apiKeySource === 'string' ? { apiKeySource: account.apiKeySource } : {}),
+        ...(typeof account?.email === 'string' ? { email: account.email } : {}),
+        ...(typeof account?.organization === 'string' ? { organization: account.organization } : {}),
       }), () => ({}));
       // Claude Code exposes plan usage only through an experimental SDK call; its absence means "not reported".
       const read = (stream as unknown as { usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET?: (options: { skipBehaviors: boolean }) => Promise<ClaudeUsage> }).usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET;
-      if (typeof read !== 'function') return { windows: [], reason: 'This Claude Code version does not report plan usage.', runsOn: claudeRunsOn(credential, null) };
-      const result = await read.call(stream, { skipBehaviors: true });
+      if (typeof read !== 'function') {
+        const status = await authStatusPromise;
+        const runsOn = claudeRunsOn(credential, null);
+        const account = buildClaudeAccount(status, credential, null, runsOn, false);
+        if (account?.loggedIn === false) return { windows: [], reason: 'Signed out', errorKind: 'account', ...(runsOn ? { runsOn } : {}), account };
+        return { windows: [], reason: 'This Claude Code version does not report plan usage.', runsOn, ...(account ? { account } : {}) };
+      }
+      const [result, status] = await Promise.all([read.call(stream, { skipBehaviors: true }), authStatusPromise]);
       const limits = result?.rate_limits_available ? result.rate_limits ?? null : null;
       const plan = typeof result?.subscription_type === 'string' && result.subscription_type ? result.subscription_type : null;
       const runsOn = claudeRunsOn(credential, plan);
@@ -876,9 +1021,13 @@ async function readUsage(provider: NativeAgent, bin: string | null, workspace: s
       const offPlan = result?.rate_limits_available === false && plan === null && runsOn !== undefined && makerOn === null;
       const windows = limits ? claudeUsageWindows(limits) : [];
       const extra = claudeExtra(limits?.extra_usage);
+      const account = buildClaudeAccount(status, credential, plan, runsOn, Boolean(windows.length || extra));
+      if (account?.loggedIn === false && !windows.length && !extra) {
+        return { windows: [], reason: 'Signed out', errorKind: 'account', ...(runsOn ? { runsOn } : {}), account };
+      }
       // When plan rate limits apply (`rate_limits_available`) yet the endpoint returned no data, report unreachable.
       if (!windows.length && !extra && result?.rate_limits_available === true) {
-        return { windows: [], ...usageFailure('claude', 'Claude Code returned no usage data.'), runsOn };
+        return { windows: [], ...usageFailure('claude', 'Claude Code returned no usage data.'), runsOn, ...(account ? { account } : {}) };
       }
       return {
         windows, extra, reason: 'Not reported',
@@ -889,8 +1038,15 @@ async function readUsage(provider: NativeAgent, bin: string | null, workspace: s
         // with no reading does. A plan whose limits could not be read is still a plan.
         offPlan,
         ...(makerOn ? { plan: makerOn } : {}),
+        ...(account ? { account } : {}),
       };
     } catch (error) {
+      if (!timedOut) {
+        const status = await authStatusPromise.catch(() => null);
+        if (status?.loggedIn === false) {
+          return { windows: [], reason: 'Signed out', errorKind: 'account', account: { loggedIn: false } };
+        }
+      }
       throw timedOut ? await withTccTimeoutHint(error, workspace) : error;
     } finally {
       clearTimeout(timeout);
@@ -902,14 +1058,15 @@ async function readUsage(provider: NativeAgent, bin: string | null, workspace: s
   try {
     await client.initialize();
     // Codex's own report of its sign-in and its provider, beside its limits, on the same app-server, as its `/status`
-    // reads them; `config/read` with no `cwd`, so that no project's own layers decide it (`v2/config.rs:390-397`). Of the
-    // account only its kind and its plan are kept (`v2/account.rs:18-51`), and of the config only the provider's id and name.
+    // reads them; `config/read` with no `cwd`, so that no project's own layers decide it (`v2/config.rs:390-397`).
     const [limits, account, config] = await Promise.allSettled([
       client.request<{ rateLimits?: CodexSnapshot | null }>('account/rateLimits/read', {}, 5000),
-      client.request<{ account?: { type?: unknown; planType?: unknown } | null; requiresOpenaiAuth?: unknown }>('account/read', {}, 5000)
+      client.request<{ account?: { type?: unknown; planType?: unknown; email?: unknown; workspaceName?: unknown } | null; requiresOpenaiAuth?: unknown }>('account/read', {}, 5000)
         .then(({ account: found, requiresOpenaiAuth }): CodexAccount => ({
           type: typeof found?.type === 'string' ? found.type : null, plan: typeof found?.planType === 'string' ? found.planType : null,
           requiresOpenaiAuth: typeof requiresOpenaiAuth === 'boolean' ? requiresOpenaiAuth : null,
+          email: cleanText(found?.email) ?? null,
+          workspace: cleanText(found?.workspaceName) ?? null,
         })),
       client.request<{ config?: { model_provider?: unknown; model_providers?: Record<string, { name?: unknown; base_url?: unknown; env_key?: unknown; experimental_bearer_token?: unknown } | null> | null } }>('config/read', { includeLayers: false }, 5000)
         .then(({ config: read }): CodexProvider => {
@@ -922,7 +1079,29 @@ async function readUsage(provider: NativeAgent, bin: string | null, workspace: s
         }),
     ]);
     const known = account.status === 'fulfilled' ? account.value : null;
+    const providerInfo = config.status === 'fulfilled' ? config.value : null;
     const snapshot = limits.status === 'fulfilled' ? limits.value.rateLimits ?? null : null;
+    const windows = codexUsageWindows(snapshot);
+    const credits = codexCredits(snapshot?.credits);
+    const runsOn = codexRunsOn(providerInfo, known);
+    const codexAuthMethod = known?.type === 'chatgpt' ? 'ChatGPT'
+      : known?.type === 'apiKey' ? 'API key'
+      : known?.type === 'amazonBedrock' ? 'Amazon Bedrock'
+      : known?.type === 'gcp' ? 'Google Vertex AI'
+      : (providerInfo?.name || undefined);
+    const email = known?.email ?? undefined;
+    const org = distinctOrg(known?.workspace ?? undefined, email);
+    const usageAccount: UsageAccount | undefined = (known !== null || Boolean(providerInfo?.name))
+      ? {
+        loggedIn: Boolean(known?.type) || known?.requiresOpenaiAuth === false,
+        ...(email ? { email } : {}),
+        ...(org ? { org } : {}),
+        ...(codexAuthMethod ? { authMethod: codexAuthMethod } : {}),
+      }
+      : undefined;
+    if (known !== null && !known.type && known.requiresOpenaiAuth !== false && !windows.length && !credits) {
+      return { windows: [], reason: 'Signed out', errorKind: 'account', account: { loggedIn: false }, runsOn, offPlan: false };
+    }
     // Codex refuses its limits to an account that is not a ChatGPT one (`account_processor.rs`,
     // `get_account_rate_limits_response`), which its own `/status` says in these words (`tui/src/status/card.rs`,
     // `rate_limit_lines`); network/transport failures become a plain unreachable line with the raw error in `detail`;
@@ -931,13 +1110,14 @@ async function readUsage(provider: NativeAgent, bin: string | null, workspace: s
       ? { reason: 'Not reported' }
       : usageFailure('codex', (limits.reason as Error)?.message || 'Usage could not be read.', Boolean(known && known.type !== 'chatgpt'));
     return {
-      windows: codexUsageWindows(snapshot), credits: codexCredits(snapshot?.credits),
+      windows, credits,
       ...failure,
-      runsOn: codexRunsOn(config.status === 'fulfilled' ? config.value : null, known),
+      runsOn,
       // Off a plan where Codex's account is not a ChatGPT one: an API key, a cloud provider, or no account at all on a
       // provider that needs no OpenAI sign-in (`requiresOpenaiAuth` false). No account where an OpenAI sign-in is needed
       // means no sign-in, not a key.
       offPlan: known !== null && (known.type ? known.type !== 'chatgpt' : known.requiresOpenaiAuth === false),
+      ...(usageAccount ? { account: usageAccount } : {}),
     };
   } finally {
     client.close();

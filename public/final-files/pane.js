@@ -590,8 +590,10 @@ export function files(poly, kit, seen) {
   // a free "name copy.ext" where the name is taken, as VS Code pastes and Finder duplicates).
   let copied = null;
   function copyEntry(place, entry) {
-    copied = { ...place, name: entry.name, kind: entry.kind };
-    navigator.clipboard?.writeText(pathOf(place)).catch(() => {});
+    const scope = place.scope || kit.scope();
+    const absPath = pathOf({ ...place, scope });
+    copied = { ...place, scope, absPath, connection: connectionFor(scope) || null, name: entry.name, kind: entry.kind };
+    navigator.clipboard?.writeText(absPath).catch(() => {});
   }
   // The listings that show a folder, read again after it changed.
   function changedIn(folder, dir) {
@@ -607,7 +609,7 @@ export function files(poly, kit, seen) {
     } catch (error) { say(error); return []; }
   }
   function paste(folder, dir) {
-    if (copied) bringIn(folder, dir, [pathOf(copied)]);
+    if (copied) bringIn(folder, dir, [copied.absPath || pathOf(copied)]);
   }
   async function duplicate(place, entry) {
     try {
@@ -1646,10 +1648,10 @@ export function files(poly, kit, seen) {
    * the pane's preview slot (`preview`). `input` may be relative to `folder`, relative to the chat's folder, or a full
    * path anywhere on disk. Returns the tab's id.
    */
-  function openFile(input, { line: lineAt, pane, folder, view: shownAs, preview = false, chatId = null, connection = null } = {}) {
+  function openFile(input, { line: lineAt, pane, beside, folder, view: shownAs, preview = false, chatId = null, connection = null } = {}) {
     // A file belonging to a specific chat (such as a History session tab's chat and folder) opens in that chat's scope
     // and machine regardless of which project is currently active.
-    if (typeof chatId === 'string' && chatId && chatId !== kit.scope()?.param?.[1]) return openForChat(input, { line: lineAt, pane, folder, view: shownAs, preview, chatId, connection });
+    if (typeof chatId === 'string' && chatId && chatId !== kit.scope()?.param?.[1]) return openForChat(input, { line: lineAt, pane, beside, folder, view: shownAs, preview, chatId, connection });
     const place = locate(input, folder || null);
     if (!place) {
       if (normalize(input).endsWith('/') && cleanDirPath(input, folder || null)) return openFolder(input, { mode: 'auto', pane, folder, chatId, connection });
@@ -1687,7 +1689,7 @@ export function files(poly, kit, seen) {
     }
     goTo(doc, lineAt);
     touch(doc);
-    poly.tabs.open({ ...tabOf(doc), pane, ...(preview ? { preview: true } : {}) });
+    poly.tabs.open({ ...tabOf(doc), pane, ...(beside ? { beside } : {}), ...(preview ? { preview: true } : {}) });
     return doc.id;
   }
   // The open tab a path let go on the panes brings there (`openFile`'s own lookup, given no folder, as the panes' drop
@@ -1722,7 +1724,7 @@ export function files(poly, kit, seen) {
     value = value ? resolveDots(value) || '' : '';
     return cleanAbsolute(value) ? { scope, value } : null;
   }
-  function openForChat(input, { line: lineAt, pane, folder, view: shownAs, preview, chatId, connection = null }) {
+  function openForChat(input, { line: lineAt, pane, beside, folder, view: shownAs, preview, chatId, connection = null }) {
     const found = chatPlace(input, folder, chatId, connection);
     if (!found) { poly.ui.toast(`${String(input || '').trim() || 'This path'} is not a file Poly can open`); return null; }
     const { scope, value } = found;
@@ -1755,7 +1757,7 @@ export function files(poly, kit, seen) {
     }
     goTo(doc, lineAt);
     touch(doc);
-    poly.tabs.open({ ...tabOf(doc), pane, ...(preview ? { preview: true } : {}) });
+    poly.tabs.open({ ...tabOf(doc), pane, ...(beside ? { beside } : {}), ...(preview ? { preview: true } : {}) });
     return doc.id;
   }
   function elementFor(doc) {
@@ -3562,12 +3564,26 @@ export function files(poly, kit, seen) {
 
   // ---- Folder navigation & built-in Folder Browser tab -----------------------------------------------------------------
   const folderIdFor = (scope, absPath) => `folder:${scope.key}|${absPath}`;
+  function nextFolderId(scope, absPath, taken = new Set(folderTabs.map(item => item.id))) {
+    const baseId = folderIdFor(scope, absPath);
+    let id = baseId;
+    let suffix = 2;
+    while (taken.has(id)) {
+      id = `${baseId}#${suffix}`;
+      suffix += 1;
+    }
+    taken.add(id);
+    return id;
+  }
   const folderLabel = absPath => {
     const clean = absPath === '/' || absPath === '~' ? absPath : trim(absPath);
     return clean === '/' || clean === '~' ? clean : clean.split('/').pop() || clean || 'Folder';
   };
   let folderTabModule = null;
-  const loadFolderTab = () => (folderTabModule ||= import('./folder-tab.js').catch(error => { folderTabModule = null; throw error; }));
+  let folderOpsInstance = null;
+  const loadFolderTab = () => (folderTabModule ||= Promise.all([import('./folder-tab.js'), import('./folder-ops.js')])
+    .then(([tabMod, opsMod]) => ({ createFolderTab: tabMod.createFolderTab, createFolderOps: opsMod.createFolderOps }))
+    .catch(error => { folderTabModule = null; throw error; }));
 
   function cleanDirPath(raw, baseFolder = null) {
     let value = normalize(raw);
@@ -3697,6 +3713,17 @@ export function files(poly, kit, seen) {
     entry.el = null;
   }
 
+  function getFolderOps(createFolderOps) {
+    return (folderOpsInstance ||= createFolderOps({
+      poly, kit, trim, within, otherFolders, cliRoots, outside, listKey, parentDir,
+      getTree: () => tree, isVisible: () => visible, showingFound, render, getFolderTabs: () => folderTabs,
+      getOpen: () => open, setOpen: next => { open = next; }, drop, save, follow, saveTabs,
+      getCopied: () => copied, setCopied: next => { copied = next; }, copyEntry, pathOf, connectionFor, remoteNameFor,
+      canOpenTerminalAt, openTerminalAt, openFile, openFolder, locateFolder, locate, chatPlace, refOf, viewerFor, HTML,
+      menuReady, viewActions, openWithItem, openWith, copyPath, readFile, say,
+    }));
+  }
+
   function folderTabSpec(entry) {
     return {
       id: entry.id,
@@ -3710,18 +3737,23 @@ export function files(poly, kit, seen) {
         host.append(shellBox);
         host.addEventListener('focusin', () => touch(entry));
         host.addEventListener('pointerdown', () => touch(entry), true);
-        loadFolderTab().then(({ createFolderTab }) => {
+        loadFolderTab().then(({ createFolderTab, createFolderOps }) => {
           if (entry.leaving || !shellBox.isConnected) return;
-          const isRemote = Boolean(remoteNameFor(entry.scope));
+          const ops = getFolderOps(createFolderOps);
+          const hostName = remoteNameFor(entry.scope);
+          const isRemote = Boolean(hostName);
           const foreignArgs = () => (entry.foreign ? { chatId: entry.scope.param[1], connection: entry.scope.connection || null } : {});
           const ctrl = createFolderTab({
-            poly, kit, scopeOf: () => entry.scope, path: entry.path, isRemote, canOpenTerminal: canOpenTerminalAt(entry.scope),
+            poly, kit, scopeOf: () => entry.scope, path: entry.path, isRemote, hostName,
+            canOpenTerminal: canOpenTerminalAt(entry.scope),
+            projectRoots: () => (!entry.foreign && Array.isArray(poly.state.project?.folders)
+              ? poly.state.project.folders.filter(folder => folder.available !== false).map(folder => ({ name: folder.name || folderLabel(folder.path), path: trim(folder.path) }))
+              : []),
             onNavigate: nextPath => {
               entry.path = nextPath;
-              const wantedId = folderIdFor(entry.scope, nextPath);
-              if (wantedId !== entry.id && !folderTabs.some(other => other !== entry && other.id === wantedId)) {
-                if (poly.tabs.rename(entry.id, wantedId)) entry.id = wantedId;
-              }
+              const taken = new Set(folderTabs.filter(other => other !== entry).map(other => other.id));
+              const wantedId = nextFolderId(entry.scope, nextPath, taken);
+              if (wantedId !== entry.id && poly.tabs.rename(entry.id, wantedId)) entry.id = wantedId;
               poly.tabs.update(entry.id, { title: folderLabel(nextPath), tooltip: nextPath });
               saveTabs();
             },
@@ -3736,11 +3768,23 @@ export function files(poly, kit, seen) {
               openFile(filePath, { pane: paneId, ...foreignArgs() });
             },
             openFile: (filePath, opts = {}) => openFile(filePath, { ...opts, ...foreignArgs() }),
+            previewFile: filePath => ops.previewFile(entry, filePath, isRemote, foreignArgs()),
+            closePreview: tabId => ops.closePreview(entry, tabId),
             canPromote: filePath => !isRedirectViewer(filePath, isRemote),
-            fileMenu: filePath => fileMenu(filePath, foreignArgs()),
-            folderMenu: dirPath => folderMenu(dirPath, foreignArgs()),
+            fileMenu: (item, helpers) => ops.entryMenu(entry, item, helpers, foreignArgs()),
+            folderMenu: (item, helpers) => ops.entryMenu(entry, item, helpers, foreignArgs()),
             revealInFinder: dirPath => openWith('finder', { folder: null, path: dirPath, scope: entry.scope }).catch(say),
             openTerminal: dirPath => openTerminalAt(dirPath, entry.scope),
+            createEntry: (kind, targetDir, name) => ops.createEntry(entry, kind, targetDir, name),
+            renameEntry: (absPath, newName) => ops.renameEntry(entry, absPath, newName),
+            trashEntries: entryList => ops.trashEntries(entry, entryList),
+            duplicateEntry: absPath => ops.duplicateEntry(entry, absPath),
+            copyEntry: item => ops.copyItem(entry, item),
+            pasteInto: targetDir => ops.pasteInto(entry, targetDir),
+            hasCopied: () => ops.canPasteInto(entry),
+            downloadEntries: absPaths => ops.downloadEntries(entry, absPaths),
+            uploadFiles: (targetDir, localPaths) => ops.uploadFiles(entry, targetDir, localPaths, isRemote),
+            attachToChat: absPaths => ops.attachToChat(entry, absPaths),
           });
           entry.ctrl = ctrl;
           entry.el = ctrl.el;
@@ -3768,18 +3812,19 @@ export function files(poly, kit, seen) {
     };
   }
 
-  function openFolderTab(absPath, { pane = undefined, scope = kit.scope(), foreign = false, front = true } = {}) {
+  function openFolderTab(absPath, { pane = undefined, scope = kit.scope(), foreign = false, front = true, fresh = false } = {}) {
     if (!scope) return null;
     if (!foreign && current !== scope.key) setScope();
-    const existing = folderTabs.find(item => item.foreign === foreign && item.scope.key === scope.key && (item.ctrl?.path() || item.path) === absPath);
-    if (existing) {
-      touch(existing);
-      poly.tabs.open({ ...folderTabSpec(existing), pane, front });
-      if (front) existing.ctrl?.refresh();
-      return existing.id;
+    if (!fresh) {
+      const existing = folderTabs.find(item => item.foreign === foreign && item.scope.key === scope.key && (item.ctrl?.path() || item.path) === absPath);
+      if (existing) {
+        touch(existing);
+        poly.tabs.open({ ...folderTabSpec(existing), pane, front });
+        if (front) existing.ctrl?.refresh();
+        return existing.id;
+      }
     }
-    let id = folderIdFor(scope, absPath);
-    if (folderTabs.some(item => item.id === id)) id = `${id}#${Date.now().toString(36)}`;
+    const id = nextFolderId(scope, absPath);
     const entry = { id, path: absPath, scope, foreign, ctrl: null, el: null, leaving: false };
     touch(entry);
     folderTabs.push(entry);
@@ -3788,13 +3833,13 @@ export function files(poly, kit, seen) {
     return entry.id;
   }
 
-  async function openFolder(input, { mode: openMode = 'auto', pane, folder = null, chatId = null, connection = null } = {}) {
+  async function openFolder(input, { mode: openMode = 'auto', pane, folder = null, chatId = null, connection = null, fresh = false } = {}) {
     const resolved = locateFolder(input, folder, chatId, connection);
     if (!resolved) { poly.ui.toast(`${String(input || '').trim() || 'This path'} is not a folder Poly can open`); return null; }
     if (openMode === 'tree' || (openMode === 'auto' && resolved.inTree)) {
       if (resolved.inTree) return revealInTree(resolved, { fallbackToFile: openMode === 'auto', pane });
     }
-    return openFolderTab(resolved.abs, { pane, scope: resolved.scope, foreign: resolved.foreign, front: true });
+    return openFolderTab(resolved.abs, { pane, scope: resolved.scope, foreign: resolved.foreign, front: true, fresh });
   }
 
   function folderMenu(input, { folder = null, chatId = null, connection = null, inTab = false } = {}) {
@@ -3912,7 +3957,17 @@ export function files(poly, kit, seen) {
     const listed = new Set(scope ? poly.tabs.list().map(tab => tab.id) : []);
     const staying = open.filter(doc => !doc.foreign && listed.has(doc.id) && poly.tabs.rename(doc.id, idIn(doc, scope)));
     open = open.filter(doc => !staying.includes(doc));
-    const stayingFolders = folderTabs.filter(item => !item.foreign && listed.has(item.id) && poly.tabs.rename(item.id, folderIdFor(scope, item.ctrl?.path() || item.path)));
+    const promotedFolderIds = new Set();
+    const stayingFolders = [];
+    for (const item of folderTabs) {
+      if (item.foreign || !listed.has(item.id)) continue;
+      const curPath = item.ctrl?.path() || item.path;
+      const nextId = nextFolderId(scope, curPath, promotedFolderIds);
+      if (poly.tabs.rename(item.id, nextId)) {
+        item.nextId = nextId;
+        stayingFolders.push(item);
+      }
+    }
     folderTabs = folderTabs.filter(item => !stayingFolders.includes(item));
     if (current) saveTabs();
     for (const doc of open) {
@@ -3949,11 +4004,14 @@ export function files(poly, kit, seen) {
     }
     for (const item of stayingFolders) {
       const curPath = item.ctrl?.path() || item.path;
-      Object.assign(item, { id: folderIdFor(scope, curPath), scope, path: curPath });
+      Object.assign(item, { id: item.nextId || nextFolderId(scope, curPath), scope, path: curPath });
+      delete item.nextId;
     }
+    const restoredFolderIds = new Set(folderTabs.map(item => item.id));
     for (const ref of poly.store.get(tabsKey(key), []) || []) {
       if (ref && typeof ref === 'object' && ref.kind === 'folder' && typeof ref.path === 'string' && ref.path) {
-        const entry = { id: folderIdFor(scope, ref.path), path: ref.path, scope, foreign: false, ctrl: null, el: null, leaving: false };
+        const id = nextFolderId(scope, ref.path, restoredFolderIds);
+        const entry = { id, path: ref.path, scope, foreign: false, ctrl: null, el: null, leaving: false };
         folderTabs.push(entry);
         poly.tabs.open({ ...folderTabSpec(entry), front: false });
         continue;
@@ -4074,8 +4132,15 @@ export function files(poly, kit, seen) {
       field.focus();
       field.select();
     },
-    // ⌘L jumps to a line only when a file tab is active and focused; elsewhere return false so the composer handles ⌘L.
+    // ⌘L edits the path bar in a focused File Browser tab, or jumps to a line in a focused editor tab; elsewhere return
+    // false so the composer handles ⌘L.
     gotoLine() {
+      const activeEl = document.activeElement;
+      const focusedFolder = activeEl ? folderTabs.find(item => item.el?.contains(activeEl)) : null;
+      if (focusedFolder?.ctrl && poly.tabs.isShown(focusedFolder.id)) {
+        focusedFolder.ctrl.focusPath?.();
+        return true;
+      }
       const doc = open.find(item => item.id === poly.tabs.active('file'));
       if (!doc?.editor || !poly.tabs.isShown(doc.id) || !doc.el?.contains(document.activeElement)) return false;
       if (doc.view === 'preview' || doc.view === 'live') view(doc, 'source');

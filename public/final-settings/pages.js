@@ -1790,6 +1790,20 @@ export async function signInAgent(id, connection = null) {
   const cmd = signInCommand(signIn, host);
   if (await signInDialog(agent, signIn, host)) await runSignIn(agent, cmd, host);
 }
+export async function signOutAgentById(id, connection = null) {
+  const host = connection || '';
+  if (host && !hostAgentsList(host).length) await refreshHostAgents(host).catch(() => {});
+  const agent = hostAgentsList(host).find(item => item.id === id);
+  const signIn = agent && terminalHere(host) ? signInOf(agent) : null;
+  if (!signIn?.logout) return openAgentSettings(id, connection);
+  await signOutAgent(agent, signIn.logout, host);
+}
+export async function openAgentSettings(id, connection = null) {
+  const host = connection || '';
+  if (host !== settingsHost && (!host || connectedHosts().some(item => item.id === host))) await chooseHost(host);
+  open('agents', `sign-in:${id}`);
+  if (!rowOf(`sign-in:${id}`)) open('agents', `agent:${id}`);
+}
 const signInDialog = (agent, signIn, host = '') => {
   const cmd = signInCommand(signIn, host);
   const headless = Boolean(host && signIn.remoteCommand);
@@ -3591,7 +3605,7 @@ function writeStatusBarItems(next) {
 // Sidebar display preferences synced two-way with `sidebar.js` via `poly.store` + `prefs`.
 const SIDEBAR_PREF_KEYS = new Set([
   'pinned-style', 'pinned-grouped', 'pinned-order', 'pinned-project', 'pinned-tags', 'pinned-time',
-  'show-pinned-in-projects', 'show-tag-bar', 'row-tags', 'row-worktree', 'sidebar-working-sides',
+  'show-pinned-in-projects', 'show-tag-bar', 'row-tags', 'row-worktree', 'sidebar-agent-icon', 'sidebar-working-sides',
   'worktrees-empty', 'translucent-sidebar',
 ]);
 let syncingSidebarPref = false;
@@ -3672,7 +3686,7 @@ function sidebarRows() {
       value => writeSidebarPref('show-tag-bar', value)),
   }, {
     id: 'row-tags', title: 'Sidebar tags',
-    tip: 'Compact: single-row tag bar (+N) and one row of color squares per session; Full: all tags wrapped at top and full tag pills on their own row',
+    tip: 'Compact: single-row tag bar (+N) and one row of rounded color pills per session; Full: all tags wrapped at top and full tag pills on their own row',
     keywords: 'sidebar tags labels badges chips squares compact full off regular rows chats',
     controls: () => {
       const raw = poly.store.get('row-tags', 'compact');
@@ -3693,6 +3707,12 @@ function sidebarRows() {
     keywords: 'sidebar worktree worktrees branch line rows chats',
     controls: () => select([['worktrees', 'Worktrees only'], ['always', 'Always'], ['off', 'Off']], readRowWorktree(),
       value => writeSidebarPref('row-worktree', value), 'Worktree line'),
+  }, {
+    id: 'sidebar-agent-icon', title: 'Agent icons',
+    tip: 'Show each chat’s agent icon on the left of its sidebar row (unread dots stay visible when off)',
+    keywords: 'sidebar agent icon icons logo logos mark rows chats hide show',
+    controls: () => toggle(poly.store.get('sidebar-agent-icon', true) !== false, 'Agent icons',
+      value => writeSidebarPref('sidebar-agent-icon', value)),
   }, {
     id: 'sidebar-working-sides', title: 'Working side chats',
     tip: 'Off: rolls active or waiting side chats onto their parent row; on: shows nested rows',

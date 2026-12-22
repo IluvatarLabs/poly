@@ -673,14 +673,6 @@
   & .usage-ring[data-level="low"] > .usage-ring-share { color: var(--warn); font-weight: var(--weight-bold); }
   & .usage-ring[data-level="critical"] > .usage-ring-share { color: var(--danger); font-weight: var(--weight-bold); }
   & .usage-ring:hover { background: var(--hover); }
-  /* The popup: its head (the Codex app's "Usage remaining", when it was checked, Refresh), then the rows `usage.js` draws
-     (below, with the right panel's section). */
-  & .usage-popover { width: min(340px, calc(100vw - 24px)); max-height: min(560px, calc(100vh - 24px)); padding: 0; overflow: hidden; border-radius: var(--radius-menu); background: var(--overlay-bg); }
-  & .usage-popover:focus { outline: none; }
-  & .usage-pop-head { display: flex; align-items: center; gap: var(--space-2); min-height: 36px; padding: 6px 8px 6px 14px; border-bottom: 1px solid var(--border); }
-  & .usage-pop-title { font-weight: var(--weight-bold); color: var(--fg-strong); }
-  & .usage-pop-checked { margin-left: auto; color: var(--fg-muted); font-size: var(--text-xs); white-space: nowrap; font-variant-numeric: tabular-nums; }
-  & .usage-pop-body { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 10px 14px 12px; }
   & .usage-figure { height: 28px; padding: 0 8px; border: 0; border-radius: var(--radius-lg); background: none; font-size: var(--text-sm); color: var(--fg); white-space: nowrap; font-variant-numeric: tabular-nums; }
   & .usage-figure:hover { background: var(--hover); color: var(--fg); }
   /* Primary circular Send and Stop button in solid ink (Stop uses a solid square inside the same circle, never red). */
@@ -747,7 +739,7 @@
   & .picker-status { margin: 0 8px; font-size: var(--text-sm); color: var(--danger); }
   & .picker-status:empty { display: none; }
   & .picker-popover > * { flex: none; }
-  & .picker-popover > :is(.picker-list, .usage-pop-body) { flex: 1 1 auto; min-height: 0; }
+  & .picker-popover > :is(.picker-list, .usage-detail-body) { flex: 1 1 auto; min-height: 0; }
   & .picker-list { max-height: 360px; overflow-y: auto; margin-top: 4px; scroll-snap-type: y proximity; scroll-padding-top: 28px; }
   & .picker-section { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 8px; background: var(--bg-raised); color: var(--fg-muted); font-size: var(--text-sm); }
   & .picker-section-name { font-weight: 500; }
@@ -888,11 +880,52 @@
 /* The plan's tools at the right of its head (`cards.js` `planActions`). */
 .conversation .plan-message-tools { display: flex; flex: none; gap: 2px; margin-left: auto; }
 
-/* ---- Plan usage rows (`usage.js` `drawGroups`): shared by the ring popover and right-panel section ------------------
-   Each agent shows its logo, name and plan on one line, with quota windows underneath aligned via CSS subgrid (name,
-   short progress bar, remaining share, reset time). Share turns warning bold at <= 25 % left and danger at <= 10 %.
-   Labels use 13 px `--fg` with plan/reset in `--fg-muted`. When remote machines are configured, each machine gets a
-   collapsible 30 px heading row one weight lighter than the section heading. */
+/* ---- Plan usage rows & unified account detail popover (`usage.js`) --------------------------------------------------
+   Right-panel section lists all machines and agents with clickable headers (`usage-agent-trigger`) that open the shared
+   detail popover (`usage-detail-popover`, mounted on `document.body`). The composer ring opens the same detail popover
+   scoped to the chat's active/selected harness and machine. */
+.usage-detail-popover {
+  position: fixed; inset: auto; width: min(340px, calc(100vw - 24px)); max-height: min(560px, calc(100vh - 24px));
+  margin: 0; padding: 0; overflow: hidden; border: 1px solid var(--border-strong); border-radius: var(--radius-menu);
+  background: var(--overlay-bg); color: var(--fg); box-shadow: var(--shadow-lg); font-size: var(--text-sm);
+}
+.usage-detail-popover:popover-open { display: flex; flex-direction: column; animation: chat-rise 150ms cubic-bezier(.19, 1, .22, 1); }
+.usage-detail-popover:focus { outline: none; }
+.usage-detail-head { display: flex; align-items: center; gap: 8px; flex: none; min-height: 40px; padding: 6px 8px 6px 14px; border-bottom: 1px solid var(--border); }
+.usage-detail-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-strong); font-size: var(--text-base); font-weight: var(--weight-bold); }
+.usage-detail-machine-badge {
+  display: inline-flex; align-items: center; gap: 5px; max-width: 140px; padding: 2px 7px; border-radius: 9999px;
+  background: var(--chip-bg); color: var(--fg-muted); font-size: var(--text-xs); line-height: 16px;
+}
+.usage-detail-machine-badge .connection-mark { margin-inline-end: 0; }
+.usage-detail-machine-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.usage-detail-head .usage-refresh { flex: none; width: 26px; height: 26px; margin-left: auto; }
+.usage-detail-body { display: flex; flex-direction: column; gap: 10px; flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 12px 14px; }
+.usage-detail-banner {
+  padding: 7px 10px; border-radius: var(--radius-md); background: color-mix(in srgb, var(--fg) 7%, transparent);
+  color: var(--fg-muted); font-size: var(--text-sm); line-height: 18px;
+}
+.usage-detail-banner.is-warn { background: color-mix(in srgb, var(--warn) 14%, transparent); color: var(--warn); font-weight: var(--weight-medium); }
+.usage-detail-banner.is-danger { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); font-weight: var(--weight-medium); }
+.usage-detail-meta { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.usage-detail-meta-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; min-width: 0; line-height: 18px; }
+.usage-detail-meta-label { flex: none; color: var(--fg-muted); font-size: var(--text-sm); }
+.usage-detail-meta-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-strong); font-size: var(--text-sm); text-align: end; }
+.usage-detail-meta-value[data-level="low"] { color: var(--warn); font-weight: var(--weight-medium); }
+.usage-detail-meta-value[data-level="critical"] { color: var(--danger); font-weight: var(--weight-bold); }
+.usage-detail-time { color: var(--fg-muted); font-size: var(--text-xs); line-height: 16px; font-variant-numeric: tabular-nums; }
+.usage-detail-actions {
+  display: flex; align-items: center; gap: 6px; flex: none; padding: 8px 12px; border-top: 1px solid var(--border);
+  background: color-mix(in srgb, var(--fg) 3%, transparent);
+}
+.usage-detail-btn { height: 28px; padding: 0 10px; font-size: var(--text-sm); }
+.usage-detail-link {
+  margin-left: auto; height: 28px; padding: 0 6px; border: 0; border-radius: var(--radius-md); background: transparent;
+  color: var(--fg-muted); font-size: var(--text-sm); cursor: pointer; transition: background var(--basic) ease, color var(--basic) ease;
+}
+.usage-detail-link:hover { background: var(--hover); color: var(--fg-strong); }
+.usage-detail-link:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+
 :where(.usage-popover, .usage-foot) {
   & .usage-list { display: flex; flex-direction: column; gap: 10px; line-height: 20px; }
   & .usage-machine { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
@@ -901,8 +934,29 @@
   & .usage-agent { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
   & .usage-agent + .usage-agent { padding-top: 10px; border-top: 1px solid var(--border); }
   & .usage-agent-head { display: flex; align-items: center; gap: 8px; min-height: 20px; min-width: 0; }
+  & .usage-agent-trigger {
+    display: flex; flex-direction: column; gap: 1px; width: calc(100% + 12px); margin: -3px -6px; padding: 4px 6px;
+    border: 0; border-radius: var(--radius-md); background: transparent; color: inherit; text-align: left; cursor: pointer;
+    transition: background var(--basic) ease;
+  }
+  & .usage-agent-trigger:hover { background: var(--hover); }
+  & .usage-agent-trigger:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+  & .usage-agent-top { display: flex; align-items: center; gap: 7px; width: 100%; min-height: 20px; min-width: 0; }
+  & .usage-agent-top > .icon-chevron-right { flex: none; width: 13px; height: 13px; color: var(--fg-muted); opacity: .55; transition: opacity var(--basic) ease, transform var(--basic) ease; }
+  & .usage-agent-trigger:hover .icon-chevron-right, & .usage-agent-trigger:focus-visible .icon-chevron-right { opacity: 1; transform: translateX(1px); }
   & .usage-agent-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-strong); font-weight: var(--weight-medium); }
   & .usage-agent-end { flex: 0 1 auto; min-width: 0; margin-left: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-muted); font-size: var(--text-sm); }
+  & .usage-agent-badge {
+    flex: none; margin-left: auto; padding: 1px 6px; border-radius: 9999px; font-size: var(--text-xs); font-weight: var(--weight-medium); line-height: 16px;
+  }
+  & .usage-agent-badge.is-warn { background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn); }
+  & .usage-agent-badge.is-danger { background: color-mix(in srgb, var(--danger) 16%, transparent); color: var(--danger); }
+  & .usage-agent-sub {
+    display: block; width: 100%; padding-left: 23px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    color: var(--fg-muted); font-size: var(--text-sm); line-height: 17px;
+  }
+  & .usage-agent-sub.is-warn { color: var(--warn); }
+  & .usage-agent-sub.is-danger { color: var(--danger); }
   & .usage-windows { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
   & .usage-window { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
   & .usage-window-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; min-width: 0; line-height: 18px; }
@@ -912,6 +966,7 @@
   & .usage-window-left[data-level="low"] { color: var(--warn); font-weight: var(--weight-bold); }
   & .usage-window-left[data-level="critical"] { color: var(--danger); font-weight: var(--weight-bold); }
   & .usage-window-reset { color: var(--fg-muted); font-size: var(--text-xs); }
+  & .usage-window-date { color: var(--fg-muted); font-size: var(--text-xs); line-height: 16px; }
   & .usage-window .usage-bar { width: 100%; height: 6px; }
   & .usage-figure-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; min-width: 0; line-height: 18px; }
   & .usage-window-detail { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-muted); font-size: var(--text-sm); text-align: end; font-variant-numeric: tabular-nums; }
@@ -942,7 +997,10 @@
   & .usage-machine-state { height: 24px; padding: 0; border: 0; background: transparent; color: var(--fg-muted); font-size: var(--text-sm); text-align: left; cursor: pointer; }
   & .usage-machine-state:hover { color: var(--fg-strong); text-decoration: underline; }
 }
-@media (prefers-reduced-motion: reduce) { :where(.usage-popover, .usage-foot) .usage-machine-toggle > .icon { transition: none; } }
+@media (prefers-reduced-motion: reduce) {
+  .usage-detail-popover:popover-open { animation: none; }
+  :where(.usage-popover, .usage-foot) :is(.usage-machine-toggle > .icon, .usage-agent-top > .icon-chevron-right) { transition: none; }
+}
 
 /* Direct shell-command mode (`!` prefix): tinted bash-mode border, terminal icon and "Run command" action
    (`public/composer.js`, `drawAction`), plus ⌃R prompt history search rendered in the completion-list slot. */

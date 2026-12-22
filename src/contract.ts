@@ -1636,6 +1636,18 @@ export interface StorageReport {
   chats: { id: string; title: string; updatedAt: string; archived: boolean; bytes: number | null; error: string | null }[];
 }
 export interface Engine { storageUsage(): Promise<StorageReport> }
+export interface UsageAccount {
+  loggedIn: boolean;
+  email?: string;
+  /** Workspace (Codex) or organization (Claude), omitted when identical to email. */
+  org?: string;
+  /** Plan tier detail when richer than `runsOn` (e.g. Claude `max_20x` -> `Max 20x`). */
+  tier?: string;
+  /** CLI's own auth method label (e.g. `claude.ai`, `ChatGPT`, `Google OAuth`, `API key`, `Amazon Bedrock`). */
+  authMethod?: string;
+  /** ISO timestamp when the CLI's login/session expires, when reported (Claude `loginExpiresAt`). */
+  expiresAt?: string;
+}
 export interface UsageAnswer {
   available: boolean; reason: string | null; reading: PlanUsage | null;
   /** What the agent's CLI says it runs on, in one or two words ("Claude Max", "API key", "Amazon Bedrock"); absent where it says nothing. */
@@ -1654,6 +1666,8 @@ export interface UsageAnswer {
    */
   errorKind?: 'unreachable' | 'account';
   detail?: string;
+  /** Account identity & session status reported by the CLI's own status/RPC (never read from credential files or persisted). */
+  account?: UsageAccount;
 }
 
 /** Current summarized OSC 7501 program status for a terminal tab. */
