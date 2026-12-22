@@ -62,6 +62,7 @@ const ROW_ALIASES = {
   'dictation-mode': { page: 'voice', row: 'voice-shortcut-mode' },
   'voice-noise': { page: 'voice', row: 'voice-noise-reduction' },
   'voice-shortcut': { page: 'voice', row: 'voice-shortcut-mode' },
+  'sidebar-agent-icon': { page: 'appearance', row: 'agent-marks' },
 };
 const EXTENSION_TABS = [
   ['mcp', 'MCP servers', 'mcp servers integrations tools claude codex antigravity stdio http'],
@@ -733,6 +734,16 @@ function general() {
     keywords: 'auto save autosave files editor save unsaved dirty',
     controls: () => toggle(autoSaveOn(poly), 'Auto save', checked => poly.commands.run('files.auto-save', checked)),
   };
+  const largeFile = settings ? {
+    id: 'large-file-mb', title: 'Large file threshold (MB)',
+    tip: 'Remote files above this size ask before opening; editor files above it open without syntax highlighting or word wrap',
+    keywords: 'large file threshold size mb megabytes remote editor syntax highlighting word wrap open anyway limit',
+    controls: () => {
+      const input = el('input', { type: 'number', class: 'input', min: '1', max: '1024', step: '1', value: String(settings.largeFileMb ?? 100), 'aria-label': 'Large file threshold (MB)' });
+      input.addEventListener('change', () => saveEngine(rowOf('large-file-mb'), { largeFileMb: Number(input.value) }));
+      return el('span', { class: 'settings-number' }, input);
+    },
+  } : null;
   // Default placement for side chats unless overridden on open (pane +, ⌥); legacy values map to Right of the chat or
   // In the chat's pane (`final-conversation/side.js` `sidePlace`).
   const SIDE_PLACES = [['right', 'Right of the chat'], ['left', 'Left of the chat'], ['down', 'Below the chat'], ['chat', 'In the chat’s pane'], ['other', 'In another pane'], ['last', 'Where the last one went']];
@@ -758,7 +769,7 @@ function general() {
   // Chat and window behaviour, then files & storage.
   if (settingsHost && !settings) return [{ rows: [], note: unreadable('general') }];
   return [{ rows: [send, followUp, sidePlacement, splitOpensRow, plain, output, fullViewRow(), awake].filter(Boolean), note: settings ? null : unreadable('general') },
-    { rows: [opener, fileViewers, autoSave, projectlessFolderRow(), storageRow()] }];
+    { rows: [opener, fileViewers, autoSave, largeFile, projectlessFolderRow(), storageRow()].filter(Boolean) }];
 }
 
 // ---- Agents ----------------------------------------------------------------------------------------------------------
@@ -2885,12 +2896,21 @@ function appearance() {
     controls: () => toggle(poly.store.get('show-message-rail', true) !== false, 'Show message jump rail',
       checked => prefer('show-message-rail', checked)),
   };
-  // An agent marked by its logo (`marks.js`) or by its colour: one choice, drawn everywhere a mark shows by the root's
-  // `data-agent-marks` (`theme.js`, `styles.css`), as VS Code's one `workbench.iconTheme` choice redraws every file icon.
+  // Mark agents by: Logo, Color (everywhere via `data-agent-marks`), Tag (up to 4-slice tag color pie in chat lists),
+  // or None (hides the leading mark in chat lists while keeping unread dots visible); synced with sidebar Display menu.
+  const marksValue = () => {
+    const saved = poly.store.get('agent-marks', 'logo');
+    return saved === 'color' || saved === 'tag' || saved === 'none' ? saved : 'logo';
+  };
   const marks = {
-    id: 'agent-marks', title: 'Mark agents by', keywords: 'agent logo color colour mark icon harness',
-    controls: () => select([['logo', 'Logo'], ['color', 'Color']], poly.store.get('agent-marks', 'logo') === 'color' ? 'color' : 'logo',
-      value => appearancePreference('agent-marks', value), 'Mark agents by'),
+    id: 'agent-marks', title: 'Mark agents by',
+    tip: 'Logo or Color identifies each chat’s agent; Tag shows a pie of up to 4 tag colors; None hides the mark in chat lists (unread dots stay visible)',
+    keywords: 'agent logo color colour tag pie none hide show mark icon icons harness sidebar',
+    controls: () => select([['logo', 'Logo'], ['color', 'Color'], ['tag', 'Tag'], ['none', 'None']], marksValue(), value => {
+      syncingAppearance = true;
+      try { appearancePreference('agent-marks', value); }
+      finally { syncingAppearance = false; }
+    }, 'Mark agents by'),
   };
   const [colors, ...rest] = appearanceRows();
   const notifSections = notifications();
@@ -3606,7 +3626,7 @@ function writeStatusBarItems(next) {
 // Sidebar display preferences synced two-way with `sidebar.js` via `poly.store` + `prefs`.
 const SIDEBAR_PREF_KEYS = new Set([
   'pinned-style', 'pinned-grouped', 'pinned-order', 'pinned-project', 'pinned-tags', 'pinned-time',
-  'show-pinned-in-projects', 'show-tag-bar', 'row-tags', 'row-worktree', 'sidebar-agent-icon', 'sidebar-working-sides',
+  'show-pinned-in-projects', 'show-tag-bar', 'row-tags', 'row-worktree', 'sidebar-working-sides',
   'worktrees-empty', 'translucent-sidebar',
 ]);
 let syncingSidebarPref = false;
@@ -3708,12 +3728,6 @@ function sidebarRows() {
     keywords: 'sidebar worktree worktrees branch line rows chats',
     controls: () => select([['worktrees', 'Worktrees only'], ['always', 'Always'], ['off', 'Off']], readRowWorktree(),
       value => writeSidebarPref('row-worktree', value), 'Worktree line'),
-  }, {
-    id: 'sidebar-agent-icon', title: 'Agent icons',
-    tip: 'Show each chat’s agent icon on the left of its sidebar row (unread dots stay visible when off)',
-    keywords: 'sidebar agent icon icons logo logos mark rows chats hide show',
-    controls: () => toggle(poly.store.get('sidebar-agent-icon', true) !== false, 'Agent icons',
-      value => writeSidebarPref('sidebar-agent-icon', value)),
   }, {
     id: 'sidebar-working-sides', title: 'Working side chats',
     tip: 'Off: rolls active or waiting side chats onto their parent row; on: shows nested rows',
@@ -6045,10 +6059,10 @@ poly.on('notification-outcome', () => draw('appearance'));
 poly.on('prefs', ({ key } = {}) => {
   if (capturing) return;
   if (key === 'send-shortcut') draw('keys');
-  if (!syncingAppearance && (key === 'chat-style' || key === 'css-snippets')) draw('appearance');
+  if (!syncingAppearance && (key === 'chat-style' || key === 'css-snippets' || key === 'agent-marks')) draw('appearance');
   if (!syncingStatusBar && (key === 'status-bar' || key === 'status-bar.items')) draw('appearance');
   if (!syncingSidebarPref && SIDEBAR_PREF_KEYS.has(key)) draw('appearance');
-  if (key === 'media-microphone' || key === 'media-dictation-mode' || key === 'media-noise-reduction') draw('voice');
+  if (key === 'media-microphone' || key === 'media-dictation-mode' || key === 'media-noise-reduction' || key === 'voice-auto-send') draw('voice');
 });
 poly.on('connection', data => { draw('connections'); afterConnect(data?.status); });
 poly.on('remote-access', () => { if (viewingRemote) void remoteAccess.read(); });

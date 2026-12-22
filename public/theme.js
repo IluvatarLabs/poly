@@ -48,6 +48,7 @@
   const moreContrast = window.matchMedia ? window.matchMedia('(prefers-contrast: more)') : null;
   const read = key => { try { return localStorage.getItem(key); } catch { return null; } };
   const write = (key, value) => { try { localStorage.setItem(key, value); } catch { /* the choice holds until the page closes */ } };
+  const remove = key => { try { localStorage.removeItem(key); } catch { /* ignore */ } };
   const stored = key => { try { return JSON.parse(read(key)); } catch { return null; } };
   const fail = detail => document.dispatchEvent(new CustomEvent('poly-appearance-error', { detail }));
   // Today's page stored Dark as "graphite", its palette's name.
@@ -300,8 +301,14 @@
       root.dataset.translucentSidebar = 'false';
       fail(error.message);
     });
-    // Settings › Appearance › Mark agents by: each agent's logo, or its colour (`styles.css`), everywhere at once.
-    root.dataset.agentMarks = stored('poly:agent-marks') === 'color' ? 'color' : 'logo';
+    // One-time migration from 0.3.18 `sidebar-agent-icon` toggle into unified `agent-marks`.
+    if (read('poly:sidebar-agent-icon') !== null) {
+      if (stored('poly:sidebar-agent-icon') === false) write('poly:agent-marks', JSON.stringify('none'));
+      remove('poly:sidebar-agent-icon');
+    }
+    // Settings › Appearance › Mark agents by: Logo, Color (`styles.css`), Tag (chat-list pie), or None (hidden in chat lists).
+    const marksChoice = stored('poly:agent-marks');
+    root.dataset.agentMarks = marksChoice === 'color' || marksChoice === 'tag' || marksChoice === 'none' ? marksChoice : 'logo';
     root.style.setProperty('-webkit-font-smoothing', 'antialiased');
     // UI font size moves the whole scale (styles.css): captions two under the body, secondary text one under, the
     // headings one, two and four over; none under 12 px, whatever is chosen, in whole or half pixels. Chat font size sets

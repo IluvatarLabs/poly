@@ -1385,8 +1385,8 @@ export type SharedSettingKey = (typeof SHARED_SETTINGS_KEYS)[number];
 /**
  * User settings persisted in `settings.json`. `GLOBAL_HARNESS_SETTINGS_KEYS` always copy from the primary Mac.
  * Other `SHARED_SETTINGS_KEYS` copy unless named in that machine's `localOverrides`. Local to each machine:
- * `keepAwake`, `programs`, `connections`, `worktreeRoot`, `projectlessFolder`, `provider`, `sitrep`, `claudeChrome`,
- * and `localOverrides`.
+ * `keepAwake`, `largeFileMb`, `programs`, `connections`, `worktreeRoot`, `projectlessFolder`, `provider`, `sitrep`,
+ * `claudeChrome`, and `localOverrides`.
  */
 export interface ChecksReading {
   provider?: 'github' | 'gitlab';
@@ -1452,6 +1452,8 @@ export interface Settings {
   autoDeleteWorktrees: boolean;
   /** "Worktrees to keep", a whole number of 1 or more. Default 15. */
   worktreesToKeep: number;
+  /** "Large file threshold (MB)", an integer from 1 to 1024: remote files ask above this size and editor files defer syntax highlighting/word wrap. Default 100. */
+  largeFileMb: number;
   /**
    * Each agent's own default model and effort (Settings › Agents, "Default model & effort"), and an ACP agent's other
    * defaults ("Default mode", an effort of its own) in `options`: used by a new chat and when switching or taking over to

@@ -1962,7 +1962,7 @@ export function files(poly, kit, seen) {
     doc.readOnly = readOnlyOf(file);
     doc.bom = file.bom;
     try {
-      doc.editor = await createEditor(doc.body, { text: kept ? kept.text : file.text, path: doc.path, nonce: poly.nonce, wrap: poly.store.get('file-word-wrap', false), readOnly: Boolean(doc.readOnly), onChange: () => edited(doc), onSave: () => save(doc), onSaveAs: () => saveAs(doc), onMention: range => addSelection(doc, range) });
+      doc.editor = await createEditor(doc.body, { text: kept ? kept.text : file.text, path: doc.path, nonce: poly.nonce, wrap: poly.store.get('file-word-wrap', false), readOnly: Boolean(doc.readOnly), largeBytes: (poly.state.settings?.largeFileMb ?? 100) * 1024 * 1024, onChange: () => edited(doc), onSave: () => save(doc), onSaveAs: () => saveAs(doc), onMention: range => addSelection(doc, range) });
     } catch (error) {
       placeholder(doc, `The editor could not load: ${error.message}`);
       return;
@@ -1984,7 +1984,7 @@ export function files(poly, kit, seen) {
     doc.filled = true;
     doc.body.replaceChildren();
     try {
-      doc.editor = await createEditor(doc.body, { text: doc.initial || '', path: doc.language || '', nonce: poly.nonce, wrap: poly.store.get('file-word-wrap', false), onChange: () => edited(doc), onSave: () => save(doc), onSaveAs: () => saveAs(doc), onMention: range => addSelection(doc, range) });
+      doc.editor = await createEditor(doc.body, { text: doc.initial || '', path: doc.language || '', nonce: poly.nonce, wrap: poly.store.get('file-word-wrap', false), largeBytes: (poly.state.settings?.largeFileMb ?? 100) * 1024 * 1024, onChange: () => edited(doc), onSave: () => save(doc), onSaveAs: () => saveAs(doc), onMention: range => addSelection(doc, range) });
     } catch (error) {
       placeholder(doc, `The editor could not load: ${error.message}`);
       return;

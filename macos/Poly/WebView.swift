@@ -58,6 +58,7 @@ enum WebView {
 
     /// The page goes: the engine stopped, and the window shows why.
     static func dismantle(_ view: PageView, coordinator: Coordinator) {
+        coordinator.media.cancel()
         coordinator.browser.reset()
         coordinator.bridge.detach(view)
     }
@@ -241,7 +242,8 @@ enum WebView {
         }
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-            // The page loads again: its browser tabs' views go with the page they were laid over.
+            // The page loads again: its browser tabs' views and any active dictation go with it.
+            media.cancel()
             browser.reset()
             bridge.page(webView, loaded: false)
         }
@@ -254,12 +256,13 @@ enum WebView {
 
         /// WebKit's own process for the page ended: the page is loaded again, and reads its state from the engine.
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            media.cancel()
             browser.reset()
             bridge.page(webView, loaded: false)
             webView.reload()
         }
 
-        private let media = Media()
+        let media = Media()
         private func mediaRequest(_ message: WKScriptMessage) async -> (Any?, String?) {
             guard message.frameInfo.isMainFrame, message.frameInfo.request.url?.scheme == Bridge.scheme,
                 message.frameInfo.request.url?.host == "app"

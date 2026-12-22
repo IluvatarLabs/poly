@@ -58,7 +58,7 @@ const FILES = [
   'schedules.js',
   'machines.js', 'ports.js',
   'media.js', 'media.css',
-  'final-media/controls.js',
+  'final-media/controls.js', 'final-media/pcm-worklet.js',
   'styles.css', 'core.js', 'shell.js', 'sidebar.js', 'projects.js', 'palette.js', 'settings.js', 'keys.js', 'notify.js', 'theme.js', 'icon.svg',
   'conversation.js', 'cards.js', 'composer.js', 'model-picker.js', 'background.js', 'brief.js', 'find.js', 'chat.css',
   'final-conversation/marked.min.js',
@@ -123,7 +123,7 @@ const HTML_PREVIEW_HEADERS = { 'Content-Security-Policy': "default-src 'self' 'u
 for (const file of [
   'manifest.json', 'sw.js', 'pair.js', 'icon-180.png', 'icon-192.png', 'icon-512.png',
   'mobile.css', 'mobile-shell.js',
-  'final-settings/remote-access.js', 'final-settings/qr.js', 'final-settings/voice.js',
+  'final-settings/remote-access.js', 'final-settings/qr.js', 'final-settings/qrcodegen.js', 'final-settings/voice.js',
 ]) STATIC[`/${file}`] = [file, TYPES[path.extname(file)]];
 STATIC['/final-machines/cua-viewer.js'] = ['final-machines/cua-viewer.js', TYPES['.js']];
 STATIC['/final-machines/cua-viewer.css'] = ['final-machines/cua-viewer.css', TYPES['.css']];
@@ -154,7 +154,7 @@ const STATUS: Record<ErrorCode, number> = {
 const SEND_FIELDS = ['text', 'continue', 'requestId', 'agent', 'model', 'effort', 'access', 'approval', 'options', 'speed', 'plan', 'images', 'imageNames', 'clearContext'];
 // `POST /api/settings`: fields editable in Settings; `connections` is managed via `/api/connections`, and
 // `worktreeRootDefault` is read-only.
-const SETTINGS_FIELDS = ['order', 'atLimit', 'keepAwake', 'agents', 'start', 'programs', 'hidden', 'hiddenModels', 'tags', 'autoDeleteWorktrees', 'worktreesToKeep', 'agentDefaults', 'worktreeRoot', 'upstreamRefresh', 'deleteAgentHistory', 'provider', 'sitrep', 'claudeChrome', 'localOverrides', '_sharedSync', '_localOnly', '_markOverride', '_clearOverride'];
+const SETTINGS_FIELDS = ['order', 'atLimit', 'keepAwake', 'agents', 'start', 'programs', 'hidden', 'hiddenModels', 'tags', 'autoDeleteWorktrees', 'worktreesToKeep', 'largeFileMb', 'agentDefaults', 'worktreeRoot', 'upstreamRefresh', 'deleteAgentHistory', 'provider', 'sitrep', 'claudeChrome', 'localOverrides', '_sharedSync', '_localOnly', '_markOverride', '_clearOverride'];
 const SELECTION_FIELDS = ['agent', 'model', 'effort', 'access', 'approval', 'options', 'speed', 'plan'];
 
 export function fail(message: string, status: number): never {
@@ -595,13 +595,26 @@ function machineFor(poly: Engine, url: URL): string | null {
  * `&remote=1` marks a cross-machine read so the remote engine applies the lower remote confirmation threshold.
  */
 const OPENED = new Set(['/api/files/read', '/api/files/raw', '/api/files/media', '/api/files/asset']);
-type OpenOptions = { anyway?: boolean; remote?: boolean; confine?: boolean };
+type OpenOptions = { anyway?: boolean; remote?: boolean; confine?: boolean; confirmBytes?: number };
 type Opening<F extends (...args: never[]) => unknown> = (folder: Folder, relative: string, options: OpenOptions) => ReturnType<F>;
-const opening = (query: URLSearchParams, context?: RequestContext): OpenOptions => ({
-  anyway: query.get('anyway') === '1',
-  remote: query.get('remote') === '1',
-  ...(context?.remoteClient ? { confine: true } : {}),
-});
+const opening = (query: URLSearchParams, context: RequestContext | undefined, poly: Engine): OpenOptions => {
+  const remote = query.get('remote') === '1';
+  let confirmBytes: number | undefined;
+  if (remote) {
+    const rawLimit = query.get('limit');
+    const parsed = rawLimit !== null && /^\d+$/.test(rawLimit.trim()) ? Number(rawLimit.trim()) : NaN;
+    const mb = Number.isSafeInteger(parsed) && parsed > 0
+      ? Math.min(1024, parsed)
+      : Math.min(1024, Math.max(1, Math.floor(poly.settings().largeFileMb ?? 100)));
+    confirmBytes = mb * 1024 * 1024;
+  }
+  return {
+    anyway: query.get('anyway') === '1',
+    remote,
+    ...(confirmBytes !== undefined ? { confirmBytes } : {}),
+    ...(context?.remoteClient ? { confine: true } : {}),
+  };
+};
 
 /**
  * Forwards a request to a remote machine's engine as a single protocol line and returns its response (errors, raw bytes,
@@ -611,8 +624,11 @@ async function carried(poly: Engine, machine: string, url: URL, body?: Body, ask
   const query = new URLSearchParams(url.searchParams);
   query.delete('connection');
   query.delete('token');
-  // Mark cross-machine file reads with `remote=1` so the remote engine applies its remote confirmation threshold.
-  if (!body && OPENED.has(url.pathname)) query.set('remote', '1');
+  // Mark cross-machine file reads with `remote=1` and the Mac's live threshold so the remote engine applies it immediately.
+  if (!body && OPENED.has(url.pathname)) {
+    query.set('remote', '1');
+    query.set('limit', String(poly.settings().largeFileMb ?? 100));
+  }
   const address = `${url.pathname}${query.size ? `?${query}` : ''}`;
   const remoteFlag = context?.remoteClient ? { remoteClient: true } : {};
   let reply: RelayReply;
@@ -1646,7 +1662,7 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}, context?: R
         if (reply.status >= 400 && reply.type.startsWith('application/json')) answerOf(reply);
         return reply;
       }
-      const file = await readRaw(fileRequestFolder(poly, url, context).where, query.get('path') || '', opening(query, context));
+      const file = await readRaw(fileRequestFolder(poly, url, context).where, query.get('path') || '', opening(query, context, poly));
       return file.type === 'application/pdf' ? { ...bytes(file), headers: PDF_HEADERS } : bytes(file);
     } catch (error) {
       return { ...errorReply(error, true), headers: PDF_HEADERS };
@@ -1667,7 +1683,7 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}, context?: R
   if (hooks) return json(200, await poly.reviewHooks(segment(hooks[1])));
   // Returns raw file bytes directly with metadata headers (`X-Poly-Mtime`, `X-Poly-Hash`, `X-Poly-Encoding`).
   if (where === '/api/files/read') {
-    const file = await (readText as Opening<typeof readText>)(fileRequestFolder(poly, url, context).where, query.get('path') || '', opening(query, context));
+    const file = await (readText as Opening<typeof readText>)(fileRequestFolder(poly, url, context).where, query.get('path') || '', opening(query, context, poly));
     return { status: 200, type: 'application/octet-stream', body: file.bytes, headers: {
       'Content-Length': String(file.size), 'X-Poly-Mtime': String(file.mtime), 'X-Poly-Hash': file.hash, 'X-Poly-Encoding': file.encoding,
     } };
@@ -1709,11 +1725,11 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}, context?: R
   if (where === '/api/checks/instructions') return json(200, { text: poly.reviewInstructions() });
   if (where === '/api/files/asset') {
     const root = context?.remoteClient ? undefined : (query.get('root') || undefined);
-    const file = await readAsset(fileRequestFolder(poly, url, context).where, query.get('path') || '', { ...opening(query, context), ...(root ? { root } : {}) });
+    const file = await readAsset(fileRequestFolder(poly, url, context).where, query.get('path') || '', { ...opening(query, context, poly), ...(root ? { root } : {}) });
     return { ...bytes(file), headers: ASSET_HEADERS };
   }
   // Session listing and preview live under `/api/history/*`, scoped by the session's folder.
-  if (where === '/api/files/media') return media(await (openMedia as Opening<typeof openMedia>)(fileRequestFolder(poly, url, context).where, query.get('path') || '', opening(query, context)), asked.range);
+  if (where === '/api/files/media') return media(await (openMedia as Opening<typeof openMedia>)(fileRequestFolder(poly, url, context).where, query.get('path') || '', opening(query, context, poly)), asked.range);
   if (where === '/api/files/blame') {
     const folder = folderOf(poly, url, context).where;
     const rel = query.get('path') || '';

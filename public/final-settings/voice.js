@@ -730,6 +730,19 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
       ],
     });
 
+    inputRows.push({
+      id: 'voice-auto-send',
+      title: 'Auto-send after dictation',
+      tip: 'Automatically submits the message when dictation finishes (after any AI cleanup). Never sends on cancel, error, empty result, or in Test dictation.',
+      hint: 'Send the message automatically when dictation finishes (after any AI cleanup)',
+      keywords: 'voice dictation auto send submit enter message automatically',
+      controls: () => toggle(
+        poly.store.get('voice-auto-send', false) === true,
+        'Auto-send after dictation',
+        checked => prefer('voice-auto-send', checked),
+      ),
+    });
+
     const langOptions = LANGUAGES.some(([code]) => code === (s.language || ''))
       ? LANGUAGES
       : [...LANGUAGES, [s.language, s.language]];
@@ -1421,7 +1434,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
         title: 'Voice',
         hint: loadError ? '' : 'Loading voice settings…',
         ...(loadError ? { warning: loadError, controls: () => button('Retry', () => read()) } : {}),
-        keywords: 'voice dictation speech microphone parakeet whisper qwen groq deepgram gemini aqua ollama gguf fallback silero vad streaming cleanup filler dictionary noise shortcut test',
+        keywords: 'voice dictation speech microphone parakeet whisper qwen groq deepgram gemini aqua ollama gguf fallback silero vad streaming cleanup filler dictionary noise shortcut auto send test',
       }],
     }];
   }
@@ -1431,6 +1444,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
     return [
       { row: 'voice-microphone', title: 'Microphone', keywords: 'voice dictation microphone audio input device' },
       { row: 'voice-shortcut-mode', title: 'Shortcut behavior', keywords: 'voice dictation shortcut auto hold tap toggle push to talk' },
+      { row: 'voice-auto-send', title: 'Auto-send after dictation', keywords: 'voice dictation auto send submit enter message automatically' },
       { row: 'voice-language', title: 'Dictation language', keywords: 'voice dictation speech language locale auto-detect' },
       ...(mediaCapabilities().appleSpeech ? [{ row: 'voice-noise-reduction', title: 'Reduce background noise', keywords: 'voice noise reduction isolation microphone dictation apple' }] : []),
       { row: 'voice-engine', title: 'Transcription engine', keywords: 'voice dictation speech engine local apple cloud api custom command stt' },

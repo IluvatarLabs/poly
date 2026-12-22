@@ -12,9 +12,10 @@ const mainTarget = {
     const input = document.querySelector('.tab-chat:not(.chat-away) .composer-input:not(:disabled)');
     return Boolean(poly.state.project && actions && input && !actions.closest('[hidden], [inert]') && poly.tabs.isShown('chat'));
   },
-  origin: () => ({ kind: 'main', target: mainTarget, chat: poly.state.chatId, project: poly.state.project?.id }),
-  same: source => source.kind === 'main' && source.chat === poly.state.chatId && source.project === poly.state.project?.id,
+  origin: () => ({ kind: 'main', target: mainTarget, chat: poly.state.chatId, project: poly.state.project?.id, composer: poly.composer }),
+  same: source => source.kind === 'main' && source.chat === poly.state.chatId && source.project === poly.state.project?.id && source.composer === poly.composer,
   insert: text => poly.composer.insert(text),
+  submit: () => Boolean(poly.composer?.submit?.()),
 };
 const sessionTargets = new Set();
 let capabilities = { audio: false, dictation: false, appleSpeech: false };
@@ -74,7 +75,7 @@ export function resolveDictationTarget() {
   if (mainTarget.available()) return mainTarget;
   return [...sessionTargets].find(target => target.available()) || null;
 }
-export function registerDictationTarget({ actions, root, input, insert }) {
+export function registerDictationTarget({ actions, root, input, insert, submit = null }) {
   const target = {
     actions: () => actions,
     input: () => input,
@@ -83,6 +84,7 @@ export function registerDictationTarget({ actions, root, input, insert }) {
     origin: () => ({ kind: 'session', target }),
     same: source => source.kind === 'session' && source.target === target,
     insert: text => insert(text),
+    submit: () => Boolean(submit?.()),
   };
   sessionTargets.add(target);
   sync();

@@ -43,6 +43,7 @@ function modePref() {
 }
 // Apple neural voice isolation is OFF by default; turn on only in noisy rooms.
 const noiseReduction = () => poly.store.get('media-noise-reduction', false) === true;
+const autoSendEnabled = () => poly.store.get('voice-auto-send', false) === true;
 const microphoneId = () => String(poly.store.get(native() ? 'media-microphone' : 'media-browser-microphone', ''));
 const nextRequestId = () => (typeof crypto?.randomUUID === 'function' ? crypto.randomUUID() : `sp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
 
@@ -126,38 +127,40 @@ function collectContext(target) {
   return { projectName, files, draftBefore, draftSelection, draftAfter };
 }
 
-// ---- Browser 16 kHz mono Int16 PCM capture ---------------------------------------------------------------------------
-function downsampleTo16k(float32, inputRate) {
-  if (inputRate === 16000) {
-    const out = new Int16Array(float32.length);
-    for (let i = 0; i < float32.length; i += 1) {
-      const s = Math.max(-1, Math.min(1, float32[i]));
-      out[i] = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
-    }
-    return out;
-  }
-  const ratio = inputRate / 16000;
-  const outLength = Math.max(1, Math.floor(float32.length / ratio));
-  const out = new Int16Array(outLength);
-  for (let i = 0; i < outLength; i += 1) {
-    const pos = i * ratio;
-    const idx = Math.floor(pos);
-    const frac = pos - idx;
-    const a = float32[idx] ?? 0;
-    const b = float32[Math.min(idx + 1, float32.length - 1)] ?? a;
-    const sample = Math.max(-1, Math.min(1, a + (b - a) * frac));
-    out[i] = sample < 0 ? Math.round(sample * 0x8000) : Math.round(sample * 0x7fff);
+// ---- Browser 16 kHz mono Int16 PCM capture (AudioWorklet + native OfflineAudioContext resampling) --------------------
+const TARGET_SAMPLE_RATE = 16000;
+
+function float32ToInt16(float32) {
+  const out = new Int16Array(float32.length);
+  for (let i = 0; i < float32.length; i += 1) {
+    const s = Math.max(-1, Math.min(1, float32[i]));
+    out[i] = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
   }
   return out;
 }
 
-function concatInt16(chunks) {
+function concatFloat32(chunks) {
   let total = 0;
   for (const chunk of chunks) total += chunk.length;
-  const out = new Int16Array(total);
+  const out = new Float32Array(total);
   let offset = 0;
   for (const chunk of chunks) { out.set(chunk, offset); offset += chunk.length; }
   return out;
+}
+
+async function resampleTo16k(float32, inputRate) {
+  if (inputRate === TARGET_SAMPLE_RATE || !float32.length) return float32;
+  const targetLength = Math.max(1, Math.round((float32.length * TARGET_SAMPLE_RATE) / inputRate));
+  const OfflineCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  const offline = new OfflineCtx(1, targetLength, TARGET_SAMPLE_RATE);
+  const buffer = offline.createBuffer(1, float32.length, inputRate);
+  buffer.copyToChannel(float32, 0);
+  const src = offline.createBufferSource();
+  src.buffer = buffer;
+  src.connect(offline.destination);
+  src.start(0);
+  const rendered = await offline.startRendering();
+  return rendered.getChannelData(0);
 }
 
 function int16ToBase64(int16) {
@@ -181,48 +184,77 @@ async function startBrowserRecorder({ deviceId, onLevel, onChunk }) {
   }
   const AudioCtx = window.AudioContext || window.webkitAudioContext;
   let audioCtx;
-  try { audioCtx = new AudioCtx({ sampleRate: 16000 }); }
-  catch { audioCtx = new AudioCtx(); }
-  await audioCtx.resume().catch(() => {});
+  let sourceNode;
+  let workletNode;
+  try {
+    try { audioCtx = new AudioCtx({ sampleRate: TARGET_SAMPLE_RATE }); }
+    catch { audioCtx = new AudioCtx(); }
+    if (!audioCtx.audioWorklet) {
+      throw new Error('Browser audio capture requires AudioWorklet (HTTPS or localhost).');
+    }
+    await audioCtx.resume().catch(() => {});
+    await audioCtx.audioWorklet.addModule('/final-media/pcm-worklet.js');
+    sourceNode = audioCtx.createMediaStreamSource(stream);
+    // 'explicit' + 'speakers' mixes every input channel down to mono, as ScriptProcessorNode(…, 1, 1) did.
+    workletNode = new AudioWorkletNode(audioCtx, 'poly-pcm-capture', {
+      numberOfInputs: 1,
+      numberOfOutputs: 1,
+      channelCount: 1,
+      channelCountMode: 'explicit',
+      channelInterpretation: 'speakers',
+    });
+  } catch (error) {
+    stream.getTracks().forEach(track => track.stop());
+    audioCtx?.close().catch(() => {});
+    throw error;
+  }
 
-  const sourceNode = audioCtx.createMediaStreamSource(stream);
-  const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+  const capturedSampleRate = audioCtx.sampleRate;
+  const canStream = Boolean(onChunk && capturedSampleRate === TARGET_SAMPLE_RATE);
   const silentGain = audioCtx.createGain();
   silentGain.gain.value = 0;
 
   const allChunks = [];
   let pendingStreamChunks = [];
   let closed = false;
+  let peakRms = 0;
+  let lastLevelAt = 0;
   const startedAt = performance.now();
 
   const flushStream = () => {
-    if (!onChunk || !pendingStreamChunks.length) return;
-    const combined = concatInt16(pendingStreamChunks);
+    if (!canStream || !pendingStreamChunks.length) return;
+    const combined = concatFloat32(pendingStreamChunks);
     pendingStreamChunks = [];
-    if (combined.length) onChunk(int16ToBase64(combined));
+    if (combined.length) onChunk(int16ToBase64(float32ToInt16(combined)));
   };
-  const flushTimer = onChunk ? setInterval(flushStream, 180) : 0;
+  const flushTimer = canStream ? setInterval(flushStream, 180) : 0;
 
-  processor.onaudioprocess = event => {
+  workletNode.port.onmessage = event => {
     if (closed) return;
-    const input = event.inputBuffer.getChannelData(0);
-    let sum = 0;
-    for (let i = 0; i < input.length; i += 1) sum += input[i] * input[i];
-    onLevel?.(Math.sqrt(sum / Math.max(1, input.length)));
-    const pcm16 = downsampleTo16k(input, audioCtx.sampleRate);
-    allChunks.push(pcm16);
-    if (onChunk) pendingStreamChunks.push(pcm16);
+    const { samples, rms } = event.data || {};
+    if (!(samples instanceof Float32Array) || !samples.length) return;
+    allChunks.push(samples);
+    if (canStream) pendingStreamChunks.push(samples);
+    if (typeof rms === 'number' && rms > peakRms) peakRms = rms;
+    const now = performance.now();
+    if (now - lastLevelAt >= 100) {
+      lastLevelAt = now;
+      onLevel?.(peakRms);
+      peakRms = 0;
+    }
   };
 
-  sourceNode.connect(processor);
-  processor.connect(silentGain);
+  sourceNode.connect(workletNode);
+  workletNode.connect(silentGain);
   silentGain.connect(audioCtx.destination);
 
   const teardown = () => {
     if (closed) return;
     closed = true;
     if (flushTimer) clearInterval(flushTimer);
-    try { processor.disconnect(); } catch { /* ignore */ }
+    workletNode.port.onmessage = null;
+    try { workletNode.port.close(); } catch { /* ignore */ }
+    try { workletNode.disconnect(); } catch { /* ignore */ }
     try { sourceNode.disconnect(); } catch { /* ignore */ }
     try { silentGain.disconnect(); } catch { /* ignore */ }
     stream.getTracks().forEach(track => track.stop());
@@ -230,19 +262,22 @@ async function startBrowserRecorder({ deviceId, onLevel, onChunk }) {
   };
 
   return {
-    stop() {
+    streaming: canStream,
+    async stop() {
       flushStream();
       teardown();
-      const combined = concatInt16(allChunks);
+      const combined = concatFloat32(allChunks);
       if (!combined.length) throw new Error('The recording contains no audio.');
+      const resampled = await resampleTo16k(combined, capturedSampleRate);
       return {
-        pcm16Base64: int16ToBase64(combined),
-        sampleRate: 16000,
+        pcm16Base64: int16ToBase64(float32ToInt16(resampled)),
+        sampleRate: TARGET_SAMPLE_RATE,
         durationMs: Math.round(performance.now() - startedAt),
       };
     },
     abort() {
       pendingStreamChunks = [];
+      allChunks.length = 0;
       teardown();
     },
   };
@@ -331,6 +366,7 @@ async function finishTranscriptionPipeline({
     res = await poly.post('/api/speech/transcribe', buildTranscribeBody());
   }
 
+  const captureWarning = Boolean(capture?.warning);
   let warning = res?.warning || capture.warning || '';
   let engine = res?.engine || status?.settings?.engine || 'local';
   const usedFallback = Boolean(res?.usedFallback);
@@ -373,7 +409,9 @@ async function finishTranscriptionPipeline({
         engine,
         usedFallback,
         cleaned: cleanedRes.cleaned,
+        skipped: Boolean(cleanedRes.skipped),
         cleanupError: cleanedRes.cleanupError || '',
+        captureWarning,
         warning,
         timings,
         totalMs: Math.round(performance.now() - startedAt),
@@ -386,7 +424,9 @@ async function finishTranscriptionPipeline({
       engine,
       usedFallback,
       cleaned: false,
+      skipped: false,
       cleanupError: '',
+      captureWarning,
       warning,
       timings,
       totalMs: Math.round(performance.now() - startedAt),
@@ -411,7 +451,9 @@ async function finishTranscriptionPipeline({
       engine,
       usedFallback,
       cleaned: cleanedRes.cleaned,
+      skipped: Boolean(cleanedRes.skipped),
       cleanupError: cleanedRes.cleanupError || '',
+      captureWarning,
       warning,
       timings,
       totalMs: Math.round(performance.now() - startedAt),
@@ -425,7 +467,9 @@ async function finishTranscriptionPipeline({
     engine,
     usedFallback,
     cleaned: Boolean(res?.cleaned),
+    skipped: false,
     cleanupError: res?.cleanupError || '',
+    captureWarning,
     warning,
     timings,
     totalMs: Math.round(performance.now() - startedAt),
@@ -462,11 +506,14 @@ function checkFirstRunAvailability(status) {
   return { ok: false };
 }
 
-async function deliverTranscript(transcript, source) {
+async function deliverTranscript(transcript, source, { allowAutoSend = true } = {}) {
   const text = (transcript || '').trim();
   if (!text) return false;
   if (targetMatches(source)) {
     source.target.insert(text);
+    if (allowAutoSend && autoSendEnabled() && !document.querySelector('dialog[open]') && targetMatches(source)) {
+      source.target.submit?.();
+    }
     return true;
   }
   try {
@@ -519,7 +566,8 @@ async function retryDictation(source) {
       onState: next => setDictationState(next),
       onRegisterSkip: registerComposerSkip,
     });
-    const delivered = await deliverTranscript(result.text, source);
+    const allowAutoSend = !result.captureWarning && !result.cleanupError && !result.skipped;
+    const delivered = await deliverTranscript(result.text, source, { allowAutoSend });
     if (result.cleanupError) toast(`AI cleanup skipped: ${result.cleanupError}`);
     if (result.warning) showRetryToast(result.warning, source);
     else if (!delivered) toast('No speech was recognized.');
@@ -613,11 +661,12 @@ async function startCaptureSession({ context, onState, onLevel, onPreview, onReg
 
   try {
     if (native()) {
-      await callNative('record', {
+      const recRes = await callNative('record', {
         microphone: microphoneId(),
         noiseReduction: noiseReduction(),
         streamChunks: wantsStreaming,
       });
+      if (recRes?.notice) toast(recRes.notice);
       const tick = () => {
         if (pollingStopped) return;
         // Poll `level` until `sessionId` is ready so chunks stay buffered in MediaRecording's ring buffer.
@@ -641,6 +690,17 @@ async function startCaptureSession({ context, onState, onLevel, onPreview, onReg
         onLevel,
         onChunk: wantsStreaming ? enqueueChunk : null,
       });
+      if (wantsStreaming && !browserRecorder.streaming) {
+        // Browser refused native 16 kHz capture; cancel live streaming and batch-resample via OfflineAudioContext on stop.
+        streamCancelled = true;
+        browserPendingChunks = [];
+        if (sessionId) {
+          cancelStream(sessionId);
+          sessionId = null;
+        } else if (!streamFailed) {
+          poly.post('/api/speech/stream/cancel', {}).catch(() => {});
+        }
+      }
     }
   } catch (error) {
     streamCancelled = true;
@@ -672,7 +732,7 @@ async function startCaptureSession({ context, onState, onLevel, onPreview, onReg
           await inFlightPoll.catch(() => {});
           capture = await stopPromise;
         } else {
-          capture = browserRecorder.stop();
+          capture = await browserRecorder.stop();
           lastBrowserCapture = capture;
         }
       } catch (error) {
@@ -794,9 +854,11 @@ async function dictate(target, mode = 'toggle', gen = null, started = () => {}) 
   let stopWarning = '';
   let cleanupNotice = '';
   let fallbackNotice = false;
+  let autoSendSuppressed = false;
   const done = new Promise(resolve => { finished = resolve; });
 
-  const stop = async keep => {
+  const stop = async (keep, { suppressAutoSend = false } = {}) => {
+    if (suppressAutoSend) autoSendSuppressed = true;
     if (stopping) return;
     stopping = true;
     try {
@@ -810,7 +872,8 @@ async function dictate(target, mode = 'toggle', gen = null, started = () => {}) 
             notifiedAppleFallback = true;
           }
           stopWarning = isExpectedAppleFallback ? '' : (result.warning || '');
-          const delivered = await deliverTranscript(result.text, source);
+          const allowAutoSend = !result.captureWarning && !result.cleanupError && !result.skipped && !autoSendSuppressed;
+          const delivered = await deliverTranscript(result.text, source, { allowAutoSend });
           if (!delivered && !stopWarning) toast('No speech was recognized.');
         }
       } else if (session) {
@@ -842,7 +905,7 @@ async function dictate(target, mode = 'toggle', gen = null, started = () => {}) 
       await session.abort();
       return;
     }
-    finishDictation = () => { stop(true); return true; };
+    finishDictation = opts => { stop(true, opts); return true; };
     cancelDictation = () => { stop(false); return true; };
     dictationStarting = false;
     setDictationState('recording');
@@ -988,11 +1051,11 @@ export function mount() {
       return;
     }
     if (!finishDictation && !dictationStarting) return;
-    // Esc finishes recording and keeps the transcribed text before the composer's own Esc can stop a turn.
+    // Esc finishes recording and keeps the transcribed text for review (never auto-sends) before the composer's Esc.
     if (event.key === 'Escape' && !event.isComposing && finishDictation) {
       event.preventDefault();
       event.stopImmediatePropagation();
-      finishDictation();
+      finishDictation({ suppressAutoSend: true });
       return;
     }
     const command = poly.commands.list().find(item => item.id === 'media.dictation');

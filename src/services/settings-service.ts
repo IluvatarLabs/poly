@@ -79,9 +79,10 @@ export function checkSettings(settings: Settings, known: Set<Agent> | null): voi
     && typeof item.id === 'string' && item.id && typeof item.host === 'string' && item.host && typeof item.name === 'string' && typeof item.on === 'boolean')) {
     throw invalid('A connection has an id, a host, a name, and is on or off.');
   }
-  const { autoDeleteWorktrees, worktreesToKeep, agentDefaults } = settings;
+  const { autoDeleteWorktrees, worktreesToKeep, largeFileMb, agentDefaults } = settings;
   if (typeof autoDeleteWorktrees !== 'boolean') throw invalid('Automatically delete old worktrees is on or off.');
   if (!Number.isSafeInteger(worktreesToKeep) || worktreesToKeep < 1) throw invalid('Worktrees to keep is a whole number of 1 or more.');
+  if (!Number.isSafeInteger(largeFileMb) || largeFileMb < 1 || largeFileMb > 1024) throw invalid('Large file threshold is a whole number from 1 to 1024 MB.');
   if (!plain(agentDefaults) || !Object.entries(agentDefaults).every(([agent, own]) => agent.length <= 100 && plain(own)
     && (own.model === null || (typeof own.model === 'string' && own.model.trim() && own.model.length <= 200))
     && (own.effort === null || isEffort(agent, own.effort)) && picks(own.options))) {
@@ -870,6 +871,7 @@ export class SettingsService {
       connections: this.currentValue.connections,
       autoDeleteWorktrees: given('autoDeleteWorktrees') ? effective.autoDeleteWorktrees as boolean : this.currentValue.autoDeleteWorktrees,
       worktreesToKeep: given('worktreesToKeep') ? effective.worktreesToKeep as number : this.currentValue.worktreesToKeep,
+      largeFileMb: given('largeFileMb') ? effective.largeFileMb as number : this.currentValue.largeFileMb,
       agentDefaults: given('agentDefaults') ? effective.agentDefaults as Settings['agentDefaults'] : this.currentValue.agentDefaults,
       worktreeRoot: given('worktreeRoot') ? this.rootAt(effective.worktreeRoot) : this.currentValue.worktreeRoot,
       upstreamRefresh: effective.upstreamRefresh ?? this.currentValue.upstreamRefresh ?? false,

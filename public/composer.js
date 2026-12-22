@@ -2708,6 +2708,13 @@ export function createComposer(view) {
     if (gone && (input.value.trim() || attachments.length)) { poly.ui.toast(gone.words); return; }
     if ((input.value.trim() || attachments.length) && !action.disabled) submit();
   }
+  function trySubmit() {
+    if (action.dataset.mode !== 'send' || action.disabled) return false;
+    if (!input.value.trim() && !attachments.length) return false;
+    closeMention();
+    submit();
+    return true;
+  }
   // Prompt history recall with ↑ and ↓: ↑ in an empty box (or on the first line of a recalled prompt) steps backward
   // through prior messages in this chat; ↓ on the last line steps forward until empty. Editing a recalled prompt turns it
   // into a normal draft, and each step is undoable.
@@ -4163,7 +4170,7 @@ export function createComposer(view) {
   }
 
   return Object.assign(self, {
-    picker, update, syncSelection, route, send, stop, fill, insert, comment, dragOver, drop, dragEnd, edit, moveChat, take, restoreMessage, unrestoreMessage, resize,
+    picker, update, syncSelection, route, send, submit: trySubmit, stop, fill, insert, comment, dragOver, drop, dragEnd, edit, moveChat, take, restoreMessage, unrestoreMessage, resize,
     exportDraft, clearDraftIfMatches, setCompareFooter, setBroadcastHandler, refreshBroadcast,
     busy: () => Boolean(currentPending()),
     pending: () => pendingKind(),

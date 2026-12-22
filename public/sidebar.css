@@ -253,10 +253,14 @@
 /* The mark slot holds the agent's logo with the unread dot at its corner. */
 #sidebar .chat-mark .icon-terminal { width: 14px; height: 14px; color: var(--fg-muted); }
 #sidebar .chat-mark.unread .unread-dot { position: absolute; top: -2px; right: -3px; width: 8px; height: 8px; box-shadow: 0 0 0 2px var(--bg-sunken); }
+#sidebar .chat-row:hover { --mark-ground: color-mix(in srgb, var(--fg) 6%, var(--bg-sunken)); }
+#sidebar .chat-row.selected { --mark-ground: var(--row-selected); }
+#sidebar .chat-row.multi-selected { --mark-ground: var(--active); }
 #sidebar .chat-row:hover .chat-mark.unread .unread-dot { box-shadow: 0 0 0 2px color-mix(in srgb, var(--fg) 6%, var(--bg-sunken)); }
 #sidebar .chat-row.selected .chat-mark.unread .unread-dot { box-shadow: 0 0 0 2px var(--row-selected); }
 #sidebar .chat-row.multi-selected .chat-mark.unread .unread-dot { box-shadow: 0 0 0 2px var(--active); }
-#sidebar .chat-mark.unread:not(:has(.agent-mark, .icon)) .unread-dot { position: static; box-shadow: none; }
+#sidebar .chat-mark.unread:not(:has(.agent-mark, .icon, .tag-pie:not(.is-empty))) .unread-dot { position: static; box-shadow: none; }
+#sidebar .chat-mark.unread .tag-pie.is-empty { display: none; }
 #sidebar .chat-row.unread .chat-title { color: var(--fg-strong); font-weight: var(--weight-medium); }
 #sidebar .chat-pin { display: inline-grid; place-items: center; flex: none; width: 14px; height: 14px; color: var(--fg-muted); }
 #sidebar .chat-pin .icon { width: 12px; height: 12px; }
@@ -301,15 +305,14 @@
 
 /* ---- Rows: tags, second line, and remote machine indicators ------------------------------------------------------- */
 /* Rounded-square tag swatches across all 8 tag colours (reserving circles strictly for live status dots). */
-:is(#sidebar, .filter-pop, .menu, .tags-dialog, .history-full, .palette) .tag-dot { display: inline-block; flex: none; width: 8px; height: 8px; border-radius: 2.5px; background: var(--muted); }
-:is(#sidebar, .filter-pop, .menu, .tags-dialog, .history-full, .palette) .tag-dot[data-color="blue"] { background: var(--gemini); }
-:is(#sidebar, .filter-pop, .menu, .tags-dialog, .history-full, .palette) .tag-dot[data-color="amber"] { background: var(--warning); }
-:is(#sidebar, .filter-pop, .menu, .tags-dialog, .history-full, .palette) .tag-dot[data-color="green"] { background: var(--success); }
-:is(#sidebar, .filter-pop, .menu, .tags-dialog, .history-full, .palette) .tag-dot[data-color="red"] { background: var(--danger); }
-:is(#sidebar, .filter-pop, .menu, .tags-dialog, .history-full, .palette) .tag-dot[data-color="purple"] { background: var(--step-run, #9d74e8); }
-:is(#sidebar, .filter-pop, .menu, .tags-dialog, .history-full, .palette) .tag-dot[data-color="teal"] { background: var(--codex); }
-:is(#sidebar, .filter-pop, .menu, .tags-dialog, .history-full, .palette) .tag-dot[data-color="pink"] { background: #e56ca3; }
-:root[data-theme="light"] :is(#sidebar, .filter-pop, .menu, .tags-dialog, .history-full, .palette) .tag-dot[data-color="pink"] { background: #c94684; }
+:is(#sidebar, .filter-pop, .menu, .tags-dialog, .history-full, .palette) .tag-dot { display: inline-block; flex: none; width: 8px; height: 8px; border-radius: 2.5px; background: var(--tag-grey); }
+:is(#sidebar, .filter-pop, .menu, .tags-dialog, .history-full, .palette) .tag-dot[data-color="blue"] { background: var(--tag-blue); }
+:is(#sidebar, .filter-pop, .menu, .tags-dialog, .history-full, .palette) .tag-dot[data-color="amber"] { background: var(--tag-amber); }
+:is(#sidebar, .filter-pop, .menu, .tags-dialog, .history-full, .palette) .tag-dot[data-color="green"] { background: var(--tag-green); }
+:is(#sidebar, .filter-pop, .menu, .tags-dialog, .history-full, .palette) .tag-dot[data-color="red"] { background: var(--tag-red); }
+:is(#sidebar, .filter-pop, .menu, .tags-dialog, .history-full, .palette) .tag-dot[data-color="purple"] { background: var(--tag-purple); }
+:is(#sidebar, .filter-pop, .menu, .tags-dialog, .history-full, .palette) .tag-dot[data-color="teal"] { background: var(--tag-teal); }
+:is(#sidebar, .filter-pop, .menu, .tags-dialog, .history-full, .palette) .tag-dot[data-color="pink"] { background: var(--tag-pink); }
 /* Compact inline tag swatches on 1-line Pinned rows, History, and Command Palette (`projects.js` `tagDots`). */
 :is(#sidebar, .history-full, .palette) .tag-dots { display: inline-flex; align-items: center; gap: 3px; flex: none; }
 :is(#sidebar, .history-full, .palette) .tag-dots .tag-dot { width: 12px; height: 5px; border-radius: 2.5px; }

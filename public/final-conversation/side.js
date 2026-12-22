@@ -1102,7 +1102,13 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
     if (change?.key === 'send-shortcut') drawAction();
     if (change?.key === 'full-access-confirmed') drawPerms();
   });
-  const unregisterDictation = registerDictationTarget({ actions, root: place, input, insert });
+  const trySubmit = () => {
+    if (pending || input.disabled || action.dataset.mode !== 'send' || action.disabled || !hasMessage()) return false;
+    if (session()?.archived || view.away?.()) return false;
+    void submit();
+    return true;
+  };
+  const unregisterDictation = registerDictationTarget({ actions, root: place, input, insert, submit: trySubmit });
   richMode();
   resize();
   drawAction();

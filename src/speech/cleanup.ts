@@ -1,15 +1,16 @@
 // Deterministic filler/stutter cleanup, dictionary alias normalization, and opt-in AI dictation cleanup.
-import { spawn } from 'node:child_process';
+import { execFile, type ExecFileException } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { findCommand, resolveBinary, withBinaryPath } from '../binaries.ts';
 import { PolyError } from '../contract.ts';
 import { cleanupCloudLlm, type SpeechKeyStore } from './cloud.ts';
 import type { DictionaryEntry, SpeechContext, SpeechKeyProvider, SpeechSettings } from './types.ts';
 
-const MAX_STDOUT_BYTES = 256 * 1024;
-const MAX_STDERR_BYTES = 64 * 1024;
+const MAX_OUTPUT_BYTES = 256 * 1024;
+const execFileAsync = promisify(execFile);
 
 const UNIVERSAL_FILLERS = [
   'uh', 'uhm', 'umm', 'uhh', 'uhhh', 'ehh', 'ehm', 'ahm', 'hmm', 'hm', 'mmm', 'хм', 'ммм',
@@ -185,96 +186,22 @@ async function spawnWithStdin(
     timeoutMs: number;
   },
 ): Promise<{ stdout: string; stderr: string; code: number | null }> {
-  return await new Promise((resolve, reject) => {
-    const child = spawn(command, args, {
-      cwd: options.cwd,
-      env: options.env ?? process.env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-
-    const stdoutChunks: Buffer[] = [];
-    const stderrChunks: Buffer[] = [];
-    let stdoutBytes = 0;
-    let stderrBytes = 0;
-    let settled = false;
-    let killEscalation: NodeJS.Timeout | null = null;
-
-    const killChild = () => {
-      try { child.kill('SIGTERM'); } catch { /* ignore */ }
-      killEscalation = setTimeout(() => {
-        try { child.kill('SIGKILL'); } catch { /* ignore */ }
-      }, 1500);
-      killEscalation.unref();
-    };
-
-    const cleanup = () => {
-      clearTimeout(timer);
-      if (killEscalation) clearTimeout(killEscalation);
-      options.signal?.removeEventListener('abort', onAbort);
-    };
-
-    const fail = (err: Error) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(err);
-    };
-
-    const onAbort = () => {
-      killChild();
-      fail(new PolyError('cancelled', 'Dictation cleanup skipped.'));
-    };
-
-    const timer = setTimeout(() => {
-      killChild();
-      fail(new Error(`Cleanup timed out after ${Math.round(options.timeoutMs / 1000)}s.`));
-    }, options.timeoutMs);
-    timer.unref();
-
-    if (options.signal) {
-      if (options.signal.aborted) {
-        onAbort();
-        return;
-      }
-      options.signal.addEventListener('abort', onAbort, { once: true });
-    }
-
-    child.stdout.on('data', (chunk: Buffer) => {
-      if (settled) return;
-      stdoutBytes += chunk.byteLength;
-      if (stdoutBytes > MAX_STDOUT_BYTES) {
-        killChild();
-        fail(new Error('Cleanup output exceeded maximum allowed size (256 KiB).'));
-        return;
-      }
-      stdoutChunks.push(chunk);
-    });
-    child.stderr.on('data', (chunk: Buffer) => {
-      if (settled) return;
-      stderrBytes += chunk.byteLength;
-      if (stderrBytes > MAX_STDERR_BYTES) {
-        killChild();
-        fail(new Error('Cleanup error output exceeded maximum allowed size (64 KiB).'));
-        return;
-      }
-      stderrChunks.push(chunk);
-    });
-
-    child.on('error', err => fail(err));
-    child.on('close', code => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve({
-        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
-        stderr: Buffer.concat(stderrChunks).toString('utf8'),
-        code,
-      });
-    });
-
-    child.stdin.on('error', () => { /* child may exit early */ });
-    child.stdin.end(options.stdin, 'utf8');
+  if (options.signal?.aborted) throw new PolyError('cancelled', 'Dictation cleanup skipped.');
+  const run = execFileAsync(command, args, {
+    cwd: options.cwd, env: options.env ?? process.env, signal: options.signal, timeout: options.timeoutMs, maxBuffer: MAX_OUTPUT_BYTES, killSignal: 'SIGKILL',
   });
+  run.child.stdin?.on('error', () => { /* child may exit before reading stdin */ });
+  run.child.stdin?.end(options.stdin);
+  try {
+    return { ...(await run), code: 0 };
+  } catch (error) {
+    const e = error as ExecFileException;
+    if (e.name === 'AbortError') throw new PolyError('cancelled', 'Dictation cleanup skipped.');
+    if (e.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw new Error('Cleanup output exceeded maximum allowed size (256 KiB).');
+    if (e.killed) throw new Error(`Cleanup timed out after ${Math.round(options.timeoutMs / 1000)}s.`);
+    if (typeof e.code === 'number' || e.signal) return { stdout: String(e.stdout ?? ''), stderr: String(e.stderr ?? ''), code: typeof e.code === 'number' ? e.code : null };
+    throw error;
+  }
 }
 
 /** Runs opt-in AI dictation cleanup using the configured provider (`claude` | `codex` | `cloud` | `command`). */

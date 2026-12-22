@@ -5,7 +5,8 @@
 // so they adapt to every theme.
 //
 // `agentLogo(id, size)`: the logo as an `svg` element. `agentMark(id, name)`: the page's one mark of an agent, the logo in a
-// `.agent-mark` span (`styles.css`), titled with the agent's name.
+// `.agent-mark` span (`styles.css`), titled with the agent's name. `tagPie(tags, size)`: circular SVG pie of up to 4 tag
+// colours (or a quiet hollow ring when untagged) for `agent-marks: "tag"` on chat lists.
 //
 // The paths and pictures below are copied whole from four MIT-licensed projects, each named on its entry:
 //   Orca (stablyai/orca, at ab304f7c, and at fba8a06c for Kimi Code through GitLab Duo): "MIT License. Copyright (c) 2026
@@ -166,4 +167,56 @@ export function agentMark(id, name = '') {
   node.setAttribute('aria-hidden', 'true');
   node.append(agentLogo(id, 14, name));
   return node;
+}
+// Circular pie slices (center 8,8, radius 7 in a 16×16 viewBox) starting at 12 o'clock clockwise for 2–4 tags.
+const TAG_PIE_SLICES = {
+  2: ['M8 8L8 1A7 7 0 0 1 8 15Z', 'M8 8L8 15A7 7 0 0 1 8 1Z'],
+  3: ['M8 8L8 1A7 7 0 0 1 14.062 11.5Z', 'M8 8L14.062 11.5A7 7 0 0 1 1.938 11.5Z', 'M8 8L1.938 11.5A7 7 0 0 1 8 1Z'],
+  4: ['M8 8L8 1A7 7 0 0 1 15 8Z', 'M8 8L15 8A7 7 0 0 1 8 15Z', 'M8 8L8 15A7 7 0 0 1 1 8Z', 'M8 8L1 8A7 7 0 0 1 8 1Z'],
+};
+const TAG_PIE_DIVIDERS = {
+  2: [[8, 1, 8, 15]],
+  3: [[8, 8, 8, 1], [8, 8, 14.062, 11.5], [8, 8, 1.938, 11.5]],
+  4: [[8, 1, 8, 15], [1, 8, 15, 8]],
+};
+export function tagPie(tags = [], size = 16) {
+  const list = Array.isArray(tags) ? tags : [];
+  const shown = list.slice(0, 4);
+  const extra = list.length - shown.length;
+  const wrap = document.createElement('span');
+  wrap.className = `tag-pie${shown.length ? '' : ' is-empty'}`;
+  wrap.setAttribute('aria-hidden', 'true');
+  if (shown.length) {
+    const names = shown.map(tag => tag.name).filter(Boolean).join(', ');
+    if (names) wrap.title = extra > 0 ? `${names} +${extra}` : names;
+  }
+  const node = document.createElementNS(NS, 'svg');
+  for (const [key, value] of [['viewBox', '0 0 16 16'], ['width', size], ['height', size], ['aria-hidden', 'true'], ['focusable', 'false'], ['class', 'tag-pie-svg']]) {
+    node.setAttribute(key, String(value));
+  }
+  if (!shown.length) {
+    const ring = document.createElementNS(NS, 'circle');
+    for (const [key, value] of [['class', 'tag-pie-ring'], ['cx', 8], ['cy', 8], ['r', 5.5]]) ring.setAttribute(key, String(value));
+    node.append(ring);
+  } else if (shown.length === 1) {
+    const circle = document.createElementNS(NS, 'circle');
+    for (const [key, value] of [['class', 'tag-pie-slice'], ['cx', 8], ['cy', 8], ['r', 7], ['data-color', shown[0].color || 'grey']]) circle.setAttribute(key, String(value));
+    node.append(circle);
+  } else {
+    const paths = TAG_PIE_SLICES[shown.length];
+    shown.forEach((tag, index) => {
+      const path = document.createElementNS(NS, 'path');
+      path.setAttribute('class', 'tag-pie-slice');
+      path.setAttribute('d', paths[index]);
+      path.setAttribute('data-color', tag.color || 'grey');
+      node.append(path);
+    });
+    for (const [x1, y1, x2, y2] of TAG_PIE_DIVIDERS[shown.length]) {
+      const line = document.createElementNS(NS, 'line');
+      for (const [key, value] of [['class', 'tag-pie-divider'], ['x1', x1], ['y1', y1], ['x2', x2], ['y2', y2]]) line.setAttribute(key, String(value));
+      node.append(line);
+    }
+  }
+  wrap.append(node);
+  return wrap;
 }

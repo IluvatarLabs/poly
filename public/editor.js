@@ -149,14 +149,17 @@ function look(cm) {
   });
 }
 
-// Large-file thresholds (matching VS Code's 20 MB / 300,000-line limits): large files open with expensive features
-// disabled (no syntax highlighting, no syntax folding, no word wrap). `features()` enables them on demand.
-const LARGE_TEXT = 20 * 1024 * 1024;
+// Large-file thresholds (default 100 MB, scaling line count proportionally from 20 MB / 300,000 lines): large files
+// open with expensive features disabled (no syntax highlighting, no syntax folding, no word wrap). `features()` enables
+// them on demand.
+const LARGE_TEXT = 100 * 1024 * 1024;
 const LARGE_LINES = 300 * 1000;
-function isLarge(text) {
-  if (text.length > LARGE_TEXT) return true;
+function isLarge(text, largeBytes = LARGE_TEXT) {
+  const limit = Number.isFinite(largeBytes) && largeBytes > 0 ? largeBytes : LARGE_TEXT;
+  if (text.length > limit) return true;
+  const maxLines = Math.max(LARGE_LINES, Math.round((limit / (20 * 1024 * 1024)) * LARGE_LINES));
   let lines = 1;
-  for (let at = text.indexOf('\n'); at !== -1; at = text.indexOf('\n', at + 1)) if (++lines > LARGE_LINES) return true;
+  for (let at = text.indexOf('\n'); at !== -1; at = text.indexOf('\n', at + 1)) if (++lines > maxLines) return true;
   return false;
 }
 
@@ -193,7 +196,7 @@ export function lineDiff(a, b) {
  * jumps to a line and ⌘F, ⌘G, and ⌘⇧G search in the file; the editor consumes these and Esc so they do not bubble to
  * page-level shortcuts. Files of any size are editable and savable unless `readOnly` is set.
  */
-export async function createEditor(parent, { text, path = '', nonce, onChange, onSave, onSaveAs = null, onMention = null, wrap = false, readOnly = false }) {
+export async function createEditor(parent, { text, path = '', nonce, onChange, onSave, onSaveAs = null, onMention = null, wrap = false, readOnly = false, largeBytes = LARGE_TEXT }) {
   const cm = await load();
   const own = (run) => view => { run(view); return true; };
   // Main selection's line range and text for "Add selection to message"; null when nothing is selected.
@@ -214,7 +217,7 @@ export async function createEditor(parent, { text, path = '', nonce, onChange, o
     { key: 'Mod-s', run: own(() => onSave()), ...(onSaveAs ? { shift: own(() => onSaveAs()) } : {}), preventDefault: true, stopPropagation: true },
   ]));
   let quiet = false;
-  let large = isLarge(text);
+  let large = isLarge(text, largeBytes);
   let wrapped = wrap;
   // The name the language is read from: the file's, or an untitled document's / picked syntax mode (`setPath`).
   let named = String(path || '');

@@ -54,111 +54,16 @@ enum ChatsMcp {
         ]
         """#
 
-    private static let output = NSLock()
-
-    // MARK: Lines in, answers out
-
-    /// Answers JSON-RPC lines on stdin until it closes, each tool call on its own thread so slow mailbox answers do not
-    /// block other requests, then waits for any in-flight calls before exiting.
     static func run() -> Never {
-        // A write to a client that has gone fails and is dropped, rather than ending the process mid-call.
-        signal(SIGPIPE, SIG_IGN)
-        let tools = (try? JSONSerialization.jsonObject(with: Data(toolsJSON.utf8))) ?? []
-        let pending = DispatchGroup()
-        while let line = readLine(strippingNewline: true) {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty { continue }
-            guard let parsed = try? JSONSerialization.jsonObject(with: Data(trimmed.utf8), options: [.fragmentsAllowed])
-            else {
-                write(["id": NSNull(), "error": ["code": -32_700, "message": "Parse error"]])
-                continue
-            }
-            guard let message = parsed as? [String: Any] else {
-                write(["id": NSNull(), "error": ["code": -32_600, "message": "Invalid Request"]])
-                continue
-            }
-            handle(message, tools: tools, pending: pending)
-        }
-        pending.wait()
-        exit(0)
-    }
-
-    private static func handle(_ message: [String: Any], tools: Any, pending: DispatchGroup) {
-        guard let id = message["id"], let method = message["method"] as? String, !method.isEmpty else { return }
-        let params = message["params"] as? [String: Any] ?? [:]
-        switch method {
-        case "initialize":
-            let requested = (params["protocolVersion"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "2024-11-05"
-            // The helper's bundle version, which `scripts/version.mjs` sets to package.json's (`POLY_VERSION`, the Node
-            // server's) and the release refuses otherwise. Run outside its bundle it has none, and says so.
-            let version =
-                Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
-            write([
-                "id": id,
-                "result": [
-                    "protocolVersion": requested,
-                    "capabilities": ["tools": [String: Any]()],
-                    "serverInfo": ["name": "poly-chats", "version": version],
-                ],
-            ])
-        case "ping":
-            write(["id": id, "result": [String: Any]()])
-        case "tools/list":
+        let tools = McpStdio.parseTools(toolsJSON)
+        McpStdio.run(
+            serverName: "poly-chats",
             // No chat to speak for, no tool: nothing that would only fail, and nothing a model is given each turn for it.
-            write(["id": id, "result": ["tools": identity() != nil ? tools : []]])
-        case "tools/call":
-            let name = params["name"] as? String ?? ""
-            let arguments = params["arguments"] as? [String: Any] ?? [:]
-            let call = CuaPayload(value: ["id": id, "arguments": arguments])
-            DispatchQueue.global(qos: .userInitiated).async(group: pending) {
-                let args = call.value["arguments"] as? [String: Any] ?? [:]
-                write(["id": call.value["id"] ?? NSNull(), "result": answer(name, args)])
-            }
-        default:
-            write(["id": id, "error": ["code": -32_601, "message": "Method not found: \(method)"]])
-        }
-    }
-
-    private static func write(_ payload: [String: Any]) {
-        var message = payload
-        message["jsonrpc"] = "2.0"
-        let safe = sanitizeJSON(message)
-        guard JSONSerialization.isValidJSONObject(safe),
-            var data = try? JSONSerialization.data(withJSONObject: safe, options: [.withoutEscapingSlashes])
-        else {
-            return
-        }
-        data.append(0x0A)
-        output.withLock {
-            var offset = 0
-            while offset < data.count {
-                let written = data.withUnsafeBytes { bytes in
-                    Darwin.write(STDOUT_FILENO, bytes.baseAddress.map { $0 + offset }, data.count - offset)
-                }
-                if written < 0 && errno == EINTR { continue }
-                if written <= 0 { return }
-                offset += written
-            }
-        }
+            tools: { identity() != nil ? tools : [] },
+            callTool: answer)
     }
 
     // MARK: JSON type helpers
-
-    /// Recursively replaces non-finite JSON numbers (`±inf`, `NaN`) with `NSNull` so `JSONSerialization.data` cannot
-    /// throw an uncatchable Objective-C `NSInvalidArgumentException`.
-    private static func sanitizeJSON(_ value: Any) -> Any {
-        if let dict = value as? [String: Any] {
-            return dict.mapValues(sanitizeJSON)
-        }
-        if let array = value as? [Any] {
-            return array.map(sanitizeJSON)
-        }
-        if let num = value as? NSNumber {
-            if CFGetTypeID(num) == CFBooleanGetTypeID() { return num }
-            return num.doubleValue.isFinite ? num : NSNull()
-        }
-        return value
-    }
 
     /// Distinguishes JSON booleans (`CFBoolean`) from numeric `NSNumber` values (`0`/`1`).
     private static func boolValue(_ raw: Any?) -> Bool? {
@@ -176,8 +81,7 @@ enum ChatsMcp {
     // MARK: The tools
 
     private static func reply(_ words: String, isError: Bool = false) -> [String: Any] {
-        let content: [[String: Any]] = [["type": "text", "text": words]]
-        return isError ? ["isError": true, "content": content] : ["content": content]
+        McpStdio.textResult(words, isError: isError)
     }
 
     private static func asked(_ request: [String: Any]) -> [String: Any] {
@@ -318,7 +222,7 @@ enum ChatsMcp {
         payload["token"] = identity.token
 
         do {
-            let safe = sanitizeJSON(payload)
+            let safe = McpStdio.sanitizeJSON(payload)
             guard JSONSerialization.isValidJSONObject(safe) else {
                 throw FileFailure(EINVAL, "encode", partPath)
             }
@@ -356,18 +260,11 @@ enum ChatsMcp {
             fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC, 0o600)
         } while fd < 0 && errno == EINTR
         if fd < 0 { throw FileFailure(errno, "open", path) }
-        var offset = 0
-        while offset < data.count {
-            let written = data.withUnsafeBytes { bytes in
-                Darwin.write(fd, bytes.baseAddress.map { $0 + offset }, data.count - offset)
-            }
-            if written < 0 && errno == EINTR { continue }
-            if written < 0 {
-                let failure = FileFailure(errno, "write", path)
-                close(fd)
-                throw failure
-            }
-            offset += written
+        let writeError = McpStdio.writeAll(fd, data)
+        if writeError != 0 {
+            let failure = FileFailure(writeError, "write", path)
+            close(fd)
+            throw failure
         }
         if close(fd) != 0 && errno != EINTR { throw FileFailure(errno, "close", path) }
     }

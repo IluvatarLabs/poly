@@ -224,6 +224,7 @@ function depsVersion(): string {
     .sort(([a], [b]) => a.localeCompare(b));
   return createHash('sha256').update(JSON.stringify({
     dependencies: pkg.dependencies ?? null,
+    optionalDependencies: pkg.optionalDependencies ?? null,
     bundledDependencies: pkg.bundledDependencies ?? null,
     overrides: pkg.overrides ?? null,
     lockfileVersion: lock.lockfileVersion ?? null,
@@ -705,7 +706,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
           `if [ ! -d "${depsDir}/node_modules" ]; then`,
           `  rm -rf "${depsPartial}" && mkdir -p "${depsPartial}"`,
           `  cp "${partial}/package.json" "${partial}/package-lock.json" "${depsPartial}/"`,
-          `  if ! (cd "${depsPartial}" && PATH="${own}/bin:$PATH" npm_config_nodedir="${own}" npm_config_cache="${depsPartial}/.npm" "${own}/bin/npm" ci --omit=dev --omit=optional --no-audit --no-fund); then`,
+          `  if ! (cd "${depsPartial}" && PATH="${own}/bin:$PATH" npm_config_nodedir="${own}" npm_config_cache="${depsPartial}/.npm" "${own}/bin/npm" ci --omit=dev --no-audit --no-fund); then`,
           `    rm -rf "${depsPartial}" "${partial}"; exit 1`,
           '  fi',
           `  rm -rf "${depsPartial}/.npm"`,

@@ -271,12 +271,11 @@ export const EXCLUDED = [...UNSEARCHED].flatMap(name => [`:(exclude,glob)**/${na
 // `getLargeFileConfirmationLimit`), a larger one when the person says so, VS Code's "Open Anyway"
 // (`src/vs/workbench/common/editor.ts` `createTooLargeFileError`, its words in `textFileEditor.ts`: "The file is not
 // displayed in the text editor because it is very large ({0})."), and one read for a Mac from another machine asks above
-// 10 MB, VS Code's remote limit ("to avoid potentially costly file transfers"). A text file is edited and saved whatever
-// its size; the editor turns its costly features off past VS Code's thresholds (`src/vs/editor/common/model/textModel.ts`:
-// 20 MB or 300,000 lines), which is the page's. Text, images, PDFs and media alike.
+// `largeFileMb` (default 100 MB, configurable 1..1,024 MB). A text file is edited and saved whatever its size; the editor
+// turns its costly features off past the same threshold (`public/editor.js`). Text, images, PDFs and media alike.
 const CONFIRM_LOCAL = 1024 * 1024 * 1024;
-const CONFIRM_REMOTE = 10 * 1024 * 1024;
-/** `anyway`: the person said "Open Anyway"; `remote`: the read is for a Mac from another machine; `confine`: restrict strictly within `folder.path`. */
+const CONFIRM_REMOTE = 100 * 1024 * 1024;
+/** `anyway`: the person said "Open Anyway"; `remote`: the read is for a Mac from another machine; `confirmBytes`: optional remote byte threshold override clamped to `[1, CONFIRM_LOCAL]`; `confine`: restrict strictly within `folder.path`. */
 export interface ConfineOptions { confine?: boolean }
 export type ListSort = 'name' | 'mtime' | 'size' | 'kind';
 export type ListOrder = 'asc' | 'desc';
@@ -287,9 +286,17 @@ export interface ListOptions extends ConfineOptions {
   hidden?: boolean;
   q?: string;
 }
-export interface OpenOptions extends ConfineOptions { anyway?: boolean; remote?: boolean }
+export interface OpenOptions extends ConfineOptions { anyway?: boolean; remote?: boolean; confirmBytes?: number }
 export interface AssetOptions extends OpenOptions { root?: string }
-export const confirmAbove = (options: OpenOptions = {}): number => (options.anyway ? Infinity : options.remote ? CONFIRM_REMOTE : CONFIRM_LOCAL);
+export const confirmAbove = (options: OpenOptions = {}): number => (
+  options.anyway
+    ? Infinity
+    : options.remote
+      ? (typeof options.confirmBytes === 'number' && Number.isFinite(options.confirmBytes)
+          ? Math.min(CONFIRM_LOCAL, Math.max(1, Math.floor(options.confirmBytes)))
+          : CONFIRM_REMOTE)
+      : CONFIRM_LOCAL
+);
 // VS Code's `ByteSize.formatSize`.
 const sizeWords = (size: number): string => {
   const unit = ['KB', 'MB', 'GB', 'TB'].reduce<[number, string]>((found, name, at) => (size >= 1024 ** (at + 1) ? [1024 ** (at + 1), name] : found), [1, 'B']);

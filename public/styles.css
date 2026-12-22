@@ -122,6 +122,15 @@
   --primary: var(--text-strong);
   --on-primary: var(--bg);
   --primary-hover: color-mix(in srgb, var(--primary) 85%, var(--bg));
+  /* Eight tag colours shared by `.tag-dot` swatches and `.tag-pie` marks. */
+  --tag-grey: var(--muted);
+  --tag-blue: var(--gemini);
+  --tag-amber: var(--warning);
+  --tag-green: var(--success);
+  --tag-red: var(--danger);
+  --tag-purple: var(--step-run, #9d74e8);
+  --tag-teal: var(--codex);
+  --tag-pink: #e56ca3;
 }
 
 /*
@@ -277,6 +286,7 @@
   --step-delete: #c4314b;
   --step-web: #0e7c6b;
   --step-agent: #b55a00;
+  --tag-pink: #c94684;
   --backdrop: #2a1d104d;
   --shadow-sm: 0 1px 2px #3b2a1a14;
   --shadow-lg: 0 16px 48px #3b2a1a30, 0 0 0 1px #3b2a1a10;
@@ -436,6 +446,20 @@
 :is(.agent-mark.agent-cortex-code:empty, :root[data-agent-marks="color"] .agent-logo[data-agent="cortex-code"]) { background: var(--agent-cortex-code); }
 :is(.agent-mark.agent-freehand:empty, :root[data-agent-marks="color"] .agent-logo[data-agent="freehand"]) { background: var(--agent-freehand); }
 :is(.agent-mark.agent-noca-agent:empty, :root[data-agent-marks="color"] .agent-logo[data-agent="noca-agent"]) { background: var(--agent-noca-agent); }
+/* Tag pie mark (`marks.js` `tagPie`): 14 px circular pie of up to 4 tag colours inside a 16 px box, or a quiet hollow
+   ring when a chat has no tags so row titles stay aligned in `agent-marks: "tag"` mode. */
+.tag-pie { display: inline-grid; place-items: center; flex: none; width: 16px; height: 16px; }
+.tag-pie-svg { display: block; width: 16px; height: 16px; }
+.tag-pie-ring { fill: none; stroke: var(--border-strong); stroke-width: 1.25; }
+.tag-pie-divider { stroke: var(--mark-ground, var(--bg-sunken)); stroke-width: 0.8; }
+.tag-pie-slice { fill: var(--tag-grey); }
+.tag-pie-slice[data-color="blue"] { fill: var(--tag-blue); }
+.tag-pie-slice[data-color="amber"] { fill: var(--tag-amber); }
+.tag-pie-slice[data-color="green"] { fill: var(--tag-green); }
+.tag-pie-slice[data-color="red"] { fill: var(--tag-red); }
+.tag-pie-slice[data-color="purple"] { fill: var(--tag-purple); }
+.tag-pie-slice[data-color="teal"] { fill: var(--tag-teal); }
+.tag-pie-slice[data-color="pink"] { fill: var(--tag-pink); }
 .count-added, .count-removed { font-family: var(--mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 .count-added { color: var(--success); }
 .count-removed { color: var(--danger); }
@@ -713,8 +737,11 @@
 .chat-mark { position: absolute; left: var(--space-2); top: 50%; display: grid; place-items: center; width: 16px; height: 16px; transform: translateY(-50%); color: var(--fg-muted); }
 .chat-mark .icon { width: 16px; height: 16px; }
 .chat-mark .icon-failed { color: var(--danger); }
-/* In History the agent's mark sits before the title, and this status mark stands after it. */
-.chat-mark.inline { position: static; transform: none; }
+/* In inline chat lists (⌘K) the mark stays in flow and anchors its unread corner dot. */
+.chat-mark.inline { position: relative; left: auto; top: auto; transform: none; }
+.chat-mark.inline.unread .unread-dot { position: absolute; top: -2px; right: -3px; width: 8px; height: 8px; box-shadow: 0 0 0 2px var(--mark-ground, var(--bg)); }
+.chat-mark.inline.unread:not(:has(.agent-mark, .icon, .tag-pie:not(.is-empty))) .unread-dot { position: static; box-shadow: none; }
+.chat-mark.inline.unread .tag-pie.is-empty { display: none; }
 .unread-dot { width: 8px; height: 8px; border-radius: 9999px; background: var(--success); }
 .chat-title { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-row .chat-title { flex-shrink: 1; }
@@ -879,7 +906,7 @@
 .palette-list { flex: 1; min-height: 0; overflow-y: auto; padding: var(--space-1); }
 .palette-group { padding: var(--space-2) var(--space-3) var(--space-1); color: var(--fg-strong); font-size: var(--text-base); font-weight: var(--weight-bold); line-height: 20px; }
 .palette-row { display: flex; align-items: center; gap: var(--space-2); width: 100%; height: var(--row); padding: 5px var(--space-2); border: 0; border-radius: var(--radius-lg); background: transparent; color: var(--fg); font-size: var(--text-base); text-align: left; }
-.palette-row.active { background: var(--active); }
+.palette-row.active { background: var(--active); --mark-ground: var(--active); }
 .palette-row .icon { color: var(--fg-muted); }
 /* A result's name or title comes first; its detail takes the room that is left and is what is cut (F1-5). */
 .palette-row .side-label { flex: 0 1 auto; }

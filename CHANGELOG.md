@@ -5,6 +5,15 @@ Poly follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.20] - 2026-12-22
+
+- Fixed **Install failed** when connecting to an SSH machine that has no CMake.
+- Fixed Poly hanging with a CoreAudio error when dictation started or the microphone changed, and lag while AirPods are connected.
+- **Settings › General › Large file threshold (MB)** (default 100 MB) sets when remote files ask before opening and when the editor turns off syntax highlighting and word wrap.
+- **Mark agents by** now offers **Tag** (a pie of up to four tag colors) and **None** alongside Logo and Color.
+- **Settings › Voice › Auto-send after dictation** sends your message as soon as dictation finishes (off by default).
+- Remote Access pairing QR codes now work with longer addresses.
+
 ## [0.3.19] - 2026-12-22
 
 - Reorder the **General** folder and drag other folders above or below it in the left sidebar.

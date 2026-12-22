@@ -25,7 +25,7 @@ export const KEPT_OUTPUT = 16_000;
 export const DEFAULT_SETTINGS: Settings = {
   order: ['claude', 'codex'], atLimit: 'ask', keepAwake: false, agents: [],
   start: { agent: 'claude', model: null, effort: null }, programs: {}, hidden: [], hiddenModels: {}, tags: [], connections: [],
-  autoDeleteWorktrees: true, worktreesToKeep: 15, agentDefaults: {}, worktreeRoot: '',
+  autoDeleteWorktrees: true, worktreesToKeep: 15, largeFileMb: 100, agentDefaults: {}, worktreeRoot: '',
   upstreamRefresh: false, forcePush: false, deleteAgentHistory: false,
 };
 

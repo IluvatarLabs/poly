@@ -2,11 +2,12 @@
 // (`remote-devices.json`, hashed tokens only), single-use QR/code pairing tickets, Tailscale Serve
 // integration, authenticated HTTP+SSE server lifecycle, sleep-prevention signal, and content-free
 // Web Push notifications for waiting/completed turns.
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFile, type ExecFileException } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { findCommand } from '../binaries.ts';
 import { isExecutableFile } from '../platform/index.ts';
 import {
@@ -51,7 +52,7 @@ const GLOBAL_CODE_FAILURE_WINDOW_MS = 60_000;
 const LAST_SEEN_SAVE_INTERVAL_MS = 60_000;
 const TAILSCALE_REFRESH_COOLDOWN_MS = 15_000;
 const QUIT_TAILSCALE_TIMEOUT_MS = 3_000;
-const TAILSCALE_SIGKILL_GRACE_MS = 250;
+const execFileAsync = promisify(execFile);
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // 32 unambiguous chars (power of 2 -> zero modulo bias)
 
 interface ClientClaimState {
@@ -325,7 +326,7 @@ export class RemoteAccessService {
   private tailscalePendingPort: number | null = null;
   private pendingTeardownPort: number | null = null;
   private readonly ownedTailscalePorts = new Set<number>();
-  private readonly tailscaleProcs = new Set<ChildProcess>();
+  private tailscaleAbort = new AbortController();
   private activeTicket: ActivePairingTicket | null = null;
   private pendingApproval: PendingPairingApproval | null = null;
   private readonly claimClients = new Map<string, ClientClaimState>();
@@ -603,95 +604,33 @@ export class RemoteAccessService {
     };
   }
 
-  private runTailscale(
+  private async runTailscale(
     bin: string,
     args: string[],
     timeoutMs: number,
   ): Promise<{ stdout: string; stderr: string }> {
-    return new Promise((resolve, reject) => {
-      const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-      this.tailscaleProcs.add(child);
-
-      let settled = false;
-      let stdout = '';
-      let stderr = '';
-      const maxBytes = 1024 * 1024;
-      let killTimer: NodeJS.Timeout | null = null;
-
-      const clearTimers = () => {
-        clearTimeout(timeoutTimer);
-        if (killTimer) clearTimeout(killTimer);
-      };
-
-      const terminateChild = () => {
-        try { child.kill('SIGTERM'); } catch { /* ignore */ }
-        killTimer = setTimeout(() => {
-          if (child.exitCode === null && child.signalCode === null) {
-            try { child.kill('SIGKILL'); } catch { /* ignore */ }
-          }
-        }, TAILSCALE_SIGKILL_GRACE_MS);
-        killTimer.unref();
-      };
-
-      const finishResolve = () => {
-        if (settled) return;
-        settled = true;
-        clearTimers();
-        this.tailscaleProcs.delete(child);
-        resolve({ stdout, stderr });
-      };
-
-      const finishReject = (error: Error) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timeoutTimer);
-        this.tailscaleProcs.delete(child);
-        reject(error);
-      };
-
-      const timeoutTimer = setTimeout(() => {
-        terminateChild();
-        finishReject(new Error(`Tailscale command timed out after ${timeoutMs}ms.`));
-      }, Math.max(1, timeoutMs));
-      timeoutTimer.unref();
-
-      child.stdout?.setEncoding('utf8');
-      child.stdout?.on('data', (chunk: string) => {
-        if (stdout.length < maxBytes) stdout += chunk.slice(0, maxBytes - stdout.length);
-      });
-      child.stderr?.setEncoding('utf8');
-      child.stderr?.on('data', (chunk: string) => {
-        if (stderr.length < maxBytes) stderr += chunk.slice(0, maxBytes - stderr.length);
-      });
-      child.once('error', error => {
-        clearTimers();
-        finishReject(error);
-      });
-      child.once('close', (code, signal) => {
-        clearTimers();
-        this.tailscaleProcs.delete(child);
-        if (code === 0) finishResolve();
-        else {
-          finishReject(Object.assign(
-            new Error(stderr.trim() || stdout.trim() || `Tailscale exited with ${signal ?? code}.`),
-            { stdout, stderr, code, signal },
-          ));
-        }
-      });
-    });
+    const run = execFileAsync(bin, args, { timeout: Math.max(1, timeoutMs), signal: this.tailscaleAbort.signal, maxBuffer: 1024 * 1024, killSignal: 'SIGKILL' });
+    run.child.stdin?.end();
+    try {
+      return await run;
+    } catch (error) {
+      const e = error as ExecFileException;
+      if (e.name === 'AbortError') throw new Error('Tailscale command aborted.');
+      if (e.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw new Error('Tailscale output exceeded 1 MiB.');
+      if (e.killed) throw new Error(`Tailscale command timed out after ${timeoutMs}ms.`);
+      if (typeof e.code !== 'number' && !e.signal) throw error;
+      const stdout = String(e.stdout ?? '');
+      const stderr = String(e.stderr ?? '');
+      throw Object.assign(
+        new Error(stderr.trim() || stdout.trim() || `Tailscale exited with ${e.signal ?? e.code}.`),
+        { stdout, stderr, code: e.code, signal: e.signal ?? null },
+      );
+    }
   }
 
   private terminateTailscaleProcs(): void {
-    for (const child of [...this.tailscaleProcs]) {
-      this.tailscaleProcs.delete(child);
-      try { child.kill('SIGTERM'); } catch { /* ignore */ }
-      const timer = setTimeout(() => {
-        if (child.exitCode === null && child.signalCode === null) {
-          try { child.kill('SIGKILL'); } catch { /* ignore */ }
-        }
-      }, TAILSCALE_SIGKILL_GRACE_MS);
-      timer.unref();
-    }
+    this.tailscaleAbort.abort();
+    this.tailscaleAbort = new AbortController();
   }
 
   private collectOwnedTailscalePorts(): Set<number> {

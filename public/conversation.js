@@ -5608,6 +5608,7 @@ export function mount(poly) {
   poly.commands.register('model.pick', { title: 'Select Model', key: '⌃⇧M', run: () => (here() ? composer.picker.open() : false) });
   poly.composer = {
     insert: text => composer.insert(text),
+    submit: () => composer.submit(),
     fill: text => composer.fill(text),
     comment: note => composer.comment(note),
     focus: () => composer.focus(),

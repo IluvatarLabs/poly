@@ -1,11 +1,12 @@
 // Speech Engine coordinator: settings, model catalog, worker lifecycle, WAV I/O,
 // primary -> fallback transcription, streaming sessions, and cancellable AI cleanup.
-import { fork, spawn, type ChildProcess } from 'node:child_process';
+import { execFile, fork, type ChildProcess, type ExecFileException } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { PolyError } from '../contract.ts';
 import { readJson, writeJson } from '../log.ts';
 import { SILERO_VAD, SpeechCatalog } from './catalog.ts';
@@ -54,16 +55,8 @@ const SILERO_RETRY_COOLDOWN_MS = 5 * 60_000;
 const MAX_WAV_DATA_BYTES = 64 * 1024 * 1024;
 const MAX_WAV_FILE_BYTES = MAX_WAV_DATA_BYTES + 1024 * 1024;
 const MAX_PCM16_BYTES = 32 * 1024 * 1024;
-const MAX_CMD_STDOUT_BYTES = 256 * 1024;
-const MAX_CMD_STDERR_BYTES = 64 * 1024;
-const WAV_SUBFORMAT_PCM = Buffer.from([
-  0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
-  0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
-]);
-const WAV_SUBFORMAT_IEEE_FLOAT = Buffer.from([
-  0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
-  0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
-]);
+const MAX_CMD_OUTPUT_BYTES = 256 * 1024;
+const execFileAsync = promisify(execFile);
 
 const VALID_ENGINES = new Set<SpeechEngineKind>(['local', 'apple', 'cloud', 'command']);
 const VALID_FALLBACKS = new Set<SpeechFallbackKind>(['apple', 'local', 'none']);
@@ -160,41 +153,58 @@ function mergeSettings(base: SpeechSettings, raw: unknown): SpeechSettings {
   return next;
 }
 
-/** Validates that a `wavPath` is a regular non-symlink Poly dictation recording inside `os.tmpdir()`. */
-export function validateDictationWavPath(rawPath: string): string {
-  if (typeof rawPath !== 'string' || !rawPath.trim()) {
-    throw new PolyError('invalid', 'Provide a valid dictation audio path.');
+/** Extracts raw 16 kHz mono 16-bit PCM bytes from a Poly dictation WAV buffer without re-quantizing. */
+export function extractWavPcm16(buf: Buffer): Buffer {
+  if (buf.byteLength < 44 || buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WAVE') {
+    throw new PolyError('invalid', 'Audio data is not a valid WAV file.');
   }
-  const candidate = path.resolve(rawPath);
-  const base = path.basename(candidate);
-  if (base !== 'poly-last-dictation.wav') {
-    throw new PolyError('invalid', 'Dictation audio path is outside the allowed temporary dictation files.');
+  let hasFmt = false;
+  let audioFormat = 0;
+  let channels = 0;
+  let sampleRate = 0;
+  let bitsPerSample = 0;
+  let dataStart = -1;
+  let dataSize = 0;
+
+  let offset = 12;
+  while (offset + 8 <= buf.byteLength) {
+    const id = buf.toString('ascii', offset, offset + 4);
+    const size = buf.readUInt32LE(offset + 4);
+    const body = offset + 8;
+    const chunkLen = Math.min(size, buf.byteLength - body);
+    if (id === 'fmt ') {
+      if (chunkLen < 16) throw new PolyError('invalid', 'WAV format chunk is truncated.');
+      audioFormat = buf.readUInt16LE(body);
+      channels = buf.readUInt16LE(body + 2);
+      sampleRate = buf.readUInt32LE(body + 4);
+      bitsPerSample = buf.readUInt16LE(body + 14);
+      hasFmt = true;
+    } else if (id === 'data' && dataStart < 0) {
+      dataStart = body;
+      dataSize = chunkLen;
+    }
+    const nextOffset = body + size + (size % 2);
+    if (nextOffset <= offset || nextOffset > buf.byteLength) break;
+    offset = nextOffset;
   }
-  let parentReal: string;
-  try {
-    parentReal = fs.realpathSync(path.dirname(candidate));
-  } catch {
-    throw new PolyError('not-found', 'Dictation audio file was not found.');
+
+  if (!hasFmt || dataStart < 0) {
+    throw new PolyError('invalid', 'WAV file is missing format or audio data.');
   }
-  const realTmp = fs.realpathSync(os.tmpdir());
-  if (parentReal !== realTmp) {
-    throw new PolyError('invalid', 'Dictation audio path is outside the allowed temporary dictation files.');
+  if (audioFormat !== 1 || channels !== 1 || sampleRate !== TARGET_SAMPLE_RATE || bitsPerSample !== 16) {
+    throw new PolyError(
+      'invalid',
+      `Expected 16 kHz mono 16-bit PCM WAV (got format ${audioFormat}, ${channels} ch, ${sampleRate} Hz, ${bitsPerSample}-bit).`,
+    );
   }
-  const safePath = path.join(parentReal, base);
-  let lstat: fs.Stats;
-  try {
-    lstat = fs.lstatSync(safePath);
-  } catch {
-    throw new PolyError('not-found', 'Dictation audio file was not found.');
+  if (dataSize > MAX_WAV_DATA_BYTES) {
+    throw new PolyError('invalid', 'WAV audio exceeds maximum allowed size (64 MiB).');
   }
-  if (lstat.isSymbolicLink() || !lstat.isFile()) {
-    throw new PolyError('invalid', 'Dictation audio path must be a regular file.');
-  }
-  return safePath;
+  return buf.subarray(dataStart, dataStart + (dataSize & ~1));
 }
 
-/** Opens and reads the temporary dictation WAV file via a single `O_NOFOLLOW` descriptor. */
-function readDictationWavFile(rawPath: string): { path: string; wav: Buffer } {
+/** Opens the temporary dictation WAV via a single `O_NOFOLLOW` descriptor and returns its verified 16 kHz PCM16 slice. */
+export function readDictationWavPcm16(rawPath: string): { path: string; wav: Buffer; pcm16: Buffer } {
   if (typeof rawPath !== 'string' || !rawPath.trim()) {
     throw new PolyError('invalid', 'Provide a valid dictation audio path.');
   }
@@ -224,6 +234,7 @@ function readDictationWavFile(rawPath: string): { path: string; wav: Buffer } {
     if (code === 'ELOOP') throw new PolyError('invalid', 'Dictation audio path must be a regular file.');
     throw error;
   }
+  let wav: Buffer;
   try {
     const stat = fs.fstatSync(fd);
     if (!stat.isFile()) {
@@ -232,125 +243,11 @@ function readDictationWavFile(rawPath: string): { path: string; wav: Buffer } {
     if (stat.size > MAX_WAV_FILE_BYTES) {
       throw new PolyError('invalid', 'WAV audio exceeds maximum allowed size (64 MiB).');
     }
-    return { path: safePath, wav: fs.readFileSync(fd) };
+    wav = fs.readFileSync(fd);
   } finally {
     fs.closeSync(fd);
   }
-}
-
-/** Linearly resamples mono float32 PCM from `fromRate` to `toRate`. */
-function resampleMono(samples: Float32Array, fromRate: number, toRate: number): Float32Array {
-  if (fromRate === toRate || samples.length === 0) return samples;
-  const ratio = fromRate / toRate;
-  const outLength = Math.max(1, Math.round(samples.length / ratio));
-  const out = new Float32Array(outLength);
-  for (let i = 0; i < outLength; i += 1) {
-    const pos = i * ratio;
-    const idx = Math.floor(pos);
-    const frac = pos - idx;
-    const s0 = samples[idx] ?? 0;
-    const s1 = samples[Math.min(idx + 1, samples.length - 1)] ?? s0;
-    out[i] = s0 + (s1 - s0) * frac;
-  }
-  return out;
-}
-
-/** Parses PCM16, IEEE Float32, or WAVE_FORMAT_EXTENSIBLE WAV bytes into 16 kHz mono Float32Array. */
-export function parseWavToFloat32(buf: Buffer): Float32Array {
-  if (buf.byteLength < 44 || buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WAVE') {
-    throw new PolyError('invalid', 'Audio data is not a valid WAV file.');
-  }
-
-  let hasFmt = false;
-  let audioFormat = 0;
-  let channels = 0;
-  let sampleRate = 0;
-  let bitsPerSample = 0;
-  let dataStart = -1;
-  let dataSize = 0;
-
-  let offset = 12;
-  while (offset + 8 <= buf.byteLength) {
-    const id = buf.toString('ascii', offset, offset + 4);
-    const size = buf.readUInt32LE(offset + 4);
-    const body = offset + 8;
-    const available = buf.byteLength - body;
-    const chunkLen = Math.min(size, available);
-
-    if (id === 'fmt ') {
-      if (chunkLen < 16) {
-        throw new PolyError('invalid', 'WAV format chunk is truncated.');
-      }
-      audioFormat = buf.readUInt16LE(body);
-      channels = buf.readUInt16LE(body + 2);
-      sampleRate = buf.readUInt32LE(body + 4);
-      bitsPerSample = buf.readUInt16LE(body + 14);
-      if (audioFormat === 0xFFFE) {
-        if (chunkLen < 40) {
-          throw new PolyError('invalid', 'WAV extensible format chunk is truncated.');
-        }
-        const subFormat = buf.subarray(body + 24, body + 40);
-        if (subFormat.equals(WAV_SUBFORMAT_PCM)) {
-          audioFormat = 1;
-        } else if (subFormat.equals(WAV_SUBFORMAT_IEEE_FLOAT)) {
-          audioFormat = 3;
-        } else {
-          throw new PolyError('invalid', 'Unsupported WAV extensible SubFormat.');
-        }
-      }
-      hasFmt = true;
-    } else if (id === 'data' && dataStart < 0) {
-      dataStart = body;
-      dataSize = chunkLen;
-    }
-
-    const nextOffset = body + size + (size % 2);
-    if (nextOffset <= offset || nextOffset > buf.byteLength) break;
-    offset = nextOffset;
-  }
-
-  if (!hasFmt || dataStart < 0) {
-    throw new PolyError('invalid', 'WAV file is missing format or audio data.');
-  }
-  if (channels < 1 || channels > 8) {
-    throw new PolyError('invalid', `Unsupported WAV channel count (${channels}).`);
-  }
-  if (sampleRate < 8000 || sampleRate > 192000) {
-    throw new PolyError('invalid', `Unsupported WAV sample rate (${sampleRate} Hz).`);
-  }
-  if (!((audioFormat === 1 && bitsPerSample === 16) || (audioFormat === 3 && bitsPerSample === 32))) {
-    throw new PolyError('invalid', `Unsupported WAV encoding (format ${audioFormat}, ${bitsPerSample}-bit).`);
-  }
-  if (dataSize > MAX_WAV_DATA_BYTES) {
-    throw new PolyError('invalid', 'WAV audio exceeds maximum allowed size (64 MiB).');
-  }
-
-  const bytesPerSample = bitsPerSample / 8;
-  const frameBytes = bytesPerSample * channels;
-  const frameCount = Math.floor(dataSize / frameBytes);
-  const mono = new Float32Array(frameCount);
-
-  if (audioFormat === 1 && bitsPerSample === 16) {
-    for (let i = 0; i < frameCount; i += 1) {
-      let sum = 0;
-      const base = dataStart + i * frameBytes;
-      for (let c = 0; c < channels; c += 1) {
-        sum += buf.readInt16LE(base + c * 2) / 32768;
-      }
-      mono[i] = sum / channels;
-    }
-  } else {
-    for (let i = 0; i < frameCount; i += 1) {
-      let sum = 0;
-      const base = dataStart + i * frameBytes;
-      for (let c = 0; c < channels; c += 1) {
-        sum += buf.readFloatLE(base + c * 4);
-      }
-      mono[i] = sum / channels;
-    }
-  }
-
-  return resampleMono(mono, sampleRate, TARGET_SAMPLE_RATE);
+  return { path: safePath, wav, pcm16: extractWavPcm16(wav) };
 }
 
 /** Encodes 16 kHz mono Int16 PCM buffer into a standard 44-byte header WAV buffer. */
@@ -372,15 +269,6 @@ export function encodePcm16ToWav(pcm16: Buffer, sampleRate = TARGET_SAMPLE_RATE)
   return Buffer.concat([header, pcm16]);
 }
 
-function float32ToPcm16Buffer(samples: Float32Array): Buffer {
-  const out = Buffer.allocUnsafe(samples.length * 2);
-  for (let i = 0; i < samples.length; i += 1) {
-    const clamped = Math.max(-1, Math.min(1, samples[i]));
-    out.writeInt16LE(clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767), i * 2);
-  }
-  return out;
-}
-
 function pcm16Base64ResampledTo16k(base64: string, sampleRate?: number): Buffer {
   if (typeof base64 !== 'string') {
     throw new PolyError('invalid', 'Audio pcm16Base64 must be a base64 string.');
@@ -400,13 +288,20 @@ function pcm16Base64ResampledTo16k(base64: string, sampleRate?: number): Buffer 
   }
   const evenLen = raw.byteLength & ~1;
   const aligned = evenLen === raw.byteLength ? raw : raw.subarray(0, evenLen);
-  if (!sampleRate || sampleRate === TARGET_SAMPLE_RATE) return aligned;
+  if (!sampleRate || sampleRate === TARGET_SAMPLE_RATE || evenLen === 0) return aligned;
   const count = evenLen / 2;
-  const float32 = new Float32Array(count);
-  for (let i = 0; i < count; i += 1) {
-    float32[i] = aligned.readInt16LE(i * 2) / 32768;
+  const ratio = sampleRate / TARGET_SAMPLE_RATE;
+  const outCount = Math.max(1, Math.round(count / ratio));
+  const out = Buffer.allocUnsafe(outCount * 2);
+  for (let i = 0; i < outCount; i += 1) {
+    const pos = i * ratio;
+    const idx = Math.floor(pos);
+    const frac = pos - idx;
+    const s0 = aligned.readInt16LE(idx * 2);
+    const s1 = aligned.readInt16LE(Math.min(idx + 1, count - 1) * 2);
+    out.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(s0 + (s1 - s0) * frac))), i * 2);
   }
-  return float32ToPcm16Buffer(resampleMono(float32, sampleRate, TARGET_SAMPLE_RATE));
+  return out;
 }
 
 function extractContextTerms(settings: SpeechSettings, context?: SpeechContext): string[] {
@@ -713,10 +608,8 @@ export class SpeechService implements SpeechEngine {
 
   private readAudioInput(req: SpeechTranscribeRequest): { pcm16: Buffer; wav: Buffer; tempWavPath: string | null } {
     if (req.wavPath) {
-      const { path: validPath, wav: wavBuf } = readDictationWavFile(req.wavPath);
-      const float32 = parseWavToFloat32(wavBuf);
-      const pcm16 = float32ToPcm16Buffer(float32);
-      return { pcm16, wav: wavBuf, tempWavPath: validPath };
+      const { path: validPath, wav, pcm16 } = readDictationWavPcm16(req.wavPath);
+      return { pcm16, wav, tempWavPath: validPath };
     }
     if (req.pcm16Base64) {
       const pcm16 = pcm16Base64ResampledTo16k(req.pcm16Base64, req.sampleRate);
@@ -775,73 +668,19 @@ export class SpeechService implements SpeechEngine {
     const timeoutMs = this.currentSettings.customTimeoutSec * 1000;
 
     try {
-      const output = await new Promise<string>((resolve, reject) => {
-        const child = spawn('/bin/sh', ['-c', command], {
-          cwd: os.tmpdir(),
-          env: { ...process.env, POLY_AUDIO_FILE: audioPath },
-          stdio: ['ignore', 'pipe', 'pipe'],
-        });
-        const stdoutChunks: Buffer[] = [];
-        const stderrChunks: Buffer[] = [];
-        let stdoutBytes = 0;
-        let stderrBytes = 0;
-        let settled = false;
-        let killEscalation: NodeJS.Timeout | null = null;
-        const killChild = () => {
-          try { child.kill('SIGTERM'); } catch { /* ignore */ }
-          killEscalation = setTimeout(() => {
-            try { child.kill('SIGKILL'); } catch { /* ignore */ }
-          }, 1500);
-          killEscalation.unref();
-        };
-        const fail = (err: Error) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          if (killEscalation) clearTimeout(killEscalation);
-          reject(err);
-        };
-        const timer = setTimeout(() => {
-          killChild();
-          fail(new Error(`Custom speech command timed out after ${this.currentSettings.customTimeoutSec}s.`));
-        }, timeoutMs);
-        timer.unref();
-
-        child.stdout.on('data', (chunk: Buffer) => {
-          if (settled) return;
-          stdoutBytes += chunk.byteLength;
-          if (stdoutBytes > MAX_CMD_STDOUT_BYTES) {
-            killChild();
-            fail(new Error('Custom speech command output exceeded maximum allowed size (256 KiB).'));
-            return;
-          }
-          stdoutChunks.push(chunk);
-        });
-        child.stderr.on('data', (chunk: Buffer) => {
-          if (settled) return;
-          stderrBytes += chunk.byteLength;
-          if (stderrBytes > MAX_CMD_STDERR_BYTES) {
-            killChild();
-            fail(new Error('Custom speech command error output exceeded maximum allowed size (64 KiB).'));
-            return;
-          }
-          stderrChunks.push(chunk);
-        });
-        child.on('error', err => fail(err));
-        child.on('close', code => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          if (killEscalation) clearTimeout(killEscalation);
-          if (code !== 0) {
-            const stderr = Buffer.concat(stderrChunks).toString('utf8');
-            reject(new Error(stderr.trim().slice(0, 240) || `Custom speech command exited with status ${code}.`));
-            return;
-          }
-          resolve(Buffer.concat(stdoutChunks).toString('utf8').trim());
-        });
+      const run = execFileAsync('/bin/sh', ['-c', command], {
+        cwd: os.tmpdir(), env: { ...process.env, POLY_AUDIO_FILE: audioPath }, timeout: timeoutMs, maxBuffer: MAX_CMD_OUTPUT_BYTES, killSignal: 'SIGKILL',
       });
-      return { text: output, engine: 'command' };
+      run.child.stdin?.end();
+      return { text: (await run).stdout.trim(), engine: 'command' };
+    } catch (error) {
+      const e = error as ExecFileException;
+      if (e.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw new Error('Custom speech command output exceeded maximum allowed size (256 KiB).');
+      if (e.killed) throw new Error(`Custom speech command timed out after ${this.currentSettings.customTimeoutSec}s.`);
+      if (typeof e.code === 'number' || e.signal) {
+        throw new Error(String(e.stderr ?? '').trim().slice(0, 240) || `Custom speech command exited with status ${e.code ?? e.signal}.`);
+      }
+      throw error;
     } finally {
       if (ownsTemp && audioPath) {
         try { fs.unlinkSync(audioPath); } catch { /* ignore */ }

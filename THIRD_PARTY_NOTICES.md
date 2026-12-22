@@ -528,6 +528,12 @@ Haverbeke and others. Full license: `public/vendor/codemirror/LICENSE`.
 `public/final-conversation/marked.min.js` is Marked 13.0.3's distribution. MIT; Copyright (c) 2011-2024, Christopher
 Jeffrey. Full license: `public/final-conversation/LICENSE-marked.md`.
 
+## QR Code generator library / `nayuki-qr-code-generator` 1.8.0 (Remote Access pairing QR)
+
+`public/final-settings/qrcodegen.js` is Project Nayuki's ISO/IEC 18004 QR Code generator library, packaged as
+`nayuki-qr-code-generator` 1.8.0 (https://www.nayuki.io/page/qr-code-generator-library). MIT; Copyright (c) Project
+Nayuki; npm wrapper Copyright (c) 2022 Kirill Maltsev. Full license: `public/final-settings/LICENSE-qrcodegen.txt`.
+
 ## Mermaid 11.4.1 and KaTeX 0.16.11 (diagrams and math)
 
 `public/final-conversation/diagrams.js` is Mermaid 11.4.1's distribution, its export wrapper alone changed, with the KaTeX

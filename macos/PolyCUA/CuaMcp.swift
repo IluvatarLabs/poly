@@ -62,68 +62,21 @@ enum CuaMcp {
         ]
         """
 
-    private static let output = NSLock()
-
-    /// Answers JSON-RPC lines on stdin until it closes, each request on its own thread, as the Node bridge answered each
-    /// as it came; a notification (no `id`) gets no answer.
     static func run() -> Never {
-        let tools = CuaPayload(
-            value: ["tools": (try? JSONSerialization.jsonObject(with: Data(toolsJSON.utf8))) ?? []])
-        let pending = DispatchGroup()
-        while let line = readLine(strippingNewline: true) {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.isEmpty { continue }
-            guard let object = try? JSONSerialization.jsonObject(with: Data(trimmed.utf8)) as? [String: Any] else {
-                write(["id": NSNull(), "error": ["code": -32700, "message": "Parse error"]])
-                continue
-            }
-            let message = CuaPayload(value: object)
-            DispatchQueue.global(qos: .userInitiated).async(group: pending) {
-                handle(message.value, tools: tools.value)
-            }
-        }
-        pending.wait()
-        exit(0)
-    }
-
-    private static func handle(_ message: [String: Any], tools: [String: Any]) {
-        guard let method = message["method"] as? String, let id = message["id"], !(id is NSNull) else { return }
-        let params = message["params"] as? [String: Any] ?? [:]
-        switch method {
-        case "initialize":
-            let requested = (params["protocolVersion"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-            let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1"
-            write([
-                "id": id,
-                "result": [
-                    "protocolVersion": requested ?? "2024-11-05",
-                    "capabilities": ["tools": [String: Any]()],
-                    "serverInfo": ["name": "poly-cua", "version": version],
-                ],
-            ])
-        case "ping":
-            write(["id": id, "result": [String: Any]()])
-        case "tools/list":
-            write(["id": id, "result": tools])
-        case "tools/call":
-            let name = params["name"] as? String ?? ""
-            let arguments = params["arguments"] as? [String: Any] ?? [:]
-            write(["id": id, "result": callTool(name, arguments)])
-        default:
-            write(["id": id, "error": ["code": -32601, "message": "Method not found: \(method)"]])
-        }
+        let tools = McpStdio.parseTools(toolsJSON)
+        McpStdio.run(serverName: "poly-cua", tools: { tools }, callTool: callTool)
     }
 
     private static func callTool(_ name: String, _ arguments: [String: Any]) -> [String: Any] {
         do {
             switch name {
             case "cua_apps":
-                return text(compact(try call("apps", [:], timeout: 5)))
+                return McpStdio.textResult(compact(try call("apps", [:], timeout: 5)))
             case "cua_status":
                 // `driver`, the processes that last acted (the engine's, to name the chat acting), is not the agent's.
                 var state = try call("state", [:], timeout: 3) as? [String: Any] ?? [:]
                 state.removeValue(forKey: "driver")
-                return text(compact(state))
+                return McpStdio.textResult(compact(state))
             case "cua_snapshot":
                 var params = arguments
                 params["includeScreenshot"] = (arguments["includeScreenshot"] as? Bool) == true
@@ -147,31 +100,21 @@ enum CuaMcp {
                 } else {
                     timeout = 15
                 }
-                return text(compact(try call("act", arguments, timeout: timeout)))
+                return McpStdio.textResult(compact(try call("act", arguments, timeout: timeout)))
             default:
-                return ["isError": true, "content": [["type": "text", "text": "Unknown tool: \(name)"]]]
+                return McpStdio.textResult("Unknown tool: \(name)", isError: true)
             }
         } catch {
-            return ["isError": true, "content": [["type": "text", "text": error.localizedDescription]]]
+            return McpStdio.textResult(error.localizedDescription, isError: true)
         }
     }
-
-    private static func text(_ value: String) -> [String: Any] { ["content": [["type": "text", "text": value]]] }
 
     private static func compact(_ value: Any) -> String {
-        guard JSONSerialization.isValidJSONObject(value),
-            let data = try? JSONSerialization.data(withJSONObject: value, options: [.withoutEscapingSlashes])
+        let safe = McpStdio.sanitizeJSON(value)
+        guard JSONSerialization.isValidJSONObject(safe),
+            let data = try? JSONSerialization.data(withJSONObject: safe, options: [.withoutEscapingSlashes])
         else { return String(describing: value) }
         return String(decoding: data, as: UTF8.self)
-    }
-
-    private static func write(_ payload: [String: Any]) {
-        var message = payload
-        message["jsonrpc"] = "2.0"
-        guard let data = try? JSONSerialization.data(withJSONObject: message, options: [.withoutEscapingSlashes]) else {
-            return
-        }
-        output.withLock { FileHandle.standardOutput.write(data + Data([0x0A])) }
     }
 
     // MARK: The helper's socket
@@ -241,14 +184,15 @@ enum CuaMcp {
         }
 
         let request: [String: Any] = ["token": token, "id": 1, "method": method, "params": params]
-        guard JSONSerialization.isValidJSONObject(request) else {
+        let safe = McpStdio.sanitizeJSON(request)
+        guard JSONSerialization.isValidJSONObject(safe) else {
             throw Failure(message: "The request's arguments are not JSON.")
         }
-        var line = try JSONSerialization.data(withJSONObject: request)
+        var line = try JSONSerialization.data(withJSONObject: safe)
         line.append(0x0A)
-        let sent = line.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }
-        guard sent == line.count else {
-            throw Failure(message: "Poly CUA socket error: \(String(cString: strerror(errno)))")
+        let writeError = McpStdio.writeAll(fd, line)
+        guard writeError == 0 else {
+            throw Failure(message: "Poly CUA socket error: \(String(cString: strerror(writeError)))")
         }
 
         var received = Data()

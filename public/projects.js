@@ -110,6 +110,7 @@ export function tagDots(ids, max = 3) {
 export const tagDot = (tag, { title = true } = {}) => el('span', {
   class: 'tag-dot', dataset: { color: tag.color || 'grey' }, title: title ? tag.name : null, 'aria-label': tag.name,
 });
+export const tagPieMark = ids => marks.tagPie(matchingTags(ids));
 // Remote host lookup, display name, and disconnected check; connection state labels live in `final-sidebar/shared.js`.
 export const connectionOf = id => (id ? (poly.state.connections || []).find(connection => connection.id === id) || null : null);
 export const machineName = id => connectionOf(id)?.name || String(id || '');
