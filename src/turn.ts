@@ -464,6 +464,8 @@ export interface OpenSub {
   /** The turn that started it. */
   turn: string;
   agent: Agent;
+  /** Parent process agent owning live tracking when `agent` is a cross-harness child (absent when equal to `agent`). */
+  owner?: Agent;
   step: OpenStep;
   /** Runs on after its tool result: backgrounded Claude sub-agents and all Codex sub-agents. */
   background: boolean;
@@ -805,18 +807,29 @@ export class Turn {
   }
 
   // Starts tracking a sub-agent until it ends; an id already ended stays ended.
-  private subStarted(id: string, step: Omit<OpenStep, 'id' | 'output' | 'files'>, how: { background: boolean; tool: string | null }): void {
+  private subStarted(id: string, step: Omit<OpenStep, 'id' | 'output' | 'files'>, how: { background: boolean; tool: string | null; agent?: Agent }): void {
+    const agent = how.agent ?? this.o.agent;
     // Record start timestamp for computing duration when the sub-agent ends (`subRecord`).
-    if (!this.o.subs.has(id) && !this.o.ended.has(id)) this.o.subs.set(id, { turn: this.o.id, agent: this.o.agent, step: { id, since: Date.now(), ...step, output: '', files: [] }, listed: false, ...how });
+    if (!this.o.subs.has(id) && !this.o.ended.has(id)) {
+      this.o.subs.set(id, {
+        turn: this.o.id, agent, ...(agent !== this.o.agent ? { owner: this.o.agent } : {}),
+        step: { id, since: Date.now(), ...step, output: '', files: [] }, listed: false,
+        background: how.background, tool: how.tool,
+      });
+    }
     this.showSteps();
     this.moved();
   }
 
   // A sub-agent ended, as its CLI's own end event says, with its state and what it reported: the one writer of its end
   // (`src/worker-types.ts`, `tasks`). One never seen starting is written all the same; none is written twice (`endSub`).
-  private subEnded(id: string, state: string, output: string | null, seen?: Omit<OpenStep, 'id' | 'output' | 'files'>): void {
+  private subEnded(id: string, state: string, output: string | null, seen?: Omit<OpenStep, 'id' | 'output' | 'files'>, agent?: Agent): void {
+    const effective = agent ?? this.o.agent;
     if (!this.o.subs.has(id) && seen && !this.o.ended.has(id)) {
-      this.o.subs.set(id, { turn: this.o.id, agent: this.o.agent, step: { id, ...seen, output: '', files: [] }, background: true, tool: null, listed: false });
+      this.o.subs.set(id, {
+        turn: this.o.id, agent: effective, ...(effective !== this.o.agent ? { owner: this.o.agent } : {}),
+        step: { id, ...seen, output: '', files: [] }, background: true, tool: null, listed: false,
+      });
     }
     endSub(this.o, id, state, output, this.o.append);
     this.showSteps();
@@ -1461,6 +1474,7 @@ export class Turn {
       case 'subagent': {
         const id = typeof update.id === 'string' ? update.id : '';
         if (!id) break;
+        const subAgent = typeof update.agent === 'string' && update.agent.trim() ? update.agent.trim() as Agent : undefined;
         const task = typeof update.task === 'string' && update.task.trim() ? update.task.trim() : null;
         const type = typeof update.type === 'string' && update.type.trim() ? update.type.trim() : null;
         const model = typeof update.model === 'string' && update.model.trim() ? update.model.trim() : null;
@@ -1482,9 +1496,9 @@ export class Turn {
               ...(task && !before.task ? { task } : {}),
             };
           }
-          this.subEnded(id, state, typeof update.output === 'string' ? update.output : null, seen);
+          this.subEnded(id, state, typeof update.output === 'string' ? update.output : null, seen, subAgent);
         } else {
-          this.subStarted(id, seen, { background: true, tool: null });
+          this.subStarted(id, seen, { background: true, tool: null, agent: subAgent });
         }
         return;
       }

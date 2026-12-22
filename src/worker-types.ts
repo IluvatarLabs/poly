@@ -289,6 +289,7 @@ export interface TaskInfo extends SubagentProgress {
   id: string;
   pendingId?: string;
   kind: 'command' | 'agent' | 'task'; title: string; cwd: string | null; sub: string | null;
+  agent?: Agent;
   state: 'running' | 'waiting' | 'done' | 'failed' | 'stopped';
   stoppable: boolean; output: boolean;
 }

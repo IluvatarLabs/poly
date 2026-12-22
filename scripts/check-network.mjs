@@ -75,6 +75,14 @@ const ALLOWLIST = {
     patterns: ['fetch('],
     reason: 'Keyless HTTPS read of OpenRouter model catalog when OpenRouter is configured for Codex',
   },
+  'src/speech/catalog.ts': {
+    patterns: ['fetch('],
+    reason: 'Opt-in SHA-256-verified Hugging Face GGUF speech model and Silero VAD downloads',
+  },
+  'src/speech/cloud.ts': {
+    patterns: ['fetch('],
+    reason: 'Opt-in BYOK cloud speech-to-text and cloud dictation cleanup LLM requests',
+  },
   'src/services/settings-service.ts': {
     patterns: ['net-import'],
     reason: 'Opt-in SITREP HTTP/HTTPS reads when SITREP is enabled in Settings',

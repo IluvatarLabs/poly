@@ -120,7 +120,7 @@ const HTML_PREVIEW_HEADERS = { 'Content-Security-Policy': "default-src 'self' 'u
 for (const file of [
   'manifest.json', 'sw.js', 'pair.js', 'icon-180.png', 'icon-192.png', 'icon-512.png',
   'mobile.css', 'mobile-shell.js',
-  'final-settings/remote-access.js', 'final-settings/qr.js',
+  'final-settings/remote-access.js', 'final-settings/qr.js', 'final-settings/voice.js',
 ]) STATIC[`/${file}`] = [file, TYPES[path.extname(file)]];
 STATIC['/final-machines/cua-viewer.js'] = ['final-machines/cua-viewer.js', TYPES['.js']];
 STATIC['/final-machines/cua-viewer.css'] = ['final-machines/cua-viewer.css', TYPES['.css']];
@@ -1208,6 +1208,28 @@ function sanitizeConnectionForRemote(s: ConnectionStatus): Pick<ConnectionStatus
   };
 }
 
+function sanitizeSpeechStatusForRemote(status: Awaited<ReturnType<Engine['speech']['status']>>) {
+  const { hardwareBackends: _hardwareBackends, ...rest } = status;
+  return {
+    ...rest,
+    settings: {
+      ...status.settings,
+      customCommand: '',
+      cloudBaseUrl: '',
+      cleanup: {
+        ...status.settings.cleanup,
+        customCommand: '',
+        cloudBaseUrl: '',
+      },
+    },
+    models: status.models.map(({ path: _path, reusedFrom: _reusedFrom, customPath: _customPath, ...model }) => ({
+      ...model,
+      ...(model.custom ? { description: 'Linked local GGUF' } : {}),
+    })),
+    keys: {},
+  };
+}
+
 function sanitizeSettingsForRemote(raw: unknown): unknown {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
   const {
@@ -1373,6 +1395,10 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}, context?: R
     return requireLocalAdmin(context, REMOTE_ACCESS_ADMIN_MSG) ?? json(200, await poly.remoteAccessStatus());
   }
   if (where === '/api/push/vapid-key') return json(200, poly.pushVapidKey());
+  if (where === '/api/speech/status') {
+    const status = await poly.speech.status();
+    return json(200, context?.remoteClient ? sanitizeSpeechStatusForRemote(status) : status);
+  }
   if (where === '/api/unread') return json(200, { ids: poly.unreadIds() });
   // Merges local projects with live status and chats from connected remote machines (`listReply`).
   if (where === '/api/projects') return listReply(await projectList(poly), query.get('unless'));
@@ -1818,6 +1844,82 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
   }
   if (where === '/api/push/test') {
     return requireLocalAdmin(context, REMOTE_ACCESS_ADMIN_MSG) ?? json(200, await poly.pushTest());
+  }
+  if (where === '/api/speech/settings') {
+    return requireLocalAdmin(context) ?? json(200, poly.speech.updateSettings(body as Parameters<Engine['speech']['updateSettings']>[0]));
+  }
+  if (where === '/api/speech/keys') {
+    const blocked = requireLocalAdmin(context);
+    if (blocked) return blocked;
+    const provider = typeof body.provider === 'string' ? body.provider : '';
+    const key = typeof body.key === 'string' ? body.key : null;
+    return json(200, { keys: poly.speech.setKey(provider as Parameters<Engine['speech']['setKey']>[0], key) });
+  }
+  if (where === '/api/speech/models/download') {
+    const blocked = requireLocalAdmin(context);
+    if (blocked) return blocked;
+    const modelId = typeof body.modelId === 'string' ? body.modelId.trim() : '';
+    if (!modelId) throw invalid('Name the model to download.');
+    return json(200, await poly.speech.downloadModel(modelId));
+  }
+  if (where === '/api/speech/models/cancel') {
+    const blocked = requireLocalAdmin(context);
+    if (blocked) return blocked;
+    const modelId = typeof body.modelId === 'string' ? body.modelId.trim() : '';
+    if (!modelId) throw invalid('Name the model download to cancel.');
+    return json(200, poly.speech.cancelDownload(modelId));
+  }
+  if (where === '/api/speech/models/delete') {
+    const blocked = requireLocalAdmin(context);
+    if (blocked) return blocked;
+    const modelId = typeof body.modelId === 'string' ? body.modelId.trim() : '';
+    if (!modelId) throw invalid('Name the model to delete.');
+    return json(200, poly.speech.deleteModel(modelId));
+  }
+  if (where === '/api/speech/models/link') {
+    const blocked = requireLocalAdmin(context);
+    if (blocked) return blocked;
+    const targetPath = typeof body.path === 'string' ? body.path.trim() : '';
+    if (!targetPath) throw invalid('Choose a .gguf model file or folder.');
+    const modelId = typeof body.modelId === 'string' && body.modelId.trim() ? body.modelId.trim() : undefined;
+    return json(200, { linked: await poly.speech.linkExternalModel(targetPath, modelId) });
+  }
+  if (where === '/api/speech/transcribe') {
+    if (context?.remoteClient) {
+      if (body.wavPath !== undefined && body.wavPath !== null) {
+        return json(403, { error: 'Remote clients cannot specify host audio file paths.' });
+      }
+      return json(200, await poly.speech.transcribe({
+        ...(body as Parameters<Engine['speech']['transcribe']>[0]),
+        appleAvailable: false,
+      }));
+    }
+    return json(200, await poly.speech.transcribe(body as Parameters<Engine['speech']['transcribe']>[0]));
+  }
+  if (where === '/api/speech/cleanup') {
+    return json(200, await poly.speech.cleanupText(body as unknown as Parameters<Engine['speech']['cleanupText']>[0]));
+  }
+  if (where === '/api/speech/cleanup/cancel') {
+    const requestId = typeof body.requestId === 'string' && body.requestId.trim() ? body.requestId.trim() : undefined;
+    if (context?.remoteClient && !requestId) {
+      throw invalid('Name the cleanup request to cancel.');
+    }
+    return json(200, poly.speech.cancelCleanup(requestId));
+  }
+  if (where === '/api/speech/stream/start') {
+    return requireLocalAdmin(context) ?? json(200, await poly.speech.streamStart(body as Parameters<Engine['speech']['streamStart']>[0]));
+  }
+  if (where === '/api/speech/stream/chunk') {
+    return requireLocalAdmin(context) ?? json(200, await poly.speech.streamChunk(body as unknown as Parameters<Engine['speech']['streamChunk']>[0]));
+  }
+  if (where === '/api/speech/stream/finish') {
+    return requireLocalAdmin(context) ?? json(200, await poly.speech.streamFinish(body as unknown as Parameters<Engine['speech']['streamFinish']>[0]));
+  }
+  if (where === '/api/speech/stream/cancel') {
+    const blocked = requireLocalAdmin(context);
+    if (blocked) return blocked;
+    const sessionId = typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : undefined;
+    return json(200, await poly.speech.streamCancel(sessionId));
   }
   if (where === '/api/unread/read') {
     return json(200, { ids: poly.markUnreadRead(body.chatId as string) });

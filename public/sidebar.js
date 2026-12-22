@@ -102,7 +102,7 @@ const readRowTags = () => {
   if (raw === 'full') return 'full';
   return 'compact';
 };
-const readShowWorkingSides = () => poly.store.get('sidebar-working-sides', false) === true;
+const readShowWorkingSides = () => poly.store.get('sidebar-working-sides', true) !== false;
 const readShowEmptyTrees = () => poly.store.get('worktrees-empty', true) !== false;
 
 let sort = poly.store.get('chat-sort', 'updated');
@@ -120,7 +120,7 @@ let pinnedFolded = poly.store.get('pinned-folded', false) === true;
 let showPinnedInProjects = readShowPinnedInProjects();
 let showTagBar = readShowTagBar();
 let rowTags = readRowTags();
-// Optional nested rows for working/unread side chats under their parent chat (off by default).
+// Optional nested rows for working/unread side chats under their parent chat (on by default).
 let showWorkingSides = readShowWorkingSides();
 // Worktrees view lists every Git working tree by default unless "Empty worktrees" is off; primary always stays.
 let showEmptyTrees = readShowEmptyTrees();
@@ -198,7 +198,7 @@ function selectChat(chatId, range = false, row = null) {
   // Lazily load bulk selection actions on first multi-select before rendering the selection bar.
   if (!more) { loadMore().then(() => selectChat(chatId, range, row)).catch(shell.fail); return; }
   if (range && selectionAnchor) {
-    const rows = [...list.querySelectorAll('.chat-row')];
+    const rows = [...list.querySelectorAll('.chat-row[data-chat]')];
     const toRow = row && rows.includes(row) ? row : rows.find(item => item.dataset.chat === chatId);
     const sameParent = toRow ? rows.find(item => item.dataset.chat === selectionAnchor && item.parentElement === toRow.parentElement) : null;
     const fromRow = sameParent || rows.find(item => item.dataset.chat === selectionAnchor);
@@ -1107,8 +1107,32 @@ function openSide(side, { reveal = false } = {}) {
 }
 const sideMenu = (anchor, side) => import('./projects.js').then(module => module.sideChatMenu(anchor, side.id, side.sideParent)).catch(shell.fail);
 const sideRows = (chat, inPinned = false) => standingSides(chat, inPinned).filter(side => !filtering() || matches(side)).map(side => chatRow(side, { line: false }));
-// A chat's row and, under it, its working side chats where the option is on.
-const rowsOf = (chat, options = {}) => [listRow(chat, options), ...sideRows(chat, Boolean(options.inPinned))];
+function openLiveSubagent(chat, sub) {
+  Promise.resolve(poly.openChat(chat.id, { reveal: false }))
+    .then(() => poly.background?.open?.({ kind: 'agent', id: sub.id, agent: sub.agent, title: sub.title, state: sub.state }))
+    .catch(shell.fail);
+}
+// Live cross-harness sub-agents nested under their parent chat row so spawned agents from another CLI stay visible.
+const liveSubagentRows = chat => (chat.liveSubagents || []).map(sub => {
+  const title = sub.title || 'Sub-agent';
+  const waiting = sub.state === 'waiting';
+  const tip = `${title}\n${waiting ? 'Needs you' : 'Working'} · sub-agent of ${chat.title || 'New chat'}`;
+  const state = waiting
+    ? el('span', { class: 'chat-state', dataset: { tone: 'warn' }, title: 'Needs you' }, icon('approval'), el('span', null, 'Needs you'))
+    : el('span', { class: 'chat-state', dataset: { tone: 'work' }, title: 'Working' }, el('span', { class: 'spinner' }), el('span', { class: 'sr-only' }, 'Working'));
+  return el('div', {
+    class: 'side-row chat-row side-chat-row subagent-row',
+    role: 'treeitem', tabIndex: -1, 'aria-selected': 'false', title: tip, draggable: 'false',
+    dataset: { subagent: sub.id, parent: chat.id, nav: '' },
+    onclick: () => { if (selection.size) { selection.clear(); render(); } openLiveSubagent(chat, sub); },
+  }, chatMark({ agent: sub.agent }),
+  el('span', { class: 'chat-main' },
+    el('span', { class: 'chat-title' }, title),
+    el('span', { class: 'row-gap' }),
+    el('span', { class: 'row-end' }, state)));
+});
+// A chat's row and, under it, its working side chats and live cross-harness sub-agents.
+const rowsOf = (chat, options = {}) => [listRow(chat, options), ...sideRows(chat, Boolean(options.inPinned)), ...liveSubagentRows(chat)];
 // Worktree header row (Orca-style): branch icon, tree name, "Primary" badge for the main checkout, active highlight,
 // and `+` / `⋯` hover actions. Clicking opens the tree's newest chat or starts a new chat there if empty.
 const headOf = folder => `${folder.key}\u0000${folder.words}`;
@@ -1420,6 +1444,8 @@ function focusOrigin(node) {
   if (!row) return null;
   return {
     chat: row.dataset.chat || null,
+    subagent: row.dataset.subagent || null,
+    parent: row.dataset.parent || null,
     project: row.dataset.project || null,
     pinnedProjectHead: row.dataset.pinnedProjectHead || null,
     pinnedHead: 'pinnedHead' in row.dataset,
@@ -1581,7 +1607,7 @@ function topOf(node) {
 }
 // What a row is drawn for, the same in a group drawn again: its chat, project, tree, Pinned's heading or one of its
 // projects, machine, or Show more; Pinned's rows apart from the same chats' in their projects.
-const ROW_KEYS = ['chat', 'project', 'tree', 'pinnedProjectHead', 'pinnedHead', 'machine', 'more'];
+const ROW_KEYS = ['chat', 'subagent', 'project', 'tree', 'pinnedProjectHead', 'pinnedHead', 'machine', 'more'];
 // The rows in view, the one just above them and the one just below, in the page's order, which is the list's from the top.
 function inView(top) {
   const rows = [...list.querySelectorAll('[data-nav]')];
@@ -1724,7 +1750,7 @@ function takeRow(row) {
 // The row now drawn for one drawn before (a chat's, a project's, a tree's), or null.
 function rowLike(old) {
   const data = old?.dataset;
-  const key = data && (data.chat !== undefined ? ['chat', data.chat] : data.project !== undefined ? ['project', data.project] : data.tree !== undefined ? ['tree', data.tree] : null);
+  const key = data && (data.chat !== undefined ? ['chat', data.chat] : data.subagent !== undefined ? ['subagent', data.subagent] : data.project !== undefined ? ['project', data.project] : data.tree !== undefined ? ['tree', data.tree] : null);
   return key ? list.querySelector(`[data-nav][data-${key[0]}="${CSS.escape(key[1])}"]`) : null;
 }
 // WAI-ARIA roving tabindex: one tree row accepts Tab, arrow keys move between rows.
@@ -1734,6 +1760,11 @@ function roving(focused = null) {
       && Boolean(row.closest('.pinned-group')) === Boolean(focused.inPinned)
       && (!focused.projectId || row.closest('.project[data-id]')?.dataset.id === focused.projectId))
     || rows.find(row => row.dataset.chat === focused.chat)))
+    || (focused?.subagent && (rows.find(row => row.dataset.subagent === focused.subagent
+      && (!focused.parent || row.dataset.parent === focused.parent)
+      && Boolean(row.closest('.pinned-group')) === Boolean(focused.inPinned)
+      && (!focused.projectId || row.closest('.project[data-id]')?.dataset.id === focused.projectId))
+      || rows.find(row => row.dataset.subagent === focused.subagent)))
     || (focused?.pinnedProjectHead && rows.find(row => row.dataset.pinnedProjectHead === focused.pinnedProjectHead))
     || (focused?.pinnedHead && rows.find(row => 'pinnedHead' in row.dataset))
     || (focused?.project && rows.find(row => row.dataset.project === focused.project))
@@ -1832,7 +1863,8 @@ function onSummary(summary, previous) {
       || (previous.waitingSince || null) !== (summary.waitingSince || null)
       || Boolean(previous.archived) !== Boolean(summary.archived)
       || (previous.since || null) !== (summary.since || null)
-      || (previous.title || '') !== (summary.title || '');
+      || (previous.title || '') !== (summary.title || '')
+      || JSON.stringify(previous.liveSubagents || null) !== JSON.stringify(summary.liveSubagents || null);
     const tagsChanged = JSON.stringify(summary.tags || []) !== JSON.stringify(previous?.tags || []);
     if (sideStateChanged) {
       const parent = shell.chatSummary(summary.sideParent);
@@ -1879,6 +1911,8 @@ function onSummary(summary, previous) {
   if (filtering()) { render(); return; }
   // Pinning/unpinning moves a chat between the Pinned section and its project group.
   if (Boolean(summary.pinned) !== Boolean(previous?.pinned)) { render(); return; }
+  // Live cross-harness sub-agent rows sit as siblings under the parent row, so redraw when they appear, change, or end.
+  if (JSON.stringify(previous?.liveSubagents || null) !== JSON.stringify(summary.liveSubagents || null)) { render(); return; }
   const project = shell.projectById(summary.project);
   const keys = summary.pinned
     ? [PINNED, ...(showPinnedInProjects || (group !== 'list' && project && onlyPinned(project)) ? [group === 'list' ? LIST : summary.project] : [])]
@@ -3617,7 +3651,13 @@ export function mount() {
     if (machineFolded !== null && (event.key === 'ArrowRight' ? machineFolded : event.key === 'ArrowLeft' && !machineFolded)) toggleMachine(row.dataset.machine);
     else if (event.key === 'ArrowRight' && project && sortedChats(project).length && !isOpen(project)) setOpen(project.id, true);
     else if (event.key === 'ArrowLeft' && project && isOpen(project)) setOpen(project.id, false);
-    else if (event.key === 'ArrowLeft' && row.dataset.chat) {
+    else if (event.key === 'ArrowLeft' && row.dataset.subagent) {
+      const container = row.closest('.pinned-project-group, .pinned-group, .worktree-group, .project, .one-list') || list;
+      (container.querySelector(`.chat-row[data-chat="${CSS.escape(row.dataset.parent || '')}"]:not(.side-chat-row)`)
+        || row.closest('.project')?.querySelector('.project-row')
+        || row.closest('.pinned-project-group')?.querySelector('.pinned-project-label')
+        || row.closest('.pinned-group')?.querySelector('.pinned-heading'))?.focus();
+    } else if (event.key === 'ArrowLeft' && row.dataset.chat) {
       (row.closest('.project')?.querySelector('.project-row')
         || row.closest('.pinned-project-group')?.querySelector('.pinned-project-label')
         || row.closest('.pinned-group')?.querySelector('.pinned-heading'))?.focus();

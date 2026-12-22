@@ -5,6 +5,15 @@ Poly follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.17] - 2026-12-22
+
+- **Settings › Voice** replaces the old dictation toggles with a dedicated Voice page for microphones, Auto/Hold/Toggle shortcuts, speech engines, fallbacks, personal dictionary, and inline **Test dictation**.
+- Dictation now runs locally on Apple Silicon Metal GPU using on-device GGUF speech models (Parakeet Unified EN with live preview, Parakeet TDT v2/v3, Parakeet Ultra, Qwen3-ASR, Whisper Large v3 Turbo, and Whisper Tiny) with Silero VAD silence filtering, automatic reuse of existing Handy/Hugging Face models, and external `.gguf` linking.
+- Choose your primary and fallback speech engine across Local models, macOS Apple Speech (with noise reduction off by default and project vocabulary context), BYOK cloud APIs (OpenAI, Groq, Deepgram, Aqua Voice, Gemini, OpenRouter, or any OpenAI-compatible server), and custom shell commands.
+- Dictation now strips filler words (`um`, `uh`, stutters) and applies your personal dictionary and active project context automatically, with opt-in **AI cleanup** (free via your installed Claude Code or Codex CLI, a BYOK API, or a custom command) and instant **Skip**/`Esc` fallback.
+- Non-blocking Codex hook warnings no longer open blocking Review hooks popups; real hook errors show Retry and Dismiss cleanly.
+- Running cross-harness sub-agents now appear nested under their parent chat in the left sidebar by default.
+
 ## [0.3.16] - 2026-12-21
 
 - Fixed scheduled task restart recovery so interrupted runs pick up their saved chat state cleanly.

@@ -803,3 +803,11 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## transcribe-cpp & koffi
+
+Local speech transcription in `src/speech/worker.ts` uses `transcribe-cpp`
+(https://github.com/handy-computer/transcribe.cpp, MIT License, with GGML Metal/CPU libraries)
+and `koffi` (https://github.com/Koromix/koffi, MIT License) installed via npm. Optional on-device
+speech models and Silero VAD downloaded by the user at runtime keep their respective model licences
+(Apache-2.0, CC-BY-4.0, or MIT).

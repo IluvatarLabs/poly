@@ -7,7 +7,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { EndedSubagent, FileChange, StepKind, SubagentRecord } from './contract.ts';
+import type { Agent, EndedSubagent, FileChange, StepKind, SubagentRecord } from './contract.ts';
 import type { SessionRecord } from './session-records.ts';
 import type { EventItem, TaskInfo, WorkerCallbacks } from './worker-types.ts';
 
@@ -17,6 +17,161 @@ export const AGY_SAFE_ID = /^[A-Za-z0-9_-]+$/;
 
 const AGY_FILE_TOOLS = new Set(['write_file', 'edit_file', 'replace_file_content', 'multi_replace_file_content']);
 const AGY_TRANSCRIPT_REL = path.join('.system_generated', 'logs', 'transcript.jsonl');
+const BG_TASK_ID_RE = /Tool is running as a background task with task id:\s*(\S+)/;
+const BG_TASK_LOG_RE = /Task logs are available at:\s*(?:file:\/\/)?([^\s\n]+)/;
+const CLI_FLAG_WITH_ARG = new Set(['-m', '--model', '-c', '--config', '-C', '--cd', '-p', '--profile', '-s', '--sandbox', '-a', '--ask-for-approval', '--add-dir', '--output-schema', '-o', '--output-last-message', '--reviewer-cmd', '--reviewer-model']);
+
+function shellSegments(command: string): string[][] {
+  const segments: string[][] = [];
+  let words: string[] = [], cur = '', inWord = false, quote: "'" | '"' | null = null;
+  const heredocs: { delim: string; stripTabs: boolean }[] = [];
+  const pushWord = () => { if (inWord) { words.push(cur); cur = ''; inWord = false; } };
+  const pushSeg = () => { pushWord(); if (words.length) { segments.push(words); words = []; } };
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (quote) {
+      if (quote === "'" && ch === "'") quote = null;
+      else if (quote === '"' && ch === '\\' && i + 1 < command.length && '"\\$`'.includes(command[i + 1])) cur += command[++i];
+      else if (quote === '"' && ch === '"') quote = null;
+      else cur += ch;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < command.length) { cur += command[++i]; inWord = true; continue; }
+    if (ch === "'" || ch === '"') { quote = ch; inWord = true; continue; }
+    if (ch === '<' && command[i + 1] === '<' && command[i + 2] !== '<') {
+      const m = /^<<(-)?\s*(?:'([^']+)'|"([^"]+)"|\\?([A-Za-z_][A-Za-z0-9_]*))/.exec(command.slice(i));
+      if (m) { pushWord(); heredocs.push({ delim: m[2] || m[3] || m[4], stripTabs: Boolean(m[1]) }); i += m[0].length - 1; continue; }
+    }
+    if (ch === '\n') {
+      pushSeg();
+      while (heredocs.length && i < command.length) {
+        const { delim, stripTabs } = heredocs.shift()!;
+        let pos = i + 1;
+        while (pos < command.length) {
+          const nl = command.indexOf('\n', pos);
+          const line = command.slice(pos, nl < 0 ? command.length : nl).replace(/\r$/, '');
+          pos = nl < 0 ? command.length : nl + 1;
+          if ((stripTabs ? line.replace(/^\t+/, '') : line) === delim) break;
+        }
+        i = pos - 1;
+      }
+      continue;
+    }
+    if (ch === ';' || ch === '(' || ch === ')') { pushSeg(); continue; }
+    if (ch === '&' && (command[i - 1] === '>' || command[i - 1] === '<')) { cur += ch; inWord = true; continue; }
+    if (ch === '&' || ch === '|') { pushSeg(); if (command[i + 1] === ch) i++; continue; }
+    if (/\s/.test(ch)) { pushWord(); continue; }
+    cur += ch; inWord = true;
+  }
+  pushSeg();
+  return segments;
+}
+
+function readCliFlag(args: string[], names: string[]): string | null {
+  for (let i = 0; i < args.length; i++) {
+    for (const name of names) {
+      if (args[i] === name && i + 1 < args.length) return args[i + 1];
+      if (args[i].startsWith(`${name}=`)) return args[i].slice(name.length + 1) || null;
+    }
+  }
+  return null;
+}
+
+/** Detects shell-spawned cross-harness CLI sub-agents (`codex exec`, `claude -p`, `factory-review`, `opencode run`, `kilo run`). */
+export function detectCrossHarnessCli(command: string, parentAgent: Agent, summary?: string, depth = 0): { agent: Agent; model: string | null; label: string } | null {
+  if (!command || depth > 2) return null;
+  for (const raw of shellSegments(command)) {
+    let i = 0;
+    while (i < raw.length) {
+      const tok = raw[i], base = path.basename(tok);
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok) || /^(?:if|then|do|else|elif|!)$/.test(tok) || base === 'nohup' || base === 'command' || base === 'exec' || base === 'time') { i++; continue; }
+      if (base === 'env') {
+        i++;
+        while (i < raw.length && (raw[i].startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(raw[i]))) { if (/^-[uCS]$/.test(raw[i]) && i + 1 < raw.length) i++; i++; }
+        continue;
+      }
+      if (base === 'caffeinate') { i++; while (i < raw.length && /^-[dimsu]+$/.test(raw[i])) i++; continue; }
+      if (base === 'nice') { i++; if (raw[i] === '-n' && i + 1 < raw.length) i += 2; else if (/^-\d+$/.test(raw[i] || '')) i++; continue; }
+      if (base === 'stdbuf') { i++; while (i < raw.length && /^-[ioe]/.test(raw[i])) i += raw[i].length === 2 ? 2 : 1; continue; }
+      if (base === 'timeout' || base === 'gtimeout') {
+        i++;
+        while (i < raw.length && raw[i].startsWith('-')) { if (/^(?:-[sk]|--signal|--kill-after)$/.test(raw[i]) && i + 1 < raw.length) i++; i++; }
+        if (i < raw.length) i++;
+        continue;
+      }
+      break;
+    }
+    if (i >= raw.length) continue;
+    const bin = path.basename(raw[i]), args = raw.slice(i + 1);
+    if ((bin === 'bash' || bin === 'sh' || bin === 'zsh') && args.length >= 2) {
+      const cAt = args.findIndex(arg => /^-[a-zA-Z]*c$/.test(arg));
+      const inner = cAt >= 0 && args[cAt + 1] ? detectCrossHarnessCli(args[cAt + 1], parentAgent, summary, depth + 1) : null;
+      if (inner) return inner;
+      continue;
+    }
+    if (args.some(a => a === '--version' || a === '-v' || a === '--help' || a === '-h')) continue;
+    const firstPos = () => {
+      for (let j = 0; j < args.length; j++) {
+        if (args[j] === '--') return args[j + 1] ?? null;
+        if (args[j].startsWith('-')) { if (CLI_FLAG_WITH_ARG.has(args[j])) j++; continue; }
+        return args[j];
+      }
+      return null;
+    };
+    let agent: Agent | null = null, model: string | null = null, fallback = '';
+    if (bin === 'codex' && firstPos() === 'exec') {
+      agent = 'codex'; model = readCliFlag(args, ['-m', '--model']); fallback = 'Codex exec';
+    } else if (bin === 'factory-review') {
+      const rev = (readCliFlag(args, ['--reviewer-cmd']) || '').toLowerCase();
+      agent = /\bclaude\b/.test(rev) ? 'claude' : /\bagy\b/.test(rev) ? 'antigravity' : 'codex';
+      model = readCliFlag(args, ['--reviewer-model', '--model', '-m']);
+      fallback = agent === 'claude' ? 'Claude review' : agent === 'antigravity' ? 'Antigravity review' : 'Codex review';
+    } else if (bin === 'claude' && args.some(a => a === '-p' || a === '--print')) {
+      agent = 'claude'; model = readCliFlag(args, ['--model', '-m']); fallback = 'Claude run';
+    } else if ((bin === 'opencode' || bin === 'kilo') && firstPos() === 'run') {
+      agent = bin; model = readCliFlag(args, ['-m', '--model']); fallback = bin === 'opencode' ? 'OpenCode run' : 'Kilo run';
+    }
+    if (!agent || agent === parentAgent) continue;
+    const cleanSummary = typeof summary === 'string' && summary.trim() ? summary.trim() : '';
+    return { agent, model: model || null, label: cleanSummary || (model && model.length <= 32 ? `${fallback} · ${model}` : fallback) };
+  }
+  return null;
+}
+
+function commandOutputText(update: Record<string, unknown>, merged: Record<string, unknown>): { text: string; exitCode: number | null } {
+  const rawOut = update.rawOutput ?? merged.rawOutput;
+  let text = '', exitCode: number | null = null;
+  if (typeof rawOut === 'string') text = rawOut;
+  else if (rawOut && typeof rawOut === 'object' && !Array.isArray(rawOut)) {
+    const obj = rawOut as Record<string, unknown>;
+    text = ([obj.combinedOutput, obj.combined_output, obj.output].find(v => typeof v === 'string') as string | undefined)
+      || [obj.stdout, obj.stderr].filter((v): v is string => typeof v === 'string' && v.length > 0).join('\n');
+    if (typeof (obj.exitCode ?? obj.exit_code) === 'number') exitCode = Number(obj.exitCode ?? obj.exit_code);
+  }
+  if (!text) {
+    const content = (Array.isArray(update.content) ? update.content : Array.isArray(merged.content) ? merged.content : []) as Record<string, unknown>[];
+    text = content.flatMap(item => {
+      const inner = item?.type === 'content' && item.content && typeof item.content === 'object' ? item.content as { type?: unknown; text?: unknown } : item;
+      return inner?.type === 'text' && typeof inner.text === 'string' && inner.text ? [inner.text] : [];
+    }).join('\n');
+  }
+  if (exitCode === null && text) { const code = /Command exited with code (-?\d+)/.exec(text); if (code) exitCode = Number(code[1]); }
+  return { text, exitCode };
+}
+
+function readLogTailSync(filePath: string, maxBytes = 65_536): string | null {
+  try {
+    const stat = fsSync.statSync(filePath);
+    if (!stat.isFile() || stat.size === 0) return null;
+    const start = Math.max(0, stat.size - maxBytes), fd = fsSync.openSync(filePath, 'r');
+    try {
+      const buf = Buffer.allocUnsafe(stat.size - start);
+      fsSync.readSync(fd, buf, 0, buf.length, start);
+      const raw = buf.toString('utf8');
+      return (start > 0 ? `[… earlier log output omitted …]\n${raw}` : raw).trim() || null;
+    } finally { fsSync.closeSync(fd); }
+  } catch { return null; }
+}
 
 interface AgyTranscriptStep {
   step_index?: number;
@@ -174,14 +329,22 @@ export function listAgySubagents(sessionId: string): AgySubagentMeta[] {
   return out.sort((a, b) => (a.spawnStepIndex ?? Number.MAX_SAFE_INTEGER) - (b.spawnStepIndex ?? Number.MAX_SAFE_INTEGER));
 }
 
+const agyTranscriptCache = new Map<string, { mtimeMs: number; size: number; steps: AgyTranscriptStep[] }>();
+
 function readAgyTranscriptSync(id: string): AgyTranscriptStep[] {
   const dir = antigravityBrainDir(id);
   if (!dir) return [];
+  const file = path.join(dir, AGY_TRANSCRIPT_REL);
+  let stat: fsSync.Stats;
+  try { stat = fsSync.statSync(file); } catch { return []; }
+  const cached = agyTranscriptCache.get(id);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) return cached.steps;
   try {
-    return parseAgyJsonLines(fsSync.readFileSync(path.join(dir, '.system_generated', 'logs', 'transcript.jsonl'), 'utf8'));
-  } catch {
-    return [];
-  }
+    const steps = parseAgyJsonLines(fsSync.readFileSync(file, 'utf8'));
+    if (agyTranscriptCache.size > 64) agyTranscriptCache.clear();
+    agyTranscriptCache.set(id, { mtimeMs: stat.mtimeMs, size: stat.size, steps });
+    return steps;
+  } catch { return []; }
 }
 
 interface AgyChildInspection {
@@ -289,9 +452,9 @@ export function antigravitySubagentsFor(sessionId: string): EndedSubagent[] {
   });
 }
 
-function parentReportedSubagents(parentSessionId: string): Map<string, string> {
+function parentReportedSubagentsFromSteps(steps: AgyTranscriptStep[]): Map<string, string> {
   const reports = new Map<string, string>();
-  for (const step of readAgyTranscriptSync(parentSessionId)) {
+  for (const step of steps) {
     if (step.type !== 'SYSTEM_MESSAGE' || typeof step.content !== 'string') continue;
     const match = /\[Message\][^\n]*?sender=([A-Za-z0-9_-]+)[^\n]*?content=([\s\S]*?)\s*<\/SYSTEM_MESSAGE>/i.exec(step.content);
     if (match) reports.set(match[1], match[2].trim());
@@ -406,6 +569,12 @@ export interface TrackedAgySub {
   reportedEnd: boolean;
 }
 
+export interface TrackedCliSub {
+  id: string; agent: Agent; title: string; command: string; model: string | null;
+  startedAt: string; endedAt: string | null; state: TaskInfo['state'];
+  bgTaskId: string | null; logPath: string | null; output: string | null; reportedEnd: boolean;
+}
+
 type PromptResult = { stopReason?: string; usage?: Record<string, unknown> } | null;
 
 export interface AgyTrackerContext {
@@ -425,6 +594,7 @@ export function createAgySubagentTracker(ctx: AgyTrackerContext) {
   const initialSubIds = new Set<string>();
   const pendingSpawns: PendingAgySpawn[] = [];
   const subs = new Map<string, TrackedAgySub>();
+  const cliSubs = new Map<string, TrackedCliSub>();
   const stoppedSubs = new Set<string>();
   const loadedSubs = new Set<string>();
   const activeSubPrompts = new Map<string, Promise<PromptResult>>();
@@ -433,6 +603,24 @@ export function createAgySubagentTracker(ctx: AgyTrackerContext) {
 
   const stopPoll = () => {
     if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+  };
+
+  const emitCliSub = (session: string, sub: TrackedCliSub, final: boolean) => ctx.event({
+    type: 'acp', session_id: session, sub: sub.id,
+    item: {
+      sessionUpdate: 'subagent', id: sub.id, agent: sub.agent, state: final ? sub.state : 'running',
+      name: sub.title, type: null, task: sub.command, model: sub.model,
+      ...(final ? { output: sub.output } : { startedAt: sub.startedAt }),
+    } as unknown as EventItem,
+  });
+
+  const finishCliSub = (session: string, cli: TrackedCliSub, state: TaskInfo['state'], output?: string | null, endedAt?: string) => {
+    cli.state = state;
+    if (output !== undefined) cli.output = output;
+    else cli.output ??= cli.logPath ? readLogTailSync(cli.logPath) : null;
+    cli.endedAt = endedAt || new Date().toISOString();
+    cli.reportedEnd = true;
+    emitCliSub(session, cli, true);
   };
 
   const sync = (finalizingTurn = false) => {
@@ -461,7 +649,27 @@ export function createAgySubagentTracker(ctx: AgyTrackerContext) {
         reportedStart: false, reportedEnd: false,
       });
     }
-    const parentReports = subs.size ? parentReportedSubagents(session) : new Map<string, string>();
+    const hasBgCli = [...cliSubs.values()].some(cli => !cli.reportedEnd && Boolean(cli.bgTaskId));
+    const parentSteps = (subs.size || hasBgCli) ? readAgyTranscriptSync(session) : [];
+    const parentReports = subs.size ? parentReportedSubagentsFromSteps(parentSteps) : new Map<string, string>();
+    for (const cli of cliSubs.values()) {
+      if (cli.reportedEnd || !cli.bgTaskId) continue;
+      const doneMarker = `Task id "${cli.bgTaskId}" finished with result:`, idMarker = `Task id "${cli.bgTaskId}"`;
+      for (const step of parentSteps) {
+        if (step.type !== 'SYSTEM_MESSAGE' || typeof step.content !== 'string') continue;
+        const doneAt = step.content.indexOf(doneMarker);
+        const killed = doneAt < 0 && step.content.includes(idMarker) && /\b(?:killed|terminated|cancelled|canceled|stopped)\b/i.test(step.content);
+        if (doneAt < 0 && !killed) continue;
+        const rawBody = (doneAt >= 0 ? step.content.slice(doneAt + doneMarker.length) : step.content).replace(/<\/SYSTEM_MESSAGE>[\s\S]*$/i, '').trim();
+        const body = cleanAgyOutput(rawBody) ?? rawBody;
+        const exitMatch = /Command exited with code (-?\d+)/.exec(body);
+        const exitCode = exitMatch ? Number(exitMatch[1]) : null;
+        const logTail = cli.logPath ? readLogTailSync(cli.logPath) : null;
+        const output = (body && !/^Command exited with code -?\d+\.?$/.test(body) ? body : null) ?? logTail ?? (body || null);
+        finishCliSub(session, cli, killed ? 'stopped' : exitCode !== null && exitCode !== 0 ? 'failed' : 'done', output, typeof step.created_at === 'string' ? step.created_at : undefined);
+        break;
+      }
+    }
     for (const sub of subs.values()) {
       const meta = metaById.get(sub.id);
       const child = inspectAgyChild(sub.id);
@@ -511,21 +719,34 @@ export function createAgySubagentTracker(ctx: AgyTrackerContext) {
         });
       }
     }
-    const activeList: TaskInfo[] = [...subs.values()]
-      .filter(sub => !sub.reportedEnd)
-      .map(sub => ({
-        id: sub.id, kind: 'agent', title: sub.role || sub.typeName || sub.id.slice(0, 8),
-        cwd: sub.workspace ?? ctx.workspace, sub: null, state: ctx.subWaiting(sub.id) ? 'waiting' : 'running',
-        stoppable: true, output: false,
-        type: sub.typeName, task: sub.task, startedAt: sub.startedAt,
-        tools: sub.tools, tokens: sub.tokens, latest: sub.latest, canMessage: true,
-      }));
+    const activeList: TaskInfo[] = [
+      ...[...subs.values()]
+        .filter(sub => !sub.reportedEnd)
+        .map((sub): TaskInfo => ({
+          id: sub.id, kind: 'agent', title: sub.role || sub.typeName || sub.id.slice(0, 8),
+          cwd: sub.workspace ?? ctx.workspace, sub: null, state: ctx.subWaiting(sub.id) ? 'waiting' : 'running',
+          stoppable: true, output: false,
+          type: sub.typeName, task: sub.task, startedAt: sub.startedAt,
+          tools: sub.tools, tokens: sub.tokens, latest: sub.latest, canMessage: true,
+        })),
+      ...[...cliSubs.values()]
+        .filter(cli => !cli.reportedEnd)
+        .map((cli): TaskInfo => ({
+          id: cli.id, kind: 'agent', agent: cli.agent, title: cli.title,
+          cwd: ctx.workspace, sub: null, state: 'running',
+          stoppable: false, output: false,
+          type: null, task: cli.command, startedAt: cli.startedAt, canMessage: false,
+        })),
+    ];
     const nextJson = JSON.stringify(activeList);
     if (nextJson !== lastTasksJson) {
       lastTasksJson = nextJson;
       ctx.tasks(activeList);
     }
-    if (activeList.length > 0 || pendingSpawns.length > 0) {
+    const needsPoll = [...subs.values()].some(sub => !sub.reportedEnd)
+      || pendingSpawns.length > 0
+      || [...cliSubs.values()].some(cli => !cli.reportedEnd && Boolean(cli.bgTaskId));
+    if (needsPoll) {
       if (!pollTimer) {
         pollTimer = setTimeout(() => { pollTimer = null; sync(false); }, 400);
         pollTimer.unref?.();
@@ -533,6 +754,89 @@ export function createAgySubagentTracker(ctx: AgyTrackerContext) {
     } else {
       stopPoll();
     }
+  };
+
+  const recordCommandCall = (toolCallId: string, update: Record<string, unknown>, merged: Record<string, unknown>) => {
+    const session = ctx.getSessionId();
+    if (!ctx.enabled || !session) return;
+    const key = `cli:${toolCallId}`;
+    let sub = cliSubs.get(key);
+    if (!sub) {
+      const input = (merged.rawInput ?? merged.args) as Record<string, unknown> | undefined;
+      const command = input && (
+        typeof input.CommandLine === 'string' ? input.CommandLine
+          : typeof input.command === 'string' ? input.command
+          : Array.isArray(input.command) ? input.command.join(' ')
+          : typeof input.command_line === 'string' ? input.command_line
+          : typeof input.commandLine === 'string' ? input.commandLine
+          : ''
+      ) || '';
+      if (!command.trim()) return;
+      const summary = typeof input?.toolSummary === 'string' && input.toolSummary.trim()
+        ? input.toolSummary.trim()
+        : typeof merged.title === 'string' && merged.title.trim() && merged.title.trim() !== 'run_command' && merged.title.trim() !== command.trim()
+          ? merged.title.trim()
+          : undefined;
+      const detected = detectCrossHarnessCli(command, 'antigravity', summary);
+      if (!detected) return;
+      sub = {
+        id: key, agent: detected.agent, title: detected.label, command: command.trim(), model: detected.model,
+        startedAt: new Date().toISOString(), endedAt: null, state: 'running',
+        bgTaskId: null, logPath: null, output: null, reportedEnd: false,
+      };
+      cliSubs.set(key, sub);
+      emitCliSub(session, sub, false);
+    }
+    const isCanceled = update.status === 'cancelled' || update.status === 'canceled';
+    if ((update.status === 'completed' || update.status === 'failed' || isCanceled) && !sub.reportedEnd) {
+      const { text, exitCode } = commandOutputText(update, merged);
+      const bgMatch = !isCanceled ? BG_TASK_ID_RE.exec(text) : null;
+      if (bgMatch) {
+        sub.bgTaskId = bgMatch[1].replace(/[.,;:'"]+$/, '');
+        const logMatch = BG_TASK_LOG_RE.exec(text);
+        if (logMatch) sub.logPath = uriToPath(logMatch[1]) ?? logMatch[1].replace(/[.,;:'"]+$/, '');
+      } else {
+        finishCliSub(session, sub, isCanceled ? 'stopped' : update.status === 'failed' || (exitCode !== null && exitCode !== 0) ? 'failed' : 'done', cleanAgyOutput(text) ?? (text.trim() || null));
+      }
+    }
+    sync(false);
+  };
+
+  const recordManageTask = (update: Record<string, unknown>, merged: Record<string, unknown>) => {
+    const session = ctx.getSessionId();
+    if (!ctx.enabled || !session || update.status !== 'completed') return;
+    const input = (merged.rawInput ?? merged.args) as Record<string, unknown> | undefined;
+    const action = String(input?.Action ?? input?.action ?? '').toLowerCase();
+    const taskId = typeof input?.TaskId === 'string' ? input.TaskId.trim() : typeof input?.taskId === 'string' ? input.taskId.trim() : '';
+    if (action !== 'kill' || !taskId) return;
+    let changed = false;
+    for (const cli of cliSubs.values()) {
+      if (cli.reportedEnd || cli.bgTaskId !== taskId) continue;
+      finishCliSub(session, cli, 'stopped');
+      changed = true;
+    }
+    if (changed) sync(false);
+  };
+
+  const settleForeground = (interrupted: boolean) => {
+    const session = ctx.getSessionId();
+    if (!ctx.enabled || !session) return;
+    let changed = false;
+    for (const cli of cliSubs.values()) {
+      if (cli.reportedEnd || cli.bgTaskId) continue;
+      finishCliSub(session, cli, interrupted ? 'stopped' : 'done');
+      changed = true;
+    }
+    if (changed) sync(false);
+  };
+
+  const readCliSubagent = async (id: string): Promise<SubagentRecord[]> => {
+    const sub = cliSubs.get(id);
+    if (!sub) return [];
+    const records: SubagentRecord[] = [{ type: 'message', role: 'user', text: sub.command, at: sub.startedAt }];
+    const output = sub.output ?? (sub.logPath ? readLogTailSync(sub.logPath) : null);
+    if (output) records.push({ type: 'message', role: 'assistant', text: output, at: sub.endedAt ?? new Date().toISOString() });
+    return records;
   };
 
   const recordInvokeCall = (toolCallId: string, update: Record<string, unknown>, merged: Record<string, unknown>) => {
@@ -674,15 +978,5 @@ export function createAgySubagentTracker(ctx: AgyTrackerContext) {
     return { sessionId: id };
   };
 
-  return {
-    subs,
-    loadedSubs,
-    stopPoll,
-    sync,
-    recordInvokeCall,
-    markExisting,
-    stopTask,
-    stopAll,
-    messageSubagent,
-  };
+  return { subs, loadedSubs, stopPoll, sync, recordInvokeCall, recordCommandCall, recordManageTask, settleForeground, readCliSubagent, markExisting, stopTask, stopAll, messageSubagent };
 }

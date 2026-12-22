@@ -170,8 +170,10 @@ export interface RecordRange {
   briefs?: string; prompts?: string; history?: boolean; changes?: 'last';
 }
 export interface RecordPage { records: LogRecord[]; more: boolean; firstSeq?: number; importedTurn?: string; worked?: boolean }
+/** Active cross-harness sub-agent shown nested under its parent chat row in the sidebar. */
+export interface LiveSubagentSummary { id: string; agent: Agent; title: string; state: 'running' | 'waiting' }
 /** A side chat names its parent (and parent title for History); the UI keeps it separate from its project's chats, and the sidebar draws it only when pinned or nested under its parent chat. */
-export interface ChatSummary { sideParent?: string; sideParentTitle?: string | null }
+export interface ChatSummary { sideParent?: string; sideParentTitle?: string | null; liveSubagents?: LiveSubagentSummary[] }
 /** What a sub-agent or a piece of background work is doing, as its CLI reports it; each field is absent or null where the CLI gives none. */
 export interface SubagentProgress {
   /** When it started and ended, UTC ISO 8601: the row's elapsed time. */
@@ -1607,7 +1609,9 @@ export type EngineEvent =
   /** Cross-device unread chat IDs changed. */
   | { type: 'unread'; ids: string[] }
   /** Remote Access status, pairing, devices, or push subscriptions changed. */
-  | { type: 'remote-access' };
+  | { type: 'remote-access' }
+  /** Speech download progress, model state, or settings changed. */
+  | import('./speech/types.ts').SpeechEvent;
 
 /**
  * Plan usage as a live session reported it. `used` is the share of the window used, as a percentage from 0 to 100,
@@ -2391,6 +2395,8 @@ export interface Engine {
   terminals: Terminals;
   /** The engine's remote machines. */
   remotes: Remotes;
+  /** Speech-to-text, local GGUF models, cloud STT, and opt-in AI dictation cleanup. */
+  readonly speech: import('./speech/types.ts').SpeechEngine;
   /** Adds a connection, persisted in `settings.json` with an engine-generated id (or reusing `id` on undo), then connects. Refused: "Hostname is required", "That is not a host.", "{host} is already a connection." */
   addConnection(input: { host: string; name?: string; id?: string; on?: boolean } & Pick<Connection, 'port' | 'identityFile'>): ConnectionStatus;
   /** Renames (empty restores the host), edits, or toggles a connection; turning off while a chat runs there is refused with `running` unless `stop` is set. */

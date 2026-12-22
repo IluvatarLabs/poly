@@ -332,7 +332,7 @@ export function createPolyHttpServer(options: PolyHttpServerOptions): PolyHttpSe
 
   const broadcastEvent = (event: EngineEvent) => {
     if (options.mode === 'remote') {
-      if (event.type === 'cua') return;
+      if (event.type === 'cua' || event.type === 'speech') return;
       if (
         (event.type === 'terminal' || event.type === 'terminals' || event.type === 'terminal-reset' || event.type === 'terminal-wait')
         && !event.chat

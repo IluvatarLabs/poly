@@ -7,17 +7,18 @@ export function cardBuilders(view, { planActions, dismissOffer, markResolved = (
   function hooksCard(request, expanded = false) {
     const card = make('article', 'card');
     const details = make('details');
-    const { pending, warnings, error } = request;
+    const { pending, warnings = [], errors = [], error } = request;
     const count = pending.length;
     const summary = count ? `Review hooks · ${count} ${count === 1 ? 'needs' : 'need'} approval` : 'Review hooks';
     details.append(make('summary', '', summary));
-    details.open = expanded || Boolean(error || warnings.length);
+    details.open = expanded || Boolean(error || errors.length);
     card.append(details);
     const status = make('p', 'card-description');
     status.setAttribute('role', 'status');
     details.append(status);
     if (error) details.append(make('p', 'setting-error', error));
-    for (const warning of warnings) details.append(make('p', 'setting-error', warning));
+    for (const item of errors) details.append(make('p', 'setting-error', item));
+    for (const warning of warnings) details.append(make('p', 'card-description', warning));
     const checked = [];
     for (const entry of request.entries) {
       for (const hook of entry.hooks) {
@@ -47,7 +48,8 @@ export function cardBuilders(view, { planActions, dismissOffer, markResolved = (
       button('btn', 'Allow selected', () => read(checked.filter(row => row.input.checked).map(row => row.hook))),
       button('btn', 'Allow all', () => read(pending)),
     );
-    if (error || warnings.length) actions.append(button('btn', 'Retry', () => read()));
+    if (error || errors.length) actions.append(button('btn', 'Retry', () => read()));
+    if (!count && (error || errors.length)) actions.append(button('btn', 'Dismiss', () => request.dismiss?.()));
     details.append(actions);
     return { node: card };
   }

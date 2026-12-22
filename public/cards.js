@@ -144,11 +144,15 @@ export function createCards(view) {
     owner.saving = owner.reading = false;
     const entries = result?.data || [];
     const pending = entries.flatMap(entry => entry.hooks).filter(needsApproval);
-    const warnings = entries.flatMap(entry => [...(entry.warnings || []), ...(entry.errors || []).map(item => `${item.path}: ${item.message}`)]);
-    if (result?.write?.status === 'okOverridden') warnings.push(`Another config layer overrides these hook settings: ${JSON.stringify(result.write.overriddenMetadata)}`);
-    const request = { id: `hooks-${owner.id}`, kind: 'hooks', chatId: owner.id, entries, pending, warnings, error,
-      read: picked => { if (owner.card === request) return readHooks(owner, picked); } };
-    owner.card = pending.length || warnings.length || error ? request : null;
+    const warnings = entries.flatMap(entry => entry.warnings || []);
+    const errors = entries.flatMap(entry => (entry.errors || []).map(item => `${item.path}: ${item.message}`));
+    if (result?.write?.status === 'okOverridden') errors.push(`Another config layer overrides these hook settings: ${JSON.stringify(result.write.overriddenMetadata)}`);
+    const request = {
+      id: `hooks-${owner.id}`, kind: 'hooks', chatId: owner.id, entries, pending, warnings, errors, error,
+      read: picked => { if (owner.card === request) return readHooks(owner, picked); },
+      dismiss: () => { if (owner.card === request) { owner.card = null; if (latest?.id === owner.id && poly.state.chatId === owner.id) update(latest); } },
+    };
+    owner.card = pending.length || errors.length || error ? request : null;
     if (latest?.id === owner.id && poly.state.chatId === owner.id) update(latest);
   }
   // Plan summary actions (open in side panel, download) shown at the head of a plan in the conversation (`conversation.js`

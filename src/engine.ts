@@ -86,6 +86,7 @@ import { SettingsService } from './services/settings-service.ts';
 import { SubagentService } from './services/subagent-service.ts';
 import { UnreadService, type SummarySnapshot } from './services/unread-service.ts';
 import { WorktreeService } from './services/worktree-service.ts';
+import { SpeechService } from './speech/service.ts';
 
 export { splitTurnPatch };
 
@@ -146,6 +147,7 @@ interface ChatDerivedCache {
 class PolyEngine implements Engine {
   readonly terminals: Terminals;
   readonly remotes: Remotes;
+  readonly speech: SpeechService;
   private readonly root: string;
   private readonly chatsDir: string;
   private readonly trashDir: string;
@@ -221,6 +223,11 @@ class PolyEngine implements Engine {
     this.settingsFile = path.join(root, 'settings.json');
 
     this.settingsService = new SettingsService(root, this.settingsFile);
+    this.speech = new SpeechService({
+      dataDir: root,
+      emit: event => this.emit(event),
+      programs: () => this.current.programs,
+    });
     this.cuaStream = new CuaStreamService(event => this.emit(event), pids => this.chatOfProcesses(pids));
     this.projectService = new ProjectService({
       root,
@@ -1644,16 +1651,21 @@ class PolyEngine implements Engine {
   deleteSchedule(id: string) { this.scheduleService.remove(id); }
   runSchedule(id: string) { return this.scheduleService.run(id); }
   /** A Codex approval is user-wide, but reloadUserConfig reaches only the writing app-server's threads. */
-  private async reloadHooks(keys: string[], warnings: string[], writer?: string): Promise<void> {
+  private async reloadHooks(keys: string[], writer?: string): Promise<{ chat: string; message: string }[]> {
     const others = [...this.procs].filter(proc => proc.agent === 'codex' && proc.chat !== writer && !proc.closing && !proc.exiting && proc.child.connected);
+    const failures: { chat: string; message: string }[] = [];
     await Promise.all(others.map(async proc => {
       try {
         await this.control(proc.chat, 'reload-hooks', { ids: keys }, 'codex');
       } catch (error) {
         const chat = this.entries.get(proc.chat);
-        if (chat && !proc.closing && !proc.exiting) warnings.push(`Approval saved, but Codex could not reload it in “${this.title(chat)}”. ${(error as Error).message}`);
+        if (chat && !proc.closing && !proc.exiting) {
+          const name = this.title(chat);
+          failures.push({ chat: name, message: `Approval saved, but Codex could not reload it in “${name}”. ${(error as Error).message}` });
+        }
       }
     }));
+    return failures;
   }
   async reviewHooks(chatId: string, selected?: HookTrust[]): Promise<HookInventory> {
     const entry = this.entry(chatId);
@@ -1661,7 +1673,12 @@ class PolyEngine implements Engine {
       const live = [...this.procs].some(proc => proc.chat === chatId && proc.agent === 'codex' && !proc.exiting && !proc.closing && proc.child.connected);
       const inventory = live ? await this.control(chatId, 'review-hooks', { ...(selected === undefined ? {} : { value: JSON.stringify(selected) }) }, 'codex') as HookInventory
         : await codexHookInventory(this.cwd(entry), selected);
-      if (selected) await this.reloadHooks(selected.map(item => item.key), inventory.data[0].warnings, live ? chatId : undefined);
+      if (selected) {
+        const failures = await this.reloadHooks(selected.map(item => item.key), live ? chatId : undefined);
+        if (failures.length && inventory.data[0]) {
+          inventory.data[0].errors.push(...failures.map(item => ({ path: item.chat, message: item.message })));
+        }
+      }
       return inventory;
     };
     return selected === undefined ? action() : this.writeIn(chatId, action);
@@ -1861,7 +1878,7 @@ class PolyEngine implements Engine {
       .flatMap(proc => proc.tasks.filter(running).map(task => {
         // A Claude sub-agent in the background outlives the turn that started it (`claude.ts`): the turn keeps its row.
         const turn = proc.agent === 'claude' && task.kind === 'agent' ? entry.subs.get(task.id)?.turn : undefined;
-        return { ...task, agent: proc.agent, ...(turn && turn !== entry.run?.id ? { turn } : {}) };
+        return { ...task, agent: task.agent ?? proc.agent, ...(turn && turn !== entry.run?.id ? { turn } : {}) };
       }));
     const liveIds = new Set(live.map(task => task.id));
     live.push(...this.subagentService.offlineTasks(entry.id, liveIds));
@@ -1947,6 +1964,16 @@ class PolyEngine implements Engine {
         .sort((a, b) => Date.parse(a) - Date.parse(b) || a.localeCompare(b))[0]
       : undefined;
     const work = this.tasks(entry).filter(running);
+    const mainAgent = entry.run?.agent ?? entry.agent;
+    const crossSubs = work
+      .filter(task => task.kind === 'agent' && task.agent && task.agent !== mainAgent)
+      .slice(0, 8)
+      .map(task => ({
+        id: task.id,
+        agent: task.agent,
+        title: task.title || 'Sub-agent',
+        state: task.state === 'waiting' ? 'waiting' as const : 'running' as const,
+      }));
     // A turn held by its setup script waits for the user, as an approval does, once the script did not end with 0.
     const setup = entry.setup?.held?.failed === true;
     const shells = this.shellsOf(entry.id);
@@ -1960,6 +1987,7 @@ class PolyEngine implements Engine {
       // The chat's log path, absolute, on this machine, which an `@` mention of the chat inserts.
       log: entry.file,
       background: work.length, subagents: work.filter(task => task.kind === 'agent').length,
+      ...(crossSubs.length ? { liveSubagents: crossSubs } : {}),
       createdAt: entry.createdAt, updatedAt: entry.updatedAt, status: entry.run ? 'running' : 'idle', agent: entry.agent,
       waiting: requests.length + (setup ? 1 : 0) + (offer ? 1 : 0),
       waitingFor,
@@ -2817,7 +2845,7 @@ class PolyEngine implements Engine {
           type: text(input.type) ?? text(input.path), task: text(input.task),
           tokens: count(record.tokens) ?? count(input.tokens),
           tools: count(record.tools) ?? count(input.tools),
-          latest: null, canMessage: record.agent === 'antigravity',
+          latest: null, canMessage: record.agent === 'antigravity' && !record.id.startsWith('cli:'),
         });
       } else if (record.kind === 'search' && record.agent === 'codex') {
         query(record.input);
@@ -2857,7 +2885,7 @@ class PolyEngine implements Engine {
           state: codexState ?? item.state,
           tokens: liveCodex?.tokens ?? item.tokens,
           tools: liveCodex?.tools ?? item.tools,
-          canMessage: Boolean(liveCodex),
+          canMessage: !id.startsWith('cli:') && Boolean(liveCodex),
         });
       } else {
         ended.set(id, { ...item });
@@ -5240,7 +5268,7 @@ class PolyEngine implements Engine {
   private subsLeft(entry: ChatEntry, proc: Proc): void {
     const listed = new Set(proc.tasks.map(task => task.id));
     for (const [id, sub] of [...entry.subs]) {
-      if (sub.agent !== proc.agent) continue;
+      if ((sub.owner ?? sub.agent) !== proc.agent) continue;
       if (listed.has(id)) sub.listed = true;
       else if (sub.listed) endSub(entry, id, 'done', null, body => this.append(entry, body));
     }
@@ -5552,7 +5580,8 @@ class PolyEngine implements Engine {
     const seq = helper && input?.kind === 'cua' ? this.cuaStream.reading() : 0;
     const result = await this.settingsService.integrations(input, projectId, options);
     if (input.kind === 'customize' && input.action === 'trust' && input.item?.key) {
-      await this.reloadHooks([input.item.key], (result as { warnings: string[] }).warnings);
+      const failures = await this.reloadHooks([input.item.key]);
+      (result as { warnings: string[] }).warnings.push(...failures.map(item => item.message));
     }
     if (helper && input?.kind === 'cua') {
       const act = input.action === 'toggle-preset' && (input.preset ?? input.name) === 'poly-cua'
@@ -5662,7 +5691,7 @@ class PolyEngine implements Engine {
       const live = this.holds(entry);
       if (live && ![...this.procs].some(other => other !== proc && other.chat === proc.chat && other.agent === proc.agent && !other.exiting)) {
         try {
-          for (const [id, sub] of [...entry.subs]) if (sub.agent === proc.agent) endSub(entry, id, 'stopped', null, body => this.append(entry, body));
+          for (const [id, sub] of [...entry.subs]) if ((sub.owner ?? sub.agent) === proc.agent) endSub(entry, id, 'stopped', null, body => this.append(entry, body));
           closeSubSteps(entry.subSteps, proc.agent, body => this.append(entry, body));
         } catch (error) {
           console.error(`Poly could not record the end of a sub-agent of chat ${entry.id}:`, (error as Error).message);
@@ -6009,6 +6038,7 @@ class PolyEngine implements Engine {
     const remoteAccessClose = this.remoteAccess
       ? this.remoteAccess.close().catch(error => console.error('Poly could not stop Remote Access:', (error as Error).message))
       : Promise.resolve();
+    const speechClose = this.speech.close().catch(error => console.error('Poly could not stop speech engine:', (error as Error).message));
     for (const entry of this.entries.values()) {
       const run = entry.run;
       if (!run) continue;
@@ -6029,6 +6059,7 @@ class PolyEngine implements Engine {
       endGit(),
       machines,
       remoteAccessClose,
+      speechClose,
     ]);
     flushAllLogs();
     this.unlock();
