@@ -117,7 +117,7 @@ poly.commands.register('mac.deeplink', { run: async value => {
   if (url.hostname === 'threads' && url.pathname !== '/new') {
     const id = decodeURIComponent(url.pathname.slice(1));
     if (!id || id.includes('/')) throw new Error('This link needs a chat ID.');
-    await poly.openChat(id, { reveal: true });
+    await poly.openThread(id, { reveal: true, focus: true });
     return;
   }
   if (!['threads', 'new'].includes(url.hostname)) throw new Error('Unsupported Poly link.');

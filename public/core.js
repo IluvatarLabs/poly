@@ -2216,11 +2216,21 @@ async function openDeepLinkChat(chatId, { reveal = true, focus = false, requestI
     summary = chatSummary(chatId);
     side = summary ? null : findSideChat(chatId);
   }
-  // A notification names a conversation, even when its saved workspace left a file or terminal in front.
+  // A notification or thread link names a conversation, even when its saved workspace left a file or terminal in front.
   const owner = side?.sideParent || chatId;
   await openChat(owner, { reveal, focus: side || requestId ? false : focus });
-  if (state.chatId !== owner) return;
+  if (state.chatId !== owner || (!summary && !side && !state.chat)) return;
   shell.closeOverlays();
+  if (!side && !state.chat?.archived && state.chat?.sideParent && !String(state.chat.sideParent).startsWith('session:')) {
+    const parent = state.chat.sideParent;
+    const loaded = state.chat;
+    await openChat(parent, { reveal, focus: false });
+    if (state.chatId === parent) {
+      poly.background.open({ kind: 'side', id: loaded.id, agent: loaded.agent || null, title: loaded.title || null });
+    }
+    if (requestId) focusRequestCard(requestId);
+    return;
+  }
   if (side?.sideParent) {
     poly.background.open({ kind: 'side', id: side.id, agent: side.agent || null, title: side.title || null });
   } else {
@@ -2228,6 +2238,7 @@ async function openDeepLinkChat(chatId, { reveal = true, focus = false, requestI
   }
   if (requestId) focusRequestCard(requestId);
 }
+const openThread = (chatId, options = {}) => openDeepLinkChat(chatId, { reveal: true, focus: true, ...options });
 // At startup restore the last open chat or project, otherwise the first project; its box takes the keys, as a launched
 // Codex, Claude or T3 Code window's does, so the first letters typed are not lost (unless the person is already in a field).
 async function firstRoute() {
@@ -2585,6 +2596,65 @@ const liveIn = leaf => leaf.tabs.filter(isLive);
 // stay legible even in narrow windows.
 const sessionIn = leaf => chatIn(leaf) || leaf.tabs.some(entry => entry.kind === 'agent' && isLive(entry));
 const hasVisibleContent = leaf => !leaf.hidden && liveIn(leaf).length > 0;
+const activeNode = node => (node.tabs ? hasVisibleContent(node) : activeNode(node.a) || activeNode(node.b));
+function activeChild(node) {
+  let cur = node;
+  while (cur && !cur.tabs) {
+    const a = activeNode(cur.a);
+    const b = activeNode(cur.b);
+    if (a && !b) cur = cur.a;
+    else if (!a && b) cur = cur.b;
+    else break;
+  }
+  return cur;
+}
+function sameAxisChainRoot(root, node, dir) {
+  let top = node;
+  for (let parent = parentOf(root, node); parent; parent = parentOf(root, parent)) {
+    if (parent.dir === dir) { top = parent; continue; }
+    if (activeNode(parent.a) && activeNode(parent.b)) break;
+  }
+  return top;
+}
+function axisUnits(node, dir) {
+  const cur = activeChild(node);
+  if (!cur || !activeNode(cur)) return 0;
+  if (cur.tabs || cur.dir !== dir) return 1;
+  return axisUnits(cur.a, dir) + axisUnits(cur.b, dir);
+}
+function distributeAxis(node, dir) {
+  const cur = activeChild(node);
+  if (!cur || cur.tabs || cur.dir !== dir) return;
+  const a = axisUnits(cur.a, dir);
+  const b = axisUnits(cur.b, dir);
+  if (a > 0 && b > 0) {
+    cur.share = (cur.fixed === 'a' ? a : b) / (a + b);
+    delete cur.size;
+  }
+  distributeAxis(cur.a, dir);
+  distributeAxis(cur.b, dir);
+}
+function chainSpan(node, dir) {
+  const boxes = leavesOf(node).map(item => paneBoxes.get(item)).filter(Boolean);
+  if (!boxes.length) return null;
+  const row = dir === 'row';
+  const start = Math.min(...boxes.map(item => (row ? item.x : item.y)));
+  const end = Math.max(...boxes.map(item => (row ? item.x + item.w : item.y + item.h)));
+  return end - start;
+}
+function ensureFreshPaneBoxes() {
+  const host = hostOfPanes();
+  if (!host || !host.clientWidth || !host.clientHeight) return;
+  let maxX = 0;
+  let maxY = 0;
+  for (const box of paneBoxes.values()) {
+    if (box.x + box.w > maxX) maxX = box.x + box.w;
+    if (box.y + box.h > maxY) maxY = box.y + box.h;
+  }
+  if (!paneBoxes.size || Math.abs(maxX - host.clientWidth) > 1 || Math.abs(maxY - host.clientHeight) > 1) {
+    placePanes();
+  }
+}
 const shownLeaf = leaf => {
   if (!hasVisibleContent(leaf)) return false;
   const layout = currentLayout();
@@ -2617,24 +2687,30 @@ function removeLeaf(layout, leaf) {
 }
 // The least size of a pane holding a tab of `kind`: an agent session's, the chat's or a side chat's, keeps the chat's.
 function needsOf(kind) { return kind === 'agent' || kind === 'chat' ? CHAT_LEAST : LEAST_SIZE; }
-// Whether `leaf` has room for itself and a new pane at `side`, at their least (`needs`, the new pane's): what a split
-// asks before it splits (`splitLeaf`), and what a drop asks before it shows that side (`dropTargetAt`), so that the mark
-// shown is what the drop does.
+// Whether the contiguous same-axis chain holding `leaf` has room for a new pane at `side`, at minimum sizes (`needs`):
+// what a split asks before it splits (`splitLeaf`), and what a drop asks before it shows that side (`dropTargetAt`),
+// so that the mark shown is what the drop does.
 function roomBeside(leaf, side, needs = LEAST_SIZE) {
-  const box = paneBoxes.get(leaf);
-  if (!box) return true;
-  if (axisOf(side) === 'row') return box.w >= pairNeed(leaf, side, needs);
-  return box.h >= (sessionIn(leaf) ? CHAT_LEAST : LEAST_SIZE).column + needs.column;
+  const layout = currentLayout();
+  const dir = axisOf(side);
+  const chain = sameAxisChainRoot(layout.root, leaf, dir);
+  const span = chainSpan(chain, dir);
+  if (span === null) return true;
+  const need = splitChainNeed(layout, leaf, side, needs);
+  return need === null || span >= need;
 }
-// A new, empty pane at a side of `leaf`; it is the split's fixed child, at `size` or its axis's start.
+// A new, empty pane at a side of `leaf`; defaults to proportional `share: 0.5` (even distribution across its same-axis
+// chain runs in `placeTab` once the new tab is placed and any emptied source pane is removed).
 function splitLeaf(layout, leaf, side, size, needs = LEAST_SIZE) {
   const dir = axisOf(side);
-  // When the pane lacks room for two panes at their minimum sizes, open the new tab in the current pane instead of
+  // When the pane chain lacks room for the new pane at minimum sizes, open the new tab in the current pane instead of
   // splitting (matching VS Code when a new editor group would not fit).
   if (!roomBeside(leaf, side, needs)) return leaf;
   const fresh = makeLeaf();
   const before = side === 'left' || side === 'up';
-  replaceNode(layout, leaf, { dir, a: before ? fresh : leaf, b: before ? leaf : fresh, fixed: before ? 'a' : 'b', size: size >= LEAST_SIZE[dir] ? Math.round(size) : START_SIZE[dir] });
+  const equal = size === 'half' || size === null || size === undefined;
+  const sized = equal ? { share: 0.5 } : { size: size >= LEAST_SIZE[dir] ? Math.round(size) : START_SIZE[dir] };
+  replaceNode(layout, leaf, { dir, a: before ? fresh : leaf, b: before ? leaf : fresh, fixed: before ? 'a' : 'b', ...sized });
   return fresh;
 }
 // Active tab in a pane: the remembered front tab, or its nearest open neighbour while that tab is unmounted.
@@ -2746,8 +2822,8 @@ function saveLayouts() {
     store.set('panes', out);
   });
 }
-// Remembered placement side and size per tab class (`pane-places`).
-const validPlace = place => (place && SIDES.has(place.side) ? { side: place.side, size: Number(place.size) >= LEAST_SIZE[axisOf(place.side)] ? Math.round(Number(place.size)) : null } : null);
+// Remembered placement side per tab class (`pane-places`); split sizes are proportional shares of `#panes`.
+const validPlace = place => (place && SIDES.has(place.side) ? { side: place.side } : null);
 const PLACE_CLASSES = ['terminals', 'sides', 'items'];
 function readPlaces() {
   const saved = store.get('pane-places', null) || {};
@@ -3130,7 +3206,7 @@ function placeFor(layout, record, owner = null, preference = null) {
   if (holding) return into(holding);
   const place = places[cls];
   if (place?.side === 'chat') return into(chat);
-  if (place) return beside(place.side, place.size || 'half');
+  if (place) return beside(place.side, 'half');
   if (cls === 'terminals' || cls === 'sides') return beside('right');
   return into(byRecency(layout).find(shownLeaf) || chat);
 }
@@ -3139,15 +3215,31 @@ function placeFor(layout, record, owner = null, preference = null) {
 // closing the panel is not enough, leave the panel alone and open the tab inside the existing pane (`splitLeaf`).
 function makeRoomBeside(leaf, side, needs = LEAST_SIZE) {
   if (axisOf(side) !== 'row') return;
-  const box = paneBoxes.get(leaf);
   const panel = panelParts.right;
-  if (!box || !panel?.api.isOpen()) return;
-  const need = pairNeed(leaf, side, needs);
+  if (!panel?.api.isOpen()) return;
+  const layout = currentLayout();
+  const chain = sameAxisChainRoot(layout.root, leaf, 'row');
+  const span = chainSpan(chain, 'row');
+  const need = splitChainNeed(layout, leaf, side, needs);
+  if (span === null || need === null) return;
   const width = panel.host.getBoundingClientRect().width - (shell.sidebarBack?.() || 0);
-  if (box.w >= need || box.w + width < need) return;
+  const edges = edgesOf(chain, layout.root);
+  const needAfter = need + (edges.top && edges.right ? barRoom.corner : 0);
+  if (span >= need || span + width < needAfter) return;
   panel.api.toggle();
-  // The room the pane has once the panel is gone, for `splitLeaf` now; the next placing measures it again.
-  paneBoxes.set(leaf, { ...box, w: box.w + width });
+  // Expand the rightmost cached box in the chain by the reclaimed width so `splitLeaf` sees it immediately even while
+  // the right panel's `allow-discrete` hide transition is in flight.
+  const gain = Math.max(0, width);
+  let rightmost = null;
+  let maxEnd = -Infinity;
+  for (const item of leavesOf(chain)) {
+    const box = paneBoxes.get(item);
+    if (box && box.x + box.w > maxEnd) { maxEnd = box.x + box.w; rightmost = item; }
+  }
+  if (rightmost && gain > 0) {
+    const box = paneBoxes.get(rightmost);
+    paneBoxes.set(rightmost, { ...box, w: box.w + gain });
+  }
 }
 function bringFront(id) {
   const record = tabRecords.get(id);
@@ -3282,14 +3374,15 @@ function placeTab(id, target, { entry = null, front = true, opening = false, foc
     changed();
   }
   const needs = needsOf(record?.kind ?? entry?.kind);
+  const equalSplit = (target.type === 'edge' || target.type === 'root') && (target.size === 'half' || target.size === null || target.size === undefined);
   let leaf = target.leaf;
+  if (target.type === 'root' || target.type === 'edge') ensureFreshPaneBoxes();
   if (target.type === 'root') leaf = splitRoot(layout, target.side, target.size);
   else if (target.type === 'edge') {
     if (target.room) makeRoomBeside(target.leaf, target.side, needs);
-    const box = paneBoxes.get(target.leaf);
-    const half = box ? Math.round((axisOf(target.side) === 'row' ? box.w : box.h) / 2) : null;
-    leaf = splitLeaf(layout, target.leaf, target.side, target.size === 'half' ? half : target.size, needs);
+    leaf = splitLeaf(layout, target.leaf, target.side, target.size, needs);
   }
+  const didSplit = target.type === 'root' || (target.type === 'edge' && leaf !== target.leaf);
   if (leaf === from && target.type !== 'row') return null;
   // Detach from the old pane (promoting its neighbour) and insert at the target index, keeping pinned tabs grouped first.
   const fromAt = from ? from.tabs.findIndex(item => item.id === id) : -1;
@@ -3305,6 +3398,11 @@ function placeTab(id, target, { entry = null, front = true, opening = false, foc
   // The pane it left goes where nothing of it is open; where a tab is being opened, a pane keeping the places of tabs not
   // open again yet keeps them.
   if (from && from !== leaf && (opening ? !from.tabs.length : !liveIn(from).length)) removeLeaf(layout, from);
+  // Evenly distribute shares across the contiguous same-axis chain (50/50, 33/33/33, 25/25/25/25) relative to `#panes`.
+  if (equalSplit && didSplit) {
+    const dir = axisOf(target.side);
+    distributeAxis(sameAxisChainRoot(layout.root, leaf, dir), dir);
+  }
   if (opening) return leaf;
   // Remember where this tab class was placed for future opens, clearing stale slots for closed tabs of the same class.
   const cls = record ? classOf(record.kind, record.id) : null;
@@ -3331,19 +3429,15 @@ function splitTab(id, side) {
   // restore before opening the new shell, and other tabs restore inside `placeTab`.
   if (record.split && (side === 'right' || side === 'down')) { restorePanes(); record.split(side); return; }
   if (liveIn(from).length < 2) return;
-  const place = places[classOf(record.kind, record.id)];
-  // No room for a pane beside this one at their least (`splitLeaf`): the tab stays where it is, and says why.
-  if (!placeTab(id, { type: 'edge', leaf: from, side, size: place?.size && axisOf(place.side) === axisOf(side) ? place.size : null })) toast('No room for a pane beside this one');
+  // No room for a pane beside this one at minimum sizes (`splitLeaf`): the tab stays where it is, and says why.
+  if (!placeTab(id, { type: 'edge', leaf: from, side, size: 'half' })) toast('No room for a pane beside this one');
 }
 function rememberPlace(record, leaf) {
   const cls = classOf(record.kind, record.id);
   if (!cls) return;
   const side = sideOf(currentLayout(), leaf);
   if (!side) return;
-  const box = paneBoxes.get(leaf);
-  const measured = box ? Math.round(axisOf(side) === 'row' ? box.w : box.h) : null;
-  const size = side === 'chat' ? places[cls]?.size ?? null : measured >= LEAST_SIZE[axisOf(side)] ? measured : null;
-  places[cls] = { side, size };
+  places[cls] = { side };
   savePlaces(places);
 }
 // Maximize one pane over the grid while keeping other panes open behind it (⇧⌘F; restore via Restore, Esc, or ⇧⌘F).
@@ -3899,13 +3993,33 @@ function leastAt(base, edges, row = ROW_LEAST) {
   const end = edges.right ? barRoom.end + (panelShut() ? barRoom.corner : 0) : 0;
   return lead || end ? Math.max(base, row + lead + end) : base;
 }
-// The width a pane and a new one beside it need, at their least, where `side` splits it across.
-function pairNeed(leaf, side, needs) {
-  const own = sessionIn(leaf) ? CHAT_LEAST.row : LEAST_SIZE.row;
-  const edges = edgesOf(leaf);
-  const before = side === 'left';
-  return leastAt(own, { top: edges.top, left: edges.left && !before, right: edges.right && before }, rowLeast(leaf))
-    + leastAt(needs.row, { top: edges.top, left: edges.left && before, right: edges.right && !before });
+// Minimum size of the contiguous same-axis chain holding `leaf` after inserting a new pane at `side`, accounting for
+// top-row window controls (`edgesOf`, `barRoom`).
+function splitChainNeed(layout, leaf, side, needs = LEAST_SIZE) {
+  const dir = axisOf(side);
+  const simulated = copyTree(layout.root);
+  const target = paneById({ root: simulated }, leaf.id);
+  if (!target) return null;
+  const freshKind = needs === CHAT_LEAST ? 'agent' : 'file';
+  const freshId = '__split_probe__';
+  const fresh = { id: '__split_probe_pane__', tabs: [{ id: freshId, kind: freshKind }], front: freshId, hidden: false };
+  const before = side === 'left' || side === 'up';
+  const split = { dir, a: before ? fresh : target, b: before ? target : fresh, fixed: before ? 'a' : 'b', share: 0.5 };
+  let root = simulated;
+  if (simulated === target) {
+    root = split;
+  } else {
+    const parent = parentOf(simulated, target);
+    if (!parent) return null;
+    if (parent.a === target) parent.a = split; else parent.b = split;
+  }
+  const chain = sameAxisChainRoot(root, split, dir);
+  tabRecords.set(freshId, { id: freshId, kind: freshKind });
+  try {
+    return dir === 'row' ? leastWidth(chain, root) : leastHeight(chain);
+  } finally {
+    tabRecords.delete(freshId);
+  }
 }
 function leastWidth(node, root = currentLayout().root) {
   if (!shownNode(node)) return 0;
@@ -4214,17 +4328,6 @@ function paneDivider(split) {
   };
   const finish = () => {
     saveLayouts();
-    // Remember this pane's resized size as the default for the next pane opened for this tab class on the same side.
-    const layout = currentLayout();
-    const fixed = split.fixed === 'a' ? split.a : split.b;
-    for (const leaf of leavesOf(fixed)) {
-      const side = sideOf(layout, leaf);
-      const box = paneBoxes.get(leaf);
-      for (const cls of new Set(liveIn(leaf).map(entry => classOf(entry.kind, entry.id)).filter(Boolean))) {
-        if (places[cls]?.side === side && side !== 'chat' && box) places[cls] = { side, size: Math.round(axisOf(side) === 'row' ? box.w : box.h) };
-      }
-    }
-    savePlaces(places);
     emit('layout');
   };
   let from = 0;
@@ -4292,6 +4395,7 @@ function dropTargetAt(x, y, record = null, kind = record?.kind ?? null, fronts =
   const layout = currentLayout();
   const host = hostOfPanes();
   if (!host) return null;
+  ensureFreshPaneBoxes();
   const grid = host.getBoundingClientRect();
   // The pane under the point by the panes' own places, so that a divider or anything else drawn over the panes (a
   // divider's grab strip lies across two panes' edges) never leaves the pointer over no pane.
@@ -4317,12 +4421,13 @@ function dropTargetAt(x, y, record = null, kind = record?.kind ?? null, fronts =
     ].filter(([, gap, spans]) => gap >= 0 && gap <= ROOT_BAND && !spans).sort((a, b) => a[1] - b[1]);
     if (sides.length && !(sides[0][0] === 'up' && inRow)) {
       const side = sides[0][0];
-      const row = axisOf(side) === 'row';
-      const size = Math.min(START_SIZE[axisOf(side)], (row ? grid.width : grid.height) / 3);
+      const dir = axisOf(side);
+      const row = dir === 'row';
+      const size = (row ? grid.width : grid.height) / (axisUnits(layout.root, dir) + 1);
       const at = { x: grid.left, y: grid.top, w: grid.width, h: grid.height };
       if (side === 'left') at.w = size; else if (side === 'right') { at.x = grid.right - size; at.w = size; }
       else if (side === 'up') at.h = size; else { at.y = grid.bottom - size; at.h = size; }
-      return { type: 'root', side, size, box: at };
+      return { type: 'root', side, size: 'half', box: at };
     }
   }
   if (inRow) {
@@ -4347,22 +4452,23 @@ function dropTargetAt(x, y, record = null, kind = record?.kind ?? null, fronts =
   // A pane's only tab on its own edge would leave it empty: nothing happens (VS Code's `editorDropTarget.ts`).
   if (leaf === from && alone) return null;
   const side = bands[0][0];
-  const row = axisOf(side) === 'row';
-  // Where the pane has no room for itself and a new pane at their least, it takes the tab instead, as the drop does
+  // Where the pane chain has no room for a new pane at minimum sizes, it takes the tab instead, as the drop does
   // (`placeTab`, `splitLeaf`): the same question, so that the mark is what the drop does.
   if (!roomBeside(leaf, side, needsOf(kind))) return into;
   // The half the new pane takes, as VS Code's drop overlay shows it, and as the drop makes it.
   const half = { ...whole };
   if (side === 'left') half.w = body.width / 2; else if (side === 'right') { half.x = body.left + body.width / 2; half.w = body.width / 2; }
   else if (side === 'up') half.h = body.height / 2; else { half.y = body.top + body.height / 2; half.h = body.height / 2; }
-  return { type: 'edge', leaf, side, box: half, size: Math.round((row ? body.width : body.height) / 2) };
+  return { type: 'edge', leaf, side, box: half, size: 'half' };
 }
-// A new, empty pane at `side` of the whole grid, `size` across: the grid's root split.
+// A new, empty pane at `side` of the whole grid: the grid's root split (proportional `share` distributed in `placeTab`).
 function splitRoot(layout, side, size) {
   const fresh = makeLeaf();
   const before = side === 'left' || side === 'up';
   const dir = axisOf(side);
-  layout.root = { dir, a: before ? fresh : layout.root, b: before ? layout.root : fresh, fixed: before ? 'a' : 'b', size: Math.max(LEAST_SIZE[dir], Math.round(size)) };
+  const equal = size === 'half' || size === null || size === undefined;
+  const sized = equal ? { share: 0.5 } : { size: Math.max(LEAST_SIZE[dir], Math.round(size)) };
+  layout.root = { dir, a: before ? fresh : layout.root, b: before ? layout.root : fresh, fixed: before ? 'a' : 'b', ...sized };
   return fresh;
 }
 // A drop lands where its mark showed, by the one placement (`placeTab`): a tab moves there, in front and focused.
@@ -4606,7 +4712,7 @@ new MutationObserver(() => emit('theme', document.documentElement.dataset.theme)
 
 export const poly = {
   get, post, raw, url, state, on,
-  openChat, openProject, newChat, ensureChat,
+  openChat, openThread, openProject, newChat, ensureChat,
   ui: { el, icon, toast, notice, confirm, prompt, menu, place, time, sash },
   panels, commands, store,
   nonce: document.querySelector('meta[name="poly-style-nonce"]')?.getAttribute('content') || '',
@@ -5506,6 +5612,7 @@ async function newChatToSide(leaf, side = 'right') {
   const leafId = current.id;
   layout.fullDefault = false;
   if (layout.view !== 'split') { layout.view = 'split'; changed(); }
+  ensureFreshPaneBoxes();
   makeRoomBeside(current, side, CHAT_LEAST);
   if (!roomBeside(current, side, CHAT_LEAST)) {
     toast('No room for a pane beside this one');

@@ -1066,6 +1066,15 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
       if (typeof reply.body === 'string' && reply.status < 300 && reply.type.startsWith('application/json') && NAMING.test(where)) {
         try { learn(m, JSON.parse(reply.body), 0); } catch { /* Not JSON after all: nothing to learn. */ }
       }
+      if (request.method === 'GET' && reply.status === 200) {
+        const chatMatch = /^\/api\/chats\/([^/]+)$/.exec(where);
+        if (chatMatch) {
+          try {
+            const chatId = decodeURIComponent(chatMatch[1]);
+            if (chatId && !chats.has(chatId)) chats.set(chatId, m.conn.id);
+          } catch { /* ignore malformed segment */ }
+        }
+      }
       return reply;
     });
   }

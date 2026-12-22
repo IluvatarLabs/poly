@@ -550,7 +550,8 @@ const OS_ABS_ROOT = /^\/(?:Users|Volumes|tmp|var|opt|etc|home|mnt|private|Applic
 const HAS_CLI_FLAG = /\s--?[A-Za-z0-9]/;
 // Common shell commands / prose lead words that start a command snippet rather than a spaced relative filename.
 const NON_PATH_LEAD = /^(?:node|python3?|ruby|perl|php|bash|sh|zsh|fish|env|sudo|git|npm|npx|pnpm|yarn|bun|deno|cargo|rustc|go|swift|swiftc|xcodebuild|make|cmake|gcc|clang|java|javac|tsc|tsx|eslint|prettier|vitest|jest|pytest|playwright|docker|kubectl|ssh|scp|rsync|curl|wget|cat|head|tail|less|more|grep|rg|sed|awk|find|fd|ls|cd|cp|mv|rm|mkdir|rmdir|touch|chmod|chown|ln|tar|zip|unzip|open|code|vim|vi|nano|emacs|diff|patch|wc|sort|uniq|cut|tr|xargs|echo|printf|export|source|import|from|require|include|run|exec|eval|test|build|start|stop|kill|ps|lsof|killall|pkill|see|check|read|edit|view|load|save|delete|remove|create|update|fix|add|use|with|in|on|at|to|for|of|the|a|an)\s/i;
-// Plain-text path matcher: Claude `@"..."` mentions, quoted OS/`~/` paths, or unquoted OS/`~/` paths (balanced parens trimmed afterward).
+// Plain-text path and Poly thread-link matchers.
+const PLAIN_THREAD_RE = /poly:\/\/threads\/[A-Za-z0-9._%-]+(?:[/?#][^\s<>"'`[\]{}]*)?/gi;
 const PLAIN_PATH_RE = /@"([^"\n]+)"|"((?:\/(?:Users|Volumes|tmp|var|opt|etc|home|mnt|private|Applications)\/|~\/)[^"\n]+)"|(?:\/(?:Users|Volumes|tmp|var|opt|etc|home|mnt|private|Applications)\/[^\s<>"'`[\]{}]*|~\/[^\s<>"'`[\]{}]+)/g;
 const PATH_BOUNDARY_BEFORE = /[\s(\[{"'<:=,;]/;
 const PATH_TRAILING_PUNCT = /[.,;:!?'")\]}>]+$/;
@@ -641,6 +642,13 @@ function parseTarget(raw) {
     const path = stripHtmlTrailingSlash(safeDecodePath(url.pathname || ''));
     const lines = /^#L?(\d+)(?:-(?:L)?(\d+))?(?:C\d+)?$/i.exec(url.hash || '');
     return lines ? { kind: 'file', path, line: Number(lines[1]) } : withLines(path) || { kind: 'invalid' };
+  }
+  const thread = /^poly:\/\/threads\/([^/?#\s]+)(?:[/?#].*)?$/i.exec(text);
+  if (thread) {
+    let id = '';
+    try { id = decodeURIComponent(thread[1]); } catch { return { kind: 'invalid' }; }
+    if (!id || id.toLowerCase() === 'new' || id.includes('/')) return { kind: 'invalid' };
+    return { kind: 'thread', id, url: text };
   }
   const conv = /^conversation:\/\/([A-Za-z0-9_-]+)$/i.exec(text);
   if (conv) return { kind: 'conversation', id: conv[1] };
@@ -1035,6 +1043,10 @@ function createText(view, base = '', place = null) {
     if (isFolderLink(raw)) { openFolderReference(raw); return; }
     const target = parseTarget(raw);
     if (!target || target.kind === 'invalid' || target.kind === 'unsupported') { view.fail('That link can’t be opened'); return; }
+    if (target.kind === 'thread') {
+      Promise.resolve(poly.openThread ? poly.openThread(target.id) : poly.openChat(target.id, { reveal: true, focus: true })).catch(error => view.fail(error));
+      return;
+    }
     if (target.kind === 'conversation') {
       const chat = view.chat?.() || poly.state.chat;
       const listed = (chat?.background || []).find(item => item.id === target.id)
@@ -1071,6 +1083,15 @@ function createText(view, base = '', place = null) {
     const clean = String(raw || '').trim();
     const target = parseTarget(clean);
     const fail = error => view.fail(error);
+    if (target?.kind === 'thread') {
+      event.preventDefault();
+      poly.ui.menu(event, [
+        { label: 'Open thread', run: () => Promise.resolve(poly.openThread ? poly.openThread(target.id) : poly.openChat(target.id, { reveal: true, focus: true })).catch(fail) },
+        '-',
+        { label: 'Copy link', run: () => copied(target.url) },
+      ]);
+      return;
+    }
     if (target?.kind === 'web') {
       event.preventDefault();
       poly.ui.menu(event, [
@@ -1130,12 +1151,13 @@ function createText(view, base = '', place = null) {
     const clean = String(target || '').trim();
     const parsed = parseTarget(clean);
     const web = parsed?.kind === 'web';
+    const thread = parsed?.kind === 'thread';
     const empty = !clean;
-    const folder = !empty && !web && parsed?.kind === 'file' && isFolderLink(clean);
-    const node = empty ? make('span') : make(web ? 'a' : 'span', web ? 'md-link' : folder ? 'md-link md-folder' : 'md-link md-file');
+    const folder = !empty && !web && !thread && parsed?.kind === 'file' && isFolderLink(clean);
+    const node = empty ? make('span') : make(web ? 'a' : 'span', web ? 'md-link' : thread ? 'md-link md-thread' : folder ? 'md-link md-folder' : 'md-link md-file');
     node.title = parsed?.kind === 'file' ? (parsed.line ? `${parsed.path}:${parsed.line}` : parsed.path) : clean;
-    // Style file and folder links distinctly with their leading icon, accent color, and hover feedback.
-    if (!web && !empty) node.append(folder ? inlineFolderIcon() : poly.ui.icon('file'));
+    // Style file, folder, and thread links distinctly with their leading icon, accent color, and hover feedback.
+    if (!web && !empty) node.append(thread ? poly.ui.icon('chat') : folder ? inlineFolderIcon() : poly.ui.icon('file'));
     if (web) {
       node.href = clean;
       node.rel = 'noopener noreferrer';
@@ -1145,11 +1167,37 @@ function createText(view, base = '', place = null) {
     appendInline(node, label, true);
     parent.append(node);
   }
-  // Scan plain-text prose for explicit OS absolute paths (home folders, mounted volumes, `/tmp/...`, etc.), `~/...`
-  // paths, and quoted paths / Claude `@"..."` mentions, turning folder paths into `md-link md-folder` links and file
-  // paths into `md-link md-file` links without false positives.
+  // Scan plain-text prose for `poly://threads/<id>` links, explicit OS absolute paths, `~/...` paths, and quoted paths
+  // / Claude `@"..."` mentions, turning them into clickable inline links without false positives.
   function appendPlainText(parent, text, insideLink) {
     if (insideLink || !text || (!text.includes('/') && !text.includes('@"'))) { parent.append(text); return; }
+    if (text.toLowerCase().includes('poly://threads/')) {
+      PLAIN_THREAD_RE.lastIndex = 0;
+      let last = 0;
+      let match;
+      while ((match = PLAIN_THREAD_RE.exec(text)) !== null) {
+        if (match.index < last) continue;
+        if (match.index > 0 && !PATH_BOUNDARY_BEFORE.test(text[match.index - 1])) continue;
+        const raw = trimPathTrailingPunct(match[0]);
+        const parsed = parseTarget(raw);
+        if (parsed?.kind !== 'thread') continue;
+        if (match.index > last) appendPlainPaths(parent, text.slice(last, match.index));
+        const node = make('span', 'md-link md-thread');
+        node.title = raw;
+        node.append(poly.ui.icon('chat'), raw);
+        clickable(node, () => openReference(raw));
+        node.addEventListener('contextmenu', event => linkMenu(event, raw));
+        parent.append(node);
+        last = match.index + raw.length;
+        if (PLAIN_THREAD_RE.lastIndex < last) PLAIN_THREAD_RE.lastIndex = last;
+      }
+      if (last < text.length) appendPlainPaths(parent, text.slice(last));
+      return;
+    }
+    appendPlainPaths(parent, text);
+  }
+  function appendPlainPaths(parent, text) {
+    if (!text || (!text.includes('/') && !text.includes('@"'))) { parent.append(text); return; }
     PLAIN_PATH_RE.lastIndex = 0;
     let last = 0;
     let match;
@@ -1282,7 +1330,11 @@ function createText(view, base = '', place = null) {
         const text = decode(token.text);
         const node = make('code', '', text);
         if (!insideLink) {
-          if (looksLikeFile(text) && !isFolderLink(text)) {
+          if (parseTarget(text)?.kind === 'thread') {
+            node.classList.add('md-thread'); node.title = text;
+            clickable(node, () => openReference(text));
+            node.addEventListener('contextmenu', event => linkMenu(event, text));
+          } else if (looksLikeFile(text) && !isFolderLink(text)) {
             node.classList.add('md-file'); node.title = text;
             clickable(node, () => openReference(text));
             node.addEventListener('contextmenu', event => linkMenu(event, text));

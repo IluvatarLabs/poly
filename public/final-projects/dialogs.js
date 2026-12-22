@@ -1043,13 +1043,14 @@ export async function editActions(projectId) {
   });
 }
 
-// Move a chat to another project (from the menu or via drag-and-drop onto a project row), confirming if the target
-// project would gain additional folders.
-async function moveTo(chatId, project, name) {
-  const body = { project };
+// Move a chat to another project (from the menu or via drag-and-drop onto a project row), choosing between moving the
+// session into the target project's folder or keeping its current folder and adding it to the target project.
+async function moveTo(chatId, project, name, { mode = 'keep-folder', confirmedFolder = '' } = {}) {
+  const body = { project, mode };
   let result = await poly.post(`/api/chats/${enc(chatId)}/move-project`, body);
   if (result.folders) {
-    if (!await poly.ui.confirm({ title: `Add folders to ${name}?`, body: `All chats in ${name} will gain access to these folders:\n${result.folders.join('\n')}`, confirm: 'Continue' })) return false;
+    const confirmed = mode === 'keep-folder' && confirmedFolder && result.folders.length === 1 && sameFolder(result.folders[0], confirmedFolder);
+    if (!confirmed && !await poly.ui.confirm({ title: `Add folders to ${name}?`, body: `All chats in ${name} will gain access to these folders:\n${result.folders.join('\n')}`, confirm: 'Continue' })) return false;
     result = await poly.post(`/api/chats/${enc(chatId)}/move-project`, { ...body, folders: result.folders });
   }
   if (!result.chat) throw new Error('The folders changed. Review the move again.');
@@ -1060,20 +1061,76 @@ export async function moveChatProject(chatId, to = undefined) {
   const summary = summaryOf(chatId);
   const machine = shell.projectById(summary?.project)?.connection || null;
   const options = poly.state.projects.filter(p => !p.standalone && (p.connection || null) === machine);
+  const chatFolder = summary?.checkout?.folder || (poly.state.chat?.id === chatId ? poly.state.chat.cwd : '') || shell.projectById(summary?.project)?.path || '';
+  const projectFolders = p => (p?.folders?.length ? p.folders.map(f => f.path) : [p?.path]).filter(Boolean);
+  const targetPrimary = p => p?.folders?.find(f => f.primary)?.path || p?.path || '';
+  const needsChoice = p => Boolean(p && chatFolder && !projectFolders(p).some(f => sameFolder(f, chatFolder)));
+  let mode = 'switch-folder';
+  const switchTitle = el('span', { class: 'pick-name' });
+  const switchDetail = el('span', { class: 'pick-detail' });
+  const keepTitle = el('span', { class: 'pick-name' });
+  const keepDetail = el('span', { class: 'pick-detail' });
+  const modeRow = (value, titleNode, detailNode) => el('label', { class: 'pick-row move-project-mode' },
+    el('input', { type: 'radio', name: 'move-project-mode', value, checked: mode === value, onchange: () => { mode = value; } }),
+    el('span', { class: 'pick-text' }, titleNode, detailNode));
+  const folderField = el('div', { class: 'field move-project-field' }, el('span', null, 'Folder'),
+    el('div', { class: 'move-project-modes', role: 'radiogroup', 'aria-label': 'Folder handling' },
+      modeRow('switch-folder', switchTitle, switchDetail),
+      modeRow('keep-folder', keepTitle, keepDetail)));
+  const fillModes = target => {
+    switchTitle.textContent = `Move session to ${target.name}’s folder`;
+    switchDetail.textContent = `Switches working directory to ${targetPrimary(target)}. ${target.name}’s folders stay unchanged.`;
+    keepTitle.textContent = `Keep current folder and add it to ${target.name}`;
+    keepDetail.textContent = `Stays in ${chatFolder}; adds this folder to ${target.name} for all its chats.`;
+  };
   if (to !== undefined) {
     const target = options.find(p => p.id === to);
     if (!target || target.id === summary?.project) return false;
-    if (!await moveTo(chatId, target.id, target.name)) return false;
-    toast(`Moved to ${target.name}`);
-    if (poly.state.chatId === chatId) await poly.openChat(chatId, { reveal: true });
-    return true;
+    if (!needsChoice(target)) {
+      if (!await moveTo(chatId, target.id, target.name, { mode: 'keep-folder' })) return false;
+      toast(`Moved to ${target.name}`);
+      if (poly.state.chatId === chatId) await poly.openChat(chatId, { reveal: true });
+      return true;
+    }
+    fillModes(target);
+    return Boolean(await shell.dialog({ title: `Move chat to ${target.name}`, className: 'dialog-wide move-project-dialog', body: folderField, submit: 'Move', onSubmit: async () => {
+      const ok = await moveTo(chatId, target.id, target.name, { mode, confirmedFolder: mode === 'keep-folder' ? chatFolder : '' });
+      if (!ok) throw Object.assign(new Error('Cancelled'), { stay: true });
+      toast(`Moved to ${target.name}`);
+      if (poly.state.chatId === chatId) await poly.openChat(chatId, { reveal: true });
+      return true;
+    } }));
   }
-  const target = el('select', { class: 'input', 'aria-label': 'Project' }, el('option', { value: '' }, 'No project'), options.map(p => el('option', { value: p.id }, p.name)));
-  target.value = options.some(p => p.id === summary?.project) ? summary.project : '';
-  return shell.dialog({ title: 'Move chat to project', body: target, submit: 'Move', onSubmit: async () => {
-    if (!await moveTo(chatId, target.value || null, options.find(p => p.id === target.value)?.name || 'project')) return false;
-    await poly.openChat(chatId, { reveal: true }); return true;
-  } });
+  const currentId = options.some(p => p.id === summary?.project) ? summary.project : '';
+  const select = el('select', { class: 'input', 'aria-label': 'Project' }, el('option', { value: '' }, 'No project'), options.map(p => el('option', { value: p.id }, p.name)));
+  select.value = currentId;
+  let submitBtn = null;
+  const sync = () => {
+    const picked = options.find(p => p.id === select.value) || null;
+    const unchanged = select.value === currentId;
+    const showModes = !unchanged && needsChoice(picked);
+    folderField.hidden = !showModes;
+    if (showModes) fillModes(picked);
+    if (submitBtn) submitBtn.disabled = unchanged;
+  };
+  select.addEventListener('change', sync);
+  sync();
+  return shell.dialog({
+    title: 'Move chat to project', className: 'dialog-wide move-project-dialog',
+    body: [el('div', { class: 'field' }, el('span', null, 'Project'), select), folderField],
+    submit: 'Move',
+    onOpen: node => { submitBtn = node.querySelector('button[type="submit"]'); sync(); },
+    onSubmit: async () => {
+      if (select.value === currentId) return false;
+      const picked = options.find(p => p.id === select.value) || null;
+      const chosenMode = needsChoice(picked) ? mode : 'keep-folder';
+      const ok = await moveTo(chatId, picked ? picked.id : null, picked?.name || 'No project', { mode: chosenMode, confirmedFolder: chosenMode === 'keep-folder' ? chatFolder : '' });
+      if (!ok) throw Object.assign(new Error('Cancelled'), { stay: true });
+      toast(picked ? `Moved to ${picked.name}` : 'Moved to General');
+      await poly.openChat(chatId, { reveal: true });
+      return true;
+    },
+  });
 }
 // "Continue in a new chat…" delegates to the unified Fork dialog in fresh-context mode.
 export const continueChat = chatId => forkChat(chatId, null, { mode: 'fresh' });

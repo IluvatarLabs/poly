@@ -345,7 +345,7 @@ export function terminals(poly, kit) {
 
   function showLinkTip(view, event, target, isFile = false) {
     if (view.gone || !event) return;
-    const label = isFile ? target : safeUrl(target)?.href;
+    const label = isFile ? target : (polyThreadId(target) ? String(target).trim() : safeUrl(target)?.href);
     if (!label) { hideLinkTip(view); return; }
     const tip = view.linkTip;
     tip.replaceChildren(
@@ -545,7 +545,8 @@ export function terminals(poly, kit) {
       hover: (event, uri) => showLinkTip(view, event, uri),
       leave: () => hideLinkTip(view),
     }));
-    // File paths in output (with optional `:line` and `:line:col`) open in the editor on ⌘-click once verified (`fileLinks`).
+    // Poly thread links (`poly://threads/<id>`) and verified file paths open on ⌘-click.
+    term.registerLinkProvider(threadLinks(view, term));
     term.registerLinkProvider(fileLinks(view, term));
     term.attachCustomKeyEventHandler(event => terminalKey(view, term, event));
     term.parser.registerOscHandler(52, data => osc52(view, data));
@@ -890,6 +891,44 @@ export function terminals(poly, kit) {
     existsInFlight.set(key, pending);
     return pending;
   }
+  const THREAD_LINK = /poly:\/\/threads\/[A-Za-z0-9._%-]+(?:[/?#][^\s<>"'`[\]{}]*)?/gi;
+  function polyThreadId(uri) {
+    const match = /^poly:\/\/threads\/([^/?#\s]+)(?:[/?#].*)?$/i.exec(String(uri || '').trim());
+    if (!match) return null;
+    let id = '';
+    try { id = decodeURIComponent(match[1]); } catch { return null; }
+    return id && id.toLowerCase() !== 'new' && !id.includes('/') ? id : null;
+  }
+  function threadLinks(view, term) {
+    return {
+      provideLinks(y, callback) {
+        const line = term.buffer.active.getLine(y - 1);
+        const text = line ? line.translateToString(true) : '';
+        if (!text.toLowerCase().includes('poly://threads/')) { callback(undefined); return; }
+        const links = [];
+        for (const match of text.matchAll(THREAD_LINK)) {
+          let value = match[0];
+          while (value.length && /[.,;:!?'"\]}>)]/.test(value.at(-1))) value = value.slice(0, -1);
+          const id = polyThreadId(value);
+          if (!id) continue;
+          const start = match.index;
+          links.push({
+            range: { start: { x: start + 1, y }, end: { x: start + value.length, y } },
+            text: value,
+            decorations: { underline: true, pointerCursor: true },
+            hover: event => showLinkTip(view, event, value, true),
+            leave: () => hideLinkTip(view),
+            activate(event) {
+              if (!event?.metaKey || (event.button !== undefined && event.button !== 0)) return;
+              Promise.resolve(poly.openThread ? poly.openThread(id) : poly.openChat(id, { reveal: true, focus: true }))
+                .catch(error => poly.ui.toast(error.message));
+            },
+          });
+        }
+        callback(links.length ? links : undefined);
+      },
+    };
+  }
   function fileLinks(view, term) {
     return {
       provideLinks(y, callback) {
@@ -1060,6 +1099,12 @@ export function terminals(poly, kit) {
   }
   function openLink(event, uri) {
     if (!event?.metaKey || (event.button !== undefined && event.button !== 0)) return;
+    const threadId = polyThreadId(uri);
+    if (threadId) {
+      Promise.resolve(poly.openThread ? poly.openThread(threadId) : poly.openChat(threadId, { reveal: true, focus: true }))
+        .catch(error => poly.ui.toast(error.message));
+      return;
+    }
     const url = safeUrl(uri);
     if (!url) return;
     poly.open('browser', { url: url.href }).catch(error => poly.ui.toast(error.message));

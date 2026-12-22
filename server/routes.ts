@@ -1814,7 +1814,21 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}, context?: R
       if (query.get('changes') === 'last') range.changes = 'last';
       for (const name of ['messageId', 'turnId', 'briefs', 'prompts'] as const) if (query.has(name)) range[name] = query.get(name)!;
     }
-    const page = poly.records(id, range);
+    let page: ReturnType<Engine['records']>;
+    try {
+      page = poly.records(id, range);
+    } catch (error) {
+      if (error instanceof PolyError && error.code === 'not-found') {
+        const remotes = connected(poly);
+        if (remotes.length) {
+          const replies = await Promise.allSettled(remotes.map(remote => carried(poly, remote, url, undefined, {}, context)));
+          for (const result of replies) {
+            if (result.status === 'fulfilled' && result.value.status === 200) return result.value;
+          }
+        }
+      }
+      throw error;
+    }
     return json(200, { chat: poly.chat(id, range.window), ...page });
   }
   const terminal = /^\/api\/terminals\/([^/]+)$/.exec(where);
@@ -1834,7 +1848,7 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}, context?: R
   if (navigation) return json(200, poly.conversationNavigation(segment(navigation[1]), query.get('window') === '1', query.get('all') === '1', query.get('trace') === '1'));
   async function conversationUsage(agent: Agent, options: Parameters<typeof providerUsage>[1]) {
     const answer = await providerUsage(agent, options);
-    if (answer.reading) poly.observeConversationUsage(agent, answer.reading);
+    if (answer.reading || answer.account) poly.observeConversationUsage(agent, answer.reading ?? null, answer.account);
     return answer;
   }
   const probe = /^\/api\/providers\/([^/]+)\/(models|usage)$/.exec(where);
@@ -2020,7 +2034,8 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
   if (where === '/api/agents/refresh') {
     const host = url.searchParams.get('connection');
     const agent = (body as { agent?: unknown } | null)?.agent;
-    return host ? carried(poly, host, url, body, {}, context) : json(200, await poly.refreshAgents(typeof agent === 'string' ? agent : undefined));
+    const auth = (body as { auth?: unknown } | null)?.auth === true;
+    return host ? carried(poly, host, url, body, {}, context) : json(200, await poly.refreshAgents(typeof agent === 'string' ? agent : undefined, auth ? { auth: true } : undefined));
   }
   if (where === '/api/agent-models') {
     const blocked = requireLocalAdmin(context);
@@ -2054,7 +2069,10 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
   if (moveProject) {
     const machine = machineFor(poly, url);
     if (machine) return carried(poly, machine, url, body, {}, context);
-    return json(200, await poly.moveChatProject(segment(moveProject[1]), body.project as string | null, body.folders as string[] | undefined));
+    return json(200, await poly.moveChatProject(segment(moveProject[1]), body.project as string | null, {
+      ...(body.folders !== undefined ? { folders: body.folders as string[] } : {}),
+      ...(body.mode !== undefined ? { mode: body.mode as 'keep-folder' | 'switch-folder' } : {}),
+    }));
   }
   if (where === '/api/appearance/snippets/open') return requireLocalAdmin(context) ?? json(200, await openSnippetsFolder(poly));
   if (where === '/api/standalone-chat') return json(201, poly.createStandaloneChat());

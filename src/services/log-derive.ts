@@ -555,7 +555,7 @@ export const settledTurn = (info: TurnInfo): boolean =>
  * turn that names that session (`forkTurns`), and is given what of that conversation the fork lacks, as its chat's own
  * next turn on that session would be (`decide`).
  */
-export interface Reach { borrowed?: ReadonlySet<string>; live?: ReadonlySet<Agent>; fork?: boolean }
+export interface Reach { borrowed?: ReadonlySet<string>; live?: ReadonlySet<Agent>; fork?: boolean; accountChanged?: boolean }
 
 /** A side chat's import turn, which names its chat's session for its first turn to fork (`chat-branch-service.ts`). */
 const sideImport = (info: TurnInfo): boolean => info.rec.cause === 'import' && (info.rec as { earlier?: number }).earlier === undefined;
@@ -579,6 +579,7 @@ export function sessionFor(d: Derived, selection: Selection, reach: Reach = {}):
   // Codex resumes a thread begun on a provider defined for one process only where that provider is defined (Codex
   // 0.167.0 `app-server/src/config_manager.rs:584-594`).
   if (providerChanged(d.lastTurn[selection.agent], selection)) return { session: 'new', why: 'provider', brief: 'full', sessionId: null };
+  if (reach.accountChanged) return { session: 'new', why: 'account', brief: 'full', sessionId: null };
   // A Codex thread whose own settings are not known, where this turn gives them back ("Back to the CLI's own"): a new
   // session, whose start names them; on its own agent's turn and on a return alike.
   if (selection.agent === 'codex' && !d.own.codex && Object.values(toGiveBack(

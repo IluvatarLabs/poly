@@ -383,7 +383,7 @@ export class SettingsService {
    * and Codex's model lists) and its plan usage where it reports one, each open view told (`onLists`, and `usage` for a
    * reading) once its own is read. Answers with the agents read; one that fails says so in its own list, as before.
    */
-  async refreshAgents(agent: Agent | undefined, onUsage: (agent: Agent, reading: import('../contract.ts').PlanUsage) => void): Promise<{ refreshed: Agent[] }> {
+  async refreshAgents(agent: Agent | undefined, onUsage: (agent: Agent, reading: import('../contract.ts').PlanUsage | null, account?: import('../contract.ts').UsageAccount) => void): Promise<{ refreshed: Agent[] }> {
     const all = this.agents().filter(info => info.installed && (agent === undefined || info.id === agent));
     if (agent !== undefined && !all.length) throw new PolyError('not-found', 'No such agent, or it is not installed.');
     invalidateAgentProbes(agent);
@@ -391,7 +391,9 @@ export class SettingsService {
     await Promise.all(all.map(async info => {
       const listed = info.kind === 'acp' && info.id !== 'antigravity'
         ? this.acpModels(info.id, { refresh: true, wait: true, force: true }) : listModels(info.id, { refresh: true });
-      const usage = providerUsage(info.id, { refresh: true }).then(answer => { if (answer.reading) onUsage(info.id, answer.reading); });
+      const usage = providerUsage(info.id, { refresh: true }).then(answer => {
+        if (answer.reading || answer.account) onUsage(info.id, answer.reading ?? null, answer.account);
+      });
       await Promise.allSettled([listed, usage]);
       this.host?.onLists(info.id);
     }));

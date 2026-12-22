@@ -1071,7 +1071,7 @@ function projectRow(project) {
   // With the machine's line under it, line 1 is one box that never wraps, as a chat row's is (`.chat-main`).
   return el('div', {
     class: `side-row project-row${chats.length ? '' : ' empty'}${missing && !remote ? ' missing' : ''}${current ? ' current' : ''}${second ? ' has-line' : ''}`, role: 'treeitem', tabIndex: -1,
-    'aria-expanded': chats.length ? String(open) : null, title, draggable: project.standalone ? 'false' : 'true',
+    'aria-expanded': chats.length ? String(open) : null, title, draggable: 'true',
     dataset: { project: project.id, nav: '' },
   }, second ? [el('span', { class: 'row-main' }, first), second] : first);
 }
@@ -2093,9 +2093,9 @@ const CHAT_TYPE = 'application/x-poly-chat';
 // worktree group of the same project to switch their worktree.
 const worktreeDraggable = row => Boolean(row?.dataset.chat && row.classList.contains('side-chat-row') && group === 'worktree');
 // A side chat's row moves only among the pins, as a pinned row: under its chat it keeps its place there.
-// Standalone General cannot be dragged in the main list, while grouped Pinned project headers reorder freely.
+// Projects (including General) and grouped Pinned project headers reorder freely.
 const movable = row => Boolean(
-  (row?.dataset.project && !shell.projectById(row.dataset.project)?.standalone)
+  row?.dataset.project
   || row?.dataset.pinnedProjectHead
   || (row?.dataset.chat && (!row.dataset.parent || !row.classList.contains('side-chat-row'))
       && row.parentElement?.matches('.project, .worktree-group, .pinned-group, .pinned-project-group, .one-list')),
@@ -2107,11 +2107,11 @@ function peers(row) {
   }
   if (row.dataset.project) {
     const project = shell.projectById(row.dataset.project);
-    if (!project || project.standalone) return [];
+    if (!project) return [];
     const pinned = Boolean(project.pinned);
     return [...list.querySelectorAll('.project-row')].filter(item => {
       const candidate = shell.projectById(item.dataset.project);
-      return candidate && !candidate.standalone && Boolean(candidate.pinned) === pinned
+      return candidate && Boolean(candidate.pinned) === pinned
         && item.closest('.connection-group') === row.closest('.connection-group');
     });
   }
@@ -2212,7 +2212,7 @@ async function commit(row) {
   }
   if (row.dataset.project) {
     // Capture full order before flipping `project-order` so hidden/other-machine/filtered projects keep their exact slots.
-    const full = shell.ordered(poly.state.projects).filter(project => !project.standalone).map(project => project.id);
+    const full = shell.ordered(poly.state.projects).map(project => project.id);
     const moved = peers(row).map(item => item.dataset.project);
     const shown = moved.filter(id => full.includes(id));
     shown.map(id => full.indexOf(id)).sort((a, b) => a - b).forEach((at, index) => { full[at] = shown[index]; });

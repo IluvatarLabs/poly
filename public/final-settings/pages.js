@@ -1753,6 +1753,7 @@ async function connectAgent(agent, host = settingsHost) {
 async function runSignIn(agent, line, host = '', title = `${agent.name} sign-in`) {
   try {
     await terminalDialog({ title: `${title}${onHost(host)}`, command: line, host });
+    await poly.post(hostAddress('/api/agents/refresh', host), { agent: agent.id, auth: true }).catch(() => {});
     await refreshAgent(agent, host, true, { watch: agent.kind === 'acp' || agent.id === 'antigravity', force: true });
     if (agent.kind === 'native' || agent.id === 'antigravity') {
       poly.usage.refresh?.(agent.id, host || null);

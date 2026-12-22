@@ -5,6 +5,14 @@ Poly follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.19] - 2026-12-22
+
+- Reorder the **General** folder and drag other folders above or below it in the left sidebar.
+- `poly://threads/<id>` links are now detected and clickable in messages, inline code, and terminals (`⌘`-click), opening active, side, and archived chats.
+- **Move to project…** now lets you choose between moving the session to the target project’s folder or keeping its current folder and adding it to the target project.
+- New split tabs now divide the available center width evenly (50/50, 33/33/33) while accounting for an open right sidebar.
+- Switching accounts in Antigravity, Codex, or Claude now resets warm sessions automatically so you can resume chatting immediately without rewinding.
+
 ## [0.3.18] - 2026-12-22
 
 - **File Browser** is now a first-class tab in the `+` New Tab menu, **Split opens**, and `⌘K` (**New File Browser**), supporting side-by-side browser tabs on local and remote SSH hosts.

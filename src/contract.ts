@@ -103,7 +103,7 @@ export type Approval = 'cli' | 'manual' | 'edits' | 'auto' | 'full' | `profile:$
 
 /** What a turn runs with. `model` and `effort` null mean the CLI's own default. */
 export interface Engine {
-  observeConversationUsage(agent: Agent, reading: PlanUsage): void;
+  observeConversationUsage(agent: Agent, reading: PlanUsage | null, account?: UsageAccount | null): void;
   /** `trace`: with Trace View's per-turn facts (`ConversationNavigation.agent` on), asked only while it is on. */
   conversationNavigation(chatId: string, window?: boolean, all?: boolean, trace?: boolean): ConversationNavigation[];
   /** `skipped`: files outside the checkout that the turn changed, which Git cannot apply and are left as they are. */
@@ -868,7 +868,7 @@ export interface BranchPoint { turn: string; text: string; agent: string; native
 export interface Engine {
   keepRemoteStandalone(machine: string, project: Project): void;
   projectAppearance(id: string, value: ProjectAppearance): Project;
-  moveChatProject(chatId: string, target: string | null, folders?: string[]): Promise<{ chat?: ChatSummary; folders?: string[] }>;
+  moveChatProject(chatId: string, target: string | null, options?: string[] | { folders?: string[]; mode?: 'keep-folder' | 'switch-folder' }): Promise<{ chat?: ChatSummary; folders?: string[] }>;
   createStandaloneChat(): ChatSummary;
   /** `draft`: the reference to the saved copy, for the new chat's message box; nothing is sent. */
   continueChat(chatId: string, input: BranchChatInput): Promise<ChatSummary & { draft: string; reference: string; agent: Agent }>;
@@ -2404,7 +2404,7 @@ export interface Engine {
    * and providers and its plan usage where it reports one. Each agent read is told as `agent-lists` (and `usage` with a
    * reading), so that every open view reads it again; answers with the agents read.
    */
-  refreshAgents(agent?: Agent): Promise<{ refreshed: Agent[] }>;
+  refreshAgents(agent?: Agent, options?: { auth?: boolean }): Promise<{ refreshed: Agent[] }>;
   /** The engine's shells. */
   terminals: Terminals;
   /** The engine's remote machines. */

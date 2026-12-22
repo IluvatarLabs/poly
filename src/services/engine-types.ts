@@ -188,6 +188,8 @@ export interface Proc {
    * and any other end says it went (`give`).
    */
   granted?: true;
+  /** In-memory account epoch for `agent` when this process started (`engine.ts` `accountEpoch`). */
+  accountEpoch?: number;
 }
 
 export type OwnRecord = {
@@ -216,6 +218,8 @@ export interface ChatEntry {
   agent: Agent | null;
   chain: Agent[];
   limited: boolean;
+  /** In-memory account epoch per agent as of its last default-account turn (`engine.ts` `accountEpoch`). */
+  accountEpoch?: Partial<Record<Agent, number>>;
   switching?: boolean;
   /** A refused key's next key being put in place, before the turn goes on (`engine.ts` `keyRefused`): no limit is offered
    *  meanwhile; `stopped`, the user's Stop pressed meanwhile, which the Continue then does not begin. */

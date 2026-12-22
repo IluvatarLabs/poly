@@ -78,7 +78,7 @@ export class ProjectService {
       const known = found.get(folder);
       if (!known || nearness(project, folder) < nearness(known, folder)) found.set(folder, project);
     };
-    for (const project of projects.filter(item => !item.connection)) {
+    for (const project of projects.filter(item => !item.connection && !item.standalone)) {
       for (const folder of new Set([...foldersOf(project), project.path, ...(project.former ?? [])])) nearest(this.owning, folder, project);
       for (const folder of foldersOf(project)) nearest(this.holding, folder, project);
     }
@@ -105,7 +105,14 @@ export class ProjectService {
   }
 
   standaloneProject(): StoredProject {
-    return { path: this.host.settings.current.projectlessFolder || os.homedir(), name: 'General', standalone: true, actions: [] };
+    const held = this.projectList.find(item => item.standalone && !item.connection);
+    return {
+      path: this.host.settings.current.projectlessFolder || os.homedir(),
+      name: 'General',
+      standalone: true,
+      actions: [],
+      ...(typeof held?.order === 'number' ? { order: held.order } : {}),
+    };
   }
 
   projectOf(entry: ChatEntry): string {
@@ -209,8 +216,11 @@ export class ProjectService {
   }
 
   private shown(): StoredProject[] {
-    return [...this.projectList.filter(project => !project.connection || this.host.settings.current.connections.some(item => item.id === project.connection)),
-      ...([...this.host.entries.values()].some(e => e.meta.projectId === null) ? [this.standaloneProject()] : [])];
+    return [
+      ...this.projectList.filter(project => (!project.standalone || Boolean(project.connection))
+        && (!project.connection || this.host.settings.current.connections.some(item => item.id === project.connection))),
+      ...([...this.host.entries.values()].some(e => e.meta.projectId === null) ? [this.standaloneProject()] : []),
+    ];
   }
 
   projects(): Project[] {
@@ -281,7 +291,7 @@ export class ProjectService {
       if (typeof item !== 'string' || !path.isAbsolute(item)) throw invalid('Give the folder as an absolute path.');
       try { return this.folderAt(item); } catch { return path.resolve(item); }
     };
-    const kept = this.projectList.find(project => !project.connection && project.source === source);
+    const kept = this.projectList.find(project => !project.connection && !project.standalone && project.source === source);
     if (kept) return this.toProject(kept, this.projectList.indexOf(kept));
     const primary = resolve(folder);
     const called = name?.trim() || path.basename(primary) || primary;
@@ -330,8 +340,25 @@ export class ProjectService {
 
   updateProject(id: string, patch: Partial<Pick<Project, 'name' | 'pinned' | 'order' | 'actions' | 'setup'>> & { folders?: string[]; primary?: string }): Project {
     const project = this.project(id);
-    if (project.standalone) throw invalid('Standalone chats are a group, not a project.');
     if (!patch || typeof patch !== 'object') throw invalid('Send an object.');
+    if (project.standalone) {
+      if ((['name', 'pinned', 'actions', 'setup', 'folders', 'primary'] as const).some(key => patch[key] !== undefined)) {
+        throw invalid('Standalone chats are a group, not a project.');
+      }
+      if (patch.order === undefined) return this.toProject(project, project.connection ? this.projectList.indexOf(project) : -1);
+      if (typeof patch.order !== 'number' || !Number.isFinite(patch.order)) throw invalid('A project\'s place is a number.');
+      if (project.connection) {
+        const next: StoredProject = { ...project, order: patch.order, updatedAt: new Date().toISOString() };
+        const list = this.projectList.map(item => (item === project ? next : item));
+        this.saveProjects(list);
+        return this.toProject(next, list.indexOf(next));
+      }
+      const existing = this.projectList.find(item => item.standalone && !item.connection);
+      const next: StoredProject = { path: project.path, name: 'General', standalone: true, order: patch.order, actions: [] };
+      const list = existing ? this.projectList.map(item => (item === existing ? next : item)) : [...this.projectList, next];
+      this.saveProjects(list);
+      return this.toProject(next, -1);
+    }
     const next: StoredProject = { ...project, order: this.toProject(project, this.projectList.indexOf(project)).order, updatedAt: new Date().toISOString() };
     if (patch.folders !== undefined || patch.primary !== undefined) Object.assign(next, this.refolder(project, patch));
     if (patch.name !== undefined) {
@@ -405,7 +432,10 @@ export class ProjectService {
       || !this.host.settings.current.connections.some(c => c.id === machine)) throw invalid('The machine returned an invalid standalone group.');
     const held = this.projectList.find(p => p.standalone && p.connection === machine);
     if (held?.path === project.path) return;
-    const next: StoredProject = { path: project.path, name: 'General', standalone: true, connection: machine, actions: [] };
+    const next: StoredProject = {
+      path: project.path, name: 'General', standalone: true, connection: machine, actions: [],
+      ...(typeof held?.order === 'number' ? { order: held.order } : {}),
+    };
     this.saveProjects(held ? this.projectList.map(p => (p === held ? next : p)) : [...this.projectList, next]);
   }
 
@@ -429,18 +459,39 @@ export class ProjectService {
     return this.toProject(next, this.projectList.indexOf(next));
   }
 
-  async moveChatProject(chatId: string, target: string | null, folders?: string[]): Promise<{ chat?: ChatSummary; folders?: string[] }> {
+  async moveChatProject(chatId: string, target: string | null, options?: string[] | { folders?: string[]; mode?: 'keep-folder' | 'switch-folder' }): Promise<{ chat?: ChatSummary; folders?: string[] }> {
     return this.host.writeIn(chatId, async () => {
       const entry = this.host.entry(chatId);
-      if (entry.run || this.host.tasks(entry).some(task => running(task as Parameters<typeof running>[0]))) throw new PolyError('running', 'Stop ongoing work before moving this chat.');
+      const folders = Array.isArray(options) ? options : options?.folders;
+      const mode = Array.isArray(options) ? 'keep-folder' : (options?.mode ?? 'keep-folder');
+      if (mode !== 'keep-folder' && mode !== 'switch-folder') throw invalid('Choose whether to keep this chat’s folder or switch to the project’s folder.');
+      const idle = [...this.host.procs].filter(item => item.chat === chatId && !item.run);
+      const remote = Boolean(entry.meta.remote?.on) && idle.some(proc => proc.agent === 'claude' && !proc.exiting);
+      if (entry.run || remote || this.host.tasks(entry).some(task => running(task as Parameters<typeof running>[0]))) {
+        throw new PolyError('running', 'Stop ongoing work before moving this chat.');
+      }
       if (target !== null && typeof target !== 'string') throw invalid('Choose a project or no project.');
       const project = target === null ? null : this.project(target);
       if (project?.connection || project?.standalone) throw invalid('Choose a project on the same machine.');
+      if (mode === 'switch-folder') {
+        if (!project) throw invalid('Choose a project to switch folders to.');
+        const primary = this.folderAt(primaryOf(project));
+        if (entry.meta.remote?.on) this.host.setMeta(entry, { remote: { on: false, url: null, state: null } });
+        for (const proc of this.host.procs) if (proc.chat === chatId) this.host.retire(proc);
+        if (entry.meta.followed !== null) this.host.setMeta(entry, { followed: null });
+        if (entry.project !== primary || entry.worktree !== null) {
+          this.host.append(entry, { type: 'checkout', worktree: null, project: primary, moved: true });
+        }
+        this.host.setMeta(entry, { projectId: target });
+        this.host.index();
+        return { chat: this.host.summary(entry) };
+      }
       if (project) {
         const missing = [...new Set([entry.project, ...this.otherFolders(entry)])].filter(p => !foldersOf(project).includes(p));
         if (missing.length && (!Array.isArray(folders) || missing.some(p => !folders.includes(p)) || folders.some(p => !missing.includes(p)))) return { folders: missing };
         if (missing.length) this.updateProject(target!, { folders: [...foldersOf(project), ...missing] });
       }
+      if (entry.meta.remote?.on) this.host.setMeta(entry, { remote: { on: false, url: null, state: null } });
       for (const proc of this.host.procs) if (proc.chat === chatId) this.host.retire(proc);
       this.host.setMeta(entry, { projectId: target });
       this.host.index();

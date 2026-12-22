@@ -794,3 +794,9 @@
 .fork-dialog .fork-agent { display: flex; }
 .fork-dialog .fork-replies { display: grid; gap: 2px; max-height: 248px; overflow-y: auto; }
 .fork-dialog .fork-reply input[type="radio"] { flex: none; margin: 0; accent-color: var(--accent); }
+
+/* ---- Move chat to project dialog: folder handling choices --------------------------------------------------------- */
+.move-project-dialog .move-project-modes { display: grid; gap: 2px; }
+.move-project-dialog .move-project-mode { align-items: flex-start; }
+.move-project-dialog .move-project-mode input[type="radio"] { flex: none; margin: 3px 0 0; accent-color: var(--accent); }
+.move-project-dialog .move-project-mode .pick-detail { white-space: normal; overflow-wrap: anywhere; }

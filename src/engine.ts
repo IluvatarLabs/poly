@@ -33,7 +33,7 @@ import {
   type RewindAnswer, type RewindPreview, type SearchHit, type Selection, type SendInput, type Settings,
   type SettingsAnswer, type SettingsPatch, type SideChat, type SitrepStatus, type SourceFileActivity,
   type StartWithModel, type StorageReport, type SubagentRecord, type Terminals, type TurnCause, type Usage,
-  type UsageReadings, type WorkFolder, type ContextReading, type Spend, type Worktree, type WorktreeStart, type WorktreeState, type ComposeGoal, type ComposeGoalInput,
+  type UsageAccount, type UsageReadings, type WorkFolder, type ContextReading, type Spend, type Worktree, type WorktreeStart, type WorktreeState, type ComposeGoal, type ComposeGoalInput,
 } from './contract.ts';
 import { CODEX_INIT_PROMPT } from './final-compose/init.ts';
 import { acpMcpOn } from './final-machines/acp-mcp.ts';
@@ -46,7 +46,7 @@ import { cloneRepository, endGit, gitIn, listGithubRepos, turnFiles, turnTrees }
 import { lockDataFolder } from './lock.ts';
 import { appendLines, appendRecord, closeLog, expandLog, expandMentioned, flushAllLogs, parseLine, readLog, recordStamp, scanLog, typeOf } from './log.ts';
 import { keepAwake, type AwakeGuard } from './platform/index.ts';
-import { claudeCommandsIn, classifyError, codexCommands, harnessAcp, knownModels, ownPlanPicked } from './providers.ts';
+import { claudeCommandsIn, classifyError, codexCommands, harnessAcp, knownModels, ownPlanPicked, providerUsage } from './providers.ts';
 import { checkAnswers, cleanQuestions } from './questions.ts';
 import type { ScheduleInput } from './schedules.ts';
 import { openTerminals } from './terminal.ts';
@@ -186,6 +186,8 @@ class PolyEngine implements Engine {
   private readonly controls = new Map<string, { proc: Proc; settle: (error: Error | null, value?: unknown) => void }>();
   private readonly storingImages = new Set<string>();
   private readonly readings = new Map<Agent, PlanUsage>();
+  private readonly lastAccount = new Map<Agent, string>();
+  private readonly accountEpoch = new Map<Agent, number>();
   private readonly resumeTimers = new Map<string, NodeJS.Timeout>();
   private readonly sessionLists = new WeakMap<ChatEntry, { version: string; agent: Agent | null; sessions: Omit<ChatSession, 'kind'>[] }>();
   private readonly chatCache = new WeakMap<ChatEntry, ChatDerivedCache>();
@@ -989,7 +991,61 @@ class PolyEngine implements Engine {
     return Object.fromEntries([...this.readings].map(([agent, reading]) => [agent, { reading: structuredClone(reading) }]));
   }
 
-  observeConversationUsage(agent: Agent, reading: PlanUsage): void {
+  private accountFingerprint(account?: UsageAccount | null): string | null {
+    if (!account) return null;
+    if (account.loggedIn === false) return 'signed-out';
+    const parts = [account.email, account.org, account.authMethod].map(s => (s ?? '').trim().toLowerCase());
+    return parts.some(Boolean) ? parts.join('\0') : 'signed-in';
+  }
+
+  private resetAgentProcesses(agent: Agent): void {
+    for (const proc of [...this.procs]) {
+      if (proc.agent !== agent || proc.closing) continue;
+      if (!proc.run && !this.holding(proc)) this.retire(proc);
+      else proc.repick = true;
+    }
+    this.readerPool.retireIfIdle();
+  }
+
+  private observeAccount(agent: Agent, account?: UsageAccount | null): boolean {
+    const next = this.accountFingerprint(account);
+    if (!next) return false;
+    const prev = this.lastAccount.get(agent);
+    this.lastAccount.set(agent, next);
+    if (prev !== undefined && prev !== next) {
+      this.accountEpoch.set(agent, (this.accountEpoch.get(agent) ?? 0) + 1);
+      this.resetAgentProcesses(agent);
+      if (next !== 'signed-out') {
+        for (const entry of this.entries.values()) {
+          if (!entry.limited || entry.agent !== agent) continue;
+          entry.limited = false;
+          this.clearResume(entry);
+          this.touched(entry);
+        }
+      }
+      return true;
+    }
+    return false;
+  }
+
+  private async probeAccountChange(agent: Agent, workspace: string): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const answer = await Promise.race([
+        providerUsage(agent, { refresh: true, workspace }),
+        new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 4_000); timer.unref(); }),
+      ]);
+      if (answer && (answer.reading || answer.account)) {
+        this.observeConversationUsage(agent, answer.reading ?? null, answer.account);
+        if (answer.reading) this.emit({ type: 'usage', agent, reading: answer.reading });
+      }
+    } catch { /* Best-effort probe; never block sending. */ }
+    finally { if (timer) clearTimeout(timer); }
+  }
+
+  observeConversationUsage(agent: Agent, reading: PlanUsage | null, account?: UsageAccount | null): void {
+    this.observeAccount(agent, account);
+    if (!reading) return;
     const before = this.readings.get(agent);
     if (!before || Date.parse(reading.at) >= Date.parse(before.at)) this.readings.set(agent, reading);
     for (const entry of this.entries.values()) {
@@ -1005,6 +1061,11 @@ class PolyEngine implements Engine {
         this.append(entry, { type: 'message', id: randomUUID(), turn: null, role: 'notice', agent, text: 'Usage limits reset', displayOnly: true });
       }
       entry.limited = false;
+      for (const proc of [...this.procs]) {
+        if (proc.chat !== entry.id || proc.agent !== agent || proc.closing) continue;
+        if (!proc.run && !this.holding(proc)) this.retire(proc);
+        else proc.repick = true;
+      }
       this.touched(entry);
     }
   }
@@ -1715,8 +1776,11 @@ class PolyEngine implements Engine {
   restoreProject(id: string): Project { return this.projectService.restoreProject(id); }
   keepRemoteStandalone(machine: string, project: Project): void { this.projectService.keepRemoteStandalone(machine, project); }
   projectAppearance(id: string, value: ProjectAppearance): Project { return this.projectService.projectAppearance(id, value); }
-  moveChatProject(chatId: string, target: string | null, folders?: string[]): Promise<{ chat?: ChatSummary; folders?: string[] }> {
-    return this.projectService.moveChatProject(chatId, target, folders);
+  async moveChatProject(chatId: string, target: string | null, options?: string[] | { folders?: string[]; mode?: 'keep-folder' | 'switch-folder' }): Promise<{ chat?: ChatSummary; folders?: string[] }> {
+    const result = await this.projectService.moveChatProject(chatId, target, options);
+    this.dirCache.clear();
+    if (result.chat) this.touched(this.entry(chatId));
+    return result;
   }
   createStandaloneChat(): ChatSummary { return this.projectService.createStandaloneChat(); }
   createProjectFolder(folder: string, options: { gitInit?: boolean } = {}): Promise<string | null> { return this.projectService.createProjectFolder(folder, options); }
@@ -2672,7 +2736,24 @@ class PolyEngine implements Engine {
     // The process `give` looks at: the chat's first of that agent's that is not closing.
     const proc = [...this.procs].find(item => item.chat === entry.id && !item.closing && item.agent === selection.agent);
     const live = proc !== undefined && !proc.exiting && this.keeps(entry, proc, selection, this.projectService.otherFolders(entry), this.cwd(entry));
-    return { borrowed: this.borrowed(entry), live: new Set(live ? [selection.agent] : []), ...(!ofSession(entry) && this.forksAtStart(entry, null) ? { fork: true } : {}) };
+    const accountChanged = providerOf(selection) === null
+      && (this.accountEpoch.get(selection.agent) ?? 0) > (entry.accountEpoch?.[selection.agent] ?? 0);
+    return {
+      borrowed: this.borrowed(entry),
+      live: new Set(live ? [selection.agent] : []),
+      ...(!ofSession(entry) && this.forksAtStart(entry, null) ? { fork: true } : {}),
+      ...(accountChanged ? { accountChanged: true } : {}),
+    };
+  }
+
+  /** Whether the chat's last finished turn on `agent` (excluding any currently running turn) failed on a limit or auth error. */
+  private lastFailedAuthOrLimit(entry: ChatEntry, agent: Agent): boolean {
+    const records = this.facts(entry);
+    const activeTurnId = entry.run?.id;
+    const prevTurn = records.findLast((record): record is Of<'turn'> => record.type === 'turn' && record.agent === agent && record.turn !== activeTurnId);
+    const prevEnd = prevTurn ? records.findLast((record): record is Of<'turn-end'> => record.type === 'turn-end' && record.turn === prevTurn.turn) : undefined;
+    return prevEnd?.status === 'failed'
+      && (prevEnd.error?.category === 'limit' || prevEnd.error?.diagnosis === 'auth' || prevEnd.error?.diagnosis === 'quota_rate_limit');
   }
 
   /**
@@ -2683,6 +2764,8 @@ class PolyEngine implements Engine {
   private keeps(entry: ChatEntry, live: Proc, selection: Selection, folders: readonly string[], workspace: string): boolean {
     return live.folders.join('\0') === folders.join('\0')
       && ((live.token !== undefined) === this.speaks(entry, live.agent, workspace) || this.holding(live) || live.bare === true)
+      && (live.accountEpoch ?? 0) === (this.accountEpoch.get(live.agent) ?? 0)
+      && (!this.lastFailedAuthOrLimit(entry, live.agent) || this.holding(live))
       && !live.repick && inPlace(live.selection, selection) && live.child.connected;
   }
 
@@ -2720,6 +2803,7 @@ class PolyEngine implements Engine {
    */
   private bareTakes(live: Proc, start: StartFields, selection: Selection): boolean {
     return live.bare === true && live.bareStart === startsOn(start) && !live.run && !live.repick && live.child.connected
+      && (live.accountEpoch ?? 0) === (this.accountEpoch.get(live.agent) ?? 0)
       && live.folders.join('\0') === start.folders.join('\0') && live.provider === providerKey(start) && inPlace(live.selection, selection);
   }
 
@@ -4000,6 +4084,7 @@ class PolyEngine implements Engine {
     // engine's thread, and then decides again, since another send may have started a turn meanwhile.
     let workspace: Workspace | null = null;
     let own = null as { session: string; record: OwnRead } | null;
+    let checkedAccount = false;
     for (;;) {
       const entry = this.unarchivedEntry(chatId);
       // No message reaches a missing folder or a worktree being removed or restored.
@@ -4110,6 +4195,16 @@ class PolyEngine implements Engine {
         // Another chat's message is that chat's: sent or deleted, never edited (`mailboxDeliver`).
         const first = this.load(entry).find(record => record.type === 'message' && record.role === 'user' && record.turn === how.rewind);
         if (last?.rec.turn !== how.rewind || last.rec.cause !== 'send' || (first?.type === 'message' && first.from)) throw new PolyError('not-found', 'Only your last message can be edited.');
+      }
+      const prevOnAgent = state.turns.findLast(info => info.rec.agent === selection.agent);
+      if (!checkedAccount && providerOf(selection) === null
+        && (selection.agent === 'antigravity' || selection.agent === 'codex' || selection.agent === 'claude')
+        && ((entry.limited && entry.agent === selection.agent)
+          || (prevOnAgent?.end?.status === 'failed'
+            && (prevOnAgent.end.error?.category === 'limit' || prevOnAgent.end.error?.diagnosis === 'auth' || prevOnAgent.end.error?.diagnosis === 'quota_rate_limit')))) {
+        checkedAccount = true;
+        await this.probeAccountChange(selection.agent, cwd);
+        continue;
       }
       const reach = this.reach(entry, selection);
       // A plain send back to a settled session carries only the person's new message. Pass that decision straight
@@ -4555,8 +4650,9 @@ class PolyEngine implements Engine {
   }
 
   /** Appends a turn's `turn` record and makes it the chat's running turn. */
-  private accept(entry: ChatEntry, body: Omit<Of<'turn'>, 'type' | 'turn' | 'seq' | 'at'>, baseline: Usage | null): Run {
+  private accept(entry: ChatEntry, body: Omit<Of<'turn'>, 'type' | 'turn' | 'seq' | 'at'>, baseline: Usage | null, accountEpoch?: number): Run {
     const id = randomUUID();
+    if ((body.ranOn ?? null) === null) (entry.accountEpoch ??= {})[body.agent] = accountEpoch ?? (this.accountEpoch.get(body.agent) ?? 0);
     // The record read for the last turn is let go: the next is read for this one, where its end leaves anything to know.
     entry.ownRead = undefined;
     this.append(entry, { type: 'turn', turn: id, ...body });
@@ -4591,7 +4687,7 @@ class PolyEngine implements Engine {
     const held = proc.note;
     const run = this.accept(entry, {
       cause: 'agent', session: held?.session ?? 'resume', why: held?.why ?? 'same-agent', brief: held?.brief ?? 'none', requestId: null, ...proc.selection, ranOn: proc.ranOn,
-    }, held?.session === 'new' ? null : stateOf(derive(this.facts(entry)), proc.agent).totals ?? unknownUsage());
+    }, held?.session === 'new' ? null : stateOf(derive(this.facts(entry)), proc.agent).totals ?? unknownUsage(), proc.accountEpoch ?? 0);
     if (held) {
       proc.note = undefined;
       this.append(entry, { type: 'brief', turn: run.id, text: held.text, ...(held.sent.length ? { pins: held.sent } : {}) });
@@ -4943,7 +5039,7 @@ class PolyEngine implements Engine {
     let resolve!: () => void;
     const [provider, keyless] = providerKeys(config);
     const proc: Proc = {
-      chat: entry.id, agent, selection, folders: [...config.folders], provider, keyless, ranOn: config.ranOn ?? null, child, run, tasks: [], selectors: [], scheduled: 0, mode: null, own: null, repick: false,
+      chat: entry.id, agent, selection, folders: [...config.folders], provider, keyless, ranOn: config.ranOn ?? null, accountEpoch: this.accountEpoch.get(agent) ?? 0, child, run, tasks: [], selectors: [], scheduled: 0, mode: null, own: null, repick: false,
       closing: false, exiting: false, stderr: '', done: new Promise<void>(done => { resolve = done; }), resolve: () => resolve(), ...(token ? { token } : {}),
     };
     // The provider's key it starts with, where Poly keeps that provider's keys: its turns are named by it.
@@ -5982,12 +6078,33 @@ class PolyEngine implements Engine {
   }
   agents(): AgentInfo[] { return this.settingsService.agents(); }
   acpModels(agent: Agent, options: { refresh?: boolean; wait?: boolean; workspace?: string; force?: boolean } = {}): Promise<Record<string, unknown>> { return this.settingsService.acpModels(agent, options); }
-  refreshAgents(agent?: Agent): Promise<{ refreshed: Agent[] }> {
+  async refreshAgents(agent?: Agent, options?: { auth?: boolean }): Promise<{ refreshed: Agent[] }> {
     if (agent !== undefined && (typeof agent !== 'string' || !this.known(agent))) throw invalid('Choose one of the agents Poly can run.');
-    return this.settingsService.refreshAgents(agent, (which, reading) => {
-      this.observeConversationUsage(which, reading);
-      this.emit({ type: 'usage', agent: which, reading });
+    const hadAccount = agent !== undefined && this.lastAccount.has(agent);
+    const epochBefore = agent !== undefined ? (this.accountEpoch.get(agent) ?? 0) : 0;
+    const result = await this.settingsService.refreshAgents(agent, (which, reading, account) => {
+      this.observeConversationUsage(which, reading, account);
+      if (reading) this.emit({ type: 'usage', agent: which, reading });
     });
+    if (agent !== undefined) {
+      if (options?.auth === true && (this.accountEpoch.get(agent) ?? 0) === epochBefore) {
+        const hasAgentState = !hadAccount || [...this.entries.values()].some(entry => entry.limited && entry.agent === agent)
+          || [...this.procs].some(proc => proc.agent === agent && !proc.closing);
+        if (hasAgentState) {
+          this.accountEpoch.set(agent, epochBefore + 1);
+          if (this.lastAccount.get(agent) !== 'signed-out') {
+            for (const entry of this.entries.values()) {
+              if (!entry.limited || entry.agent !== agent) continue;
+              entry.limited = false;
+              this.clearResume(entry);
+              this.touched(entry);
+            }
+          }
+        }
+      }
+      this.resetAgentProcesses(agent);
+    }
+    return result;
   }
 
   cuaStatus(): Promise<CuaLiveStatus> { return this.cuaStream.status(); }

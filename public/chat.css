@@ -227,10 +227,10 @@
      weight, and body font (underlined on hover/focus) so they read clearly as clickable files rather than errors or
      plain text. */
   & .md-link { color: var(--link); cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
-  & .md-link.md-file, & .md-link.md-folder { color: var(--link); font-weight: 500; text-decoration: none; white-space: normal; }
-  & code.md-file, & code.md-folder { cursor: pointer; }
-  & :is(.md-file, .md-folder):is(:hover, :focus-visible) { text-decoration: underline; text-underline-offset: 2px; }
-  & .md-file > .icon-file, & .md-folder > .icon-folder { width: 1em; height: 1em; margin-right: 3px; vertical-align: -0.125em; }
+  & .md-link.md-file, & .md-link.md-folder, & .md-link.md-thread { color: var(--link); font-weight: 500; text-decoration: none; white-space: normal; }
+  & code.md-file, & code.md-folder, & code.md-thread { cursor: pointer; }
+  & :is(.md-file, .md-folder, .md-thread):is(:hover, :focus-visible) { text-decoration: underline; text-underline-offset: 2px; }
+  & .md-file > .icon-file, & .md-folder > .icon-folder, & .md-thread > .icon-chat { width: 1em; height: 1em; margin-right: 3px; vertical-align: -0.125em; }
   & .code-block { margin: 8px 0; border-radius: var(--radius-md); background: var(--code-bg); border: 1px solid var(--border); overflow: hidden; }
   & .code-head { display: flex; align-items: center; justify-content: space-between; height: 28px; padding: 0 4px 0 12px; font-size: var(--text-sm); color: var(--fg-muted); }
   & .code-actions { display: flex; align-items: center; gap: 2px; }

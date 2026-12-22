@@ -239,8 +239,7 @@ export async function saveOrder(ids) {
   const updates = [];
   ids.forEach((id, index) => {
     const project = shell.projectById(id);
-    // General (standalone) is pinned first by kind rather than manual order; skip it so the engine does not reject the batch.
-    if (project && !project.standalone && project.order !== index) updates.push(poly.post(`/api/projects/${enc(id)}/update`, { order: index }));
+    if (project && project.order !== index) updates.push(poly.post(`/api/projects/${enc(id)}/update`, { order: index }));
   });
   await Promise.all(updates);
   await shell.readProjects();
