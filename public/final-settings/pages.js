@@ -3435,7 +3435,7 @@ const gitRows = {
   instructions: () => ({ id: 'code-review-instructions', title: 'Review instructions', keywords: 'code review instructions pull request review in chat',
     controls: () => button('Edit…', async () => {
       try { await (await import('../checks.js')).editReviewInstructions(poly); }
-      catch (error) { poly.ui.toast(error.message); }
+      catch (error) { shell.fail(error); }
     }) }),
   draft: () => ({
     id: 'pr-draft', title: 'Create draft pull requests',

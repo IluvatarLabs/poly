@@ -1,5 +1,6 @@
 // The files Poly keeps: each chat's log, one JSON record per line, appended whole and synced in groups; and the small
 // JSON files of the data folder, replaced atomically.
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { constants as zlibConstants, gunzipSync } from 'node:zlib';
@@ -35,12 +36,6 @@ export async function compressedLog(handle: fs.promises.FileHandle, size: number
     at += bytesRead;
   }
   return gzipped(head);
-}
-function replaceLog(file: string, bytes: Buffer): void {
-  const temporary = `${file}.${process.pid}.tmp`;
-  const fd = fs.openSync(temporary, 'w', 0o600);
-  try { fs.writeFileSync(fd, bytes); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-  fs.renameSync(temporary, file);
 }
 
 // ---- Group commit ------------------------------------------------------------------------------------------------
@@ -150,7 +145,7 @@ export function expandLog(file: string): void {
  */
 function expand(file: string): void {
   if (appending.has(keyOf(file))) return;
-  if (compressed(file)) replaceLog(file, decodeLog(fs.readFileSync(file)));
+  if (compressed(file)) writeFileAtomic(file, decodeLog(fs.readFileSync(file)), { mode: 0o600 });
 }
 
 /** A short read must never become a torn record, especially during last-line repair. */
@@ -471,17 +466,37 @@ export function readJson(file: string): unknown {
   }
 }
 
-/** Replaces a JSON file whole: written to a temporary file, synced, then renamed over it. */
+/** Replaces a JSON file of Poly's whole (`writeFileAtomic`), 0600. */
 export function writeJson(file: string, value: unknown): void {
-  const temporary = `${file}.${process.pid}.tmp`;
-  const fd = fs.openSync(temporary, 'w', 0o600);
+  writeFileAtomic(file, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
+}
+
+/**
+ * Replaces `file` whole: a new temporary file beside it that only this write opens (`wx`, its own name), given exactly
+ * `mode` where one is given (else a new file's default, 0666 less the umask, as `fs.writeFileSync`), synced, then renamed
+ * over it. A failure removes the temporary and is thrown.
+ */
+export function writeFileAtomic(file: string, data: string | Uint8Array, { mode }: { mode?: number } = {}): void {
+  const temporary = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  const fd = fs.openSync(temporary, 'wx', mode ?? 0o666);
   try {
-    fs.writeFileSync(fd, `${JSON.stringify(value, null, 2)}\n`);
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
+    try {
+      if (mode !== undefined) fs.fchmodSync(fd, mode);
+      fs.writeFileSync(fd, data);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(temporary, file);
+  } catch (error) {
+    fs.rmSync(temporary, { force: true });
+    throw error;
   }
-  fs.renameSync(temporary, file);
+}
+
+/** A file's permission bits, for writing it again with the mode it has; undefined where it cannot be read (none yet). */
+export function modeOf(file: string): number | undefined {
+  try { return fs.statSync(file).mode & 0o777; } catch { return undefined; }
 }
 
 /**

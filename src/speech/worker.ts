@@ -1,6 +1,8 @@
 // Dedicated child worker for local transcribe-cpp (GGUF + Metal/CPU + Silero VAD) inference.
 // Runs in a forked Node process so native FFI memory and crashes stay isolated from the main engine.
 import {
+  InputTooLong,
+  OutputTruncated,
   TranscribeModel,
   getAvailableBackendsAsync,
   setLogHandler,
@@ -286,9 +288,8 @@ async function transcribeChunked(model: TranscribeModel, pcm: Float32Array, opts
     const result = await model.transcribe(pcm, opts);
     return result.text.trim();
   } catch (error) {
-    const name = (error as { constructor?: { name?: string }; name?: string } | null)?.constructor?.name
-      ?? (error as { name?: string } | null)?.name ?? '';
-    if ((name === 'InputTooLong' || name === 'OutputTruncated') && pcm.length > MIN_SPLIT_SAMPLES) {
+    // `OutputRepetition` extends `OutputTruncated`, so it is split too.
+    if ((error instanceof InputTooLong || error instanceof OutputTruncated) && pcm.length > MIN_SPLIT_SAMPLES) {
       const mid = Math.floor(pcm.length / 2);
       const left = await transcribeChunked(model, pcm.subarray(0, mid), opts);
       const right = await transcribeChunked(model, pcm.subarray(mid), opts);

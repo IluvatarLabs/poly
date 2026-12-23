@@ -9,6 +9,7 @@ import path from 'node:path';
 import { reviewCodexHooks, type CodexClient } from '../codex.ts';
 import type { HookInventory } from '../contract.ts';
 import { PolyError } from '../contract.ts';
+import { modeOf, writeFileAtomic } from '../log.ts';
 import { revealInFileManager } from '../platform/index.ts';
 import { agentConfigFiles, antigravityCliHome, antigravityConfigHome, claudeHome, codexHome, kiloHome, opencodeHome, piHome } from '../../server/explorer.ts';
 import { removePolySkill, writePolySkill } from './prompts.ts';
@@ -381,10 +382,13 @@ function writeSettings(file: string, change: (settings: Record<string, unknown>)
     settings = there;
   }
   change(settings);
+  replaceFile(file, `${JSON.stringify(settings, null, 2)}\n`);
+}
+
+/** A file written whole and renamed into place, keeping the mode it had (a settings file holding a key is 0600: `permissions.ts`). */
+function replaceFile(file: string, text: string): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const temporary = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(temporary, `${JSON.stringify(settings, null, 2)}\n`);
-  fs.renameSync(temporary, file);
+  writeFileAtomic(file, text, { mode: modeOf(file) });
 }
 
 // A new file's location, where its CLI looks for one of its kind, and what it starts with: the
@@ -515,10 +519,7 @@ export async function customize(cwd: string, client: CodexClient | null, input: 
       ? listed.find(row => row.agent === 'antigravity' && row.kind === 'agent' && row.path === item.path)?.path
       : undefined;
     const file = existingAgyAgent ?? placeFor(item, project).file;
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    const temporary = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(temporary, input.text);
-    fs.renameSync(temporary, file);
+    replaceFile(file, input.text);
     return { ...(await customizations(cwd, client)), path: file };
   } else {
     throw new PolyError('invalid', 'Customize lists, toggles, trusts, creates, writes, removes and reveals.');

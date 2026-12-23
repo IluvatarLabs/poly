@@ -472,7 +472,7 @@ const sideItem = (chatId, where = null) => {
   // Keep the ⌥⌘S shortcut label on the submenu trigger (pressing ⌥⌘S opens a side chat with the current chat's agent).
   return [{ label: 'New side chat', key: poly.commands.keyLabel('openSideChat'), title: aside, disabled: !command.enabled, items: agents.map(agent => ({
     label: agent.name, mark: sideParts.marks?.agentMark?.(agent.id, agent.name) || undefined,
-    run: () => Promise.resolve(sideParts.side.openSideConversation(chatId, agent.id, sideWhere(where))).catch(error => poly.ui.toast(error.message)),
+    run: () => Promise.resolve(sideParts.side.openSideConversation(chatId, agent.id, sideWhere(where))).catch(shell.fail),
   })) }, ...existingItem];
 };
 shell.sideItem = sideItem;

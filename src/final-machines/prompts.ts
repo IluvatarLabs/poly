@@ -12,6 +12,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PolyError } from '../contract.ts';
+import { writeFileAtomic } from '../log.ts';
 import { claudeHome } from '../../server/explorer.ts';
 
 /** Each prompt: its skill's name (`poly-` and the action, as Settings › Prompts names them), what its description tells the
@@ -81,9 +82,7 @@ export function writePolySkill(agent: 'claude' | 'codex', name: string, input: {
   if (there && !there.ours) throw new PolyError('invalid', `${file} is a skill of your own, not Poly’s. Rename it to use this prompt.`);
   const write = (target: string, content: string) => {
     fs.mkdirSync(path.dirname(target), { recursive: true });
-    const temporary = `${target}.${process.pid}.tmp`;
-    fs.writeFileSync(temporary, content);
-    fs.renameSync(temporary, target);
+    writeFileAtomic(target, content);
   };
   write(file, skillText(name, description, text, claude));
   if (!claude) write(path.join(path.dirname(file), 'agents', 'openai.yaml'), CODEX_POLICY);

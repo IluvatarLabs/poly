@@ -2301,7 +2301,7 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
       if (history[1] === 'reveal-log') throw invalid("Finder can't show a file on another machine.");
       return carried(poly, connectionIn(body), url, body, {}, context);
     }
-    const session = sessionOf(poly, { agent: body.agent, id: body.id, folder: body.folder }, { folderless: history[1] !== 'archive' });
+    const session = sessionOf(poly, { agent: body.agent, id: body.id, folder: body.folder }, { folderless: true });
     if (history[1] === 'delete') await poly.deleteSession(session);
     else if (history[1] === 'archive') await poly.archiveSession(session, body.archived as boolean);
     else await poly.revealSessionLog(session);

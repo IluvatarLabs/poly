@@ -3,6 +3,7 @@
 // HFP/SCO main-thread stalls). AVCaptureAudioDataOutput delivers 16 kHz mono 16-bit PCM directly into a single
 // overwritten temp WAV file (with optional live PCM16 chunk streaming); the last clip stays cached for retry.
 import AVFoundation
+import CoreAudio
 import CoreMedia
 import Darwin
 
@@ -42,15 +43,20 @@ final class Media {
             var payload: [String: Any] = ["recording": true, "streaming": started.streaming]
             if let notice = started.notice { payload["notice"] = notice }
             return payload
-        // The input's loudest level since the last read, for the page's meter while it records.
-        case "level": return ["level": recording?.level() ?? 0]
+        // The input's loudest level since the last read, for the page's meter while it records, and any notice.
+        case "level":
+            var payload: [String: Any] = ["level": recording?.level() ?? 0]
+            if let notice = recording?.takeNotice() { payload["notice"] = notice }
+            return payload
         case "drainChunks":
             guard let recording else { return ["level": Float(0), "pcm16Base64": ""] }
             let drained = recording.drainChunks()
-            return [
+            var payload: [String: Any] = [
                 "level": drained.level,
                 "pcm16Base64": drained.data.isEmpty ? "" : drained.data.base64EncodedString(),
             ]
+            if let notice = recording.takeNotice() { payload["notice"] = notice }
+            return payload
         case "stopAudio": return try await stopAudio()
         case "retryAudio": return try retryAudio()
         case "appleTranscribe":
@@ -258,6 +264,7 @@ final class Media {
 /// teardown never block `@MainActor`.
 private final class CaptureHandle: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
     private let session: AVCaptureSession
+    private var input: AVCaptureDeviceInput
     private let output: AVCaptureAudioDataOutput
     private let capture: MediaRecording
     private let captureQueue: DispatchQueue
@@ -267,12 +274,14 @@ private final class CaptureHandle: NSObject, AVCaptureAudioDataOutputSampleBuffe
 
     private init(
         session: AVCaptureSession,
+        input: AVCaptureDeviceInput,
         output: AVCaptureAudioDataOutput,
         capture: MediaRecording,
         captureQueue: DispatchQueue,
         sampleQueue: DispatchQueue
     ) {
         self.session = session
+        self.input = input
         self.output = output
         self.capture = capture
         self.captureQueue = captureQueue
@@ -286,53 +295,75 @@ private final class CaptureHandle: NSObject, AVCaptureAudioDataOutputSampleBuffe
         capture.write(sampleBuffer)
     }
 
+    /// Connected audio inputs in the order to try: `first` (the chosen microphone), the system default, the built-in
+    /// microphone (macOS's own pick when the default goes, and the default may lag an unplug), then the rest of
+    /// `Media.microphones()`'s list.
+    private static func inputs(first: String?, excluding gone: String? = nil) -> [AVCaptureDevice] {
+        let listed = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.microphone, .external], mediaType: .audio, position: .unspecified
+        ).devices
+        let builtIn = Int32(bitPattern: kAudioDeviceTransportTypeBuiltIn)
+        let ordered =
+            [first.flatMap { AVCaptureDevice(uniqueID: $0) }, AVCaptureDevice.default(for: .audio)]
+            + listed.filter { $0.transportType == builtIn } + listed.filter { $0.transportType != builtIn }
+        var seen: Set<String> = gone.map { [$0] } ?? []
+        return ordered.compactMap { $0 }.filter {
+            $0.isConnected && $0.hasMediaType(.audio) && seen.insert($0.uniqueID).inserted
+        }
+    }
+
     static func start(
         deviceUID: String?,
         streamChunks: Bool,
         captureQueue: DispatchQueue,
         sampleQueue: DispatchQueue
     ) throws -> (handle: CaptureHandle, capture: MediaRecording, notice: String?) {
-        let open: (AVCaptureDevice) throws -> (handle: CaptureHandle, capture: MediaRecording) = { device in
-            try openSession(
-                device: device, streamChunks: streamChunks, captureQueue: captureQueue, sampleQueue: sampleQueue)
-        }
-        let trimmedUID = deviceUID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-
-        if !trimmedUID.isEmpty {
-            if let exact = AVCaptureDevice(uniqueID: trimmedUID), exact.isConnected, exact.hasMediaType(.audio) {
-                do {
-                    let opened = try open(exact)
-                    return (opened.handle, opened.capture, nil)
-                } catch {
-                    // Re-query the default after a failed open (e.g. AirPods dropped mid-start and macOS promoted
-                    // the built-in mic to default).
-                    if let fallback = AVCaptureDevice.default(for: .audio), fallback.uniqueID != exact.uniqueID,
-                        fallback.isConnected
-                    {
-                        let opened = try open(fallback)
-                        return (
-                            opened.handle, opened.capture,
-                            "Selected microphone could not be opened — using \(fallback.localizedName)."
-                        )
-                    }
-                    throw error
-                }
+        let chosen = deviceUID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let meant = chosen.isEmpty ? AVCaptureDevice.default(for: .audio)?.uniqueID : chosen
+        var firstError: Error?
+        // A chosen or default microphone that is gone, or fails to open, gives way to the next connected input.
+        for device in inputs(first: chosen.isEmpty ? nil : chosen) {
+            do {
+                let opened = try openSession(
+                    device: device, streamChunks: streamChunks, captureQueue: captureQueue, sampleQueue: sampleQueue)
+                let notice = device.uniqueID == meant ? nil : "Microphone unavailable — using \(device.localizedName)."
+                return (opened.handle, opened.capture, notice)
+            } catch {
+                firstError = firstError ?? error
             }
-            if let fallback = AVCaptureDevice.default(for: .audio), fallback.isConnected {
-                let opened = try open(fallback)
-                return (
-                    opened.handle, opened.capture,
-                    "Selected microphone is unavailable — using \(fallback.localizedName)."
-                )
-            }
-            throw Media.failure("The selected microphone is disconnected and no default microphone is available.")
         }
+        throw firstError ?? Media.failure("No microphone is available. Connect a microphone or check System Settings.")
+    }
 
-        guard let fallback = AVCaptureDevice.default(for: .audio), fallback.isConnected else {
-            throw Media.failure("No microphone is available. Connect a microphone or check System Settings.")
+    /// The microphone in use was disconnected: the same session and recording carry on with the system default (else
+    /// the built-in microphone, else another connected input). The output's fixed 16 kHz mono format keeps the WAV and
+    /// stream whole. Any other runtime error, or no input left, ends capture as before (`finish` keeps what was said).
+    private func recover(from error: Error) {
+        captureQueue.async { [self] in
+            guard !stopped else { return }
+            let gone = input.device
+            guard (error as? AVError)?.code == .deviceWasDisconnected || !gone.isConnected else {
+                capture.noteRuntimeError(error)
+                return
+            }
+            session.beginConfiguration()
+            session.removeInput(input)
+            var replacement: AVCaptureDevice?
+            for device in Self.inputs(first: nil, excluding: gone.uniqueID) {
+                guard let next = try? AVCaptureDeviceInput(device: device), session.canAddInput(next) else { continue }
+                session.addInput(next)
+                input = next
+                replacement = device
+                break
+            }
+            session.commitConfiguration()
+            if replacement != nil, !session.isRunning { session.startRunning() }
+            guard let replacement, session.isRunning else {
+                capture.noteRuntimeError(Media.failure("Microphone “\(gone.localizedName)” was disconnected"))
+                return
+            }
+            capture.note("Microphone disconnected — using \(replacement.localizedName).")
         }
-        let opened = try open(fallback)
-        return (opened.handle, opened.capture, nil)
     }
 
     private static func openSession(
@@ -355,7 +386,8 @@ private final class CaptureHandle: NSObject, AVCaptureAudioDataOutputSampleBuffe
         let output = AVCaptureAudioDataOutput()
         output.audioSettings = MediaRecording.pcmSettings
         let handle = CaptureHandle(
-            session: session, output: output, capture: capture, captureQueue: captureQueue, sampleQueue: sampleQueue)
+            session: session, input: input, output: output, capture: capture, captureQueue: captureQueue,
+            sampleQueue: sampleQueue)
         output.setSampleBufferDelegate(handle, queue: sampleQueue)
         guard session.canAddInput(input), session.canAddOutput(output) else {
             session.commitConfiguration()
@@ -372,12 +404,12 @@ private final class CaptureHandle: NSObject, AVCaptureAudioDataOutputSampleBuffe
             private var started = false
             private var initialError: Error?
 
-            func recordOrForward(_ error: Error, to capture: MediaRecording) {
+            func recordOrForward(_ error: Error, to handle: CaptureHandle?) {
                 lock.lock()
                 let inStartup = !started
                 if inStartup && initialError == nil { initialError = error }
                 lock.unlock()
-                if !inStartup { capture.noteRuntimeError(error) }
+                if !inStartup { handle?.recover(from: error) }
             }
 
             func finishStartup(running: Bool) -> Error? {
@@ -391,11 +423,11 @@ private final class CaptureHandle: NSObject, AVCaptureAudioDataOutputSampleBuffe
         let startupState = StartupState()
         let observer = NotificationCenter.default.addObserver(
             forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: nil
-        ) { note in
+        ) { [weak handle] note in
             let err =
                 (note.userInfo?[AVCaptureSessionErrorKey] as? Error)
                 ?? Media.failure("The microphone capture session encountered a runtime error.")
-            startupState.recordOrForward(err, to: capture)
+            startupState.recordOrForward(err, to: handle)
         }
         handle.runtimeErrorObserver = observer
 
@@ -471,6 +503,7 @@ private final class MediaRecording: @unchecked Sendable {
     private var file: AVAudioFile?
     private var writeError: Error?
     private var runtimeError: Error?
+    private var notice: String?
     private var frames: AVAudioFramePosition = 0
     private var peak: Float = 0
     private var chunkBuffer = Data()
@@ -513,6 +546,22 @@ private final class MediaRecording: @unchecked Sendable {
         fileLock.lock()
         if runtimeError == nil { runtimeError = error }
         fileLock.unlock()
+    }
+
+    /// A line for the page's next `level`/`drainChunks` read (which microphone took over).
+    func note(_ message: String) {
+        fileLock.lock()
+        notice = message
+        fileLock.unlock()
+    }
+
+    func takeNotice() -> String? {
+        fileLock.lock()
+        defer {
+            notice = nil
+            fileLock.unlock()
+        }
+        return notice
     }
 
     private func failWrite(_ error: Error) {

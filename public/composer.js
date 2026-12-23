@@ -3231,7 +3231,7 @@ export function createComposer(view) {
       if (settled) return;
       if (error?.code === 'cancelled') { await dropped(); return; }
       // The chat read otherwise than drawn when this was asked (`core.js` `heldForRead`): not sent, nor offered again.
-      if (error?.code === 'changed') { await dropped(); poly.ui.toast(error.message); return; }
+      if (error?.code === 'changed') { await dropped(); shell.fail(error); return; }
       settled = true;
       pendingEntry.cancel = null;
       const uncertain = error?.code === 'uncertain';

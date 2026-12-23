@@ -309,11 +309,14 @@ export function startPrChat(projectId) {
 // a folder chosen (`'choose'`). As Orca's, Codex's and VS Code's own browsers: Up and Home beside one field that is both
 // the path and the filter, held as the folder shown and ending in `/`; the folders under it.
 // - Typing a partial last name filters by how names begin; a path ending in `/`, or a full path pasted, lists that folder.
+//   A `/` or `~/` typed or pasted after a `/` starts the path again there, as Emacs's file prompt takes it: `~//a` is
+//   `/a`, `/a/~/b` is `~/b`.
 // - ↑/↓ move a highlight (typing sets none); Enter goes into the highlighted folder, or with none acts on the path typed;
 //   ⌘Enter acts on the folder shown; Tab completes the highlighted or only match and goes in (else the names' shared
 //   start); Backspace on an empty last name, or ⌘↑, goes up; Esc cancels. Enter, or a click of the button, while a
 //   folder loads acts once it lands.
-// - A later read or keystroke drops the answer of the one before it.
+// - A later read or keystroke drops the answer of the one before it. An answer rewrites the field (to the folder's own
+//   path, or up from one gone) only while it holds what Poly put there (`rewrite`).
 // Answers what its mode makes: the project added (open, new) or the folder's path (choose); null when cancelled.
 let browsers = 0;
 const withSlash = path => (path.endsWith('/') ? path : `${path}/`);
@@ -362,6 +365,15 @@ export function folderBrowser(connectionId = null, { mode = 'open', start = null
   const landers = [];
   let current = false;
   const setField = value => { field.value = value; lastSet = value; };
+  // An answer's rewrite of what Poly put there, never of what was typed since. A selection of the whole field stays whole:
+  // a new value drops it, and the keys typed next would land after the new text instead of replacing it.
+  function rewrite(value) {
+    if (field.value !== lastSet) return false;
+    const all = field.selectionStart === 0 && field.selectionEnd === field.value.length;
+    setField(value);
+    if (all) field.setSelectionRange(0, value.length);
+    return true;
+  }
 
   function browse(dir, { follow = false, fallback = false, orElse = null } = {}) {
     const mine = ++ticket;
@@ -377,16 +389,15 @@ export function folderBrowser(connectionId = null, { mode = 'open', start = null
       loading = false;
       listing = answer;
       failure = '';
-      if (follow && field.value === lastSet) setField(withSlash(answer.path));
+      if (follow) rewrite(withSlash(answer.path));
       listedKey = wantKey = folderKey(splitPath(field.value).dir) || key;
       draw();
       landed();
     }, error => {
       if (mine !== ticket) return;
       // A start that has gone walks up toward `~`; a pasted path that is not a folder lists the folder it is in.
-      if (fallback && key !== '~') {
-        const next = parentKey(key) || '~';
-        setField(withSlash(next));
+      const next = parentKey(key) || '~';
+      if (fallback && key !== '~' && rewrite(withSlash(next))) {
         browse(next, { follow: true, fallback: next !== '/' && next !== '~' });
         return;
       }
@@ -480,6 +491,8 @@ export function folderBrowser(connectionId = null, { mode = 'open', start = null
   field.addEventListener('input', event => {
     highlight = -1;
     pending = null;
+    const restarted = field.value.replace(/^.*\/(?=\/|~\/)/, '');
+    if (restarted !== field.value) field.value = restarted;
     const value = field.value.trim();
     const { dir } = splitPath(value);
     const key = folderKey(dir);

@@ -68,6 +68,11 @@ const refusal = (note?: string) => (note?.trim()
 // The settings files a lasting rule can name, by the short names Claude Code's program gives them.
 const SETTINGS: Partial<Record<string, string>> = { userSettings: 'user', projectSettings: 'project', localSettings: 'local' };
 // Claude's permission modes by the names the Claude app gives them.
+/**
+ * Claude Code's own switch for running a dangerous removal unasked in Bypass permissions, set as Claude Code reads it
+ * (`1` or `true`, in the environment the process is started with: `cleanClaudeEnv`).
+ */
+const skipsRemovalAsk = (): boolean => /^(1|true)$/.test(process.env.CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS ?? '');
 const MODES: Partial<Record<string, string>> = { default: 'Manual', acceptEdits: 'Accept edits', plan: 'Plan', auto: 'Auto', bypassPermissions: 'Bypass permissions' };
 const BEHAVIOURS = { allow: 'Allow', deny: 'Deny', ask: 'Ask before' } as const;
 
@@ -958,6 +963,8 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
   const todos = claudeTodos();
   // What the running CLI says it supports, from each turn's `init` (`sdk.d.ts`, `SDKSystemMessage.capabilities`).
   let capabilities: string[] = [];
+  // The session's permission mode as Claude Code last named it (`init`, `status`).
+  let named: PermissionMode | null = null;
 
   const decide = async (toolName: string, input: Record<string, unknown>, request: Parameters<CanUseTool>[2], id: string): Promise<PermissionResult> => {
     // The sub-agent that asks, where one does, by the name Claude Code gave it (`sdk.d.ts:296-297`).
@@ -970,6 +977,15 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
         ? { behavior: 'allow', updatedInput: { ...input, ...claudeAnswers(input, answers, capabilities.includes('ask_user_question_unanswered_v1')) } }
         : { behavior: 'deny', message: refusal() };
     }
+    // Bypass permissions still asks before a removal Claude Code cannot tell is safe, and its own switch for running
+    // those unasked (`skipsRemovalAsk`) "has no effect" in a session whose host can be asked, as every chat here is:
+    // the ask comes all the same. Where the person set that switch and Claude Code names the session's mode Bypass
+    // permissions, the ask is answered as the switch answers it where nobody can be asked. Claude Code marks it a
+    // safety check (`decisionReasonType`, given at run time and not in `sdk.d.ts`). An ask the person's own rule or
+    // hook demands comes as `rule`, `hook` or `subcommandResults`, and a safety check their rule also matched carries
+    // `matchedAskRule` ("the user's stated intent is a human prompt", `sdk.d.ts`): each waits for them as before.
+    if (named === 'bypassPermissions' && skipsRemovalAsk() && !request.matchedAskRule
+      && (request as { decisionReasonType?: string }).decisionReasonType === 'safetyCheck') return { behavior: 'allow', updatedInput: input };
     // The request as Claude Code puts it: its own words where it gives them, and whether it opens on its decline
     // (`sdk.d.ts:262-290`). Every refusal takes the user's note, as the CLI's own "No, and tell Claude what to do
     // differently" does.
@@ -1578,6 +1594,7 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
         // we do for local approvals (`canUseTool`) so the next turn does not re-enter plan mode (`take`).
         if (message.permissionMode !== 'plan' && permissionMode(current) === 'plan') current = { ...current, mode: 'edit', plan: false };
         mode(message.permissionMode);
+        named = message.permissionMode;
         if (message.permissionMode !== 'plan' && !permissionMode(current)) reported = message.permissionMode;
       }
       if (message.type === 'rate_limit_event' && message.rate_limit_info) {

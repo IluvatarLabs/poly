@@ -3,6 +3,7 @@
 // root jump, debounced server-side filter & sortable columns (Name, Kind, Size, Modified), List & auto-Grid gallery
 // views with bounded lazy thumbnails, Finder-grade keyboard/multi-select navigation + Space Quick Preview, drag-drop
 // upload, contextual selection footer bar, full CRUD context menus, and per-tab zoom (`⌃=` / `⌃-` / `⌃0`).
+import { shell } from '../core.js';
 import { fileIcon } from '../files.js';
 import {
   ANY_IMAGE, DEFAULT_ORDER, FILTER_DEBOUNCE_MS, RASTER_IMAGE, SORT_COLS, SORT_LABELS, SVG_IMAGE,
@@ -45,10 +46,9 @@ export function createFolderTab({
   attachToChat = null,
 }) {
   const { make, button, iconButton } = kit;
-  const say = error => poly.ui.toast(error?.message || String(error));
   const currentScope = () => (typeof scopeOf === 'function' ? scopeOf() : scope);
   const isRemoteSession = () => poly.state.remoteSession?.remote === true;
-  const copyText = text => navigator.clipboard.writeText(text).then(() => poly.ui.toast('Copied'), say);
+  const copyText = text => navigator.clipboard.writeText(text).then(() => poly.ui.toast('Copied'), shell.fail);
 
   function confinementRoot(absPath) {
     const clean = trimPath(absPath);
@@ -554,7 +554,7 @@ export function createFolderTab({
       }
       if (kind === 'file' && created?.absPath) openFile(created.absPath, { preview: false });
     } catch (error) {
-      say(error);
+      shell.fail(error);
     }
   }
 
@@ -573,7 +573,7 @@ export function createFolderTab({
       pendingSelectPath = renamed?.absPath || joinAbs(parentFolder(entry.absPath) || currentPath, nextName);
       await load(0);
     } catch (error) {
-      say(error);
+      shell.fail(error);
     }
   }
 
@@ -592,7 +592,7 @@ export function createFolderTab({
       await duplicateEntry(entry.absPath);
       await load(0);
     } catch (error) {
-      say(error);
+      shell.fail(error);
     }
   }
 
@@ -602,7 +602,7 @@ export function createFolderTab({
       await pasteInto(targetDir);
       if (trimPath(targetDir) === currentPath) await load(0);
     } catch (error) {
-      say(error);
+      shell.fail(error);
     }
   }
 
@@ -618,7 +618,7 @@ export function createFolderTab({
       await uploadFiles(currentPath, paths);
       await load(0);
     } catch (error) {
-      say(error);
+      shell.fail(error);
     }
   }
 
@@ -890,7 +890,7 @@ export function createFolderTab({
     const helpers = menuHelpers();
     const promise = entry.kind === 'directory' ? folderMenu(entry, helpers) : fileMenu(entry, helpers);
     if (!promise) return;
-    Promise.resolve(promise).then(items => { if (items?.length) poly.ui.menu(at, items); }, say);
+    Promise.resolve(promise).then(items => { if (items?.length) poly.ui.menu(at, items); }, shell.fail);
   }
 
   // ---- Grid column geometry for keyboard navigation -------------------------------------------------------------------
@@ -1054,7 +1054,7 @@ export function createFolderTab({
       await uploadFiles(currentPath, sources);
       await load(0);
     } catch (error) {
-      say(error);
+      shell.fail(error);
     }
   });
 

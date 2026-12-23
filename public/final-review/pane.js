@@ -30,7 +30,6 @@ export function review(poly, kit) {
   };
   const { make, iconButton, button } = kit;
   const panel = () => poly.panels.right;
-  const say = error => poly.ui.toast(error?.message || String(error));
 
   const root = make('div', 'wb-changes');
   const head = make('div', 'wb-bar wb-changes-head');
@@ -131,7 +130,7 @@ export function review(poly, kit) {
         if (base && repoOf(result)?.baseChoice === null && chosen.get(scope.folder) === base && (landed.get(scope.folder) || 0) <= ask) {
           chosen.delete(scope.folder);
           saveBases();
-          say(`${base} is no longer available. Using Automatic as the base.`);
+          poly.ui.toast(`${base} is no longer available. Using Automatic as the base.`);
         }
         keep(scope, ask, { result, error: null, view: want });
       },
@@ -367,7 +366,7 @@ export function review(poly, kit) {
 
     const existingPr = requests.get(folder());
     const prBtn = button(null, 'wb-sync-btn wb-sync-pr', () => {
-      if (existingPr) poly.open('browser', { url: existingPr }).catch(say);
+      if (existingPr) poly.open('browser', { url: existingPr }).catch(shell.fail);
       else pullRequest();
     });
     prBtn.disabled = busy || (!existingPr && detached);
@@ -524,7 +523,7 @@ export function review(poly, kit) {
     // for deleted files and directories.
     if (code !== 'D' && !file.path.endsWith('/')) node.addEventListener('contextmenu', event => {
       event.preventDefault();
-      Promise.resolve(poly.workbench?.fileMenu?.(file.path, { folder: folder || selectedScope()?.folder })).then(items => { if (items) poly.ui.menu(event, items); }, say);
+      Promise.resolve(poly.workbench?.fileMenu?.(file.path, { folder: folder || selectedScope()?.folder })).then(items => { if (items) poly.ui.menu(event, items); }, shell.fail);
     });
     node.dataset.state = STATE[code] || 'modified';
     const open = button(null, 'wb-change-open', run);
@@ -702,14 +701,14 @@ export function review(poly, kit) {
       const changed = repo?.changes?.find(change => change.path === file.path);
       if (!changed) { kit.openFile(file.path, { folder: where }); return; }
       openDiff({ path: changed.path, staged: changed.code[1] === ' ' && changed.code[0] !== '?', folder: where });
-    } catch (error) { say(error); }
+    } catch (error) { shell.fail(error); }
   }
   // Commits: on a branch off its base, shows "Committed on {branch}", files changed against the base, and commits since
   // it; otherwise lists recent commits. Clicking a commit subject opens its multi-file diff tab (hash opens on GitHub);
   // "View branch diff" opens the full branch diff against its base.
   function commitCard(commit) {
     const card = make('div', 'wb-commit-row');
-    const hash = commit.url ? button(commit.shortHash, 'wb-hash', () => poly.open('browser', { url: commit.url }).catch(say)) : make('code', 'wb-hash', commit.shortHash);
+    const hash = commit.url ? button(commit.shortHash, 'wb-hash', () => poly.open('browser', { url: commit.url }).catch(shell.fail)) : make('code', 'wb-hash', commit.shortHash);
     if (commit.url) hash.title = 'Open on GitHub';
     const subject = button(commit.subject, 'wb-commit-subject', () => openDiff({ source: 'commit', ref: commit.hash }));
     subject.title = 'View changes';
@@ -754,7 +753,7 @@ export function review(poly, kit) {
   async function chooseBase(anchor) {
     const where = folder();
     let list;
-    try { list = await poly.get(kit.api('/api/git/branches')); } catch (error) { say(error); return; }
+    try { list = await poly.get(kit.api('/api/git/branches')); } catch (error) { shell.fail(error); return; }
     const now = chosen.get(where) || null;
     const pick = name => {
       if (name) chosen.set(where, name); else chosen.delete(where);
@@ -775,7 +774,7 @@ export function review(poly, kit) {
     busy = true;
     root.classList.add('wb-busy');
     try { return await run(); }
-    catch (error) { say(error); return undefined; }
+    catch (error) { shell.fail(error); return undefined; }
     finally {
       busy = false;
       root.classList.remove('wb-busy');
@@ -827,7 +826,7 @@ export function review(poly, kit) {
   // via the user's Git in the engine.
   async function commit({ push = false, branch = null, amend = false, all = false }) {
     const text = message.value.trim();
-    if (!text && !amend) { message.focus(); say('Write a message to commit.'); return; }
+    if (!text && !amend) { message.focus(); poly.ui.toast('Write a message to commit.'); return; }
     const repo = currentRepo();
     const staged = repo ? repo.changes.filter(file => !CONFLICTED.has(file.code) && !' ?'.includes(file.code[0])).length : 0;
     const done = await act(() => poly.post(kit.api('/api/git/commit'), {
@@ -838,7 +837,7 @@ export function review(poly, kit) {
     amending = false;
     grow();
     drawPrimary();
-    if (done.pushError) say(`Committed, but push failed: ${done.pushError}`);
+    if (done.pushError) shell.fail(`Committed, but push failed: ${done.pushError}`);
     else poly.ui.toast(amend ? 'Amended' : done.pushed ? 'Committed and pushed' : 'Committed');
   }
   // Pure native Git update from base: fetch remote base (when present) and merge it into the current checkout,
@@ -906,7 +905,7 @@ export function review(poly, kit) {
   // Reuse Checks' "Create pull request" dialog (`checks.js` `createPullRequest`) and refresh Git once created.
   async function pullRequest() {
     const repo = currentRepo();
-    const made = await createPullRequest(poly, kit, { title: repo?.commits?.[0]?.subject || '' }).catch(say);
+    const made = await createPullRequest(poly, kit, { title: repo?.commits?.[0]?.subject || '' }).catch(shell.fail);
     if (made) await read();
   }
   // Pre-fill the user's Branch prefix from Settings › Worktrees (`branch-prefix`) with the caret after it so the user
@@ -1052,7 +1051,7 @@ export function review(poly, kit) {
           try {
             const { command } = await poly.get(kit.api('/api/git/apply-command', { ...sourceOf(tab), folder: tab.folder }, tab.scope));
             await navigator.clipboard.writeText(command); poly.ui.toast('Copied git apply command');
-          } catch (error) { say(error); }
+          } catch (error) { shell.fail(error); }
         } }] : []),
       ]);
     });
@@ -1161,7 +1160,7 @@ export function review(poly, kit) {
       tab.content.append(button('Copy interactive untracked-file cleanup command', 'wb-link', () => {
         const at = tab.folder || tab.scope.folder;
         const command = `git -C '${at.replace(/'/g, `'\\''`)}' clean -di`;
-        navigator.clipboard.writeText(command).then(() => poly.ui.toast('Copied interactive cleanup command'), say);
+        navigator.clipboard.writeText(command).then(() => poly.ui.toast('Copied interactive cleanup command'), shell.fail);
       }));
     }
   }

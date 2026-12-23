@@ -675,6 +675,8 @@ async function startCaptureSession({ context, onState, onLevel, onPreview, onReg
         const promise = useDrain ? callNative('drainChunks') : callNative('level');
         inFlightPoll = promise.then(res => {
           if (useDrain && res?.pcm16Base64 && !streamCancelled) enqueueChunk(res.pcm16Base64);
+          // The microphone in use was unplugged and another took over in the same recording.
+          if (res?.notice) toast(res.notice);
           if (pollingStopped) return;
           onLevel?.(Number(res?.level) || 0);
           pollTimer = setTimeout(tick, intervalMs);

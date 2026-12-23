@@ -34,6 +34,7 @@ import {
 import { chatsOn } from '../final-machines/chats.ts';
 import { MAILBOX_TEXT_LIMIT } from '../final-machines/chats-mcp.ts';
 import type { IntegrationInput } from '../final-machines/integrations.ts';
+import { writeFileAtomic } from '../log.ts';
 import { profileOf, settled } from '../permission-modes.ts';
 import { ownPlanPicked } from '../providers.ts';
 import type { Turn } from '../turn.ts';
@@ -327,13 +328,10 @@ export class MailboxService {
 
   private saveSpawned(): void {
     if (this.closed) return;
-    const temp = `${this.spawnedFile}.${process.pid}.tmp`;
     try {
       fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
-      fs.writeFileSync(temp, JSON.stringify([...this.spawned.values()]), { mode: 0o600 });
-      fs.renameSync(temp, this.spawnedFile);
+      writeFileAtomic(this.spawnedFile, JSON.stringify([...this.spawned.values()]), { mode: 0o600 });
     } catch (error) {
-      fs.rmSync(temp, { force: true });
       console.error('Poly could not save spawned chat state:', (error as Error).message);
     }
   }
@@ -427,12 +425,9 @@ export class MailboxService {
   }
 
   private answer(id: string, ok: boolean, text: string): void {
-    const part = path.join(this.outbox, `${id}.part`);
     try {
-      fs.writeFileSync(part, JSON.stringify({ ok, text }), { mode: 0o600 });
-      fs.renameSync(part, path.join(this.outbox, `${id}.json`));
+      writeFileAtomic(path.join(this.outbox, `${id}.json`), JSON.stringify({ ok, text }), { mode: 0o600 });
     } catch (error) {
-      fs.rmSync(part, { force: true });
       console.error('Poly could not answer a chat\'s request:', (error as Error).message);
     }
   }

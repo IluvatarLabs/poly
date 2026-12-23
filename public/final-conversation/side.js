@@ -1217,7 +1217,7 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
         await navigator.clipboard.writeText(command);
         poly.ui.toast('Resume command copied.');
       }
-    } catch (error) { poly.ui.toast(error.message); }
+    } catch (error) { shell.fail(error); }
   }
   // Place the side chat's footer (worktree/folder switcher, "Side chat of …" parent link, and actions) beneath the
   // composer, aligned with the main chat's Local/branch footer so side-by-side composers line up at the same height.
@@ -1910,7 +1910,7 @@ export function mountSubagent(context, host) {
         await navigator.clipboard.writeText(command);
         poly.ui.toast('Resume command copied.');
       }
-    } catch (error) { poly.ui.toast(error.message); }
+    } catch (error) { shell.fail(error); }
   }
   async function openAsChatTab() {
     const now = current();
@@ -1958,7 +1958,7 @@ export function mountSubagent(context, host) {
     }
     // Link to this session in SITREP when the Agents panel discovered one, opening in the user's browser.
     const page = poly.agents?.sitrepFor?.(now.id) || null;
-    if (page) tools.append(button('btn btn-small', 'Open in SITREP', () => poly.open('browser', { url: page }).catch(error => poly.ui.toast(error.message))));
+    if (page) tools.append(button('btn btn-small', 'Open in SITREP', () => poly.open('browser', { url: page }).catch(shell.fail)));
     head.replaceChildren(who, stateWord, of, tools);
     if (takes && !composer) {
       composer = sessionBox(subView, {

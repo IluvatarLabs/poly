@@ -27,6 +27,10 @@ const button = (className, text, run) => {
   return node;
 };
 const enc = encodeURIComponent;
+// A failure told to the person: a caught error in the error style, words written for them plain; Retry where the act can
+// be tried again.
+const failIn = poly => (error, retry = null) => poly.ui.toast(typeof error === 'string' ? error : error?.message || String(error),
+  { error: typeof error !== 'string', ...(retry && error?.code !== 'changed' ? { action: 'Retry', run: retry } : {}) });
 // Copy button announcing its outcome via `announce`. Accepts a string or lazy fetcher (e.g. fetching a step's full
 // output on click) wrapped in a `ClipboardItem` promise so WebKit preserves the click gesture across async reads.
 const copyButtonOf = (svg, announce) => (label, text) => {
@@ -1595,7 +1599,7 @@ const loadFront = () => {
 export function renderMarkdown(text, { cwd = '', document: whole = false } = {}) {
   const poly = mounted ? mounted.poly.root || mounted.poly : page;
   const copyButton = mounted ? mounted.copyButton : copyButtonOf(page.ui.icon, () => {});
-  const fail = error => poly.ui.toast(typeof error === 'string' ? error : error?.message || String(error));
+  const fail = failIn(poly);
   const preview = { poly, svg: page.ui.icon, copyButton, fail, away: () => null, document: whole };
   const node = make('div', 'md-preview');
   const body = make('div', 'markdown');
@@ -1636,7 +1640,7 @@ export function pageView(session) {
     away: () => null,
     windowsFor: () => [],
     announce: () => {},
-    fail: (error, retry = null) => poly.ui.toast(typeof error === 'string' ? error : error?.message || String(error), retry && error?.code !== 'changed' ? { action: 'Retry', run: retry } : {}),
+    fail: failIn(poly),
     background: { open: () => false },
     openFile: (path, options = {}) => poly.workbench?.openFile(path, { ...options, folder: view.folder(), connection: view.connection(), ...(session.id ? { chatId: session.id } : {}) }),
     openFolder: (path, options = {}) => poly.workbench?.openFolder?.(path, { ...options, folder: view.folder(), connection: view.connection(), ...(session.id ? { chatId: session.id } : {}) }),
@@ -4014,7 +4018,7 @@ export function mount(poly) {
     // File, Git, and `/api/open` operations target the chat's folder (or project folder before the chat is created).
     scope: () => (poly.state.chatId ? `chatId=${enc(poly.state.chatId)}` : `projectId=${enc(poly.state.project?.id || '')}`),
     announce: text => { announcer.textContent = ''; announcer.textContent = text; },
-    fail: (error, retry = null) => poly.ui.toast(typeof error === 'string' ? error : error?.message || String(error), retry && error?.code !== 'changed' ? { action: 'Retry', run: retry } : {}),
+    fail: failIn(poly),
     copyButton: copyButtonOf(svg, text => view.announce(text)),
     // Plan usage readings from `poly.state.usage` (keyed as `{agent}@{connection}` for remotes) or explicit refreshes;
     // `used` is a percentage (`src/contract.ts`, `PlanUsage`), defaulting to the active project's machine.

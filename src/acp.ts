@@ -255,7 +255,6 @@ export interface OfflineSubagentOptions {
   approvalPolicy?: WorkerConfig['approvalPolicy'];
   mode?: WorkerConfig['mode'];
   plan?: boolean;
-  timeoutMs?: number;
   /**
    * Each of the sub-agent's requests for permission, put to the person as any turn's request is (the chat's card), and
    * their answer; Poly approves nothing by itself.
@@ -271,8 +270,6 @@ export interface OfflineSubagentHandle {
   stop(): void;
   close(): void;
 }
-
-const SUBAGENT_PROMPT_TIMEOUT_MS = 10 * 60_000;
 
 /**
  * Sends a direct follow-up message to an Antigravity sub-agent conversation via `agy acp` `session/load` +
@@ -336,7 +333,6 @@ export async function messageAntigravitySubagent(
     };
     const initialBlocks = await buildBlocks(text, images);
     await client.request<Opened | null>('session/load', { sessionId: subId, cwd, mcpServers: [] }, STARTUP_MS);
-    const timeoutMs = options.timeoutMs ?? SUBAGENT_PROMPT_TIMEOUT_MS;
     let inFlight = 0;
     let stopping = false;
     let stopTimer: NodeJS.Timeout | undefined;
@@ -350,7 +346,8 @@ export async function messageAntigravitySubagent(
     };
     const sendPrompt = async (blocks: Record<string, unknown>[]): Promise<void> => {
       inFlight += 1;
-      const req = client.request('session/prompt', { sessionId: subId, prompt: blocks }, timeoutMs);
+      // As long as the agent works, as a turn's `session/prompt` waits (`runAcp`); Stop and the process ending end it.
+      const req = client.request('session/prompt', { sessionId: subId, prompt: blocks }, null);
       void req.then(() => {}, () => {}).finally(() => {
         inFlight -= 1;
         if (inFlight <= 0) cleanup();

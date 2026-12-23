@@ -196,7 +196,7 @@ export class HistoryService {
   }
 
   // `folderless`: also a Claude session whose folder is unknown, named with folder '' (History's "Folder unknown"), for
-  // what needs none: its preview, its log, and its deletion, which Claude's own functions find by its ID alone.
+  // what needs none: its preview, its log, its deletion and archive, which Claude's own functions find by its ID alone.
   checkSession(session: unknown, { folderless = false }: { folderless?: boolean } = {}): { agent: HistoryAgent; id: string; folder: string } {
     const given = session as { agent?: unknown; id?: unknown; folder?: unknown } | null;
     if (!given || typeof given !== 'object' || typeof given.agent !== 'string' || !this.host.agentLaunch(given.agent).known || typeof given.id !== 'string' || !given.id || given.id.length > 200) {
@@ -319,8 +319,8 @@ export class HistoryService {
   }
 
   async archiveSession(session: { agent: HistoryAgent; id: string; folder: string }, archived: boolean): Promise<void> {
-    const { agent, id } = this.checkSession(session);
-    if (agent !== 'codex') throw invalid(`${this.host.name(agent)} has no archive for its sessions.`);
+    const { agent, id } = this.checkSession(session, { folderless: true });
+    if (agent !== 'codex' && agent !== 'claude') throw invalid(`${this.host.name(agent)} has no archive for its sessions.`);
     if (typeof archived !== 'boolean') throw invalid('A session is archived or not.');
     await this.host.reader.read('archiveSession', agent, id, archived);
     await this.forget([agent]);

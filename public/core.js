@@ -1936,7 +1936,7 @@ function refresh() {
         const middle = !activeScope || activeScope === scopes[0];
         Object.assign(state, { chat: null, records: [], more: false, unconfirmed: null }, middle ? { failedChat: id, failedReason: error.message } : {});
         emit('chat', middle ? {} : { replace: true });
-        if (!middle && !off) toast(error.message);
+        if (!middle && !off) fail(error);
       } else if (!off) toast(error.message, { action: 'Retry', run: refresh });
     } finally {
       refreshing = null;

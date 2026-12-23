@@ -905,7 +905,7 @@ export function mount(host, ctx) {
     Promise.resolve(poly.workbench.openFile(log.slice(at + 1), { folder: log.slice(0, at) })).catch(shell.fail);
   }
   const revealLog = item => poly.post('/api/history/reveal-log', sessionBody(item)).catch(shell.fail);
-  // Archive/unarchive a Codex session via `thread/archive` (Claude Code has no archive API).
+  // Archive/unarchive a session through its CLI (Claude `archiveSession`/`unarchiveSession`, Codex `thread/archive`).
   async function archive(item, archived) {
     try {
       await poly.post('/api/history/archive', { ...sessionBody(item), archived });
@@ -952,7 +952,7 @@ export function mount(host, ctx) {
       { label: 'Open log', disabled: !session.log || Boolean(away || compressed), title: away || compressed, run: () => openLog(item) },
       { label: 'Reveal log in Finder', disabled: !session.log || Boolean(away), title: away, run: () => revealLog(item) },
       { label: 'Reveal folder in Finder', disabled: Boolean(away || session.gone || !session.folder), title: away || (session.gone ? 'The folder is gone' : !session.folder ? 'No folder recorded' : null), run: () => reveal(session.folder) },
-      ...(session.agent === 'codex' && !held ? ['-', { label: session.archived ? 'Unarchive session' : 'Archive session', run: () => archive(item, !session.archived) }] : ['-']),
+      ...((session.agent === 'codex' || session.agent === 'claude') && !held ? ['-', { label: session.archived ? 'Unarchive session' : 'Archive session', run: () => archive(item, !session.archived) }] : ['-']),
       { label: 'Delete session…', danger: true, disabled: !canDelete, title: canDelete ? null : `Delete from ${cliName(session.agent)} directly`, run: () => deleteSession(item) },
     ]);
   }

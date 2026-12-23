@@ -198,7 +198,7 @@ export async function createPullRequest(poly, kit, { title = '' } = {}) {
       return poly.post(kit.api('/api/checks/create', {}, scope), { title: name.value.trim(), body: body.value, draft: draft.checked, includeLocal: includeLocal.checked, message: message.value, ...(baseValue ? { base: baseValue } : {}) });
     },
   });
-  if (made?.url) poly.ui.toast(`${capital(host.noun)} created`, { action: 'Open', run: () => poly.open('browser', { url: made.url }).catch(error => poly.ui.toast(error?.message || String(error))) });
+  if (made?.url) poly.ui.toast(`${capital(host.noun)} created`, { action: 'Open', run: () => poly.open('browser', { url: made.url }).catch(shell.fail) });
   return made || null;
 }
 
@@ -210,7 +210,6 @@ export function checks(poly, kit, host, repos = new Map()) {
   const agentNow = () => poly.composer?.selection?.()?.agent || poly.state.chat?.agent || 'claude';
   const { make, iconButton, button } = kit;
   const panel = () => poly.panels.right;
-  const say = error => poly.ui.toast(error?.message || String(error));
   const line = text => make('p', 'wb-line', text);
   // A row of buttons under the reading, as Changes holds its commit's (`.wb-commit-actions`), at the reading's inset.
   const row = (...nodes) => {
@@ -322,15 +321,15 @@ export function checks(poly, kit, host, repos = new Map()) {
       const state = pr.state === 'MERGED' ? 'Merged' : pr.state === 'CLOSED' ? 'Closed' : pr.draft ? 'Draft' : 'Open';
       head.append(make('span', `badge wb-pr-state wb-pr-${state.toLowerCase()}`, state));
       more.push(
-        { label: `Open on ${words.name}`, run: () => poly.open('browser', { url: pr.url }).catch(say) },
+        { label: `Open on ${words.name}`, run: () => poly.open('browser', { url: pr.url }).catch(shell.fail) },
         { label: 'Open review', run: () => openPrPage(pr.url, scope) },
         '-',
-        { label: 'Add to message', run: () => addPr(pr, scope).catch(say) },
-        { label: 'Pull latest', run: () => addPr(pr, scope, true).catch(say) },
-        ...(promptOn('review') ? [{ label: 'Review in chat', run: () => reviewInChat(pr.url, scope).catch(say) }] : []),
-        { label: 'Review instructions…', run: () => editReviewInstructions(poly, path => kit.api(path, {}, scope)).catch(say) },
+        { label: 'Add to message', run: () => addPr(pr, scope).catch(shell.fail) },
+        { label: 'Pull latest', run: () => addPr(pr, scope, true).catch(shell.fail) },
+        ...(promptOn('review') ? [{ label: 'Review in chat', run: () => reviewInChat(pr.url, scope).catch(shell.fail) }] : []),
+        { label: 'Review instructions…', run: () => editReviewInstructions(poly, path => kit.api(path, {}, scope)).catch(shell.fail) },
         '-',
-        { label: `Detach ${words.noun}`, run: () => detachPr(scope).catch(say) },
+        { label: `Detach ${words.noun}`, run: () => detachPr(scope).catch(shell.fail) },
       );
     }
     head.append(make('span', 'spacer'));
@@ -343,10 +342,10 @@ export function checks(poly, kit, host, repos = new Map()) {
     // request would be refused alike.
     if (scope && !now?.error && reading?.remote !== false) {
       const prItems = [
-        { label: reading?.pr ? `Attach another ${hostOf(reading).noun}…` : `Attach ${hostOf(reading || {}).noun}…`, run: () => attachExisting().catch(say) },
+        { label: reading?.pr ? `Attach another ${hostOf(reading).noun}…` : `Attach ${hostOf(reading || {}).noun}…`, run: () => attachExisting().catch(shell.fail) },
       ];
       if (poly.state.project && !poly.state.project.standalone && hostOf(reading || {}).name === 'GitHub') {
-        prItems.push({ label: 'Start chat on PR…', run: () => import('../projects.js').then(module => module.startPrChat(poly.state.project.id)).catch(say) });
+        prItems.push({ label: 'Start chat on PR…', run: () => import('../projects.js').then(module => module.startPrChat(poly.state.project.id)).catch(shell.fail) });
       }
       more.push(...(more.length ? ['-'] : []), ...prItems);
     }
@@ -507,7 +506,7 @@ export function checks(poly, kit, host, repos = new Map()) {
       for (let index = 0; index < texts.length; index++) {
         if (texts[index]) attachMessage(['Failing checks', 'Review comments', 'Merge conflicts'][index], texts[index]);
       }
-    } catch (error) { say(error); }
+    } catch (error) { shell.fail(error); }
     finally {
       preparing = false;
       render();
@@ -606,7 +605,7 @@ export function checks(poly, kit, host, repos = new Map()) {
       const url = spec.url || kept.get(scope.key)?.reading?.pr?.url;
       const result = await poly.post(kit.api('/api/git/pr-action', {}, scope), { action: spec.action, number: spec.number, deleteWorkspace, ...(url ? { url } : {}), ...(spec.method ? { method: spec.method } : {}), ...(spec.head ? { head: spec.head } : {}) });
       poly.ui.toast(result.workspace === 'scheduled' ? 'Workspace cleanup saved. Refresh Checks after merging; running turns postpone cleanup.' : spec.action === 'merge' && result.reading?.pr?.state !== 'MERGED' ? 'Merge requested; not merged yet.' : spec.done);
-    } catch (error) { say(error); }
+    } catch (error) { shell.fail(error); }
     finally {
       acting = null;
       if (kit.scope()?.key === scope.key) read(true); else render();
@@ -621,7 +620,7 @@ export function checks(poly, kit, host, repos = new Map()) {
       const git = await poly.get(kit.api('/api/git', {}, scope));
       const made = await createPullRequest(poly, kit, { title: git?.repositories?.[0]?.commits?.[0]?.subject || '' });
       if (made && kit.scope()?.key === scope.key) read(true);
-    } catch (error) { say(error); }
+    } catch (error) { shell.fail(error); }
   }
   // A 28 px row: its state's mark, its name, its workflow in the secondary colour; a click opens it on GitHub; a failed
   async function attachExisting() {
@@ -665,8 +664,8 @@ export function checks(poly, kit, host, repos = new Map()) {
         const content = el('div', { class: 'wb-scroll' });
         // Refresh button with a spinning icon while the request is in flight.
         const refresh = iconButton('refresh', 'Refresh', () => load());
-        const open = iconButton('external', `Open on ${words.name}`, () => poly.open('browser', { url }).catch(say));
-        host.append(el('div', { class: 'wb-fill' }, row(...[refresh, open, promptOn('review') ? button('Review in chat', 'btn', () => reviewInChat(url, scope).catch(say)) : null].filter(Boolean)), content));
+        const open = iconButton('external', `Open on ${words.name}`, () => poly.open('browser', { url }).catch(shell.fail));
+        host.append(el('div', { class: 'wb-fill' }, row(...[refresh, open, promptOn('review') ? button('Review in chat', 'btn', () => reviewInChat(url, scope).catch(shell.fail)) : null].filter(Boolean)), content));
         let generation = 0;
         async function write(spec, title, extra = []) {
           const draftKey = `review-draft:${url}:${spec.action}:${spec.comment || spec.path || ''}`;
@@ -686,7 +685,7 @@ export function checks(poly, kit, host, repos = new Map()) {
             ...(comment.thread ? [el('span', { class: 'badge' }, `${comment.resolved ? 'Resolved' : 'Unresolved'}${comment.outdated ? ' · Outdated' : ''}`)] : []),
             el('pre', { class: 'item-output' }, comment.body));
           const root = comment.thread ? detail.comments.find(item => item.thread === comment.thread) : null;
-          node.append(button('Reply', 'btn', () => write(root?.id ? { action: 'reply', comment: root.id, thread: root.thread } : { action: 'comment', body: `@${comment.author}\n> ${comment.body.replaceAll('\n', '\n> ')}\n\n` }, 'Reply').catch(say)));
+          node.append(button('Reply', 'btn', () => write(root?.id ? { action: 'reply', comment: root.id, thread: root.thread } : { action: 'comment', body: `@${comment.author}\n> ${comment.body.replaceAll('\n', '\n> ')}\n\n` }, 'Reply').catch(shell.fail)));
           return node;
         }
         async function load() {
@@ -706,12 +705,12 @@ export function checks(poly, kit, host, repos = new Map()) {
               if (own !== generation) return;
               content.append(el('div', { class: 'wb-line' }, renderMarkdown(detail.body)));
             }
-            content.append(row(button('Post comment', 'btn', () => write({ action: 'comment' }, 'Post comment').catch(say)),
+            content.append(row(button('Post comment', 'btn', () => write({ action: 'comment' }, 'Post comment').catch(shell.fail)),
               button('Submit review', 'btn', () => {
                 const choice = el('select', { class: 'input', 'aria-label': 'Review decision' }, ...[['COMMENT', 'Comment'], ['APPROVE', 'Approve'], ['REQUEST_CHANGES', 'Request changes']].map(([value, title]) => el('option', { value }, title)));
                 const spec = { action: 'review', decision: 'COMMENT', head: detail.head };
                 choice.addEventListener('change', () => { spec.decision = choice.value; });
-                write(spec, 'Submit review', [choice]).catch(say);
+                write(spec, 'Submit review', [choice]).catch(shell.fail);
               })));
             if (reading?.pr?.reviewDecision) content.append(line(`Review: ${reading.pr.reviewDecision}`));
             if (reading?.pr?.inMergeQueue) content.append(line('In the merge queue'));
@@ -751,7 +750,7 @@ export function checks(poly, kit, host, repos = new Map()) {
                 const spec = { action: 'line', head: detail.head, path: file.path, line: 0, side: 'RIGHT' };
                 line.addEventListener('input', () => { spec.line = Number(line.value); });
                 side.addEventListener('change', () => { spec.side = side.value; });
-                write(spec, `Comment on ${file.path}`, [line, side]).catch(say);
+                write(spec, `Comment on ${file.path}`, [line, side]).catch(shell.fail);
               }));
               content.append(section);
             }
@@ -774,7 +773,7 @@ export function checks(poly, kit, host, repos = new Map()) {
   function checkRow(check) {
     const node = make('div', 'wb-row wb-check');
     node.dataset.bucket = check.bucket;
-    const open = button(null, 'wb-check-open', () => { if (check.link) poly.open('browser', { url: check.link }).catch(say); });
+    const open = button(null, 'wb-check-open', () => { if (check.link) poly.open('browser', { url: check.link }).catch(shell.fail); });
     open.title = check.name;
     const mark = make('span', 'wb-check-mark');
     mark.append(check.bucket === 'pending' ? make('span', 'spinner') : poly.ui.icon(MARK[check.bucket] || 'minus'));

@@ -33,6 +33,7 @@ import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { PolyError, type KeyAction, type KeyGroupRows, type KeyRow } from '../contract.ts';
+import { writeFileAtomic } from '../log.ts';
 import { parse as parseToml } from 'smol-toml';
 import { codexHome } from '../../server/explorer.ts';
 import { claudeKeyHeld, claudeProvider, swapClaudeKey } from './permissions.ts';
@@ -232,24 +233,12 @@ export class ProviderKeys {
   }
 
   /**
-   * The file written whole: a new file opened 0600 that must not exist (`wx`), so no other account can read it at any
-   * moment, its mode set again in case the folder's umask asked for less, synced, then renamed over the old.
+   * The file written whole (`writeFileAtomic`): a new file opened 0600 that must not exist (`wx`), so no other account can
+   * read it at any moment, its mode set again in case the folder's umask asked for less, synced, then renamed over the old.
    */
   private write(data: KeysFile): void {
     const groups = Object.fromEntries(Object.entries(data.groups).filter(([, keys]) => keys.length));
-    const temporary = `${this.file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-    const fd = fs.openSync(temporary, 'wx', 0o600);
-    try {
-      fs.fchmodSync(fd, 0o600);
-      fs.writeFileSync(fd, `${JSON.stringify({ groups }, null, 2)}\n`);
-      fs.fsyncSync(fd);
-      fs.closeSync(fd);
-      fs.renameSync(temporary, this.file);
-    } catch (error) {
-      try { fs.closeSync(fd); } catch { /* Closed above. */ }
-      fs.rmSync(temporary, { force: true });
-      throw error;
-    }
+    writeFileAtomic(this.file, `${JSON.stringify({ groups }, null, 2)}\n`, { mode: 0o600 });
   }
 
   /** The key Claude Code's settings hold, and whose. */
@@ -303,9 +292,7 @@ export class ProviderKeys {
     const own = { ...(all[agent] ?? {}) };
     if (id) own[provider] = id; else delete own[provider];
     all[agent] = own;
-    const temporary = `${this.agentsFile}.${process.pid}.tmp`;
-    fs.writeFileSync(temporary, `${JSON.stringify(all, null, 2)}\n`, { mode: 0o600 });
-    fs.renameSync(temporary, this.agentsFile);
+    writeFileAtomic(this.agentsFile, `${JSON.stringify(all, null, 2)}\n`, { mode: 0o600 });
     this.revisions.set(agent, this.revision(agent) + 1);
   }
   private agentHeld(data?: KeysFile): Held[] {

@@ -310,6 +310,27 @@ export function rereadAnswered(agent, connection, answer, refreshed = false) {
   if (entry.seen === null) entry.seen = words;
 }
 
+// Puts `fresh` into `parent` in order, keeping in place each child that reads the same as a fresh one (its markup), so
+// that the open menu drawn again as lists answer keeps its unchanged rows' nodes, and with them a press under way
+// (WebKit drops a click whose row was replaced between press and release). Only what differs is removed or inserted;
+// a kept node never moves. A row's markup names all its click acts on (`data-agent`, `data-model`, `data-key`).
+function keepSame(parent, fresh) {
+  const old = [...parent.children];
+  const spare = new Map();
+  old.forEach((node, at) => { const ats = spare.get(node.outerHTML); if (ats) ats.push(at); else spare.set(node.outerHTML, [at]); });
+  let from = 0;
+  const nodes = fresh.map(node => {
+    const ats = spare.get(node.outerHTML);
+    while (ats?.length && ats[0] < from) ats.shift();
+    if (!ats?.length) return node;
+    from = ats.shift() + 1;
+    return old[from - 1];
+  });
+  const kept = new Set(nodes);
+  for (const node of old) if (!kept.has(node)) node.remove();
+  nodes.forEach((node, at) => { if (parent.children[at] !== node) parent.insertBefore(node, parent.children[at] || null); });
+}
+
 // `composer` provides `selection()`, `selectModel`, `setEffort`, `setOption`, `locked()`, `off()` (e.g. disconnected
 // host), `focus()`, `node`, and optionally `setSpeed`. `heading` titles both popovers; `project: false` is used outside
 // a project (Settings); `only` restricts the picker to a single agent; `compare`, the chat box's alone, opens Compare.
@@ -501,6 +522,7 @@ export function createPicker(view, composer, { heading = null, project: inProjec
         .catch(error => (view.fail || shell.fail)(error.message));
     });
     row.dataset.nav = 'true';
+    row.dataset.agent = agent.id;
     return row;
   }
   // Agents offered in the menu: installed on the project's machine and not hidden in Settings (always keeping the currently
@@ -532,9 +554,10 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     rail.hidden = !railShown();
     if (rail.hidden) return;
     const focused = rail.contains(document.activeElement);
-    rail.replaceChildren(...railAgents().map(agent => {
+    keepSame(rail, railAgents().map(agent => {
       // Its list from the top, the row ⏎ takes (its first) in view.
       const pick = button('picker-rail-agent', '', () => { railAgent = agent.id; highlighted = -1; freshen(agent.id); draw(); list.scrollTop = 0; rail.querySelector('[aria-pressed="true"]')?.focus(); });
+      pick.dataset.agent = agent.id;
       pick.append(view.mark(agent.id));
       pick.title = agent.name;
       pick.setAttribute('aria-label', agent.name);
@@ -1044,6 +1067,9 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     option.setAttribute('role', 'option');
     option.setAttribute('aria-selected', String(selected(agent, row)));
     option.dataset.nav = 'true';
+    // What `choose` acts on, in the row's markup (`keepSame`).
+    option.dataset.agent = agent.id;
+    option.dataset.model = idOf(row);
     option.title = row.description && row.description !== idOf(row) ? row.description : idOf(row) || '';
     // Another agent cannot take over a running turn: the user must stop the turn first. A comparison forks the chat's
     // last completed reply, so any agent's row ticks meanwhile; past three, an unticked row is off (VS Code's at a max).
@@ -1089,6 +1115,7 @@ export function createPicker(view, composer, { heading = null, project: inProjec
       highlight(at, false);
     });
     row.dataset.nav = 'true';
+    row.dataset.key = key;
     row.setAttribute('aria-expanded', String(open));
     row.append(svg('chevron-down'), make('span', 'picker-row-name', name), make('span', 'picker-row-tag', String(count)));
     return row;
@@ -1124,6 +1151,7 @@ export function createPicker(view, composer, { heading = null, project: inProjec
       highlight(at, false);
     });
     row.dataset.nav = 'true';
+    row.dataset.key = key;
     row.setAttribute('aria-expanded', 'false');
     row.append(svg('check'), make('span', 'picker-row-name', words));
     return row;
@@ -1292,6 +1320,7 @@ export function createPicker(view, composer, { heading = null, project: inProjec
           if (listed?.pending) {
             const retry = button('picker-row', 'Refresh', () => { fetchModels(agent.id, { refresh: true, force: true }).catch(() => {}); draw(); });
             retry.dataset.nav = 'true';
+            retry.dataset.agent = agent.id;
             rows.push(retry);
           } else if (!isRemoteClient() && signsIn(agent) && !reportsModels(agent.id)) {
             // An agent without Poly's key window that has reported no model yet (each of these refuses a session signed out,
@@ -1305,7 +1334,9 @@ export function createPicker(view, composer, { heading = null, project: inProjec
       shown += rows.filter(row => row.classList?.contains('picker-row')).length;
     }
     if (!shown && query) kids.push(make('p', 'picker-empty', 'No models match'));
-    list.replaceChildren(...kids);
+    // The page's rows as freshly drawn (their ids and highlight are set again below), then only what differs replaced.
+    for (const row of list.children) { row.removeAttribute('id'); row.classList.remove('active'); }
+    keepSame(list, kids);
     navigable().forEach((row, index) => { row.id = `picker-row-${index}`; });
     // A search typed or cleared: its results from their top, the row ⏎ takes in view; the list kept where it was otherwise.
     const searched = query !== drawnQuery;

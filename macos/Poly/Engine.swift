@@ -3,7 +3,7 @@
 // standard input and output, one JSON object per line (`server/stdio.ts`), so no port is open. The app starts it with
 // the login shell's environment (`Launch.swift`); the page in the window reaches it through `Bridge.swift`. It ends
 // when the app goes, however the app goes: this process holds its stdin, and the engine ends when that closes. Its
-// stderr, its log, is also written to `~/Library/Logs/Poly/engine.log`, which Help › Show Logs reveals.
+// stderr, its log, is also written to `~/Library/Logs/<the app's name>/engine.log`, which Help › Show Logs reveals.
 import Foundation
 import Observation
 
@@ -32,10 +32,14 @@ final class Engine {
         case end(failure: String?)
     }
 
+    /// The log's folder under `~/Library`, named as the app is: a test copy (`PolyTest`) keeps its own log, apart
+    /// from Poly's.
+    private static let logFolder =
+        "Logs/\(Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String ?? "Poly")"
     /// Where the engine's log is kept, under `~/Library/Logs`.
-    static let logFile = URL.libraryDirectory.appending(path: "Logs/Poly/engine.log")
+    static let logFile = URL.libraryDirectory.appending(path: "\(logFolder)/engine.log")
     /// One rotated backup beside `logFile`, replaced whenever `logFile` reaches `maxLogBytes`.
-    private static let rotatedLogFile = URL.libraryDirectory.appending(path: "Logs/Poly/engine.1.log")
+    private static let rotatedLogFile = URL.libraryDirectory.appending(path: "\(logFolder)/engine.1.log")
     /// Size cap for `logFile` (10 MiB) before rotating to `engine.1.log`.
     private static let maxLogBytes: UInt64 = 10 * 1024 * 1024
 

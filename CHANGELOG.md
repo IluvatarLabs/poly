@@ -5,6 +5,21 @@ Poly follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.21] - 2026-12-22
+
+- The sidebar no longer flickers on hover, and its + button keeps working while a chat is working.
+- The model menu selects the model you click, not the one below it.
+- Menu counts, like a tag's number of chats, line up at the right.
+- With Claude Code's `CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS` set, Bypass permissions no longer stops to ask before risky removals.
+- Archive and unarchive Claude sessions from History.
+- Open Folder accepts a full path pasted or typed after the suggested folder.
+- Errors now appear as red notices that stay on screen longer.
+- Customize keeps your settings files' permissions.
+- Sub-agents in ACP agents are no longer cut off after 10 minutes.
+- Turning off Tailscale access now tells you if it failed.
+- Dictation switches to another microphone when yours disconnects, instead of stopping.
+- Long dictations that repeat are split and transcribed instead of failing.
+
 ## [0.3.20] - 2026-12-22
 
 - Fixed **Install failed** when connecting to an SSH machine that has no CMake.

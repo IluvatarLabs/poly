@@ -740,11 +740,13 @@
   & .picker-status:empty { display: none; }
   & .picker-popover > * { flex: none; }
   & .picker-popover > :is(.picker-list, .usage-detail-body) { flex: 1 1 auto; min-height: 0; }
-  & .picker-list { max-height: 360px; overflow-y: auto; margin-top: 4px; scroll-snap-type: y proximity; scroll-padding-top: 28px; }
+  /* No scroll snapping: WebKit glides a snapped list on after the wheel stops, carrying the next row under the pointer as
+     it is clicked. The padding keeps the row ↑/↓ brings into view clear of the sticky agent heading. */
+  & .picker-list { max-height: 360px; overflow-y: auto; margin-top: 4px; scroll-padding-top: 28px; }
   & .picker-section { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 8px; background: var(--bg-raised); color: var(--fg-muted); font-size: var(--text-sm); }
   & .picker-section-name { font-weight: 500; }
   & .picker-section-note { margin-left: auto; color: var(--fg-muted); }
-  & .picker-row { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 28px; padding: 4px 8px; scroll-snap-align: start; border: 0; border-radius: var(--radius-xl); background: none; color: var(--fg); font-size: var(--text-sm); text-align: left; }
+  & .picker-row { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 28px; padding: 4px 8px; border: 0; border-radius: var(--radius-xl); background: none; color: var(--fg); font-size: var(--text-sm); text-align: left; }
   & .picker-row.active { background: var(--list-active); }
   & .picker-row > .icon { width: 14px; height: 14px; visibility: hidden; color: var(--link); }
   & .picker-row[aria-selected="true"] > .icon { visibility: visible; }

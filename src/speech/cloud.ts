@@ -1,8 +1,8 @@
 // Opt-in BYOK cloud speech-to-text, cloud cleanup LLM calls, and mode-0600 speech API key store.
-import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { PolyError } from '../contract.ts';
+import { writeFileAtomic } from '../log.ts';
 import type {
   SpeechCleanupCloudProvider,
   SpeechCloudProvider,
@@ -93,20 +93,7 @@ function readNoFollowUtf8(filePath: string): string | null {
 
 function writeAtomic0600(filePath: string, payload: string): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-  const temp = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
-  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0);
-  const fd = fs.openSync(temp, flags, 0o600);
-  try {
-    fs.fchmodSync(fd, 0o600);
-    fs.writeFileSync(fd, payload, 'utf8');
-    fs.fsyncSync(fd);
-  } catch (error) {
-    try { fs.unlinkSync(temp); } catch { /* ignore */ }
-    throw error;
-  } finally {
-    fs.closeSync(fd);
-  }
-  fs.renameSync(temp, filePath);
+  writeFileAtomic(filePath, payload, { mode: 0o600 });
 }
 
 export class SpeechKeyStore {

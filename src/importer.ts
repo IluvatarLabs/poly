@@ -810,11 +810,14 @@ function indexRow(session: IndexedSession, name: string): IndexRow {
 interface ClaudeFile {
   listed: boolean; title: string; branch: string | null; created: string | null; updated: number; size: number;
   folder: string | null; scripted: boolean | null; cont: string | null; parented: boolean;
+  /** `getSessionInfo`'s `archived`; absent in what an older Poly read, kept only while no mark is beside it (`claudeStamps`). */
+  archived?: boolean;
 }
 
 /** Every transcript in Claude's projects folder (`<projects>/<dir>/<id>.jsonl`, where Claude's listing finds them,
- *  `sdk.mjs` `Bve`, `cg`) with its stamp: size, mtime, inode, and the mtime of the title Claude keeps beside it
- *  (`<dir>/<id>/custom-title.json`, `sdk.mjs` `Ove`). Nothing is opened. */
+ *  `sdk.mjs` `Bve`, `cg`) with its stamp: size, mtime, inode, and the mtimes of the title and archived mark Claude keeps
+ *  beside it (`<dir>/<id>/custom-title.json`, `sdk.mjs` `Ove`; `<dir>/<id>/archived.json`, `archiveSession`), the mark's
+ *  only where there is one (so the transcripts of an index made before are not all read again). Nothing is opened. */
 async function claudeStamps(root: string): Promise<Map<string, { id: string; stamp: string; mtime: number }>> {
   const found = new Map<string, { id: string; stamp: string; mtime: number }>();
   const dirs = (await fs.promises.readdir(root, { withFileTypes: true }).catch(() => [])).filter(entry => entry.isDirectory()).map(entry => entry.name);
@@ -828,8 +831,9 @@ async function claudeStamps(root: string): Promise<Map<string, { id: string; sta
         const file = path.join(root, dir, entry.name);
         const stat = await fs.promises.stat(file).catch(() => null);
         if (!stat?.isFile()) return;
-        const titled = folders.has(id) ? (await fs.promises.stat(path.join(root, dir, id, 'custom-title.json')).catch(() => null))?.mtimeMs ?? 0 : 0;
-        found.set(file, { id, stamp: `${stat.size}:${stat.mtimeMs}:${stat.ino}:${titled}`, mtime: stat.mtimeMs });
+        const beside = async (name: string) => (folders.has(id) ? (await fs.promises.stat(path.join(root, dir, id, name)).catch(() => null))?.mtimeMs ?? 0 : 0);
+        const [titled, marked] = await Promise.all([beside('custom-title.json'), beside('archived.json')]);
+        found.set(file, { id, stamp: `${stat.size}:${stat.mtimeMs}:${stat.ino}:${titled}${marked ? `:${marked}` : ''}`, mtime: stat.mtimeMs });
       }));
     }));
   }
@@ -856,7 +860,7 @@ async function claudeFile(sdk: typeof import('@anthropic-ai/claude-agent-sdk'), 
   info ??= await sdk.getSessionInfo(id).catch(() => undefined);
   if (!info) return { ...none, ...known, size: read.size };
   return {
-    ...known, listed: true, title: info.summary, branch: info.gitBranch || null, created: iso(info.createdAt), updated: info.lastModified,
+    ...known, listed: true, title: info.summary, branch: info.gitBranch || null, created: iso(info.createdAt), updated: info.lastModified, archived: info.archived === true,
     size: typeof info.fileSize === 'number' ? info.fileSize : read.size,
     folder: placed(info.cwd) ? info.cwd : await claudeFirstCwd(file),
   };
@@ -890,7 +894,7 @@ function claudeCombine(index: SessionIndex, id: string): void {
   const scripted = files.map(file => file.info?.scripted ?? null);
   index.put(indexRow({
     agent: 'claude', id, title: info.title, folder, branch: info.branch, createdAt: info.created, updatedAt: iso(info.updated) ?? new Date(0).toISOString(),
-    size: info.size, messages: null, kind: scripted.includes(true) && !scripted.includes(false) ? 'script' : 'terminal', archived: false, parent: null,
+    size: info.size, messages: null, kind: scripted.includes(true) && !scripted.includes(false) ? 'script' : 'terminal', archived: info.archived === true, parent: null,
     log, model: null, worktree: null,
   }, 'Claude Code'));
 }
@@ -1412,8 +1416,17 @@ async function deleteCliSession(agent: Agent, id: string, folder: string, bin?: 
   if (done === null) throw notInstalled('codex');
 }
 
-/** Archives or unarchives a Codex thread via `thread/archive` and `thread/unarchive`. Other CLIs have no native archive. */
+/**
+ * Archives or unarchives a session through its own CLI: Claude's `archiveSession` and `unarchiveSession` (a mark beside its
+ * transcript, every projects folder searched so each of its transcripts gets it), Codex's `thread/archive` and
+ * `thread/unarchive`. Other CLIs have no native archive.
+ */
 async function archiveCliSession(agent: Agent, id: string, archived: boolean): Promise<void> {
+  if (agent === 'claude') {
+    const sdk = await import('@anthropic-ai/claude-agent-sdk');
+    await (archived ? sdk.archiveSession(id) : sdk.unarchiveSession(id));
+    return;
+  }
   if (agent !== 'codex') throw new PolyError('invalid', `${agent} has no archive for its sessions.`);
   const done = await withCodex(os.homedir(), client => client.request(archived ? 'thread/archive' : 'thread/unarchive', { threadId: id }));
   if (done === null) throw notInstalled('codex');
@@ -1999,7 +2012,7 @@ const CALLS = {
   },
   // Reads a Claude Code sub-agent's own transcript to continue it as its own session.
   subagentTranscript,
-  // Deletes a session, or archives/unarchives a Codex thread, through its own CLI.
+  // Deletes, archives or unarchives a session through its own CLI.
   deleteSession: deleteCliSession,
   archiveSession: archiveCliSession,
   // A Claude session's name (`engine.ts` `nameSessions`), and Claude Code's own file rewind with no live process of the chat.

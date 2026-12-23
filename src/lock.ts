@@ -12,6 +12,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { writeFileAtomic } from './log.ts';
 
 /** SQLite's "database is locked" (`SQLITE_BUSY`): the low byte of the extended result code Node sets as `errcode`. */
 const BUSY = 5;
@@ -43,10 +44,7 @@ interface Holder {
 }
 
 function writeHolder(folder: string, holder: Holder): void {
-  const file = path.join(folder, HOLDER);
-  const temporary = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(temporary, `${JSON.stringify(holder)}\n`, { mode: 0o600 });
-  fs.renameSync(temporary, file);
+  writeFileAtomic(path.join(folder, HOLDER), `${JSON.stringify(holder)}\n`, { mode: 0o600 });
 }
 
 function readHolder(folder: string): (Holder & { heard: number }) | null {

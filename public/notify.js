@@ -90,7 +90,7 @@ export const sound = () => {
   return SOUNDS.includes(chosen) || /^custom:[0-9a-f-]{36}$/i.test(chosen) ? chosen : 'default';
 };
 
-const post = (...args) => load().then(module => module.post(...args)).catch(error => poly.ui.toast(String(error?.message || error)));
+const post = (...args) => load().then(module => module.post(...args)).catch(shell.fail);
 let terminalWaitEpoch = 0;
 
 // Withdraw delivered notifications for a chat (all, only agent waits when `scope === 'wait'`, or only terminal waits
@@ -171,7 +171,7 @@ export function mount() {
   poly.on('scheduled', snapshot => onDesktop(() => {
     const attempted = poly.store.get('schedule-notification-attempts', {});
     if (snapshot.runs.some(run => ['completed', 'failed', 'interrupted'].includes(run.status) && attempted[run.id] !== run.status)) {
-      load().then(module => module.scheduled(snapshot)).catch(error => poly.ui.toast(String(error?.message || error)));
+      load().then(module => module.scheduled(snapshot)).catch(shell.fail);
     }
   }));
 }

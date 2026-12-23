@@ -169,7 +169,6 @@ export function files(poly, kit, seen) {
   // Why a file read is shown and never saved, in its foot's words, or null: read in another encoding than UTF-8, which
   // `/api/files/write` does not write, or holding bytes that are not UTF-8.
   const readOnlyOf = file => (file.lossy ? 'not valid UTF-8' : file.encoding !== 'utf-8' ? file.encoding : null);
-  const say = error => poly.ui.toast(error?.message || String(error));
   // A place is a file or folder of the chat's folder (`folder` null), of another folder of the project, or of a CLI's own
   // folder (`folder`, its path).
   const refOf = place => (place.folder ? `${place.folder}/${place.path}` : place.path);
@@ -295,7 +294,7 @@ export function files(poly, kit, seen) {
     const label = app ? `Open in ${app.split('/').pop().replace(/\.app$/i, '')}` : 'Open in default app';
     const name = remoteNameFor(place.scope);
     if (name && !remoteEditor(app)) return { label, disabled: true, title: `${app || 'The default app'} can't open files on ${name}` };
-    return { label, run: () => openWith('editor', place, app).catch(say) };
+    return { label, run: () => openWith('editor', place, app).catch(shell.fail) };
   }
   // "Open with" submenu: default app first, then detected macOS editors (`GET /api/editors`), opening once without
   // changing "Open files in". On remote machines only Zed and VS Code are enabled; others show disabled with a reason.
@@ -333,11 +332,11 @@ export function files(poly, kit, seen) {
     const chosen = chosenApp();
     const choice = (label, app) => (name && !remoteEditor(app)
       ? { label, disabled: true, title: `${app ? label : 'The default app'} can't open files on ${name}` }
-      : { label, checked: Boolean(app) && app === chosen, run: () => openWith('editor', place, app).catch(say) });
+      : { label, checked: Boolean(app) && app === chosen, run: () => openWith('editor', place, app).catch(shell.fail) });
     const system = name ? null : offered.get(pathOf(place));
     const apps = editorsFound.filter(editor => editor.kind !== 'terminal');
     if (Array.isArray(system) && system.length) {
-      const listed = system.map(app => ({ label: app.default ? `${app.name} (default)` : app.name, checked: app.name === chosen || app.path === chosen, run: () => openWith('editor', place, app.path).catch(say) }));
+      const listed = system.map(app => ({ label: app.default ? `${app.name} (default)` : app.name, checked: app.name === chosen || app.path === chosen, run: () => openWith('editor', place, app.path).catch(shell.fail) }));
       const lead = system[0]?.default ? 1 : 0;
       const named = editor => system.some(app => app.path === editor.app || app.name === editor.name || app.name === editor.app || app.path.endsWith(`/${editor.app}.app`));
       const more = editorsFailed ? [{ label: `The editors could not be listed: ${editorsFailed}`, disabled: true }] : apps.filter(editor => !named(editor)).map(editor => choice(editor.name, editor.app));
@@ -381,7 +380,7 @@ export function files(poly, kit, seen) {
       return;
     }
     if (doc?.dirty) await save(doc);
-    if (doc?.dirty || doc?.conflict) { say(new Error('Save or resolve this file before opening it in a browser.')); return; }
+    if (doc?.dirty || doc?.conflict) { shell.fail(new Error('Save or resolve this file before opening it in a browser.')); return; }
     try {
       if (where === 'tab') {
         if (remoteHost && scope?.param) {
@@ -420,7 +419,7 @@ export function files(poly, kit, seen) {
       } else {
         await openWith('editor', place);
       }
-    } catch (error) { say(error); }
+    } catch (error) { shell.fail(error); }
   }
   function openFileForPlace(place, opts = {}) {
     if (place.scope?.foreign) {
@@ -519,7 +518,7 @@ export function files(poly, kit, seen) {
       : (place.scope?.foreign && place.scope.folder)
         ? (place.path ? `${place.scope.folder}/${place.path}` : place.scope.folder)
         : kit.absolute(place.path));
-  const copyPath = place => navigator.clipboard.writeText(pathOf(place)).then(() => poly.ui.toast('Copied'), say);
+  const copyPath = place => navigator.clipboard.writeText(pathOf(place)).then(() => poly.ui.toast('Copied'), shell.fail);
   // File/folder context menu: direct view actions, Open with, Reveal in Finder (`open -R`), Copy path, and (in the tree)
   // Browse in tab, Open terminal here, New file, New folder, and Rename. Reveal in Finder is disabled for remote files.
   function entryMenu(place, entry = null, { inTab = false, doc = null, skipViews = false } = {}) {
@@ -531,7 +530,7 @@ export function files(poly, kit, seen) {
       ...(!file ? [{ label: 'Browse in tab', run: () => openFolder(pathOf(place), { mode: 'tab' }) }] : []),
       ...(file && !skipViews ? viewActions(place, { inTab, doc }) : []),
       openWithItem(place),
-      name ? { label: 'Reveal in Finder', disabled: true, title: `On ${name}` } : { label: 'Reveal in Finder', run: () => openWith('finder', place).catch(say) },
+      name ? { label: 'Reveal in Finder', disabled: true, title: `On ${name}` } : { label: 'Reveal in Finder', run: () => openWith('finder', place).catch(shell.fail) },
       ...(!file ? [canOpenTerminalAt(place.scope)
         ? { label: 'Open terminal here', run: () => openTerminalAt(pathOf(place), place.scope) }
         : { label: 'Open terminal here', disabled: true, title: `On ${name || 'another host'}` }] : []),
@@ -539,15 +538,15 @@ export function files(poly, kit, seen) {
     if (file && !name) opening.push({ label: 'Open in terminal editor…', run: async () => {
       try {
         const apps = (await poly.get('/api/editors')).filter(app => app.kind === 'terminal' && ['Terminal', 'iTerm'].includes(app.app));
-        poly.ui.menu(document.activeElement, apps.length ? apps.map(app => ({ label: app.name, run: () => poly.post(kit.api('/api/files/terminal-editor', { folder: place.folder }, place.scope), { path: place.path, app: app.app }).catch(say) })) : [{ label: 'No supported terminal found', disabled: true }]);
-      } catch (error) { say(error); }
+        poly.ui.menu(document.activeElement, apps.length ? apps.map(app => ({ label: app.name, run: () => poly.post(kit.api('/api/files/terminal-editor', { folder: place.folder }, place.scope), { path: place.path, app: app.app }).catch(shell.fail) })) : [{ label: 'No supported terminal found', disabled: true }]);
+      } catch (error) { shell.fail(error); }
     } });
     // Show "Open in GitHub" only when Changes' last reading detected a GitHub remote for this folder.
     if (file && !outside(place) && githubs.get(place.folder || kit.scope()?.folder) === true) opening.push({ label: 'Open on GitHub', run: async () => {
       try {
         const answer = await poly.get(kit.api('/api/files/github', { path: place.path, folder: place.folder }));
         await poly.open('browser', { url: answer.url });
-      } catch (error) { say(error); }
+      } catch (error) { shell.fail(error); }
     } });
     // Download a remote file or folder to this Mac's Downloads folder (`remotes.download` via `scp`).
     if (name) opening.push({ label: 'Download', run: () => download(place) });
@@ -555,9 +554,9 @@ export function files(poly, kit, seen) {
       // Copy path submenu (relative, absolute, filename); files outside the project copy their full path directly.
       outside(place) ? { label: 'Copy path', run: () => copyPath(place) } : { label: 'Copy path', items: [
         { label: 'Absolute path', run: () => copyPath(place) },
-        { label: 'Relative to project', run: () => navigator.clipboard.writeText(place.path).catch(say) },
+        { label: 'Relative to project', run: () => navigator.clipboard.writeText(place.path).catch(shell.fail) },
         { label: 'Relative to repo', run: async () => {
-          try { const answer = await poly.get(kit.api('/api/files/repository-path', { path: place.path, folder: place.folder }, place.scope)); await navigator.clipboard.writeText(answer.path); } catch (error) { say(error); }
+          try { const answer = await poly.get(kit.api('/api/files/repository-path', { path: place.path, folder: place.folder }, place.scope)); await navigator.clipboard.writeText(answer.path); } catch (error) { shell.fail(error); }
         } },
       ] },
     ];
@@ -566,7 +565,7 @@ export function files(poly, kit, seen) {
         const doc = open.find(doc => !doc.untitled && doc.path === place.path && doc.folder === place.folder && (!place.scope || doc.scope === place.scope));
         const text = doc?.editor ? doc.editor.text() : await (await readFile(kit.api('/api/files/read', { path: place.path, folder: place.folder }, place.scope))).text();
         await navigator.clipboard.writeText(text);
-      } catch (error) { say(error); }
+      } catch (error) { shell.fail(error); }
     } });
     const items = [...opening, '-', ...copying];
     // A CLI's single file (its `CLAUDE.md`, `settings.json` …) stands alone: nothing is made, copied or removed beside it.
@@ -606,7 +605,7 @@ export function files(poly, kit, seen) {
       tree.open.add(listKey(folder, dir));
       changedIn(folder, dir);
       return answer.paths || [];
-    } catch (error) { say(error); return []; }
+    } catch (error) { shell.fail(error); return []; }
   }
   function paste(folder, dir) {
     if (copied) bringIn(folder, dir, [copied.absPath || pathOf(copied)]);
@@ -615,7 +614,7 @@ export function files(poly, kit, seen) {
     try {
       await poly.post(kit.api('/api/files/copy', { folder: place.folder || undefined }), { path: place.path });
       changedIn(place.folder, parentOf(entry.path));
-    } catch (error) { say(error); }
+    } catch (error) { shell.fail(error); }
   }
   // Orca's Delete (`FileExplorer.tsx`, `useFileDeletion`): to the Trash at once, no question, as VS Code's Move to Trash
   // asks none that Finder can put back; where no Trash takes it, Orca's question for deleting it for good.
@@ -633,13 +632,13 @@ export function files(poly, kit, seen) {
       if (moving.length) saveTabs();
       if (copied && copied.folder === place.folder && (copied.path === place.path || copied.path.startsWith(`${place.path}/`))) copied = null;
       changedIn(place.folder, parentOf(entry.path));
-    } catch (error) { say(error); }
+    } catch (error) { shell.fail(error); }
   }
   async function download(place) {
     try {
       const answer = await poly.post(kit.api('/api/files/download', { folder: place.folder || undefined }, place.scope), { path: place.path });
       poly.ui.toast(`Downloaded to ${answer.path}`);
-    } catch (error) { say(error); }
+    } catch (error) { shell.fail(error); }
   }
   // A move by drag, within one folder of the tree, as a rename to the folder dropped on (`/api/files/rename`); between
   // two of its folders a copy, as Finder copies between disks. The open tabs below it follow, as after a rename.
@@ -656,7 +655,7 @@ export function files(poly, kit, seen) {
       tree.open.add(listKey(folder, dir));
       tree.lists = new Map();
         render();
-    } catch (error) { say(error); }
+    } catch (error) { shell.fail(error); }
   }
   // Where a drag over the tree lands: the folder under the pointer, a file's folder, or the top of the chat's folder.
   function dropTarget(event) {
@@ -1210,7 +1209,7 @@ export function files(poly, kit, seen) {
       }
     } catch (error) {
       edited.busy = false;
-      say(error);
+      shell.fail(error);
       if (how === 'blur') stopEditing(); else edited.input.focus();
       return;
     }
@@ -1552,7 +1551,7 @@ export function files(poly, kit, seen) {
     const now = Date.now();
     if (lastExternal.key === key && now - lastExternal.at < 400) return;
     lastExternal = { key, at: now };
-    openWith('editor', place, app).catch(say);
+    openWith('editor', place, app).catch(shell.fail);
   }
   // Each tab by its place: a path of the chat's folder, or an absolute path for another folder's file; a file of a CLI's
   // own folder with its folder; and open Folder Browser tabs (`{ kind: 'folder', path }`).
@@ -1821,7 +1820,7 @@ export function files(poly, kit, seen) {
       image.alt = kit.base(doc.path);
       doc.imageEl = image;
       doc.options = () => [
-        { label: 'Copy image', disabled: !doc.zoomControl?.state().loaded, run: async () => { try { await copyImage(image); poly.ui.toast('Copied image'); } catch (error) { say(error); } } },
+        { label: 'Copy image', disabled: !doc.zoomControl?.state().loaded, run: async () => { try { await copyImage(image); poly.ui.toast('Copied image'); } catch (error) { shell.fail(error); } } },
         '-',
       ];
       image.addEventListener('load', () => { doc.facts.textContent = `${image.naturalWidth} × ${image.naturalHeight}`; });
@@ -2255,7 +2254,7 @@ export function files(poly, kit, seen) {
           view(doc, next, { explicit: true });
           if (next !== 'preview') doc.editor?.focus();
         }),
-        iconButton('copy', 'Copy Markdown', () => navigator.clipboard.writeText(doc.editor?.text() || '').then(() => poly.ui.toast('Copied'), say)),
+        iconButton('copy', 'Copy Markdown', () => navigator.clipboard.writeText(doc.editor?.text() || '').then(() => poly.ui.toast('Copied'), shell.fail)),
       );
     } else if (SVG.test(doc.path)) {
       actions.append(
@@ -2266,7 +2265,7 @@ export function files(poly, kit, seen) {
           view(doc, next, { explicit: true });
           if (next === 'source') doc.editor?.focus();
         }),
-        iconButton('copy', 'Copy SVG', () => navigator.clipboard.writeText(doc.editor?.text() || '').then(() => poly.ui.toast('Copied'), say)),
+        iconButton('copy', 'Copy SVG', () => navigator.clipboard.writeText(doc.editor?.text() || '').then(() => poly.ui.toast('Copied'), shell.fail)),
       );
     } else if (CSV.test(doc.path)) {
       actions.append(
@@ -2417,7 +2416,7 @@ export function files(poly, kit, seen) {
   poly.commands.register('file.find-in-preview', { title: 'Find in Preview', key: '⌘F', run: () => {
     const doc = focusedPreview();
     if (!doc) return false;
-    findInPreview(doc).catch(say);
+    findInPreview(doc).catch(shell.fail);
     return true;
   } });
   const stepFind = direction => {
@@ -2474,7 +2473,7 @@ export function files(poly, kit, seen) {
         tr.append(details, number, text); table.append(tr);
       }
       doc.blame = table; doc.body.append(table); doc.body.classList.add('wb-blaming');
-    } catch (error) { say(error); } finally { doc.blaming = false; }
+    } catch (error) { shell.fail(error); } finally { doc.blaming = false; }
   }
   let renderer = null;
   const markdownRenderer = () => {
@@ -2596,14 +2595,14 @@ export function files(poly, kit, seen) {
         jsonl: JSONL.test(doc.path),
         onSource: () => { view(doc, 'source', { explicit: true }); doc.editor?.focus(); },
         toast: msg => poly.ui.toast(msg),
-        onError: say,
+        onError: shell.fail,
       });
       doc.jsonMeta = result.summary ? { summary: result.summary } : null;
       doc.jsonCleanup = result.dispose;
       facts(doc);
     }).catch(error => {
       if (doc.jsonRenderSeq !== stamp) return;
-      say(error);
+      shell.fail(error);
     });
   }
   function sendHtmlPreview(doc) {
@@ -2729,13 +2728,13 @@ export function files(poly, kit, seen) {
             if (found) { watch.disconnect(); resolve(found); }
           }).observe(drawn, { childList: true, subtree: true }));
           link.click();
-        } catch (error) { say(error); }
+        } catch (error) { shell.fail(error); }
       };
       // Display YAML front matter in a compact header bar above the editor.
       doc.metadata ||= make('div', 'wb-doc-meta');
       doc.el.insertBefore(doc.metadata, doc.body);
       doc.editor.preview(livePreview({ address: imageAddress, open, metadata: doc.metadata }));
-    } catch (error) { previewCode = null; say(error); }
+    } catch (error) { previewCode = null; shell.fail(error); }
   }
   // The drawn page: a Markdown file's alone (Preview) or beside its source (Side by side); in Preview at `at`, the file's
   // line to show at its top. A double-click on it (not on a link) edits the file there, as VS Code's preview does
@@ -2958,7 +2957,7 @@ export function files(poly, kit, seen) {
         kit.emit('saved', doc.path);
       } catch (error) {
         if (error?.status === 409 && (await changedOnDisk(doc))) conflict(doc);
-        else { doc.failure = error.message; poly.ui.toast(`Couldn't save. ${error.message}`); }
+        else { doc.failure = error.message; shell.fail(`Couldn't save. ${error.message}`); }
         if (!doc.editor) unsaved.set(doc.key, keepOf(doc, text));
       } finally {
         doc.saving = null;
@@ -3105,7 +3104,7 @@ export function files(poly, kit, seen) {
   // ---- Compare: side-by-side diff of disk contents vs. unsaved buffer ----------------------------------------------------
   async function compare(doc) {
     let disk;
-    try { disk = await readFile(query(doc, '/api/files/read')); disk.text = await disk.text(); } catch (error) { if (missing(error)) gone(doc); else say(error); return; }
+    try { disk = await readFile(query(doc, '/api/files/read')); disk.text = await disk.text(); } catch (error) { if (missing(error)) gone(doc); else shell.fail(error); return; }
     if (!doc.editor) return;
     const rows = lineDiff(disk.text.replace(/\r\n?/g, '\n').split('\n'), doc.editor.text().replace(/\r\n?/g, '\n').split('\n'));
     const id = `compare:${doc.id}`;
@@ -3166,7 +3165,7 @@ export function files(poly, kit, seen) {
       facts(doc);
       refreshDualView(doc);
     } catch (error) {
-      if (missing(error)) gone(doc); else say(error);
+      if (missing(error)) gone(doc); else shell.fail(error);
     }
   }
   // Refresh from disk: apply directly when the tab has no unsaved edits, otherwise show the conflict bar.
@@ -3358,18 +3357,18 @@ export function files(poly, kit, seen) {
     try {
       path = await poly.app.pickSaveFile({ folder: startFolderFor(doc), name: suggestName(doc) });
     } catch (error) {
-      say(error);
+      shell.fail(error);
       return false;
     }
     if (!path) return false;
     const place = locateForSave(path, doc.scope, doc.folder);
-    if (!place) { say(new Error(`A file can't be saved at ${path}.`)); return false; }
+    if (!place) { shell.fail(new Error(`A file can't be saved at ${path}.`)); return false; }
     if (!doc.untitled && place.folder === doc.folder && place.path === doc.path) {
       await save(doc);
       return !doc.dirty && !doc.conflict;
     }
     let written;
-    try { written = await writeDocText(doc, place); } catch (error) { say(error); return false; }
+    try { written = await writeDocText(doc, place); } catch (error) { shell.fail(error); return false; }
     await becomeFile(doc, place, written, { closing });
     return true;
   }
@@ -3438,14 +3437,14 @@ export function files(poly, kit, seen) {
       if (answer.missing) {
         const agreed = await shell.dialog({ title: `The folder “${kit.base(parentOf(answer.place.path))}” doesn’t exist. Do you want to create it?`, submit: 'Create' });
         if (!agreed) continue;
-        try { await makeFolders(doc, answer.place); } catch (error) { say(error); continue; }
+        try { await makeFolders(doc, answer.place); } catch (error) { shell.fail(error); continue; }
       }
       if (answer.exists) {
         const replace = await shell.dialog({ title: `“${kit.base(answer.place.path)}” already exists. Do you want to replace it?`, submit: 'Replace', focusCancel: true });
         if (!replace) continue;
       }
       let written;
-      try { written = await writeDocText(doc, answer.place); } catch (error) { say(error); return false; }
+      try { written = await writeDocText(doc, answer.place); } catch (error) { shell.fail(error); return false; }
       await becomeFile(doc, answer.place, written, { closing });
       return true;
     }
@@ -3720,7 +3719,7 @@ export function files(poly, kit, seen) {
       getOpen: () => open, setOpen: next => { open = next; }, drop, save, follow, saveTabs,
       getCopied: () => copied, setCopied: next => { copied = next; }, copyEntry, pathOf, connectionFor, remoteNameFor,
       canOpenTerminalAt, openTerminalAt, openFile, openFolder, locateFolder, locate, chatPlace, refOf, viewerFor, HTML,
-      menuReady, viewActions, openWithItem, openWith, copyPath, readFile, say,
+      menuReady, viewActions, openWithItem, openWith, copyPath, readFile, say: shell.fail,
     }));
   }
 
@@ -3773,7 +3772,7 @@ export function files(poly, kit, seen) {
             canPromote: filePath => !isRedirectViewer(filePath, isRemote),
             fileMenu: (item, helpers) => ops.entryMenu(entry, item, helpers, foreignArgs()),
             folderMenu: (item, helpers) => ops.entryMenu(entry, item, helpers, foreignArgs()),
-            revealInFinder: dirPath => openWith('finder', { folder: null, path: dirPath, scope: entry.scope }).catch(say),
+            revealInFinder: dirPath => openWith('finder', { folder: null, path: dirPath, scope: entry.scope }).catch(shell.fail),
             openTerminal: dirPath => openTerminalAt(dirPath, entry.scope),
             createEntry: (kind, targetDir, name) => ops.createEntry(entry, kind, targetDir, name),
             renameEntry: (absPath, newName) => ops.renameEntry(entry, absPath, newName),
@@ -3856,12 +3855,12 @@ export function files(poly, kit, seen) {
       ...(openSection.length ? ['-'] : []),
       remoteName
         ? { label: 'Reveal in Finder', disabled: true, title: `On ${remoteName}` }
-        : { label: 'Reveal in Finder', run: () => openWith('finder', { folder: null, path: resolved.abs, scope: resolved.scope }).catch(say) },
+        : { label: 'Reveal in Finder', run: () => openWith('finder', { folder: null, path: resolved.abs, scope: resolved.scope }).catch(shell.fail) },
       sameHost
         ? { label: 'Open terminal here', run: () => openTerminalAt(resolved.abs, resolved.scope) }
         : { label: 'Open terminal here', disabled: true, title: `On ${remoteName || 'another host'}` },
       '-',
-      { label: 'Copy path', run: () => navigator.clipboard.writeText(resolved.abs).then(() => poly.ui.toast('Copied'), say) },
+      { label: 'Copy path', run: () => navigator.clipboard.writeText(resolved.abs).then(() => poly.ui.toast('Copied'), shell.fail) },
     ];
     return Promise.resolve(items);
   }

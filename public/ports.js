@@ -51,7 +51,7 @@ export function portsPanel(api, host) {
       const bound = `${ip}:${port.port}`;
       const open = el('button', { type: 'button', class: 'wb-row wb-port', role: 'listitem', disabled: !local,
         title: [`Listening on ${bound}`, local ? `Open ${address}` : `On ${(api.state.connections || []).find(item => item.id === now.connection)?.name || now.connection}: Poly forwards no port`, port.cwd || ''].filter(Boolean).join('\n'),
-        onclick: () => api.open('browser', { url: address }).catch(error => api.ui.toast(error.message)) },
+        onclick: () => api.open('browser', { url: address }).catch(error => api.ui.toast(error.message, { error: true })) },
       el('span', { class: 'wb-port-number' }, bound),
       el('span', { class: 'wb-name' }, port.process || ''),
       el('span', { class: 'wb-caption' }, `PID ${port.pid}`),

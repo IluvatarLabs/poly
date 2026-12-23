@@ -152,7 +152,7 @@ export async function editSchedule(task = null, chat = null) {
       if (values.target !== id || picked !== null) return;
       chatFull = answer?.chat?.selection?.approval === 'full';
       shown();
-    }, error => poly.ui.toast(`Couldn't read that chat's Full access. ${error.message}`));
+    }, error => shell.fail(`Couldn't read that chat's Full access. ${error.message}`));
   };
   const chip = (iconName, label) => el('button', { type: 'button', class: 'schedule-chip', 'aria-haspopup': 'menu' }, iconName ? icon(iconName) : null,
     el('span', { class: 'schedule-chip-label' }, label), icon('chevron-down'));

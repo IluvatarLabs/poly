@@ -225,7 +225,7 @@ export function mount(poly) {
   poly.commands.register('file.copy-working-folder', { title: 'Copy Working Folder', key: '⇧⌘C', run: () => {
     const folder = kit.scope()?.folder;
     if (!folder) return false;
-    navigator.clipboard.writeText(folder).then(() => poly.ui.toast('Copied'), error => poly.ui.toast(error.message));
+    navigator.clipboard.writeText(folder).then(() => poly.ui.toast('Copied'), shell.fail);
     return true;
   } });
   // Dispatch folder-browser-local shortcuts (⌘[, ⌘], ⌘F, ⌘L) to whichever `.wb-folder-tab` currently holds focus

@@ -1540,7 +1540,14 @@ function keepGroup(key, inputs, build) {
   } else {
     const outer = building;
     building = [];
-    const node = build();
+    let node = build();
+    // Drawn again while the one before is in the page: that one stays, and takes the new rows in (`settle`, at `render`'s end).
+    if (node && old?.node?.isConnected && settles(old.node, node)) {
+      settling.push([old.node, node]);
+      const mine = building.find(([at]) => at === key)?.[1];
+      if (mine) mine.group = old.node;
+      node = old.node;
+    }
     entry = { node, inputs, entries: building, stamp: ageStamp(), changed: false };
     building = outer;
     building?.push(...entry.entries);
@@ -1555,6 +1562,31 @@ function markChanged(node) {
     const entry = kept.get(groupKey.get(at));
     if (entry?.node === at) entry.changed = true;
   }
+}
+// The rows a redraw leaves standing where they read the same: what their own buttons act on is in the row itself (its
+// chat's or project's id, a list's key), so a row that reads the same acts the same. A side chat's, a sub-agent's and a
+// working tree's rows hold what they were drawn from, and are drawn again.
+const STANDS = '.project-row, .chat-row[data-chat]:not([data-parent]), .show-more, .pinned-heading';
+const standKey = node => (node.matches(STANDS) ? ROW_KEYS.map(key => (key in node.dataset ? `${key}\u0000${node.dataset[key]}` : '')).join('') : null);
+const settles = (old, fresh) => ['project', 'pinned-group'].some(kind => old.classList.contains(kind) && fresh.classList.contains(kind));
+// Groups drawn again by `render` (`keepGroup`), each with the one in the page it goes into, as the list is put in order.
+let settling = [];
+// A group drawn again (`fresh`) goes into the one in the page (`old`) row by row: a row that stands there the same is
+// left as it is, with its hover, its focus and a press under way (a row taken out and put back loses all three); the
+// others come in, go out or move (`place`). Every summary of a working chat draws its group's rows again, and its
+// project's row with them: replaced whole each time, a row lost its hover tools under the pointer and a click its release.
+function settle(old, fresh) {
+  const twins = new Map();
+  for (const node of old.children) { const key = standKey(node); if (key) twins.set(key, node); }
+  const wanted = [...fresh.children].map(node => {
+    const twin = twins.get(standKey(node));
+    if (!twin) return node;
+    node.tabIndex = twin.tabIndex;
+    return twin.isEqualNode(node) ? twin : node;
+  });
+  for (const name of old.getAttributeNames()) if (!fresh.hasAttribute(name)) old.removeAttribute(name);
+  for (const name of fresh.getAttributeNames()) if (old.getAttribute(name) !== fresh.getAttribute(name)) old.setAttribute(name, fresh.getAttribute(name));
+  place({ parent: old, wanted, how: 'some' });
 }
 // How `wanted` is put in `parent`: not at all where it stands so already; one node at a time where a few groups come or
 // go, moving only what is out of place, so that a node already where it belongs is left as it is (taken out and put back,
@@ -1727,8 +1759,10 @@ function render() {
   nodes.push(...(filtering() && !pinned && !rest.length ? [noMatch()] : rest));
   const plans = [[list, nodes], ...placing].map(([parent, wanted]) => placement(parent, wanted)).filter(plan => plan.how);
   placing = [];
+  const settled = settling;
+  settling = [];
   const ended = refiltered && !filter ? unfiltered : null;
-  if (plans.length || ended) steady(() => plans.forEach(place), ended);
+  if (plans.length || settled.length || ended) steady(() => { for (const [old, fresh] of settled) settle(old, fresh); plans.forEach(place); }, ended);
   if (refiltered) {
     filterDrawn = filter;
     if (filter) showFirstMatch();
@@ -1811,8 +1845,10 @@ export function treeKeys(event) {
 // pulls in, where the row is within the list's last screen, is put back. The layout is read after only for those two.
 function replaceRow(old, fresh) {
   if (drag) { drag.redraw = true; return; }
-  const hadFocus = old.contains(document.activeElement);
   fresh.tabIndex = old.tabIndex;
+  // The row as it stands already: left in the page, with its hover, its focus and a press under way (`settle`).
+  if (old.isEqualNode(fresh)) return;
+  const hadFocus = old.contains(document.activeElement);
   markChanged(old);
   const top = list.scrollTop;
   const height = old.offsetHeight;
@@ -1835,14 +1871,17 @@ function redrawGroup(key) {
   const focused = entry.group.contains(document.activeElement) ? focusOrigin(document.activeElement) : null;
   const fresh = key === LIST ? oneList() : projectGroup(project);
   if (!fresh) { render(); return; }
-  steady(() => entry.group.replaceWith(fresh));
-  // A project's group kept by `render` is kept as drawn now, with what it is drawn from now: whatever node it held, the
-  // one in the page for this key is `fresh`, and a kept entry must never point at a node that has left the list.
+  // Into the group in the page, row by row (`settle`): that node stays the group's, in `drawn` and in `kept`.
+  const group = entry.group;
+  steady(() => settle(group, fresh));
+  drawn.get(key).group = group;
+  // A project's group kept by `render` is kept as drawn now, with what it is drawn from now: a kept entry must never
+  // point at a node that has left the list.
   const held = kept.get(key);
   if (project && held) {
-    Object.assign(held, { node: fresh, inputs: projectInputs(project, sharedInputs()), entries: [[key, drawn.get(key)]], stamp: ageStamp(), changed: false });
-    groupKey.set(fresh, key);
-  } else markChanged(fresh);
+    Object.assign(held, { node: group, inputs: projectInputs(project, sharedInputs()), entries: [[key, drawn.get(key)]], stamp: ageStamp(), changed: false });
+    groupKey.set(group, key);
+  } else markChanged(group);
   roving(focused);
 }
 // Snapshot rendered row IDs and worktree headings for a group to detect order/heading changes.
@@ -2791,7 +2830,7 @@ function sortMenu(anchor) {
       flag('Show tag bar', () => showTagBar, 'show-tag-bar'),
       {
         label: 'Sidebar tags',
-        detail: rowTagsDetail,
+        value: rowTagsDetail,
         items: ROW_TAG_MODES.map(([mode, label]) => ({
           label,
           checked: rowTags === mode,
@@ -2801,7 +2840,7 @@ function sortMenu(anchor) {
     ] : []),
     {
       label: 'Mark agents by',
-      detail: agentMarksDetail,
+      value: agentMarksDetail,
       items: AGENT_MARK_MODES.map(([mode, label]) => ({
         label,
         checked: agentMarks === mode,
@@ -2812,7 +2851,7 @@ function sortMenu(anchor) {
     ...(group === 'worktree' ? [flag('Empty worktrees', () => showEmptyTrees, 'worktrees-empty')] : []),
     ...(group === 'worktree' ? [] : [{
       label: 'Worktree line',
-      detail: worktreeDetail,
+      value: worktreeDetail,
       items: ROW_WORKTREE_MODES.map(([mode, label]) => ({
         label,
         checked: rowWorktree === mode,
@@ -2998,7 +3037,7 @@ function fitTagBar() {
     ...hiddenTags.map(tag => ({
       label: tag.name,
       mark: tagDot(tag),
-      detail: counts.get(tag.id) ? String(counts.get(tag.id)) : '',
+      value: counts.get(tag.id) ? String(counts.get(tag.id)) : '',
       checked: filters.tags.has(tag.id),
       run: () => toggleTagFilter(tag.id),
     })),

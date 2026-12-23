@@ -75,6 +75,7 @@ if (cache.status === constants.compileCacheStatus.FAILED) console.error(`Poly: n
 const { openEngine } = await import('../src/index.ts');
 const { eachLine } = await import('../src/final-machines/lines.ts');
 const { FolderInUse, closing: closingHolder, endStaleHolder, heard: heardHolder, isLiveHolder } = await import('../src/lock.ts');
+const { writeFileAtomic } = await import('../src/log.ts');
 const { LineWriter, answerRequest, errorFrame, removeOtherVersions, smallReplyFrame, writeReply } = await import('./protocol.ts');
 const {
   argValue, HOLDER_IDLE_MS, IDEMPOTENCY_TTL_MS, MAX_IDEMPOTENCY, MAX_REPLAY_BYTES, MAX_REPLAY_EVENTS, PROTOCOL_VERSION,
@@ -165,10 +166,7 @@ async function main(): Promise<void> {
   // Write the 256-bit auth token atomically BEFORE binding the Unix socket so any connecting bridge finds it ready.
   const authToken = randomBytes(32).toString('hex');
   const authTokenBuf = Buffer.from(authToken, 'utf8');
-  const tokenTmp = `${paths.token}.${process.pid}.tmp`;
-  fs.writeFileSync(tokenTmp, `${authToken}\n`, { mode: 0o600 });
-  fs.chmodSync(tokenTmp, 0o600);
-  fs.renameSync(tokenTmp, paths.token);
+  writeFileAtomic(paths.token, `${authToken}\n`, { mode: 0o600 });
 
   // Safe to unlink a stale socket file now that we exclusively hold `engine.lock`.
   fs.rmSync(paths.sock, { force: true });

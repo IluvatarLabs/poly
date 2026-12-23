@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { CodexClient } from '../codex.ts';
 import { PolyError } from '../contract.ts';
+import { modeOf, writeFileAtomic } from '../log.ts';
 import { codexApproveForMe } from '../permission-modes.ts';
 import { claudeHome, codexHome } from '../../server/explorer.ts';
 import { askedFields, chosen, codexModel, filled, gatewayGroup, keyGroup, matchAddress, type ClaudeOption } from './provider-catalogue.ts';
@@ -174,11 +175,7 @@ export function writeClaudeStarting(mode: string | null): StartingPermissions {
   settings = { ...settings, permissions };
   if (!Object.keys(permissions).length) delete settings.permissions;
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const temporary = `${file}.${process.pid}.tmp`;
-  let kept = 0o644;
-  try { kept = fs.statSync(file).mode & 0o777; } catch { /* A new file. */ }
-  fs.writeFileSync(temporary, `${JSON.stringify(settings, null, 2)}\n`, { mode: kept });
-  fs.renameSync(temporary, file);
+  writeFileAtomic(file, `${JSON.stringify(settings, null, 2)}\n`, { mode: modeOf(file) ?? 0o644 });
   return claudeStarting(null);
 }
 
@@ -311,12 +308,7 @@ export function writeAntigravityStarting(choice: string | null): StartingPermiss
     if (picked.artifactReviewPolicy !== undefined) settings.artifactReviewPolicy = picked.artifactReviewPolicy;
   }
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const temporary = `${file}.${process.pid}.tmp`;
-  let kept = 0o600;
-  try { kept = fs.statSync(file).mode & 0o777; } catch { /* A new file. */ }
-  fs.writeFileSync(temporary, `${JSON.stringify(settings, null, 2)}\n`, { mode: kept });
-  fs.chmodSync(temporary, kept);
-  fs.renameSync(temporary, file);
+  writeFileAtomic(file, `${JSON.stringify(settings, null, 2)}\n`, { mode: modeOf(file) ?? 0o600 });
   return antigravityStarting();
 }
 
@@ -534,20 +526,10 @@ const makerNames = (option: ClaudeOption): string[] => [...Object.keys(option.en
 export function writeClaudeProvider(choice: ClaudeProviderChoice): ClaudeProvider {
   const { file, settings } = planClaudeProvider(choice);
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const temporary = `${file}.${process.pid}.tmp`;
   // A file that holds a gateway's or a maker's key is the person's alone; one that was there keeps its own mode otherwise.
-  let kept = 0o600;
-  try { kept = fs.statSync(file).mode & 0o777; } catch { /* A new file. */ }
-  if (choice.kind === 'gateway' || choice.kind === 'named') kept &= 0o700;
-  try {
-    fs.writeFileSync(temporary, `${JSON.stringify(settings, null, 2)}\n`, { mode: kept });
-    fs.chmodSync(temporary, kept);
-    fs.renameSync(temporary, file);
-  } catch (error) {
-    // A file that failed to take its place holds the key: it goes.
-    fs.rmSync(temporary, { force: true });
-    throw error;
-  }
+  // A temporary that failed to take its place holds the key: `writeFileAtomic` removes it.
+  const kept = modeOf(file) ?? 0o600;
+  writeFileAtomic(file, `${JSON.stringify(settings, null, 2)}\n`, { mode: choice.kind === 'gateway' || choice.kind === 'named' ? kept & 0o700 : kept });
   return claudeProvider();
 }
 
@@ -583,17 +565,7 @@ export function swapClaudeKey(listed: string[], key: string): boolean {
   if (!slots.length) return false;
   if (slots.every(name => env[name] === key)) return true;
   for (const name of slots) env[name] = key;
-  const temporary = `${file}.${process.pid}.tmp`;
-  let kept = 0o600;
-  try { kept = fs.statSync(file).mode & 0o700; } catch { /* Read above: it is there. */ }
-  try {
-    fs.writeFileSync(temporary, `${JSON.stringify({ ...settings, env }, null, 2)}\n`, { mode: kept });
-    fs.chmodSync(temporary, kept);
-    fs.renameSync(temporary, file);
-  } catch (error) {
-    fs.rmSync(temporary, { force: true });
-    throw error;
-  }
+  writeFileAtomic(file, `${JSON.stringify({ ...settings, env }, null, 2)}\n`, { mode: (modeOf(file) ?? 0o600) & 0o700 });
   return true;
 }
 
@@ -661,12 +633,7 @@ export function writeClaudeSubagentDefaults(next: { model: string | null; effort
   settings = { ...settings, env };
   if (!Object.keys(env).length) delete settings.env;
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const temporary = `${file}.${process.pid}.tmp`;
-  let kept = 0o644;
-  try { kept = fs.statSync(file).mode & 0o777; } catch { /* A new file. */ }
-  fs.writeFileSync(temporary, `${JSON.stringify(settings, null, 2)}\n`, { mode: kept });
-  fs.chmodSync(temporary, kept);
-  fs.renameSync(temporary, file);
+  writeFileAtomic(file, `${JSON.stringify(settings, null, 2)}\n`, { mode: modeOf(file) ?? 0o644 });
   return claudeSubagentDefaults();
 }
 

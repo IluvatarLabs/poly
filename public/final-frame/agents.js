@@ -191,7 +191,7 @@ export function agents(poly, host) {
     // right-click, as a chat's row in the sidebar has it.
     if (task.kind === 'side') {
       const parent = poly.state.chatId;
-      const sideMenu = at => import('../projects.js').then(({ sideChatMenu }) => sideChatMenu(at, task.id, parent)).catch(error => poly.ui.toast(error.message));
+      const sideMenu = at => import('../projects.js').then(({ sideChatMenu }) => sideChatMenu(at, task.id, parent)).catch(error => poly.ui.toast(error.message, { error: true }));
       open.addEventListener('contextmenu', event => { event.preventDefault(); sideMenu({ x: event.clientX, y: event.clientY }); });
       node.append(el('button', { type: 'button', class: 'icon-btn wb-agent-stop', title: 'More', 'aria-label': `${nameOf(task)} options`, 'aria-haspopup': 'menu', dataset: { focusKey: `menu:side:${task.id}`, fallbackFocus: openKey }, onclick: event => sideMenu(event.currentTarget) }, icon('more')));
     }
@@ -276,7 +276,7 @@ export function agents(poly, host) {
     const facts = [session.kind === 'side' ? 'Side chat' : null, session.current ? 'Resumed next' : null,
       String(session.folder || '').replace(/\/+$/, '').split('/').pop() || null, session.at ? poly.ui.time(session.at) : null].filter(Boolean);
     const menu = event => poly.ui.menu(event.currentTarget, [
-      { label: 'Copy session ID', run: () => navigator.clipboard.writeText(session.id).then(() => poly.ui.toast('Copied'), error => poly.ui.toast(error.message)) },
+      { label: 'Copy session ID', run: () => navigator.clipboard.writeText(session.id).then(() => poly.ui.toast('Copied'), error => poly.ui.toast(error.message, { error: true })) },
       ...(page ? [{ label: 'Open in SITREP', run: () => external(page) }] : []),
     ]);
     const kind = el('span', { class: 'wb-agent-kind', 'aria-hidden': 'true' }, icon('agent'));

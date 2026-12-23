@@ -5,6 +5,8 @@ body.tab-dragging { -webkit-user-select: none; user-select: none; }
 body.tab-dragging .poly-tooltip { display: none; }
 .pane-tab .pane-tab-field { flex: 1; height: 24px; font-size: var(--text-sm); }
 .menu-detail { color: var(--fg-muted); font-size: var(--text-sm); line-height: 18px; white-space: normal; }
+/* A row's value at its right end (`menu` `value`), in `.menu-key`'s place and colour; a count's digits keep one width. */
+.menu-value { font-variant-numeric: tabular-nums; }
 /* A disabled item with its reason (`menu` `reason`): at full strength (not 50%, `styles.css` `button:disabled`), its name
    muted and the reason under it. */
 .menu-item.is-reason:disabled { opacity: 1; cursor: default; }

@@ -240,7 +240,7 @@ export function terminals(poly, kit) {
   // button that writes on click. Each notice replaces the previous one.
   function writeCopied(text) {
     navigator.clipboard.writeText(text).catch(() => poly.ui.toast('Terminal copy needs a click', {
-      error: true, action: 'Copy', run: () => navigator.clipboard.writeText(text).catch(error => poly.ui.toast(error.message)),
+      error: true, action: 'Copy', run: () => navigator.clipboard.writeText(text).catch(page.fail),
     }));
   }
 
@@ -588,7 +588,7 @@ export function terminals(poly, kit) {
     // search highlights also move xterm's selection.
     term.onSelectionChange(() => {
       if (view.parked || !prefs.copy || !term.hasSelection() || (view.find && !view.find.bar.hidden)) return;
-      navigator.clipboard.writeText(term.getSelection()).catch(error => poly.ui.toast(error.message));
+      navigator.clipboard.writeText(term.getSelection()).catch(page.fail);
     });
     fit(view);
     await sync(view);
@@ -709,7 +709,7 @@ export function terminals(poly, kit) {
     const data = view.queue;
     view.queue = '';
     try { await poly.post(`/api/terminals/${enc(view.id)}/write`, { data }); }
-    catch (error) { poly.ui.toast(error.message); }
+    catch (error) { page.fail(error); }
     finally {
       view.sending = false;
       if (view.queue) send(view);
@@ -921,7 +921,7 @@ export function terminals(poly, kit) {
             activate(event) {
               if (!event?.metaKey || (event.button !== undefined && event.button !== 0)) return;
               Promise.resolve(poly.openThread ? poly.openThread(id) : poly.openChat(id, { reveal: true, focus: true }))
-                .catch(error => poly.ui.toast(error.message));
+                .catch(page.fail);
             },
           });
         }
@@ -972,7 +972,7 @@ export function terminals(poly, kit) {
         fit(view);
         view.term.focus();
       }
-    } catch (error) { poly.ui.toast(error.message); }
+    } catch (error) { page.fail(error); }
   }
   // Before a view's WebGL renderer goes (parked, closed): xterm, if it still thinks it has the keys, is told it has lost
   // them. It hears of that only by its field's blur, which WebKit never sends for a field taken out of the page (as the
@@ -1102,12 +1102,12 @@ export function terminals(poly, kit) {
     const threadId = polyThreadId(uri);
     if (threadId) {
       Promise.resolve(poly.openThread ? poly.openThread(threadId) : poly.openChat(threadId, { reveal: true, focus: true }))
-        .catch(error => poly.ui.toast(error.message));
+        .catch(page.fail);
       return;
     }
     const url = safeUrl(uri);
     if (!url) return;
-    poly.open('browser', { url: url.href }).catch(error => poly.ui.toast(error.message));
+    poly.open('browser', { url: url.href }).catch(page.fail);
   }
 
   // The shell's menu, as VS Code's and Orca's terminals have theirs: Add to message, Copy, Paste, Select All, Find;
@@ -1125,10 +1125,10 @@ export function terminals(poly, kit) {
       disabled: !tab, run: () => poly.tabs.split(tab.id, side) });
     poly.ui.menu(event, [
       { label: 'Add to message', key: poly.commands.keyLabel('terminal.add-to-message'), disabled: !selected.trim(), run: () => addToMessage(selected) },
-      { label: 'Copy', key: '⌘C', disabled: !selected, run: () => navigator.clipboard.writeText(selected).catch(error => poly.ui.toast(error.message)) },
-      { label: 'Paste', key: '⌘V', focus: here, run: () => navigator.clipboard.readText().then(text => { if (text) return pasteText(view, text); here(); }, error => poly.ui.toast(error.message)) },
+      { label: 'Copy', key: '⌘C', disabled: !selected, run: () => navigator.clipboard.writeText(selected).catch(page.fail) },
+      { label: 'Paste', key: '⌘V', focus: here, run: () => navigator.clipboard.readText().then(text => { if (text) return pasteText(view, text); here(); }, page.fail) },
       { label: 'Select All', key: '⌘A', focus: here, run: () => view.term.selectAll() },
-      { label: 'Find', key: '⌘F', run: () => findCode().then(found => found.openFind(view)).catch(error => poly.ui.toast(error.message)) },
+      { label: 'Find', key: '⌘F', run: () => findCode().then(found => found.openFind(view)).catch(page.fail) },
       '-', split('right'), split('down'),
       '-', { label: 'Clear', focus: here, run: () => view.term.clear() },
     ]);
@@ -1169,7 +1169,7 @@ export function terminals(poly, kit) {
   }
   // Untitled so shortcut lists omit them; each returns false when no terminal is focused so the chat's Find handles the
   // key. Edit › Find dispatches here first and falls back to the chat.
-  const findHere = () => { const view = focused(); if (!view) return false; findCode().then(found => found.openFind(view)).catch(error => poly.ui.toast(error.message)); return true; };
+  const findHere = () => { const view = focused(); if (!view) return false; findCode().then(found => found.openFind(view)).catch(page.fail); return true; };
   const step = direction => { const open = focused()?.find; if (!open || open.bar.hidden) return false; search(open, direction); return true; };
   poly.commands.register('terminal.find', { key: '⌘F', run: findHere });
   poly.commands.register('terminal.find-next', { key: '⌘G', run: () => step(1) });
@@ -1421,7 +1421,7 @@ export function terminals(poly, kit) {
     const removeChat = made.has(chat) && !poly.store.get(`draft:${chat}`, '') && !poly.store.get(`draft:${chat}:texts`, []).length
       && !poly.composer?.holds?.(chat);
     if (removeChat && poly.state.project?.chats?.find(item => item.id === chat)?.empty) leaving = chat;
-    poly.post(`/api/terminals/${enc(shell)}/close`, removeChat ? { removeChat } : {}).catch(error => poly.ui.toast(error.message));
+    poly.post(`/api/terminals/${enc(shell)}/close`, removeChat ? { removeChat } : {}).catch(page.fail);
     return true;
   }
   // When the engine removes an empty terminal-created chat after its last terminal closes (`engine.ts`
@@ -1431,7 +1431,7 @@ export function terminals(poly, kit) {
     const project = poly.state.project;
     if (!leaving || leaving !== poly.state.chatId || !project || project.chats?.some(item => item.id === leaving)) return;
     leaving = null;
-    poly.newChat(project.id, { reveal: false }).catch(error => poly.ui.toast(error.message));
+    poly.newChat(project.id, { reveal: false }).catch(page.fail);
   });
   function forget(tab) {
     tabs = tabs.filter(other => other !== tab);
@@ -1448,7 +1448,7 @@ export function terminals(poly, kit) {
       else dropView(tab.shell);
     }
     if (!poly.tabs.has(tab.id)) return;
-    Promise.resolve(poly.tabs.close(tab.id, { forget: forgetPlace })).catch(error => poly.ui.toast(error.message));
+    Promise.resolve(poly.tabs.close(tab.id, { forget: forgetPlace })).catch(page.fail);
   }
 
   // The chat's shells as tabs, each shell its own. While a shell this page asked for is being opened in the chat, a shell
@@ -1499,7 +1499,7 @@ export function terminals(poly, kit) {
     }
     const reading = poly.get(`/api/chats/${enc(id)}/terminals`).then(
       shells => { if (id === chatId) reconcile(shells); },
-      error => { if (id === chatId) poly.ui.toast(error.message); },
+      error => { if (id === chatId) page.fail(error); },
     );
     listing = reading;
     reading.finally(() => { if (listing === reading) listing = null; });
@@ -1607,7 +1607,7 @@ export function terminals(poly, kit) {
     } else release(holder);
   }
   function release(holder) {
-    if (holder && poly.tabs.has(holder.id)) Promise.resolve(poly.tabs.close(holder.id, { forget: true })).catch(error => poly.ui.toast(error.message));
+    if (holder && poly.tabs.has(holder.id)) Promise.resolve(poly.tabs.close(holder.id, { forget: true })).catch(page.fail);
   }
   // Open a new shell in its own tab. Optional `command` runs on startup (project actions), `folder` picks a project
   // folder, `pane` opens in that pane, and `beside` (`{ tab, side }`) opens in a new split pane (`core.js` `openTab`).
@@ -1653,7 +1653,7 @@ export function terminals(poly, kit) {
       return id === chatId ? info.id : null;
     } catch (error) {
       release(holder);
-      poly.ui.toast(error.message);
+      page.fail(error);
       // A shell another request opened meanwhile, waiting on this one (`reconcile`), gets its tab now.
       if (id === chatId) list();
     }

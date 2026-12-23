@@ -139,7 +139,7 @@ export function createBrief(view) {
       drafts.delete(`${chatId}:${agent}`);
       if (poly.state.chatId === chatId && next && typeof next === 'object') { preview = next; draw(); }
       else load();
-    } catch (error) { view.announce(error.message); poly.ui.toast(error.message); }
+    } catch (error) { view.announce(error.message); poly.ui.toast(error.message, { error: true }); }
   }
   // ---- User notes, kept with the chat ---------------------------------------------------------------------------------
   let notes = { chatId: null, text: '', loaded: false, timer: 0, saving: null };

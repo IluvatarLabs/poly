@@ -744,12 +744,14 @@ export class RemoteAccessService {
     const detectBudget = Math.min(3_000, Math.max(1, deadline - Date.now()));
     const current = await this.detectTailscale(ports, bin, detectBudget);
     if (guardTsGen !== undefined && this.tailscaleGen !== guardTsGen) return;
-    if (current.error || !current.running || !current.serving) {
-      if (!current.error) clearPorts();
+    // A route Poly could not check, or had no time left to remove, may still forward: the caller records it.
+    if (current.error) throw new Error(current.error);
+    if (!current.running || !current.serving) {
+      clearPorts();
       return;
     }
     const offBudget = deadline - Date.now();
-    if (offBudget <= 0) return;
+    if (offBudget <= 0) throw new Error(`Tailscale command timed out after ${timeoutMs}ms.`);
     // Without --set-path, Tailscale removes every handler on the port.
     await this.runTailscale(bin, ['serve', '--https=443', '--set-path=/', 'off'], offBudget);
     clearPorts();

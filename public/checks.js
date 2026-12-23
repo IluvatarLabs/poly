@@ -14,7 +14,7 @@ export function checks(poly, kit) {
   const host = kit.make('div', 'wb-fill');
   const repos = new Map();
   let surface;
-  const fail = error => { host.textContent = error.message; poly.ui.toast(error.message); };
+  const fail = error => { host.textContent = error.message; poly.ui.toast(error.message, { error: true }); };
   const open = () => (surface ||= load().then(module => { host.replaceChildren(); return module.checks(poly, kit, host, repos); }).catch(error => { surface = null; throw error; }));
   const isRepo = () => {
     const scope = kit.scope();

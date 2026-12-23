@@ -116,7 +116,6 @@ function setAutoSave(poly, on) {
 
 export function files(poly, kit) {
   const panel = () => poly.panels.right;
-  const say = error => poly.ui.toast(error?.message || String(error));
   const seen = new Map();   // Changes' last reading of each folder, for tinting modified files once the tree is drawn
   let pane = null;
   const open = () => load().then(module => (pane ||= module.files(poly, kit, seen)));
@@ -124,9 +123,9 @@ export function files(poly, kit) {
   kit.on('route', () => {
     const key = kit.scope()?.key;
     // Files' code arrives where the chat on screen has file tabs to bring back, or untitled documents kept for it.
-    if (!pane && key && ((poly.store.get(`workbench.files.${key}`, []) || []).length || poly.store.keys(untitledKey(key, '')).length || loadedModule?.hasKept?.(key))) open().catch(say);
+    if (!pane && key && ((poly.store.get(`workbench.files.${key}`, []) || []).length || poly.store.keys(untitledKey(key, '')).length || loadedModule?.hasKept?.(key))) open().catch(shell.fail);
   });
-  panel().add({ id: 'files', title: 'Files', order: 10, command: 'view.files', closable: false, mount: el => { open().then(files => files.mount(el)).catch(say); } });
+  panel().add({ id: 'files', title: 'Files', order: 10, command: 'view.files', closable: false, mount: el => { open().then(files => files.mount(el)).catch(shell.fail); } });
   savers.add({
     save: options => (pane ? pane.saveAll(options) : []), count: () => (pane ? pane.unsavedCount() : 0), list: () => (pane ? pane.unsavedList() : []),
     autoSave: on => pane?.autoSaveChanged(on),
@@ -143,28 +142,28 @@ export function files(poly, kit) {
     // `{ count, files, autoSave }`: how many of them there are now, which, and whether Auto save is on (`files.unsaved`).
     unsaved: () => countEverywhere(poly),
     // The page loaded again, its files settled first (`reloadPage`).
-    reload: () => reloadPage(poly).catch(say),
+    reload: () => reloadPage(poly).catch(shell.fail),
     // Auto save set (`on`), or turned over: Settings › General, the file's menu, ⌘K's Toggle Auto Save.
     setAutoSave: on => setAutoSave(poly, typeof on === 'boolean' ? on : !autoSaveOn(poly)),
     // This chat's file tabs whose close would ask about their edits, by name, and that question answered for them all
     // (core.js `closeChatTab`: a chat beside the middle's closed).
     unsavedFiles: () => (pane ? pane.unsavedFiles() : []),
     settleUnsaved: choice => (pane ? pane.settleUnsaved(choice) : true),
-    openFile: (...args) => open().then(files => files.openFile(...args)).catch(say),
-    openFolder: (...args) => open().then(files => files.openFolder(...args)).catch(say),
+    openFile: (...args) => open().then(files => files.openFile(...args)).catch(shell.fail),
+    openFolder: (...args) => open().then(files => files.openFolder(...args)).catch(shell.fail),
     // The open tab a path let go on the panes brings there, or null (`final-files/pane.js` `openTabOf`); none before the
     // pane's code has come, when no file tab is open.
     openTabOf: path => (pane ? pane.openTabOf(path) : null),
     // New File: an untitled document in a tab (`final-files/pane.js` `newFile`), in `{ pane }` when given.
-    newFile: (...args) => open().then(files => files.newFile(...args)).catch(say),
+    newFile: (...args) => open().then(files => files.newFile(...args)).catch(shell.fail),
     saveAs: (...args) => (pane ? pane.saveAs(...args) : false),
     saveActive: (...args) => (pane ? pane.saveActive(...args) : false),
-    quickOpen: (...args) => open().then(files => files.quickOpen(...args)).catch(say),
+    quickOpen: (...args) => open().then(files => files.quickOpen(...args)).catch(shell.fail),
     // A file's or folder's menu where it is named elsewhere (a changed file, a link): a promise of its items, null if invalid.
     fileMenu: (...args) => open().then(files => files.fileMenu(...args)),
     folderMenu: (...args) => open().then(files => files.folderMenu(...args)),
-    show: () => open().then(files => files.show()).catch(say),
-    findInFiles: () => open().then(files => files.findInFiles()).catch(say),
+    show: () => open().then(files => files.show()).catch(shell.fail),
+    findInFiles: () => open().then(files => files.findInFiles()).catch(shell.fail),
     // ⌘L answers at once: with no file tab yet, it belongs to the composer.
     gotoLine: () => (pane ? pane.gotoLine() : false),
     togglePreview: () => acrossPanes(ownHandle, handle => handle.togglePreview(true)) || acrossPanes(ownHandle, handle => handle.togglePreview(false)),

@@ -123,8 +123,9 @@ export function prompt({ title, value = '', placeholder = '' }) {
   return dialog({ title, body: input, submit: 'Save', onSubmit: () => input.value.trim() });
 }
 
-// A menu anchored at an element or point (a context menu event, or `{ x, y }`). Items are `{ label, detail?, key?,
-// danger?, checked?, keepOpen?, disabled?, reason?, title?, run }`, where `detail` is a line under the label, and `reason`
+// A menu anchored at an element or point (a context menu event, or `{ x, y }`). Items are `{ label, detail?, value?, key?,
+// danger?, checked?, keepOpen?, disabled?, reason?, title?, run }`, where `detail` is a line under the label, `value` a
+// short word at the row's right end (a count, a submenu's choice now: never a second line for one word), and `reason`
 // is why a disabled item cannot run, its line under the label at full strength (Orca's `NativeChatContextMenuItems`:
 // a disabled row cannot show a button's tooltip, so its reason sits under the label); null or '-' draws
 // a separator. Stays open until selection, Esc, or pointerdown outside it, then gives the focus back where it was before
@@ -235,6 +236,7 @@ export function menu(anchor, items, { whole = false } = {}) {
       }, checkSlot,
       markGutter ? el('span', { class: 'menu-mark' }, item.mark instanceof Node ? item.mark : null) : null,
       el('span', { class: 'menu-label' }, el('span', { class: 'menu-name' }, item.label), item.detail || item.reason ? el('span', { class: 'menu-detail' }, item.reason || item.detail) : null),
+      item.value ? el('span', { class: 'menu-key menu-value' }, item.value) : null,
       item.key ? el('kbd', { class: 'menu-key' }, keyLabel(item.key)) : null,
       nested ? el('span', { class: 'menu-more' }, icon('chevron-right')) : null);
       button.dataset.level = String(level);
