@@ -2486,7 +2486,7 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
     if (chatWrite[2] === 'memories') return requireLocalAdmin(context) ?? json(200, await poly.setCodexMemories(id, pick(body, ['action', 'use', 'generate']) as unknown as CodexMemoriesInput));
     return requireLocalAdmin(context) ?? json(200, await poly.trustFolder(id));
   }
-  const chat = /^\/api\/chats\/([^/]+)\/(send|stop|force-quit|answer|select|update|delete|images|terminals|resume-command|restore|folder|take-back|send-now|setup)$/.exec(where);
+  const chat = /^\/api\/chats\/([^/]+)\/(send|stop|restart|force-quit|answer|select|update|delete|images|terminals|resume-command|restore|folder|take-back|send-now|setup)$/.exec(where);
   if (!chat) return json(404, { error: 'Not found.' });
   const id = segment(chat[1]);
   switch (chat[2]) {
@@ -2553,6 +2553,7 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
       if (body.requestId !== undefined) return json(200, await poly.cancelSend(id, body.requestId as string));
       poly.stop(id);
       break;
+    case 'restart': await poly.restartSession(id); break;
     // `{ turn }`: Force quit agent, the stopped turn's process ended (`forceQuit`).
     case 'force-quit': poly.forceQuit(id, body.turn as string); break;
     // Returns `{ failed }` for any external CLI sessions that failed to delete when delete-with-chat is enabled.

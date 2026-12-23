@@ -5,6 +5,7 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
+import os from 'node:os';
 import { codexSourceReads } from './final-sidebar/sources.ts';
 import path from 'node:path';
 import { acpContext, contextReading } from './context-state.ts';
@@ -208,6 +209,11 @@ class AcpTurnPatch {
   }
 }
 const acpPatches = new WeakMap<Turn, { capture: AcpTurnPatch; told: boolean; calls?: Map<string, string[]> }>();
+
+// Under 500 MB and 2% free where the CLIs keep their temporary files.
+function diskFull(): boolean {
+  try { const disk = fs.statfsSync(os.tmpdir()); return disk.bavail * disk.bsize < 500e6 && disk.bavail < disk.blocks / 50; } catch { return false; }
+}
 
 function keepConversationPatch(turn: Turn, event: ProviderEvent): boolean {
   if (event.type !== 'conversation.patch' || typeof event.text !== 'string') return false;
@@ -1325,8 +1331,12 @@ export class Turn {
       if (!this.terminal && !this.cut && !forSend) {
         const status = (event as { api_error_status?: unknown }).api_error_status;
         if (typeof status === 'number') this.http ??= status;
-        const text = event.result || event.errors?.join('\n') || event.subtype || 'Claude could not complete this turn.';
-        this.reportError(text, classifyError(event.result || event.errors?.join(' ') || ''));
+        // `[ede_diagnostic] …` is Claude Code's own mark of a turn it ended with no reason it can name, as on a full disk.
+        const errors = event.errors?.filter(line => !line.startsWith('[ede_diagnostic]')) ?? [];
+        const unnamed = errors.length < (event.errors?.length ?? 0) && `Claude Code stopped mid-turn without saying why.${diskFull() ? ' The disk is full.' : ''}`;
+        if (unnamed) console.error(`Claude Code ended a turn: ${event.errors!.join('; ')}`);
+        const text = event.result || errors.join('\n') || unnamed || event.subtype || 'Claude could not complete this turn.';
+        this.reportError(text, classifyError(event.result || errors.join(' ')));
       } else if (this.terminal && event.result && !this.replied) {
         this.message('assistant', event.result);
       }

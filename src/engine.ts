@@ -914,11 +914,17 @@ class PolyEngine implements Engine {
   private async stopWork(entry: ChatEntry): Promise<void> {
     // Remote Control turns off when the chat is archived or deleted (its claude.ai session is kept offline).
     if (entry.meta.remote?.on) this.setMeta(entry, { remote: { on: false, url: null, state: null } });
+    await Promise.all([this.endAgent(entry), this.terminals?.busy(entry.id) ? this.terminals.endFor(entry.id) : null]);
+  }
+  private async endAgent(entry: ChatEntry): Promise<void> {
     const procs = [...this.procs].filter(proc => proc.chat === entry.id);
     for (const proc of procs) this.retire(proc);
-    const offlineDone = this.subagentService.stopOfflineWork(entry.id);
-    if (this.terminals?.busy(entry.id)) await this.terminals.endFor(entry.id);
-    await Promise.all([...procs.map(proc => proc.done), offlineDone]);
+    await Promise.all([...procs.map(proc => proc.done), this.subagentService.stopOfflineWork(entry.id)]);
+  }
+  async restartSession(chatId: string): Promise<void> {
+    const entry = this.entry(chatId);
+    if (entry.run || entry.keying) this.stop(chatId);
+    await this.endAgent(entry);
   }
   createSideConversation(chatId: string, chosen?: Agent): Promise<ChatSummary> {
     return this.branchService.createSideConversation(chatId, chosen);

@@ -5,6 +5,18 @@ Poly follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.23] - 2026-12-23
+
+- A connected SSH host now gets Poly's update as soon as its work is done.
+- An SSH host with an update waiting says **Updates when idle**.
+- **Restart session** in a chat's menu ends its agent, even a hung one. Your next message starts it again where it was.
+- AI cleanup of dictation can no longer put its own remarks in your message.
+- AI cleanup no longer repeats text already in the message box.
+- AI cleanup by Claude is faster: it no longer reads your `CLAUDE.md` or runs your hooks.
+- AI cleanup with your own instructions cleans a dictated question instead of answering it.
+- Clicks in Settings land, and its model menu stays open, while the page is still loading.
+- When Claude Code stops without giving a reason, the chat says so in plain words, and says when the disk is full.
+
 ## [0.3.22] - 2026-12-23
 
 - Group pinned chats by tag, with your own order inside each tag.

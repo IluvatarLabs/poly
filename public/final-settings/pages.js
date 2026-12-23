@@ -237,7 +237,7 @@ function rowNode(spec) {
       hint ? el('span', { class: 'setting-hint' }, hint) : null, sharedMeta, spec.warning ? el('span', { class: 'setting-error' }, spec.warning) : null, error),
     el('div', { class: 'setting-control' }, ...[spec.controls ? spec.controls() : null].flat().filter(Boolean)),
     body ? el('div', { class: 'setting-body' }, body) : null);
-  node.showError = (text, ...extra) => { error.replaceChildren(text || '', ...extra); error.hidden = !text; };
+  node.showError = (...words) => { error.replaceChildren(...words.filter(Boolean)); error.hidden = !words[0]; if (held.size) said.set(spec.id, words); };
   return node;
 }
 const rowOf = id => page?.querySelector(`.setting[data-row="${CSS.escape(id)}"]`) || null;
@@ -4996,9 +4996,9 @@ function hostRow(status) {
     id: `connection:${status.id}`, label: status.name,
     title: el('span', { class: 'settings-host-name' }, connectionColorControl(status), status.name, el('span', { class: 'settings-host' }, address)),
     warning: status.state === 'connected' && status.line || null,
-    hint: problem ? lines.filter(Boolean).join(' ') || null
-      : sessionKilled ? 'Background sessions stop when you log out of SSH. An administrator must change KillUserProcesses in /etc/systemd/logind.conf.'
-      : lingerOff ? `Background sessions may stop after SSH logout. Run: ${lingerCmd}` : null,
+    hint: [...lines,
+      sessionKilled ? 'Background sessions stop when you log out of SSH. An administrator must change KillUserProcesses in /etc/systemd/logind.conf.'
+      : lingerOff ? `Background sessions may stop after SSH logout. Run: ${lingerCmd}` : null].filter(Boolean).join(' · ') || null,
     keywords: `connection ssh remote machine host server ${status.name} ${status.host} ${word}${lingerOff ? ' linger background' : ''}`,
     body: (problem || status.line) && status.details ? () => el('details', { class: 'settings-details' }, el('summary', null, 'Details'), el('pre', null, status.details)) : null,
     controls: () => {
@@ -5526,8 +5526,34 @@ function sectionNode(part) {
     part.note || null);
 }
 // A page drawn again keeps the focus on the same row's control.
+// A page drawn again as its own reads land would take a press under way with it (WebKit drops the click of a button
+// replaced mid-press), or the model menu that press opened: it waits for the click, and for that menu to close.
+let pressing = 0;
+const held = new Set();
+const busy = () => pressing || content?.querySelector('.picker-popover:popover-open');
+// What a row was told while a drawing waited (`showError`): told again to the row drawn.
+const said = new Map();
+function settle() {
+  if (busy()) return;
+  const words = [...said];
+  for (const name of [...held]) draw(name);
+  for (const [id, told] of words) rowOf(id)?.showError(...told);
+}
+function release() {
+  clearTimeout(pressing);
+  pressing = 0;
+  settle();
+}
+window.addEventListener('pointerdown', event => { if (content?.contains(event.target)) { clearTimeout(pressing); pressing = setTimeout(release, 1000); } }, true);
+// The click's own handler draws at once; what waited is drawn after it.
+window.addEventListener('click', () => { clearTimeout(pressing); pressing = 0; setTimeout(release); }, true);
+for (const type of ['pointerup', 'pointercancel']) window.addEventListener(type, () => setTimeout(release), true);
+window.addEventListener('toggle', () => setTimeout(settle), true);
 function draw(name) {
   if (!page || !DRAW[name]) return;
+  if (sections.has(name) && busy()) { held.add(name); return; }
+  held.delete(name);
+  if (!held.size) said.clear();
   if (isRemoteClient() && !REMOTE_CLIENT_PAGES.has(name)) return;
   closeFontPicker(false);
   const old = sections.get(name);
@@ -5753,6 +5779,8 @@ function close() {
   page.remove();
   // Nothing of the Settings closed stays held: each open draws them all anew.
   page = null;
+  held.clear();
+  said.clear();
   notice = null;
   content = null;
   title = null;

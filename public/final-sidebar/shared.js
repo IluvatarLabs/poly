@@ -17,6 +17,7 @@ export function machineState(status) {
     : state === 'cannot-connect' || state === 'needs-node' ? status?.line || null
     : state === 'install-failed' ? `Poly could not install its engine on ${name}.`
     : state === 'in-use' ? `Poly on another computer, or one running on ${name}, is using ${name}. Poly connects by itself once it lets go.`
+    : state === 'connected' && status.upgradePending ? 'Updates when idle'
     : null;
   const tone = TONES[state] || 'bad';
   return { word: STATE_WORDS[state] || state, tone, why, busy: tone === 'busy', problem: tone === 'bad' || tone === 'warn' };

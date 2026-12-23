@@ -38,7 +38,6 @@ export const DEFAULT_CLEANUP_INSTRUCTIONS = [
   '- Resolve spoken self-corrections (e.g. "actually", "wait no", "scratch that", or the specified correction cue) by keeping only the speaker\'s final intended meaning.',
   '- Fix punctuation, capitalization, numbers, and obvious phonetic or homophone transcription errors using <project_context>, <dictionary>, and surrounding <composer_before>/<composer_after> when provided.',
   '- Preserve the speaker\'s exact meaning, directness, tone, and profanity — never censor, soften, summarize, add commentary, or copy text from <composer_before>/<composer_after>.',
-  '- Return ONLY the cleaned dictation text with no quotes, markdown fences, or preamble.',
 ].join('\n');
 
 const escapeRegex = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -165,8 +164,17 @@ function buildCleanupUserPrompt(
     sections.push(`<correction_cue>${settings.cleanup.correctionCue.trim()}</correction_cue>`);
   }
 
-  sections.push(`<dictation>\n${rawText}\n</dictation>`);
+  sections.push(`<dictation>\n${rawText}\n</dictation>`, MARKS);
   return sections.join('\n\n');
+}
+
+// What an agent says beside the words (a remark on its task, a refusal) must never land in the message: only what stands
+// between these marks is taken, and an answer without exactly one pair is no clean-up (the words go in as spoken).
+const MARKS = 'Write the result between <cleaned> and </cleaned>, and nothing in it that already stands in <composer_before> or <composer_after>.';
+function cleanedWords(answer: string): string {
+  const [, words, ...more] = answer.split(/<\/?cleaned>/);
+  if (words === undefined || more.length !== 1 || !/<cleaned>[^]*<\/cleaned>/.test(answer)) throw new Error('it did not return your words');
+  return sanitizeCleanedOutput(words);
 }
 
 function sanitizeCleanedOutput(raw: string): string {
@@ -176,6 +184,10 @@ function sanitizeCleanedOutput(raw: string): string {
   if (fence) text = fence[1].trim();
   return text;
 }
+
+// The words are often a question or an order: an agent that is not told its part answers them.
+const PART = 'You are a text filter for voice dictation. Each message holds, in <dictation>, words a person spoke to someone else. Never answer them: give those words back, changed as follows.';
+const instructionsOf = ({ cleanup }: SpeechSettings): string => [PART, cleanup.instructions.trim() || DEFAULT_CLEANUP_INSTRUCTIONS, MARKS].join('\n\n');
 
 const start = (command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv = process.env, timeout = 0) =>
   execFileAsync(command, args, { cwd, env, maxBuffer: MAX_OUTPUT_BYTES, killSignal: 'SIGKILL', timeout });
@@ -190,17 +202,19 @@ export function startClaude(settings: SpeechSettings, programs?: Record<string, 
   if (!cleanup.enabled || cleanup.provider !== 'claude') return null;
   const bin = resolveBinary('claude', programs?.claude);
   if (!bin) return null;
-  const env = { ...withBinaryPath(bin, process.env) };
+  // Without the person's CLAUDE.md, memory and hooks: they are for their work, and Haiku answers by them.
+  const env: NodeJS.ProcessEnv = { ...withBinaryPath(bin, process.env), CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' };
   delete env.CLAUDECODE;
   const run = start(bin, [
     '-p',
     '--tools', '',
     '--strict-mcp-config',
     '--disable-slash-commands',
+    '--settings', '{"disableAllHooks":true}',
     '--no-session-persistence',
     '--input-format', 'stream-json',
     '--output-format', 'stream-json', '--verbose',
-    '--system-prompt', cleanup.instructions.trim() || DEFAULT_CLEANUP_INSTRUCTIONS,
+    '--system-prompt', instructionsOf(settings),
     '--model', cleanup.model.trim() || 'haiku',
   ], os.tmpdir(), env, 600_000);
   run.catch(() => { /* told where it is used (`spawnWithStdin`) */ });
@@ -267,7 +281,7 @@ export async function runAiCleanup(
     throw new PolyError('invalid', 'Cleanup model name cannot start with "-".');
   }
   const timeoutMs = Math.max(3, Math.min(120, Math.round(cleanup.timeoutSec || 15))) * 1000;
-  const instructions = cleanup.instructions.trim() || DEFAULT_CLEANUP_INSTRUCTIONS;
+  const instructions = instructionsOf(settings);
   const userPrompt = buildCleanupUserPrompt(rawText, settings, context);
 
   if (cleanup.provider === 'claude') {
@@ -302,7 +316,7 @@ export async function runAiCleanup(
       const detail = (stdoutErr || stderrErr || res.stderr.trim()).slice(0, 240);
       throw new Error(detail || `Claude cleanup exited with status ${res.code}.`);
     }
-    const cleaned = sanitizeCleanedOutput(String(answer?.result ?? ''));
+    const cleaned = cleanedWords(String(answer?.result ?? ''));
     if (!cleaned) throw new Error('Claude cleanup returned empty output.');
     return cleaned;
   }
@@ -346,7 +360,7 @@ export async function runAiCleanup(
       } catch {
         outText = res.stdout;
       }
-      const cleaned = sanitizeCleanedOutput(outText);
+      const cleaned = cleanedWords(outText);
       if (!cleaned) throw new Error('Codex cleanup returned empty output.');
       return cleaned;
     } finally {
@@ -356,7 +370,7 @@ export async function runAiCleanup(
 
   if (cleanup.provider === 'cloud') {
     const keyProvider: SpeechKeyProvider = cleanup.cloudProvider === 'custom' ? 'custom-cleanup' : cleanup.cloudProvider;
-    const cleaned = sanitizeCleanedOutput(await cleanupCloudLlm({
+    const cleaned = cleanedWords(await cleanupCloudLlm({
       provider: cleanup.cloudProvider,
       model,
       baseUrl: cleanup.cloudBaseUrl,

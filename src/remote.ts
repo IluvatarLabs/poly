@@ -108,6 +108,8 @@ function nodeBuild(uname: string | null): string | null {
   return os && arch ? `${os}-${arch}` : null;
 }
 const HEARTBEAT = 5_000;
+/** An update that did not go in, for something only that machine's engine knows of (an open shell), is tried again after. */
+const UPDATE_AGAIN = 600_000;
 const CHECK_TIME = 15_000;
 const DETACH_TIME = 1_500;
 const WAKE_TICK_MS = 2_000;
@@ -290,6 +292,8 @@ interface Machine {
   lastEventId: number;
   linger: ConnectionLinger | null;
   upgradePending: boolean;
+  /** The next try at that update, on this process's clock (`updateWhenIdle`). */
+  updateAt: number;
   /** Settings writes are serialized so an older save can never arrive after a newer one. */
   settingsSync: Promise<void>;
   /** The desired settings object this bridge last confirmed. */
@@ -338,6 +342,8 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
   const chats = new Map<string, string>();
   const terminals = new Map<string, string>();
   const terminalChats = new Map<string, string>();
+  /** The shells Settings opened on a machine an update waits for: how much each has written, and since when no more. */
+  const hostShells = new Map<string, { seq: number; at: number }>();
   const compareGroups = new Map<string, string>();
   const listeners = new Set<(event: EngineEvent) => void>();
   let mailboxHandler: ((connectionId: string, request: RemoteMailboxRequest) => Promise<unknown>) | null = null;
@@ -394,7 +400,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
     return {
       conn: { ...conn }, state: 'off', line: null, details: null, held: false, attempts: 0, signInAttempts: 0, readyAt: 0, droppedAt: -Infinity, timer: null, turn: 0,
       busy: false, step: null, engine: null, heartbeat: null, pongTimer: null, pending: new Map(), streams: new Map(), next: 0, running: new Set(), mastered: false,
-      home: null, transfers: new Set(), bootId: null, lastEventId: 0, linger: null, upgradePending: false,
+      home: null, transfers: new Set(), bootId: null, lastEventId: 0, linger: null, upgradePending: false, updateAt: 0,
       settingsSync: Promise.resolve(), settingsApplied: null,
     };
   }
@@ -888,6 +894,52 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
     });
   }
 
+  /** Drops the link and makes it again at once. */
+  function relink(m: Machine): void {
+    const link = m.engine;
+    m.engine = null;
+    stopHeartbeat(m);
+    clearPongTimer(m);
+    refusePending(m);
+    m.running.clear();
+    try { link?.kill('SIGKILL'); } catch { /* already gone */ }
+    m.attempts = 0;
+    set(m, 'reconnecting');
+    void attempt(m, 'reconnecting');
+  }
+
+  /**
+   * Puts in the update that waits there for running work (`upgradePending`), once none runs: made anew, the link finds
+   * the old engine idle, and that one gives way (`server/remote-holder.ts`, `bridgeAction: 'replace'`).
+   */
+  async function updateWhenIdle(m: Machine): Promise<void> {
+    const link = m.engine;
+    const quiet = () => m.state === 'connected' && m.engine === link && !m.running.size && !m.pending.size && !m.streams.size;
+    if (!m.upgradePending || performance.now() < m.updateAt || !quiet()) return;
+    const { status: code, body } = await send(m, { method: 'GET', path: '/api/running' }, HEARTBEAT);
+    if (code !== 200 || Object.values(JSON.parse(String(body)) as Record<string, number>).some(Boolean)) return;
+    // A shell Settings opened there (an install, a sign-in) ends with the link (`server/remote-holder.ts`, `detachBridge`),
+    // and the count above misses a piped installer: the update waits until that shell is closed, or has written nothing for
+    // a while (its window went with a reload of the page).
+    for (const [id, chat] of terminalChats) {
+      if (chat || terminals.get(id) !== m.conn.id) continue;
+      const shell = await send(m, { method: 'GET', path: `/api/terminals/${encodeURIComponent(id)}` }, HEARTBEAT);
+      if (shell.status === 404) {
+        terminals.delete(id);
+        terminalChats.delete(id);
+        hostShells.delete(id);
+        continue;
+      }
+      const { seq } = JSON.parse(String(shell.body)) as { seq: number };
+      const last = hostShells.get(id);
+      if (last?.seq !== seq) hostShells.set(id, { seq, at: performance.now() });
+      if (last?.seq !== seq || performance.now() - last.at < UPDATE_AGAIN) return;
+    }
+    if (!quiet()) return;
+    m.updateAt = performance.now() + UPDATE_AGAIN;
+    relink(m);
+  }
+
   /**
    * 2 s wall-clock jump watch (detecting macOS/laptop sleep/wake): pings every connected bridge with a 3 s pong
    * watchdog so dead half-open SSH sessions reconnect immediately (running `retireDeadMaster`), and wakes up machines
@@ -905,14 +957,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
         m.pongTimer = setTimeout(() => {
           m.pongTimer = null;
           if (closed || !m.conn.on || m.engine !== deadChild) return;
-          m.engine = null;
-          stopHeartbeat(m);
-          refusePending(m);
-          m.running.clear();
-          try { deadChild.kill('SIGKILL'); } catch { /* already gone */ }
-          m.attempts = 0;
-          set(m, 'reconnecting');
-          void attempt(m, 'reconnecting');
+          relink(m);
         }, PONG_TIMEOUT_MS);
         m.pongTimer.unref();
       } else if (m.conn.on && m.timer && m.state !== 'sign-in' && !m.busy && !m.engine) {
@@ -942,7 +987,10 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
     m.signInAttempts = 0;
     m.busy = false;
     stopHeartbeat(m);
-    m.heartbeat = setInterval(() => m.engine?.stdin?.write('{}\n'), HEARTBEAT);
+    m.heartbeat = setInterval(() => {
+      m.engine?.stdin?.write('{}\n');
+      updateWhenIdle(m).catch(() => { /* The link dropped or the answer was late: the next beat asks again. */ });
+    }, HEARTBEAT);
     m.heartbeat.unref();
     const bridge = m.engine;
     const turn = m.turn;

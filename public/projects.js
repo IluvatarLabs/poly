@@ -503,6 +503,7 @@ function chatMenuItems(anchor, chatId, extra, tail = []) {
     ...(!chat.empty && !side ? [{ label: 'Fork chat…', title: 'A new chat of its own', run: () => forkChat(chatId).catch(shell.fail) }] : []),
     // Open the chat's native CLI session in a Poly terminal tab (retiring any idle worker first).
     { label: 'Open in terminal', key: side ? null : keyOf('chat.open-terminal'), disabled: Boolean(why), title: why, run: () => openChatInTerminal(chatId).catch(shell.fail) },
+    ...(!chat.empty && !chat.archived ? [{ label: 'Restart session', run: () => restartSession(chatId).catch(shell.fail) }] : []),
     { label: 'Copy', items: [
       { label: 'Resume command', disabled: Boolean(why), title: why, run: () => copyResumeCommand(chatId) },
       ...chatCopyItems(chatId).filter(item => !side || item.label !== 'Deep link'),
@@ -693,6 +694,25 @@ export async function manyArchiveWords(chats, running = chats.some(holdsWork)) {
     confirm: running ? 'Stop and archive' : 'Archive',
     scheduled,
   };
+}
+// Ends the chat's agent, hung or not; its next message starts it again on the same session.
+async function restartSession(chatId) {
+  const chat = summaryOf(chatId);
+  if (!chat || chat.empty || chat.archived) return;
+  if (holdsWork(chat) && !(await askAbout(chatId, { title: 'Restart this session?', confirm: 'Stop and restart', body: `This stops what ${quoted(chatId)} is doing.` }))) return;
+  const at = `/api/chats/${enc(chatId)}`;
+  await poly.post(`${at}/restart`, {}).catch(async error => {
+    // A host still on an engine from before Restart: its Stop and Force quit do the same to a turn that runs.
+    if (error.status !== 404) throw error;
+    const older = new Error(`Poly on ${machineName(shell.projectById(chat.project)?.connection)} is older. It updates when idle.`);
+    const turn = (await poly.get(`${at}?window=1`)).chat.turn?.id;
+    if (!turn) throw older;
+    try {
+      await poly.post(`${at}/stop`, {});
+      await poly.post(`${at}/force-quit`, { turn });
+    } catch (failure) { throw failure.code === 'idle' ? older : failure; }
+  });
+  toast('Session restarted');
 }
 // Archives one chat, passing `stop` if the user already confirmed stopping active work. If the engine rejects with
 // `running` because work started in the meantime, prompts "Stop and archive this chat?" and retries with `stop`.
@@ -898,6 +918,7 @@ export function mount() {
     run: () => runAction((poly.state.project?.actions || [])[0]),
   });
   commands.register('chat.rename', { title: 'Rename Chat…', key: '⌥⌘R', run: () => (poly.state.chatId ? renameChat(poly.state.chatId) : false) });
+  commands.register('chat.restart-session', { title: 'Restart Session', run: () => (poly.state.chatId ? restartSession(poly.state.chatId).catch(shell.fail) : false) });
   commands.register('chat.pin', { title: 'Pin Chat', key: '⌥⌘P', run: () => (poly.state.chatId ? pinChat(poly.state.chatId) : false) });
   commands.register('chat.archive', { title: 'Archive Chat', key: '⇧⌘A', run: () => (poly.state.chatId ? archiveChat(poly.state.chatId) : false) });
   commands.register('chat.tag', {

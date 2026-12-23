@@ -2302,6 +2302,8 @@ export interface Engine {
   send(chatId: string, input: SendInput): Promise<{ turn: string; duplicate: boolean; steered: boolean; message?: string }>;
   /** Stop: the CLI's own interrupt, never a kill; its process stays (`LiveTurn.stopping`). */
   stop(chatId: string): void;
+  /** Ends the chat's agent, by force where it does not answer; the next message starts it again on the same session. */
+  restartSession(chatId: string): Promise<void>;
   /**
    * Force quit agent: the person's own act once a turn has not ended `STUCK_MS` after Stop (`LiveTurn.stopping.stuck`). Ends
    * the process of that turn, `turn` by its id, and with it all it holds; refused for a turn not stopped or not running now.
